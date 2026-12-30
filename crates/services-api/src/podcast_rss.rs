@@ -167,12 +167,46 @@ pub async fn fetch_podcast_feed(url: &str) -> Result<RssPodcast, String> {
     log::info!("Successfully fetched RSS feed ({} bytes)", xml.len());
     parse_podcast_feed(&xml, url)
 }
+/// Unescape and normalize an XML attribute value per XML 1.0 so signed URLs
+/// and text attributes decode `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, and
+/// numeric character references cleanly.
+fn unescape_attr_value(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
+    attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+        .map(|v| v.into_owned())
+        .unwrap_or_else(|_| attr.value.to_string())
+}
+
+/// Resolve a `quick-xml 0.42` `Event::GeneralRef` (numeric character references,
+/// predefined XML entities, and common HTML entities seen in RSS feeds).
+fn resolve_general_ref(e: &quick_xml::events::BytesRef<'_>) -> String {
+    if let Ok(Some(ch)) = e.resolve_char_ref() {
+        return ch.to_string();
+    }
+    if let Some(resolved) = quick_xml::escape::resolve_predefined_entity(e.as_ref()) {
+        return resolved.to_string();
+    }
+    match e.as_ref() {
+        "nbsp" => "\u{00A0}".to_string(),
+        "mdash" => "\u{2014}".to_string(),
+        "ndash" => "\u{2013}".to_string(),
+        "rsquo" => "\u{2019}".to_string(),
+        "lsquo" => "\u{2018}".to_string(),
+        "rdquo" => "\u{201D}".to_string(),
+        "ldquo" => "\u{201C}".to_string(),
+        "hellip" => "\u{2026}".to_string(),
+        "copy" => "\u{00A9}".to_string(),
+        other => format!("&{other};"),
+    }
+}
+
 /// Parse RSS XML into a RssPodcast
 pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, String> {
     use quick_xml::events::Event;
     use quick_xml::Reader;
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
+    // Keep `trim_text(false)` so whitespace adjacent to `Event::GeneralRef`
+    // (e.g. `Rock &amp; Roll`) or `Event::CData` is preserved until committed on
+    // `Event::End`, where each element's accumulated text is trimmed once.
     reader.config_mut().expand_empty_elements = true;
     let mut podcast = RssPodcast {
         guid: String::new(),
@@ -195,13 +229,16 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
         podroll: Vec::new(),
         explicit: false,
     };
-    let mut current_element = String::new();
+    let mut element_stack: Vec<String> = Vec::new();
+    let mut text_buf = String::new();
     let mut in_channel = false;
     let mut in_item = false;
     let mut in_image = false;
     let mut in_value = false;
     let mut in_alt_enclosure = false;
     let mut in_podroll = false;
+    let mut live_item_depth: usize = 0;
+    let mut value_time_split_depth: usize = 0;
     let mut current_channel_value: Option<ValueBlock> = None;
     let mut current_episode_value: Option<ValueBlock> = None;
     let mut current_episode: Option<RssEpisode> = None;
@@ -209,7 +246,20 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
         match reader.read_event() {
             Ok(Event::Start(ref e)) => {
                 let name = e.name().as_ref().to_string();
-                current_element = name.clone();
+                text_buf.clear();
+                // Isolate `<podcast:liveItem>` completely so live-stream metadata,
+                // artwork, persons, and V4V blocks never clobber channel metadata.
+                if live_item_depth > 0 {
+                    if name == "podcast:liveItem" {
+                        live_item_depth += 1;
+                    }
+                    continue;
+                }
+                if name == "podcast:liveItem" {
+                    live_item_depth = 1;
+                    continue;
+                }
+                element_stack.push(name.clone());
                 match name.as_str() {
                     "channel" => in_channel = true,
                     "image" if !in_item => in_image = true,
@@ -241,11 +291,11 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                         if let Some(ref mut ep) = current_episode {
                             for attr in e.attributes().flatten() {
                                 let key = attr.key.as_ref();
-                                let value = attr.value.as_ref();
+                                let value = unescape_attr_value(&attr);
                                 match key {
-                                    "url" => ep.enclosure_url = value.to_string(),
-                                    "type" => ep.enclosure_type = value.to_string(),
-                                    "length" => ep.enclosure_length = value.parse().ok(),
+                                    "url" => ep.enclosure_url = value,
+                                    "type" => ep.enclosure_type = value,
+                                    "length" => ep.enclosure_length = value.trim().parse().ok(),
                                     _ => {}
                                 }
                             }
@@ -254,13 +304,17 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                     "podcast:value" => {
                         let value_block = parse_value_element(e);
                         in_value = true;
+                        value_time_split_depth = 0;
                         if in_item {
                             current_episode_value = Some(value_block);
                         } else if in_channel {
                             current_channel_value = Some(value_block);
                         }
                     }
-                    "podcast:valueRecipient" if in_value => {
+                    "podcast:valueTimeSplit" if in_value => {
+                        value_time_split_depth += 1;
+                    }
+                    "podcast:valueRecipient" if in_value && value_time_split_depth == 0 => {
                         let recipient = parse_value_recipient_element(e);
                         if in_item {
                             if let Some(ref mut vb) = current_episode_value {
@@ -274,7 +328,7 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                         if let Some(ref mut ep) = current_episode {
                             for attr in e.attributes().flatten() {
                                 if attr.key.as_ref() == "url" {
-                                    ep.chapters_url = Some(attr.value.to_string());
+                                    ep.chapters_url = Some(unescape_attr_value(&attr));
                                 }
                             }
                         }
@@ -319,7 +373,7 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                         {
                             for attr in e.attributes().flatten() {
                                 if attr.key.as_ref() == "uri" {
-                                    let uri = attr.value.trim().to_string();
+                                    let uri = unescape_attr_value(&attr).trim().to_string();
                                     if !uri.is_empty() {
                                         alt.url = uri;
                                         break;
@@ -331,12 +385,12 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                     "podcast:podroll" => {
                         in_podroll = true;
                     }
-                    "podcast:remoteItem" if in_podroll => {
+                    "podcast:remoteItem" if in_podroll && value_time_split_depth == 0 => {
                         let mut guid = String::new();
                         let mut remote_feed_url: Option<String> = None;
                         for attr in e.attributes().flatten() {
                             let key = attr.key.as_ref();
-                            let value = attr.value.trim().to_string();
+                            let value = unescape_attr_value(&attr).trim().to_string();
                             match key {
                                 "feedGuid" => guid = value,
                                 "feedUrl" if !value.is_empty() => remote_feed_url = Some(value),
@@ -353,7 +407,7 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                     "itunes:category" if in_channel && !in_item => {
                         for attr in e.attributes().flatten() {
                             if attr.key.as_ref() == "text" {
-                                let cat = attr.value.trim().to_string();
+                                let cat = unescape_attr_value(&attr).trim().to_string();
                                 if !cat.is_empty() && !podcast.categories.contains(&cat) {
                                     podcast.categories.push(cat);
                                 }
@@ -364,7 +418,7 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                         for attr in e.attributes().flatten() {
                             let key = attr.key.as_ref();
                             if key == "href" || key == "url" {
-                                let url = upgrade_to_https(attr.value.to_string());
+                                let url = upgrade_to_https(unescape_attr_value(&attr));
                                 if in_item {
                                     if let Some(ref mut ep) = current_episode {
                                         ep.image = Some(url);
@@ -391,14 +445,126 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                     _ => {}
                 }
             }
+            Ok(Event::Text(ref e)) => {
+                if live_item_depth == 0 && value_time_split_depth == 0 {
+                    text_buf.push_str(e.as_ref());
+                }
+            }
+            Ok(Event::CData(ref e)) => {
+                if live_item_depth == 0 && value_time_split_depth == 0 {
+                    text_buf.push_str(e.as_ref());
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) => {
+                if live_item_depth == 0 && value_time_split_depth == 0 {
+                    text_buf.push_str(&resolve_general_ref(e));
+                }
+            }
             Ok(Event::End(ref e)) => {
-                match e.name().as_ref() {
+                let end_name_owned = e.name();
+                let end_name = end_name_owned.as_ref();
+                if live_item_depth > 0 {
+                    if end_name == "podcast:liveItem" {
+                        live_item_depth -= 1;
+                    }
+                    text_buf.clear();
+                    continue;
+                }
+
+                let raw_text = std::mem::take(&mut text_buf);
+                let text = raw_text.trim().to_string();
+                let is_matching_leaf =
+                    element_stack.last().map(String::as_str) == Some(end_name);
+
+                if !text.is_empty() && is_matching_leaf && value_time_split_depth == 0 {
+                    if in_image {
+                        if end_name == "url" && podcast.image.is_none() {
+                            podcast.image = Some(upgrade_to_https(text));
+                        }
+                    } else if in_item {
+                        if let Some(ref mut ep) = current_episode {
+                            match end_name {
+                                "title" => ep.title = text,
+                                "description" | "itunes:summary"
+                                    if ep.description.is_none() =>
+                                {
+                                    ep.description = Some(text);
+                                }
+                                "content:encoded" => ep.description = Some(text),
+                                "guid" => ep.guid = text,
+                                "pubDate" => ep.pub_date = Some(text),
+                                "itunes:duration" => ep.duration = parse_duration(&text),
+                                "itunes:season" => ep.season = text.parse().ok(),
+                                "itunes:episode" => ep.episode_number = text.parse().ok(),
+                                "itunes:episodeType" => ep.episode_type = Some(text),
+                                "podcast:location" => ep.location = Some(text),
+                                "podcast:person" => {
+                                    if let Some(person) = ep.persons.last_mut() {
+                                        person.name = text;
+                                    }
+                                }
+                                "podcast:soundbite" => {
+                                    if let Some(sb) = ep.soundbites.last_mut() {
+                                        sb.title = Some(text);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else if in_channel {
+                        match end_name {
+                            "title" => podcast.title = text,
+                            "description" | "itunes:summary"
+                                if podcast.description.is_none() =>
+                            {
+                                podcast.description = Some(text);
+                            }
+                            "content:encoded" => podcast.description = Some(text),
+                            "itunes:author" | "author" => podcast.author = Some(text),
+                            "link" => podcast.link = Some(text),
+                            "language" => podcast.language = Some(text),
+                            "itunes:category" => {
+                                if !podcast.categories.contains(&text) {
+                                    podcast.categories.push(text);
+                                }
+                            }
+                            "podcast:person" => {
+                                if let Some(person) = podcast.persons.last_mut() {
+                                    person.name = text;
+                                }
+                            }
+                            "podcast:funding" => {
+                                if let Some(funding) = podcast.funding.last_mut() {
+                                    funding.name = Some(text);
+                                }
+                            }
+                            "podcast:guid" => podcast.guid = text,
+                            "podcast:medium" => podcast.medium = Some(text),
+                            "podcast:license" => podcast.license = Some(text),
+                            "itunes:explicit" => {
+                                podcast.explicit =
+                                    text.eq_ignore_ascii_case("yes") || text.eq_ignore_ascii_case("true");
+                            }
+                            "podcast:locked" => {
+                                podcast.locked =
+                                    text.eq_ignore_ascii_case("yes") || text.eq_ignore_ascii_case("true");
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                match end_name {
                     "channel" => in_channel = false,
-                    "image" => in_image = false,
+                    "image" if !in_item => in_image = false,
                     "podcast:alternateEnclosure" => in_alt_enclosure = false,
                     "podcast:podroll" => in_podroll = false,
+                    "podcast:valueTimeSplit" => {
+                        value_time_split_depth = value_time_split_depth.saturating_sub(1);
+                    }
                     "podcast:value" => {
                         in_value = false;
+                        value_time_split_depth = 0;
                         if in_item {
                             if let Some(vb) = current_episode_value.take()
                                 && let Some(ref mut ep) = current_episode
@@ -415,105 +581,15 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                     "item" => {
                         in_item = false;
                         if let Some(ep) = current_episode.take()
-                            && !ep.enclosure_url.is_empty() {
-                                podcast.episodes.push(ep);
-                            }
+                            && !ep.enclosure_url.is_empty()
+                        {
+                            podcast.episodes.push(ep);
+                        }
                     }
                     _ => {}
                 }
-                current_element.clear();
-            }
-            Ok(Event::Text(ref e)) => {
-                let text = e.as_ref().to_string();
-                if text.trim().is_empty() {
-                    continue;
-                }
-                if in_image {
-                    if current_element == "url" && podcast.image.is_none() {
-                        podcast.image = Some(upgrade_to_https(text));
-                    }
-                    continue;
-                }
-                if in_item {
-                    if let Some(ref mut ep) = current_episode {
-                        match current_element.as_str() {
-                            "title" => ep.title = text,
-                            "description" | "itunes:summary"
-                                if ep.description.is_none() =>
-                            {
-                                ep.description = Some(text);
-                            }
-                            "guid" => ep.guid = text,
-                            "pubDate" => ep.pub_date = Some(text),
-                            "itunes:duration" => ep.duration = parse_duration(&text),
-                            "itunes:season" => ep.season = text.parse().ok(),
-                            "itunes:episode" => ep.episode_number = text.parse().ok(),
-                            "itunes:episodeType" => ep.episode_type = Some(text),
-                            "podcast:location" => ep.location = Some(text),
-                            "podcast:person" => {
-                                if let Some(person) = ep.persons.last_mut() {
-                                    person.name = text;
-                                }
-                            }
-                            "podcast:soundbite" => {
-                                if let Some(sb) = ep.soundbites.last_mut() {
-                                    sb.title = Some(text);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                } else if in_channel {
-                    match current_element.as_str() {
-                        "title" => podcast.title = text,
-                        "description" | "itunes:summary"
-                            if podcast.description.is_none() =>
-                        {
-                            podcast.description = Some(text);
-                        }
-                        "itunes:author" | "author" => podcast.author = Some(text),
-                        "link" => podcast.link = Some(text),
-                        "language" => podcast.language = Some(text),
-                        "itunes:category" => {
-                            if !podcast.categories.contains(&text) {
-                                podcast.categories.push(text);
-                            }
-                        }
-                        "podcast:person" => {
-                            if let Some(person) = podcast.persons.last_mut() {
-                                person.name = text;
-                            }
-                        }
-                        "podcast:funding" => {
-                            if let Some(funding) = podcast.funding.last_mut() {
-                                funding.name = Some(text);
-                            }
-                        }
-                        "podcast:guid" => podcast.guid = text,
-                        "podcast:medium" => podcast.medium = Some(text),
-                        "podcast:license" => podcast.license = Some(text),
-                        "itunes:explicit" => {
-                            podcast.explicit = text == "yes" || text == "true";
-                        }
-                        "podcast:locked" => {
-                            podcast.locked = text == "yes" || text == "true";
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Ok(Event::CData(ref e)) => {
-                let text = e.as_ref().to_string();
-                if in_item {
-                    if let Some(ref mut ep) = current_episode
-                        && (current_element == "description" || current_element == "content:encoded")
-                        {
-                            ep.description = Some(text);
-                        }
-                } else if in_channel
-                    && (current_element == "description" || current_element == "content:encoded")
-                {
-                    podcast.description = Some(text);
+                if is_matching_leaf {
+                    element_stack.pop();
                 }
             }
             Ok(Event::Eof) => break,
@@ -588,11 +664,11 @@ fn parse_value_element(e: &quick_xml::events::BytesStart<'_>) -> ValueBlock {
     let mut block = ValueBlock::default();
     for attr in e.attributes().flatten() {
         let key = attr.key.as_ref();
-        let value = attr.value.as_ref();
+        let value = unescape_attr_value(&attr);
         match key {
-            "type" => block.value_type = value.to_string(),
-            "method" => block.method = value.to_string(),
-            "suggested" => block.suggested = value.parse().ok(),
+            "type" => block.value_type = value,
+            "method" => block.method = value,
+            "suggested" => block.suggested = value.trim().parse().ok(),
             _ => {}
         }
     }
@@ -610,14 +686,14 @@ fn parse_value_recipient_element(e: &quick_xml::events::BytesStart<'_>) -> Value
     };
     for attr in e.attributes().flatten() {
         let key = attr.key.as_ref();
-        let value = attr.value.as_ref();
+        let value = unescape_attr_value(&attr);
         match key {
-            "name" => recipient.name = Some(value.to_string()),
-            "type" => recipient.recipient_type = value.to_string(),
-            "address" => recipient.address = value.to_string(),
-            "split" => recipient.split = value.parse().unwrap_or(0),
-            "customKey" => recipient.custom_key = Some(value.to_string()),
-            "customValue" => recipient.custom_value = Some(value.to_string()),
+            "name" => recipient.name = Some(value),
+            "type" => recipient.recipient_type = value,
+            "address" => recipient.address = value,
+            "split" => recipient.split = value.trim().parse().unwrap_or(0),
+            "customKey" => recipient.custom_key = Some(value),
+            "customValue" => recipient.custom_value = Some(value),
             "fee" => recipient.fee = Some(value == "true" || value == "1"),
             _ => {}
         }
@@ -633,12 +709,12 @@ fn parse_transcript_element(e: &quick_xml::events::BytesStart<'_>) -> Transcript
     };
     for attr in e.attributes().flatten() {
         let key = attr.key.as_ref();
-        let value = attr.value.as_ref();
+        let value = unescape_attr_value(&attr);
         match key {
-            "url" => transcript.url = value.to_string(),
-            "type" => transcript.transcript_type = value.to_string(),
-            "language" => transcript.language = Some(value.to_string()),
-            "rel" => transcript.rel = Some(value.to_string()),
+            "url" => transcript.url = value,
+            "type" => transcript.transcript_type = value,
+            "language" => transcript.language = Some(value),
+            "rel" => transcript.rel = Some(value),
             _ => {}
         }
     }
@@ -652,11 +728,11 @@ fn parse_soundbite_element(e: &quick_xml::events::BytesStart<'_>) -> Soundbite {
     };
     for attr in e.attributes().flatten() {
         let key = attr.key.as_ref();
-        let value = attr.value.as_ref();
+        let value = unescape_attr_value(&attr);
         match key {
-            "startTime" => soundbite.start_time = value.parse().unwrap_or(0.0),
-            "duration" => soundbite.duration = value.parse().unwrap_or(30.0),
-            "title" => soundbite.title = Some(value.to_string()),
+            "startTime" => soundbite.start_time = value.trim().parse().unwrap_or(0.0),
+            "duration" => soundbite.duration = value.trim().parse().unwrap_or(30.0),
+            "title" => soundbite.title = Some(value),
             _ => {}
         }
     }
@@ -672,12 +748,12 @@ fn parse_person_element(e: &quick_xml::events::BytesStart<'_>) -> Person {
     };
     for attr in e.attributes().flatten() {
         let key = attr.key.as_ref();
-        let value = attr.value.as_ref();
+        let value = unescape_attr_value(&attr);
         match key {
-            "role" => person.role = Some(value.to_string()),
-            "group" => person.group = Some(value.to_string()),
-            "img" => person.img = Some(value.to_string()),
-            "href" => person.href = Some(value.to_string()),
+            "role" => person.role = Some(value),
+            "group" => person.group = Some(value),
+            "img" => person.img = Some(value),
+            "href" => person.href = Some(value),
             _ => {}
         }
     }
@@ -690,7 +766,7 @@ fn parse_funding_element(e: &quick_xml::events::BytesStart<'_>) -> FundingLink {
     };
     for attr in e.attributes().flatten() {
         if attr.key.as_ref() == "url" {
-            funding.url = attr.value.to_string();
+            funding.url = unescape_attr_value(&attr);
         }
     }
     funding
@@ -705,13 +781,13 @@ fn parse_trailer_element(e: &quick_xml::events::BytesStart<'_>) -> TrailerInfo {
     };
     for attr in e.attributes().flatten() {
         let key = attr.key.as_ref();
-        let value = attr.value.as_ref();
+        let value = unescape_attr_value(&attr);
         match key {
-            "url" => trailer.url = value.to_string(),
-            "pubdate" => trailer.pub_date = Some(value.to_string()),
-            "length" => trailer.length = value.parse().ok(),
-            "type" => trailer.media_type = Some(value.to_string()),
-            "season" => trailer.season = value.parse().ok(),
+            "url" => trailer.url = value,
+            "pubdate" => trailer.pub_date = Some(value),
+            "length" => trailer.length = value.trim().parse().ok(),
+            "type" => trailer.media_type = Some(value),
+            "season" => trailer.season = value.trim().parse().ok(),
             _ => {}
         }
     }
@@ -728,14 +804,14 @@ fn parse_alternate_enclosure_element(e: &quick_xml::events::BytesStart<'_>) -> A
     };
     for attr in e.attributes().flatten() {
         let key = attr.key.as_ref();
-        let value = attr.value.as_ref();
+        let value = unescape_attr_value(&attr);
         match key {
-            "url" => enclosure.url = value.to_string(),
-            "type" => enclosure.enclosure_type = value.to_string(),
-            "length" => enclosure.length = value.parse().ok(),
-            "bitrate" => enclosure.bitrate = value.parse().ok(),
+            "url" => enclosure.url = value,
+            "type" => enclosure.enclosure_type = value,
+            "length" => enclosure.length = value.trim().parse().ok(),
+            "bitrate" => enclosure.bitrate = value.trim().parse().ok(),
             "default" => enclosure.default = value == "true",
-            "title" => enclosure.title = Some(value.to_string()),
+            "title" => enclosure.title = Some(value),
             _ => {}
         }
     }
@@ -766,7 +842,7 @@ fn parse_podcast_image_element(e: &quick_xml::events::BytesStart<'_>) -> Option<
     let mut purpose: Option<String> = None;
     for attr in e.attributes().flatten() {
         let key = attr.key.as_ref();
-        let value = attr.value.trim().to_string();
+        let value = unescape_attr_value(&attr).trim().to_string();
         if value.is_empty() {
             continue;
         }
@@ -981,5 +1057,132 @@ mod tests {
             ep.alternate_enclosures[0].url,
             "https://cdn.example.com/ep1.opus"
         );
+    }
+
+    #[test]
+    fn test_entities_cdata_and_unescaped_attributes_in_rss() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"
+  xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"
+  xmlns:podcast="https://podcastindex.org/namespace/1.0">
+<channel>
+    <title>Rock &amp; Roll &apos;n&apos; &#x26; &#38; Blues</title>
+    <itunes:author>Alice &amp; Bob</itunes:author>
+    <podcast:funding url="https://example.com/tip?show=1&amp;ref=rss">Tip &amp; Support</podcast:funding>
+    <item>
+        <title><![CDATA[Episode #1: Q&A <Live>]]></title>
+        <guid><![CDATA[guid-cdata-001]]></guid>
+        <description>Intro &amp; &quot;Deep Dive&quot; &lt;Part 1&gt;</description>
+        <enclosure url="https://cdn.example.com/ep1.mp3?token=abc&amp;sig=xyz" type="audio/mpeg" length="999"/>
+        <podcast:chapters url="https://cdn.example.com/ch1.json?v=1&amp;sig=def" type="application/json+chapters"/>
+        <podcast:transcript url="https://cdn.example.com/ep1.vtt?a=1&amp;b=2" type="text/vtt"/>
+        <podcast:person role="guest">Charlie &amp; Co.</podcast:person>
+    </item>
+</channel>
+</rss>"#;
+        let feed = parse_podcast_feed(xml, "https://example.com/feed.xml").unwrap();
+        assert_eq!(feed.title, "Rock & Roll 'n' & & Blues");
+        assert_eq!(feed.author.as_deref(), Some("Alice & Bob"));
+        assert_eq!(feed.funding[0].url, "https://example.com/tip?show=1&ref=rss");
+        assert_eq!(feed.funding[0].name.as_deref(), Some("Tip & Support"));
+
+        let ep = &feed.episodes[0];
+        assert_eq!(ep.title, "Episode #1: Q&A <Live>");
+        assert_eq!(ep.guid, "guid-cdata-001");
+        assert_eq!(ep.description.as_deref(), Some("Intro & \"Deep Dive\" <Part 1>"));
+        assert_eq!(
+            ep.enclosure_url,
+            "https://cdn.example.com/ep1.mp3?token=abc&sig=xyz"
+        );
+        assert_eq!(
+            ep.chapters_url.as_deref(),
+            Some("https://cdn.example.com/ch1.json?v=1&sig=def")
+        );
+        assert_eq!(
+            ep.transcripts[0].url,
+            "https://cdn.example.com/ep1.vtt?a=1&b=2"
+        );
+        assert_eq!(ep.persons[0].name, "Charlie & Co.");
+    }
+
+    #[test]
+    fn test_value_time_split_recipients_do_not_leak_into_parent_value_block() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0">
+<channel>
+    <title>V4V Split Show</title>
+    <podcast:value type="lightning" method="keysend">
+        <podcast:valueRecipient name="Host" type="node" address="03host" split="90"/>
+        <podcast:valueRecipient name="Producer" type="node" address="03prod" split="10"/>
+        <podcast:valueTimeSplit startTime="120" duration="180" remotePercentage="95">
+            <podcast:valueRecipient name="TimeSplit Guest" type="node" address="03guest" split="100"/>
+        </podcast:valueTimeSplit>
+    </podcast:value>
+    <item>
+        <title>Ep With TimeSplit</title>
+        <guid>ep-ts</guid>
+        <enclosure url="https://example.com/ep.mp3" type="audio/mpeg"/>
+        <podcast:value type="lightning" method="keysend">
+            <podcast:valueRecipient name="Ep Host" type="node" address="03ephost" split="100"/>
+            <podcast:valueTimeSplit startTime="60" duration="240" remotePercentage="90">
+                <podcast:valueRecipient name="Music Track Artist" type="node" address="03band" split="100"/>
+            </podcast:valueTimeSplit>
+        </podcast:value>
+    </item>
+</channel>
+</rss>"#;
+        let feed = parse_podcast_feed(xml, "https://example.com/feed.xml").unwrap();
+        let ch_val = feed.value.as_ref().expect("channel value block");
+        assert_eq!(ch_val.recipients.len(), 2);
+        assert_eq!(ch_val.recipients[0].address, "03host");
+        assert_eq!(ch_val.recipients[1].address, "03prod");
+
+        let ep_val = feed.episodes[0].value.as_ref().expect("episode value block");
+        assert_eq!(ep_val.recipients.len(), 1);
+        assert_eq!(ep_val.recipients[0].address, "03ephost");
+    }
+
+    #[test]
+    fn test_live_item_does_not_clobber_channel_metadata_or_value() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"
+  xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"
+  xmlns:podcast="https://podcastindex.org/namespace/1.0">
+<channel>
+    <title>Canonical Show</title>
+    <link>https://canonical.example</link>
+    <itunes:image href="https://canonical.example/cover.jpg"/>
+    <podcast:person role="host">Real Host</podcast:person>
+    <podcast:value type="lightning" method="keysend">
+        <podcast:valueRecipient name="Real Host" type="node" address="03real" split="100"/>
+    </podcast:value>
+    <podcast:liveItem status="live" start="2026-12-30T12:00:00Z">
+        <title>LIVE STREAM OVERWRITE ATTEMPT</title>
+        <link>https://live.example/override</link>
+        <itunes:image href="https://live.example/live-art.jpg"/>
+        <podcast:person role="guest">Live Guest</podcast:person>
+        <podcast:value type="lightning" method="keysend">
+            <podcast:valueRecipient name="Live Guest" type="node" address="03live" split="100"/>
+        </podcast:value>
+        <enclosure url="https://live.example/stream.mp3" type="audio/mpeg"/>
+    </podcast:liveItem>
+    <item>
+        <title>Regular Episode</title>
+        <guid>reg-1</guid>
+        <enclosure url="https://canonical.example/ep1.mp3" type="audio/mpeg"/>
+    </item>
+</channel>
+</rss>"#;
+        let feed = parse_podcast_feed(xml, "https://canonical.example/feed.xml").unwrap();
+        assert_eq!(feed.title, "Canonical Show");
+        assert_eq!(feed.link.as_deref(), Some("https://canonical.example"));
+        assert_eq!(feed.image.as_deref(), Some("https://canonical.example/cover.jpg"));
+        assert_eq!(feed.persons.len(), 1);
+        assert_eq!(feed.persons[0].name, "Real Host");
+        let val = feed.value.as_ref().expect("channel value block");
+        assert_eq!(val.recipients.len(), 1);
+        assert_eq!(val.recipients[0].address, "03real");
+        assert_eq!(feed.episodes.len(), 1);
+        assert_eq!(feed.episodes[0].title, "Regular Episode");
     }
 }

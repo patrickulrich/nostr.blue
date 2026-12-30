@@ -49,7 +49,10 @@ pub fn AddToPeopleListModal(props: AddToPeopleListModalProps) -> Element {
         all_lists
             .read()
             .iter()
-            .filter(|list| list.kind == NAMED_PEOPLE)
+            .filter(|list| {
+                list.kind == NAMED_PEOPLE
+                    && list.identifier != nostrblue_protocol::close_friends::CLOSE_FRIENDS_D_TAG
+            })
             .cloned()
             .collect::<Vec<_>>()
     });
@@ -102,6 +105,14 @@ pub fn AddToPeopleListModal(props: AddToPeopleListModalProps) -> Element {
                 return;
             }
         };
+        if list.kind == NAMED_PEOPLE
+            && list.identifier == nostrblue_protocol::close_friends::CLOSE_FRIENDS_D_TAG
+        {
+            error_msg.set(Some(
+                "Close Friends is encrypted; manage it from the Close Friends dialog.".to_string(),
+            ));
+            return;
+        }
         let is_private = *add_as_private.read();
         let pubkey = person_pk.clone();
         loading.set(true);
@@ -258,6 +269,9 @@ pub fn AddToPeopleListModal(props: AddToPeopleListModalProps) -> Element {
                                         } else {
                                             people_lists.read().iter().find(|l| l.id == value).cloned()
                                         };
+                                        if list.as_ref().is_some_and(|l| l.has_private_content) {
+                                            add_as_private.set(true);
+                                        }
                                         selected_list.set(list);
                                     },
                                     option { value: "", "Choose a list..." }

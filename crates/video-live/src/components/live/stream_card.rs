@@ -282,7 +282,9 @@ pub fn LiveStreamCard(event: NostrEvent) -> Element {
                                 onclick: move |_| menu_open.set(false),
                                 "Open Stream & Chat"
                             }
-                            if let Some((ref url, is_replay)) = playable_for_mini {
+                            if meta.content_warning.is_none()
+                                && let Some((ref url, is_replay)) = playable_for_mini
+                            {
                                 {
                                     let url = url.clone();
                                     let naddr_mini = naddr_for_mini.clone();
@@ -348,7 +350,14 @@ pub fn LiveStreamCard(event: NostrEvent) -> Element {
 
             // Media / Interactive Inline Player (wrapped in NIP-36 SensitiveGuard)
             SensitiveGuard {
-                reason: meta.content_warning.clone().map(Some),
+                reason: meta.content_warning.as_deref().map(|r| {
+                    let trimmed = r.trim();
+                    if trimmed.is_empty() {
+                        "Sensitive Content".to_string()
+                    } else {
+                        trimmed.to_string()
+                    }
+                }).map(Some),
                 if *inline_playing.read()
                     && let Some((ref play_url, is_replay)) = playable_url
                 {

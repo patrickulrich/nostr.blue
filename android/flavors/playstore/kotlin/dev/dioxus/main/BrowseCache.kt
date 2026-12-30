@@ -90,6 +90,15 @@ object BrowseCache {
         editor.apply()
     }
 
+    /**
+     * Clear all persisted account-scoped browse cache entries (continue listening,
+     * queue, subscriptions, playlists, favorites, music library, search history,
+     * items, and resume positions) on logout or account switch.
+     */
+    fun clear(ctx: Context) {
+        prefs(ctx).edit().clear().apply()
+    }
+
     fun getItem(ctx: Context, mediaId: String): MediaItem? {
         val json = prefs(ctx).getString(KEY_ITEM_PREFIX + mediaId, null) ?: return null
         return parseMusicTrackItem(ctx, json)

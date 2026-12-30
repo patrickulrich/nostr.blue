@@ -111,10 +111,9 @@ pub fn CodeRepoReleases(naddr: String) -> Element {
         .as_ref()
         .is_some_and(|r| permissions::is_owner(&user_pubkey, r));
     let can_create_release = can_write
-        && repo_data
-            .read()
-            .as_ref()
-            .is_some_and(|r| permissions::is_maintainer(&user_pubkey, r));
+        && repo_data.read().as_ref().is_some_and(|r| {
+            permissions::is_owner(&user_pubkey, r) || permissions::is_maintainer(&user_pubkey, r)
+        });
     let all_releases = releases.read();
 
     let trailing = can_create_release.then(|| {
@@ -224,9 +223,10 @@ fn ReleaseCard(
         .unwrap_or_else(|| release.tag_name.clone());
     let can_edit = can_write
         && (user_pubkey.eq_ignore_ascii_case(&release.pubkey)
-            || repo
-                .as_ref()
-                .is_some_and(|r| permissions::is_maintainer(&user_pubkey, r)));
+            || repo.as_ref().is_some_and(|r| {
+                permissions::is_owner(&user_pubkey, r)
+                    || permissions::is_maintainer(&user_pubkey, r)
+            }));
 
     if *show_edit.read() {
         return rsx! {

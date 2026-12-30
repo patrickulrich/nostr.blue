@@ -114,6 +114,11 @@ fn main() {
     #[cfg(feature = "mobile_platform")]
     {
         let cfg = dioxus::mobile::Config::default()
+            // Never call `std::process::exit(0)` when the Android Activity window
+            // closes: active foreground services (MediaPlaybackService,
+            // NestForegroundService, NotificationRelayService) share this process
+            // and must survive Activity teardown / recreation.
+            .with_exits_when_last_window_closes(false)
             .with_navigation_handler(|url| {
                 // Dioxus intercepts `dioxus://`, `http://`, `https://`, and `mailto:` first.
                 // By default wry/dioxus-desktop allows all remaining schemes unless blocked here;
@@ -124,11 +129,26 @@ fn main() {
                 }
                 if let Some(rest) = url.strip_prefix("nsite://") {
                     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-                    return host.starts_with("s-")
-                        && host.len() == 34
-                        && host[2..].bytes().all(|b| b.is_ascii_hexdigit())
-                        && stores::nsite::manifests::get_active_manifest_for_site_key(host)
-                            .is_some();
+                    let candidate = host.strip_suffix(".localhost").unwrap_or(host);
+                    if candidate.starts_with("s-")
+                        && candidate.len() == 34
+                        && candidate[2..].bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        return stores::nsite::manifests::get_active_manifest_for_site_key(
+                            candidate,
+                        )
+                        .is_some();
+                    }
+                    if host.eq_ignore_ascii_case("localhost") {
+                        let path_after_host =
+                            rest.strip_prefix(host).unwrap_or("").trim_start_matches('/');
+                        let first = path_after_host.split(['/', '?', '#']).next().unwrap_or("");
+                        return first.starts_with("s-")
+                            && first.len() == 34
+                            && first[2..].bytes().all(|b| b.is_ascii_hexdigit())
+                            && stores::nsite::manifests::get_active_manifest_for_site_key(first)
+                                .is_some();
+                    }
                 }
                 false
             })
@@ -379,76 +399,90 @@ fn App() -> Element {
             stores::ui::online_status::setup_online_status().await;
         });
     });
+    // Process-global hooks/background loops run strictly once per OS process,
+    // whereas per-VirtualDom GlobalSignal hydration runs once per `App` mount so
+    // an Android Activity/VirtualDom recreated inside the same process hydrates
+    // cleanly instead of being permanently bricked by a process-global static.
+    let vdom_initialized = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(false)));
     use_effect(move || {
-        static INIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if INIT.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        if vdom_initialized.replace(true) {
             return;
         }
-        stores::nostr_client::set_blossom_servers_provider(stores::blossom_store::get_servers);
-        // Main-thread stall detector: tasks are polled on the event-loop
-        // thread on native, so a slipped heartbeat means the UI was blocked
-        // (frozen interactions) for that long. Gives future freezes a
-        // log-visible duration + timestamp instead of guesswork.
-        //
-        // Two report levels:
-        // - Any single tick slipping >2s logs a WARN immediately with the
-        //   perf breadcrumbs (current/previous op) for attribution.
-        // - Cumulative slip inside a 10s window logs at INFO when >1s total:
-        //   many sub-threshold 300-1500ms slips degrade UX invisibly, so the
-        //   budget view catches what the spike view can't.
-        crate::platform::spawn::spawn_forever_catch_unwind(
-            "main-thread-stall-detector",
-            async move {
-                const TICK_MS: u64 = 500;
-                const SPIKE_MS: u64 = 2_000;
-                const WINDOW_TICKS: u32 = 20; // 10s at 500ms
-                const WINDOW_BUDGET_MS: u64 = 1_000;
-                let mut last_tick = universal_time::Instant::now();
-                let mut window_tick: u32 = 0;
-                let mut window_slip_ms: u64 = 0;
-                loop {
-                    crate::platform::timer::sleep_ms(TICK_MS as u32).await;
-                    let elapsed = last_tick.elapsed();
-                    last_tick = universal_time::Instant::now();
-                    let slip_ms =
-                        elapsed.as_millis().saturating_sub(TICK_MS.into()) as u64;
-                    window_slip_ms = window_slip_ms.saturating_add(slip_ms);
-                    if elapsed.as_millis() > SPIKE_MS.into() {
-                        let (open, previous) = crate::platform::perf::snapshot();
-                        log::warn!(
-                            "MAIN THREAD STALL: event loop slipped {}ms — interactions were blocked (open={:?} prev={:?})",
-                            elapsed.as_millis(),
-                            open,
-                            previous
-                        );
-                    }
-                    window_tick += 1;
-                    if window_tick >= WINDOW_TICKS {
-                        if window_slip_ms > WINDOW_BUDGET_MS {
-                            log::info!(
-                                "EVENT LOOP LAG BUDGET: {}ms slipped in the last 10s window (>10% of wall time)",
-                                window_slip_ms
+
+        static PROCESS_HOOKS_INIT: std::sync::Once = std::sync::Once::new();
+        PROCESS_HOOKS_INIT.call_once(|| {
+            stores::nostr_client::set_blossom_servers_provider(stores::blossom_store::get_servers);
+            // Main-thread stall detector: tasks are polled on the event-loop
+            // thread on native, so a slipped heartbeat means the UI was blocked
+            // (frozen interactions) for that long. Gives future freezes a
+            // log-visible duration + timestamp instead of guesswork.
+            //
+            // Two report levels:
+            // - Any single tick slipping >2s logs a WARN immediately with the
+            //   perf breadcrumbs (current/previous op) for attribution.
+            // - Cumulative slip inside a 10s window logs at INFO when >1s total:
+            //   many sub-threshold 300-1500ms slips degrade UX invisibly, so the
+            //   budget view catches what the spike view can't.
+            crate::platform::spawn::spawn_forever_catch_unwind(
+                "main-thread-stall-detector",
+                async move {
+                    const TICK_MS: u64 = 500;
+                    const SPIKE_MS: u64 = 2_000;
+                    const WINDOW_TICKS: u32 = 20; // 10s at 500ms
+                    const WINDOW_BUDGET_MS: u64 = 1_000;
+                    let mut last_tick = universal_time::Instant::now();
+                    let mut window_tick: u32 = 0;
+                    let mut window_slip_ms: u64 = 0;
+                    loop {
+                        crate::platform::timer::sleep_ms(TICK_MS as u32).await;
+                        let elapsed = last_tick.elapsed();
+                        last_tick = universal_time::Instant::now();
+                        let slip_ms =
+                            elapsed.as_millis().saturating_sub(TICK_MS.into()) as u64;
+                        window_slip_ms = window_slip_ms.saturating_add(slip_ms);
+                        if elapsed.as_millis() > SPIKE_MS.into() {
+                            let (open, previous) = crate::platform::perf::snapshot();
+                            log::warn!(
+                                "MAIN THREAD STALL: event loop slipped {}ms — interactions were blocked (open={:?} prev={:?})",
+                                elapsed.as_millis(),
+                                open,
+                                previous
                             );
                         }
-                        window_tick = 0;
-                        window_slip_ms = 0;
+                        window_tick += 1;
+                        if window_tick >= WINDOW_TICKS {
+                            if window_slip_ms > WINDOW_BUDGET_MS {
+                                log::info!(
+                                    "EVENT LOOP LAG BUDGET: {}ms slipped in the last 10s window (>10% of wall time)",
+                                    window_slip_ms
+                                );
+                            }
+                            window_tick = 0;
+                            window_slip_ms = 0;
+                        }
                     }
+                },
+            );
+            nostrblue_core::lifecycle::register_main_prefs_sync_hook(|| {
+                crate::stores::user_prefs::blob::cache_main_prefs_snapshot();
+                if crate::stores::auth_store::is_authenticated() {
+                    crate::platform::spawn::spawn_forever_catch_unwind(
+                        "vertical_prefs_sync",
+                        async move {
+                            crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
+                        },
+                    );
                 }
-            },
-        );
+            });
+            crate::platform::secure_storage::register_vault_state_change_hook(|| {
+                if dioxus::core::Runtime::try_current().is_some() {
+                    components::web_vault_modal::refresh_web_vault_signals();
+                }
+            });
+        });
+
         theme_store::init_theme();
         auth_store::init_auth();
-        nostrblue_core::lifecycle::register_main_prefs_sync_hook(|| {
-            crate::stores::user_prefs::blob::cache_main_prefs_snapshot();
-            if crate::stores::auth_store::is_authenticated() {
-                crate::platform::spawn::spawn_forever_catch_unwind(
-                    "vertical_prefs_sync",
-                    async move {
-                        crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
-                    },
-                );
-            }
-        });
         // Always hydrate device-local Tor / SOCKS5 proxy BEFORE cached prefs
         // hydration or client creation so returning users never bypass proxy.
         settings_store::init_device_proxy_from_storage();
@@ -478,8 +512,21 @@ fn App() -> Element {
                 #[cfg(feature = "mostro")]
                 routes::mostro_split::maybe_activate_mostro_from_local_state();
             }
-            match nostr_client::initialize_client().await {
-                Ok(_) => {
+            let client_ready = if let Some(existing_client) = nostr_client::get_client() {
+                // Process-global client already exists from a previous VirtualDom
+                // (e.g. Android Activity recreated after backgrounding): re-hydrate
+                // this VirtualDom's reactive signals without duplicating background
+                // pollers or tripping `initialize_client()`'s OnceLock.
+                log::info!("Re-hydrating Nostr client signals for recreated VirtualDom");
+                *nostr_client::NOSTR_CLIENT.write() = Some(existing_client);
+                *nostr_client::CLIENT_INITIALIZED.write() = true;
+                nostr_client::notify_readiness_gates();
+                Ok(())
+            } else {
+                nostr_client::initialize_client().await.map(|_| ())
+            };
+            match client_ready {
+                Ok(()) => {
                     log::info!("Nostr client initialized");
                     if !vault_locked {
                         auth_store::restore_session_async().await;
@@ -518,6 +565,7 @@ fn App() -> Element {
             }
         });
     });
+    let last_prefs_retry_ms = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(0u64)));
     use_effect(use_reactive(
         (
             &*nostr_client::RELAY_CONNECTED.read(),
@@ -540,14 +588,12 @@ fn App() -> Element {
             }
             // Backoff: don't retry more than once per 60s, even if
             // RELAY_CONNECTED flaps from the health poll.
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static LAST_RETRY_MS: AtomicU64 = AtomicU64::new(0);
             let now = crate::platform::timestamp::now_millis();
-            let last = LAST_RETRY_MS.load(Ordering::Relaxed);
+            let last = last_prefs_retry_ms.get();
             if now.wrapping_sub(last) < 60_000 {
                 return;
             }
-            LAST_RETRY_MS.store(now, Ordering::Relaxed);
+            last_prefs_retry_ms.set(now);
 
             log::info!("Retrying failed NIP-78 loads");
             spawn(async move {

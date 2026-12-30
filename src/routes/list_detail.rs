@@ -59,10 +59,11 @@ pub fn ListDetail(identifier: String) -> Element {
             match resolve_list_by_identifier(&id_val).await {
                 Ok(found) => {
                     if !guard.is_stale(stamp) {
-                        if let Some(ref l) = found
-                            && (l.is_stealth || l.has_private_items())
-                        {
-                            add_as_private.set(true);
+                        if let Some(ref l) = found {
+                            add_as_private.set(
+                                l.is_private_only()
+                                    || (!l.is_public_only() && l.has_private_items()),
+                            );
                         }
                         list.set(found);
                     }
@@ -96,7 +97,7 @@ pub fn ListDetail(identifier: String) -> Element {
             return;
         };
         let raw = new_item_input.read().trim().to_string();
-        if raw.is_empty() || *mutating.read() {
+        if raw.is_empty() || *mutating.read() || cur.is_close_friends() {
             return;
         }
         let tag_arr = match build_item_tag_for_kind(cur.logical_kind, &raw) {
@@ -112,7 +113,13 @@ pub fn ListDetail(identifier: String) -> Element {
                 return;
             }
         };
-        let force_private = cur.is_stealth || *add_as_private.read();
+        let force_private = if cur.is_private_only() {
+            true
+        } else if cur.is_public_only() {
+            false
+        } else {
+            *add_as_private.read()
+        };
         mutating.set(true);
         let toast_api = toast;
         spawn(async move {
@@ -223,7 +230,10 @@ pub fn ListDetail(identifier: String) -> Element {
 
     let can_edit = is_owner
         && *HAS_SIGNER.read()
-        && list.read().as_ref().is_some_and(|l| !l.read_only);
+        && list
+            .read()
+            .as_ref()
+            .is_some_and(|l| !l.read_only && !l.is_close_friends());
 
     rsx! {
         div { class: "min-h-screen",
@@ -258,7 +268,7 @@ pub fn ListDetail(identifier: String) -> Element {
                     div { class: "flex items-center gap-1.5 shrink-0",
                         PublishQueueIndicator {}
                         if let Some(ref l) = *list.read() {
-                            if !l.is_stealth && !l.is_singleton() {
+                            if !l.is_stealth && !l.is_singleton() && !l.is_close_friends() {
                                 {
                                     let share_id = l.route_identifier();
                                     let toast_api = toast;
@@ -281,7 +291,11 @@ pub fn ListDetail(identifier: String) -> Element {
                                     }
                                 }
                             }
-                            if is_owner && !l.is_singleton() && *HAS_SIGNER.read() {
+                            if is_owner
+                                && !l.is_singleton()
+                                && !l.is_close_friends()
+                                && *HAS_SIGNER.read()
+                            {
                                 button {
                                     r#type: "button",
                                     class: "p-2 rounded-full hover:bg-destructive/10 text-destructive transition cursor-pointer",
@@ -315,6 +329,14 @@ pub fn ListDetail(identifier: String) -> Element {
                                 let kind_name = list_kind_spec(cur.logical_kind).map(|s| s.name).unwrap_or("Custom List");
                                 format!("{} · Kind {} · {} total item(s)", kind_name, cur.kind, cur.total_item_count())
                             }
+                        }
+                    }
+
+                    // Reserved encrypted Close Friends list guard banner
+                    if cur.is_close_friends() {
+                        div { class: "p-3.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-xs flex items-center gap-2",
+                            LockIcon { class: "w-4 h-4 shrink-0".to_string() }
+                            "Close Friends is an end-to-end encrypted private circle. To protect your privacy, editing and public toggles are disabled here—manage members from the dedicated Close Friends manager."
                         }
                     }
 
@@ -369,7 +391,7 @@ pub fn ListDetail(identifier: String) -> Element {
                                     if *mutating.read() { "Saving..." } else { "Add Item" }
                                 }
                             }
-                            if !cur.is_stealth && cur.kind != KIND_MUTE_SET {
+                            if cur.allows_privacy_toggle() {
                                 label { class: "inline-flex items-center gap-2 text-xs text-muted-foreground cursor-pointer select-none",
                                     input {
                                         r#type: "checkbox",
@@ -378,6 +400,16 @@ pub fn ListDetail(identifier: String) -> Element {
                                     }
                                     LockIcon { class: "w-3.5 h-3.5 text-primary".to_string() }
                                     "Encrypt this item privately (NIP-44)"
+                                }
+                            } else if cur.is_private_only() {
+                                div { class: "inline-flex items-center gap-1.5 text-xs text-muted-foreground",
+                                    LockIcon { class: "w-3.5 h-3.5 text-primary".to_string() }
+                                    "Items in this list are always encrypted privately (NIP-44)"
+                                }
+                            } else if cur.is_public_only() {
+                                div { class: "inline-flex items-center gap-1.5 text-xs text-muted-foreground",
+                                    GlobeIcon { class: "w-3.5 h-3.5 text-primary".to_string() }
+                                    "Items in this list are always public"
                                 }
                             }
                         }
@@ -397,7 +429,7 @@ pub fn ListDetail(identifier: String) -> Element {
                                         tag: tag.clone(),
                                         is_private: true,
                                         can_edit,
-                                        can_toggle_privacy: !cur.is_stealth && cur.kind != KIND_MUTE_SET,
+                                        can_toggle_privacy: cur.allows_privacy_toggle(),
                                         busy: *mutating.read(),
                                         on_remove: {
                                             let cur_clone = cur.clone();
@@ -421,12 +453,16 @@ pub fn ListDetail(identifier: String) -> Element {
                                         on_toggle_privacy: {
                                             let cur_clone = cur.clone();
                                             let target_tag = tag.clone();
+                                            let toast_api = toast;
                                             move |_| {
                                                 let c = cur_clone.clone();
+                                                if c.is_private_only() {
+                                                    return;
+                                                }
                                                 let t = target_tag.clone();
                                                 mutating.set(true);
                                                 spawn(async move {
-                                                    if let Ok(updated) = mutate_list_tags(&c, |pub_tags, priv_tags| {
+                                                    match mutate_list_tags(&c, |pub_tags, priv_tags| {
                                                         if let Some(pos) = priv_tags.iter().position(|x| x == &t) {
                                                             let moved = priv_tags.remove(pos);
                                                             if !pub_tags.contains(&moved) {
@@ -434,7 +470,16 @@ pub fn ListDetail(identifier: String) -> Element {
                                                             }
                                                         }
                                                     }).await {
-                                                        list.set(Some(updated));
+                                                        Ok(updated) => list.set(Some(updated)),
+                                                        Err(err) => {
+                                                            toast_api.error(
+                                                                "Privacy update blocked".to_string(),
+                                                                ToastOptions::new()
+                                                                    .description(err)
+                                                                    .duration(Duration::from_secs(3))
+                                                                    .permanent(false),
+                                                            );
+                                                        }
                                                     }
                                                     mutating.set(false);
                                                 });
@@ -460,7 +505,7 @@ pub fn ListDetail(identifier: String) -> Element {
                                         tag: tag.clone(),
                                         is_private: false,
                                         can_edit,
-                                        can_toggle_privacy: !cur.is_stealth && cur.kind != KIND_MUTE_SET,
+                                        can_toggle_privacy: cur.allows_privacy_toggle(),
                                         busy: *mutating.read(),
                                         on_remove: {
                                             let cur_clone = cur.clone();
@@ -484,12 +529,16 @@ pub fn ListDetail(identifier: String) -> Element {
                                         on_toggle_privacy: {
                                             let cur_clone = cur.clone();
                                             let target_tag = tag.clone();
+                                            let toast_api = toast;
                                             move |_| {
                                                 let c = cur_clone.clone();
+                                                if c.is_public_only() {
+                                                    return;
+                                                }
                                                 let t = target_tag.clone();
                                                 mutating.set(true);
                                                 spawn(async move {
-                                                    if let Ok(updated) = mutate_list_tags(&c, |pub_tags, priv_tags| {
+                                                    match mutate_list_tags(&c, |pub_tags, priv_tags| {
                                                         if let Some(pos) = pub_tags.iter().position(|x| x == &t) {
                                                             let moved = pub_tags.remove(pos);
                                                             if !priv_tags.contains(&moved) {
@@ -497,7 +546,16 @@ pub fn ListDetail(identifier: String) -> Element {
                                                             }
                                                         }
                                                     }).await {
-                                                        list.set(Some(updated));
+                                                        Ok(updated) => list.set(Some(updated)),
+                                                        Err(err) => {
+                                                            toast_api.error(
+                                                                "Privacy update blocked".to_string(),
+                                                                ToastOptions::new()
+                                                                    .description(err)
+                                                                    .duration(Duration::from_secs(3))
+                                                                    .permanent(false),
+                                                            );
+                                                        }
                                                     }
                                                     mutating.set(false);
                                                 });

@@ -14,6 +14,20 @@ static RANKINGS_CACHE: Mutex<Option<RankingsCacheMap>> = Mutex::new(None);
 const RANKINGS_TTL: Duration = Duration::from_secs(60);
 /// Wavlake API base URL
 const WAVLAKE_API_BASE: &str = "https://wavlake.com/api/v1";
+
+/// Validate a Wavlake track/album/artist/playlist identifier before
+/// interpolating it into an API path segment.
+///
+/// Accepts UUIDs and `[A-Za-z0-9_-]` slugs (1..=64 chars), rejecting path
+/// traversal (`..`, `/`, `\`), query/fragment delimiters (`?`, `#`), and
+/// percent-encoding (`%`).
+pub fn is_valid_wavlake_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
 /// A track from Wavlake
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WavlakeTrack {
@@ -269,6 +283,10 @@ impl WavlakeAPI {
     }
     /// Get a specific track
     pub async fn get_track(&self, track_id: &str) -> Result<WavlakeTrack, String> {
+        let track_id = track_id.trim();
+        if !is_valid_wavlake_id(track_id) {
+            return Err("Invalid Wavlake track ID".to_string());
+        }
         let url = format!("{}/content/track/{}", self.base_url, track_id);
         let response = http_client()
             .map_err(|e| format!("HTTP client init failed: {}", e))?
@@ -290,6 +308,10 @@ impl WavlakeAPI {
     }
     /// Get an artist's information
     pub async fn get_artist(&self, artist_id: &str) -> Result<WavlakeArtist, String> {
+        let artist_id = artist_id.trim();
+        if !is_valid_wavlake_id(artist_id) {
+            return Err("Invalid Wavlake artist ID".to_string());
+        }
         let url = format!("{}/content/artist/{}", self.base_url, artist_id);
         let response = http_client()
             .map_err(|e| format!("HTTP client init failed: {}", e))?
@@ -307,6 +329,10 @@ impl WavlakeAPI {
     }
     /// Get an album's information
     pub async fn get_album(&self, album_id: &str) -> Result<WavlakeAlbum, String> {
+        let album_id = album_id.trim();
+        if !is_valid_wavlake_id(album_id) {
+            return Err("Invalid Wavlake album ID".to_string());
+        }
         let url = format!("{}/content/album/{}", self.base_url, album_id);
         let response = http_client()
             .map_err(|e| format!("HTTP client init failed: {}", e))?
@@ -324,6 +350,10 @@ impl WavlakeAPI {
     }
     /// Get a playlist
     pub async fn get_playlist(&self, playlist_id: &str) -> Result<WavlakePlaylist, String> {
+        let playlist_id = playlist_id.trim();
+        if !is_valid_wavlake_id(playlist_id) {
+            return Err("Invalid Wavlake playlist ID".to_string());
+        }
         let url = format!("{}/content/playlist/{}", self.base_url, playlist_id);
         let response = http_client()
             .map_err(|e| format!("HTTP client init failed: {}", e))?
@@ -383,5 +413,24 @@ impl WavlakeAPI {
 impl Default for WavlakeAPI {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wavlake_id_validation_rejects_traversal_and_delimiters() {
+        assert!(is_valid_wavlake_id("12345678-1234-5678-9abc-123456789abc"));
+        assert!(is_valid_wavlake_id("track_slug-01"));
+        assert!(!is_valid_wavlake_id(""));
+        assert!(!is_valid_wavlake_id("../lnurl"));
+        assert!(!is_valid_wavlake_id("a/b"));
+        assert!(!is_valid_wavlake_id("a?foo=bar"));
+        assert!(!is_valid_wavlake_id("a#frag"));
+        assert!(!is_valid_wavlake_id("a%2fb"));
+        assert!(!is_valid_wavlake_id("a..b"));
+        assert!(!is_valid_wavlake_id(&"a".repeat(65)));
     }
 }

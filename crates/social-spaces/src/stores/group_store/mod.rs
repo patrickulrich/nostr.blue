@@ -659,7 +659,7 @@ pub fn get_previous_refs(relay_url: &str, group_id: &str, count: usize) -> Vec<S
                 .iter()
                 .rev()
                 .take(count)
-                .map(|id| id[..8.min(id.len())].to_string())
+                .map(|id| id.chars().take(8).collect::<String>())
                 .collect()
         })
         .unwrap_or_default()
@@ -855,11 +855,13 @@ pub fn parse_group_live_presence(event: &NostrEvent) -> GroupLivePresence {
     let mut participants: Vec<String> = Vec::new();
     for t in event.tags.iter() {
         let s = t.as_slice();
-        if s.first().map(String::as_str) == Some("p")
-            && let Some(pk) = s.get(1).filter(|v| !v.is_empty())
-            && !participants.contains(pk)
+        if s.first().map(String::as_str) == Some("participant")
+            && let Some(raw_pk) = s.get(1).map(|v| v.trim()).filter(|v| !v.is_empty())
         {
-            participants.push(pk.clone());
+            let pk = raw_pk.to_ascii_lowercase();
+            if !participants.contains(&pk) {
+                participants.push(pk);
+            }
         }
     }
     GroupLivePresence {
@@ -1203,5 +1205,24 @@ mod parse_group_admins_tests {
         assert_eq!(pins.len(), 2);
         assert_eq!(pins[0].event_id(), Some("deadbeef"));
         assert!(matches!(pins[1], GroupPin::Address { .. }));
+    }
+
+    #[test]
+    fn parse_group_live_presence_reads_spec_participant_tags_not_p_tags() {
+        let keys = nostr::key::Keys::generate();
+        let pk2 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let ignored_p = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let ev = EventBuilder::new(Kind::Custom(KIND_GROUP_LIVEKIT), "")
+            .tags(vec![
+                Tag::parse(["d", "dev-rust"]).unwrap(),
+                Tag::parse(["participant", PK]).unwrap(),
+                Tag::parse(["participant", &PK.to_ascii_uppercase()]).unwrap(),
+                Tag::parse(["participant", pk2]).unwrap(),
+                Tag::parse(["p", ignored_p]).unwrap(),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let presence = parse_group_live_presence(&ev);
+        assert_eq!(presence.participants, vec![PK.to_string(), pk2.to_string()]);
     }
 }

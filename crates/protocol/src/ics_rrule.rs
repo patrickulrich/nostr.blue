@@ -48,7 +48,7 @@ pub struct Rrule {
 /// prefix (`2TU`, `-1FR`).
 pub fn parse_by_day(token: &str) -> Option<ByDay> {
     let trimmed = token.trim().to_ascii_uppercase();
-    if trimmed.len() < 2 {
+    if !trimmed.is_ascii() || trimmed.len() < 2 {
         return None;
     }
     let split = trimmed.len() - 2;
@@ -226,7 +226,7 @@ pub fn expand_rrule_timestamps(
             return false;
         }
         *count_seen += 1;
-        if !exdates.contains(&ts) && ts + duration_secs.max(0) >= window_start {
+        if !exdates.contains(&ts) && ts.saturating_add(duration_secs.max(0)) >= window_start {
             out.push(ts);
         }
         if out.len() >= MAX_EXPANDED_OCCURRENCES {
@@ -240,15 +240,19 @@ pub fn expand_rrule_timestamps(
         true
     };
 
+    let interval = i64::from(rule.interval.max(1));
+
     match rule.freq {
         RruleFreq::Daily => {
-            let step = i64::from(rule.interval);
             let mut day = start_date;
             for _ in 0..max_iterations {
                 if !push_candidate(day.and_time(start_time), &mut out, &mut emitted_total) {
                     break;
                 }
-                let Some(next) = day.checked_add_signed(Duration::days(step)) else {
+                let Some(delta) = Duration::try_days(interval) else {
+                    break;
+                };
+                let Some(next) = day.checked_add_signed(delta) else {
                     break;
                 };
                 day = next;
@@ -260,7 +264,7 @@ pub fn expand_rrule_timestamps(
             } else {
                 rule.by_day.iter().map(|b| b.weekday).collect()
             };
-            let week_step = i64::from(rule.interval) * 7;
+            let week_step = interval.checked_mul(7);
             // Anchor to the start of `start_date`'s week based on `wkst`.
             let offset_from_wkst =
                 (start_date.weekday().num_days_from_monday() as i64
@@ -285,7 +289,10 @@ pub fn expand_rrule_timestamps(
                         break 'weeks;
                     }
                 }
-                let Some(next_week) = week_anchor.checked_add_signed(Duration::days(week_step)) else {
+                let Some(delta) = week_step.and_then(Duration::try_days) else {
+                    break;
+                };
+                let Some(next_week) = week_anchor.checked_add_signed(delta) else {
                     break;
                 };
                 week_anchor = next_week;
@@ -301,12 +308,22 @@ pub fn expand_rrule_timestamps(
                         break 'months;
                     }
                 }
-                let total_months = year * 12 + (month - 1) + (rule.interval as i32);
-                year = total_months.div_euclid(12);
-                month = total_months.rem_euclid(12) + 1;
-                if year > 9999 {
+                let Some(total_months) = i64::from(year)
+                    .checked_mul(12)
+                    .and_then(|m| m.checked_add(i64::from(month - 1)))
+                    .and_then(|m| m.checked_add(interval))
+                else {
+                    break;
+                };
+                let next_year = total_months.div_euclid(12);
+                if next_year > 9999 {
                     break;
                 }
+                let Ok(next_year_i32) = i32::try_from(next_year) else {
+                    break;
+                };
+                year = next_year_i32;
+                month = (total_months.rem_euclid(12) + 1) as i32;
             }
         }
         RruleFreq::Yearly => {
@@ -317,10 +334,16 @@ pub fn expand_rrule_timestamps(
                 {
                     break;
                 }
-                year = match year.checked_add(rule.interval as i32) {
-                    Some(y) if y <= 9999 => y,
-                    _ => break,
+                let Some(next_year) = i64::from(year).checked_add(interval) else {
+                    break;
                 };
+                if next_year > 9999 {
+                    break;
+                }
+                let Ok(next_year_i32) = i32::try_from(next_year) else {
+                    break;
+                };
+                year = next_year_i32;
             }
         }
     }
@@ -496,5 +519,35 @@ mod tests {
             start + 2000 * 86_400,
         );
         assert_eq!(capped.len(), MAX_EXPANDED_OCCURRENCES);
+    }
+
+    #[test]
+    fn parse_by_day_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(parse_by_day("🔥"), None);
+        assert_eq!(parse_by_day("1é"), None);
+        assert_eq!(parse_by_day("日本"), None);
+        assert_eq!(parse_by_day("🔥MO"), None);
+        let rule = parse_rrule("FREQ=WEEKLY;BYDAY=🔥,1é,MO").unwrap();
+        assert_eq!(rule.by_day.len(), 1);
+        assert_eq!(rule.by_day[0].weekday, Weekday::Mon);
+    }
+
+    #[test]
+    fn large_interval_never_wraps_i32_or_loops() {
+        let start = NaiveDate::from_ymd_opt(2026, 1, 1)
+            .unwrap()
+            .and_hms_opt(9, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        let win_end = start + 365 * 86_400;
+        for freq in ["DAILY", "WEEKLY", "MONTHLY", "YEARLY"] {
+            for interval in [2_147_483_647u32, 2_147_483_648u32, u32::MAX] {
+                let raw = format!("FREQ={freq};INTERVAL={interval}");
+                let rule = parse_rrule(&raw).expect("valid rrule");
+                let out = expand_rrule_timestamps(start, 0, &rule, &HashSet::new(), start, win_end);
+                assert_eq!(out, vec![start], "failed for {raw}");
+            }
+        }
     }
 }

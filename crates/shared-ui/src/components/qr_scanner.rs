@@ -164,10 +164,11 @@ pub fn QrScanner(props: QrScannerProps) -> Element {
             onchange: move |e| {
                 let on_scan = props.on_scan;
                 let on_error = props.on_error;
+                let input_id = file_input_id.peek().clone();
                 scanning.set(true);
 
                 spawn(async move {
-                    match decode_qr_from_file_event(&e).await {
+                    match decode_qr_from_file_event(&e, &input_id).await {
                         Ok(decoded) => {
                             on_scan.call(decoded);
                         }
@@ -192,8 +193,9 @@ pub fn QrScanner(props: QrScannerProps) -> Element {
 /// `public/qr-worker.js` (`crates/qr-wasm`) fallback on Firefox/Safari.
 async fn decode_qr_from_file_event(
     e: &Event<FormData>,
+    input_id: &str,
 ) -> Result<String, String> {
-    let file_bytes = read_file_bytes_from_event(e).await?;
+    let file_bytes = read_file_bytes_from_event(e, input_id).await?;
     #[cfg(not(target_arch = "wasm32"))]
     {
         decode_qr_from_bytes(&file_bytes)
@@ -464,9 +466,17 @@ impl LivePayloadTracker {
     }
 }
 
+/// Extract the basename from a browser `HTMLInputElement.value` path
+/// (stripping `C:\fakepath\`, Windows `\`, or POSIX `/` directory prefixes).
+#[cfg_attr(not(feature = "web"), allow(dead_code))]
+fn file_basename(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
 /// Read file bytes from a Dioxus form data event.
 async fn read_file_bytes_from_event(
     e: &Event<FormData>,
+    input_id: &str,
 ) -> Result<Vec<u8>, String> {
     let value = e.value();
     if value.is_empty() {
@@ -475,10 +485,11 @@ async fn read_file_bytes_from_event(
 
     #[cfg(feature = "web")]
     {
-        read_file_bytes_web(&value).await
+        read_file_bytes_web(input_id, &value).await
     }
     #[cfg(not(feature = "web"))]
     {
+        let _ = input_id;
         // On native, `value` is the file path. Try reading from disk.
         std::fs::read(&value).map_err(|e| format!("Failed to read file: {e}"))
     }
@@ -536,14 +547,23 @@ pub fn QrLiveScanner(props: QrLiveScannerProps) -> Element {
         // The live `getUserMedia` stream, so teardown can stop its tracks
         // without a DOM lookup (see the `use_drop` below).
         let mut camera_stream: Signal<Option<web_sys::MediaStream>> = use_signal(|| None);
+        // Set on unmount / close so a `getUserMedia()` Promise that resolves
+        // AFTER teardown stops its camera tracks immediately instead of leaking.
+        let unmounted = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(false)));
+        let unmounted_effect = unmounted.clone();
+        let unmounted_drop = unmounted.clone();
+        let unmounted_modal_close = unmounted.clone();
+        let unmounted_btn_close = unmounted;
         use_effect(move || {
             let on_scan = props.on_scan;
+            let unmounted = unmounted_effect.clone();
             spawn(async move {
                 if let Err(e) = run_live_scan(
                     &mut status,
                     &mut progress,
                     &mut done,
                     &mut camera_stream,
+                    unmounted,
                     on_scan,
                 )
                 .await
@@ -561,17 +581,13 @@ pub fn QrLiveScanner(props: QrLiveScannerProps) -> Element {
         // task runs the `<video>` element is already gone from the DOM, so
         // `stop_camera`'s element lookup alone would find nothing to stop.
         use_drop(move || {
+            unmounted_drop.set(true);
             let stream = (*camera_stream.peek()).clone();
             crate::platform::spawn::spawn_forever_catch_unwind(
                 "qr_live_scanner_stop_camera",
                 async move {
-                    use wasm_bindgen::JsCast;
                     if let Some(stream) = stream {
-                        for track in stream.get_tracks() {
-                            if let Ok(track) = track.dyn_into::<web_sys::MediaStreamTrack>() {
-                                track.stop();
-                            }
-                        }
+                        stop_media_stream_tracks(&stream);
                     }
                     stop_camera();
                 },
@@ -585,6 +601,7 @@ pub fn QrLiveScanner(props: QrLiveScannerProps) -> Element {
                 size: Some(crate::components::modal::ModalSize::Sm),
                 class: Some("p-4".to_string()),
                 on_close: move |_| {
+                    unmounted_modal_close.set(true);
                     stop_camera();
                     props.on_close.call(());
                 },
@@ -614,6 +631,7 @@ pub fn QrLiveScanner(props: QrLiveScannerProps) -> Element {
                     r#type: "button",
                     class: "mt-3 w-full px-3 py-2 border border-border rounded-lg text-sm hover:bg-accent transition",
                     onclick: move |_| {
+                        unmounted_btn_close.set(true);
                         stop_camera();
                         props.on_close.call(());
                     },
@@ -767,12 +785,23 @@ const LIVE_SCAN_WIDTH: u32 = 480;
 const LIVE_SCAN_INTERVAL_MS: u32 = 120;
 
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
+fn stop_media_stream_tracks(stream: &web_sys::MediaStream) {
+    use wasm_bindgen::JsCast;
+    for track in stream.get_tracks() {
+        if let Ok(track) = track.dyn_into::<web_sys::MediaStreamTrack>() {
+            track.stop();
+        }
+    }
+}
+
+#[cfg(all(feature = "web", target_arch = "wasm32"))]
 async fn run_live_scan(
     status: &mut Signal<String>,
     #[cfg_attr(not(feature = "cashu"), allow(unused_variables))]
     progress: &mut Signal<Option<(usize, Option<usize>)>>,
     done: &mut Signal<bool>,
     camera_stream: &mut Signal<Option<web_sys::MediaStream>>,
+    unmounted: std::rc::Rc<std::cell::Cell<bool>>,
     on_scan: EventHandler<String>,
 ) -> Result<(), String> {
     use wasm_bindgen::JsCast;
@@ -809,11 +838,45 @@ async fn run_live_scan(
     let stream_request = media_devices
         .get_user_media_with_constraints(&constraints)
         .map_err(|e| format!("getUserMedia request failed: {e:?}"))?;
-    let stream = web_sys::MediaStream::from(
-        JsFuture::from(stream_request)
-            .await
-            .map_err(|e| format!("camera permission denied or unavailable: {e:?}"))?,
+    // Resolve the `getUserMedia()` Promise in a root-scoped task so that if
+    // `QrLiveScanner` unmounts (cancelling this component-scoped future) while
+    // the camera permission prompt or hardware open is pending, every track on
+    // the late-arriving MediaStream is immediately stopped instead of leaking.
+    let (stream_tx, stream_rx) =
+        futures::channel::oneshot::channel::<Result<web_sys::MediaStream, String>>();
+    let unmounted_for_gum = unmounted.clone();
+    crate::platform::spawn::spawn_forever_catch_unwind(
+        "qr_live_scanner_get_user_media",
+        async move {
+            let outcome = JsFuture::from(stream_request)
+                .await
+                .map(web_sys::MediaStream::from)
+                .map_err(|e| format!("camera permission denied or unavailable: {e:?}"));
+            match outcome {
+                Ok(stream) => {
+                    if unmounted_for_gum.get() {
+                        stop_media_stream_tracks(&stream);
+                        return;
+                    }
+                    if let Err(Ok(stream)) = stream_tx.send(Ok(stream)) {
+                        stop_media_stream_tracks(&stream);
+                    }
+                }
+                Err(err) => {
+                    let _ = stream_tx.send(Err(err));
+                }
+            }
+        },
     );
+    let stream = match stream_rx.await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(err)) => return Err(err),
+        Err(_) => return Ok(()),
+    };
+    if unmounted.get() {
+        stop_media_stream_tracks(&stream);
+        return Ok(());
+    }
     // Hand the stream to the component so its `use_drop` can stop the tracks
     // even if this task is cancelled before its own teardown (below) runs.
     camera_stream.set(Some(stream.clone()));
@@ -974,11 +1037,14 @@ fn stop_camera() {
 )]
 const QR_LIVE_CAMERA_JS: &str = r#"
 const stop = { v: false };
-dioxus.recv().then(() => { stop.v = true; }).catch(() => {});
+dioxus.recv().then(() => { stop.v = true; }).catch(() => { stop.v = true; });
 let video = document.getElementById('qr-live-video');
-for (let i = 0; i < 50 && !video; i++) {
+for (let i = 0; i < 50 && !video && !stop.v; i++) {
     await new Promise((r) => setTimeout(r, 20));
     video = document.getElementById('qr-live-video');
+}
+if (stop.v) {
+    return;
 }
 if (!video) {
     dioxus.send(JSON.stringify({ error: 'video element not found' }));
@@ -989,6 +1055,10 @@ try {
         video: { facingMode: 'environment' },
         audio: false,
     });
+    if (stop.v) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+    }
     video.srcObject = stream;
     await video.play().catch(() => {});
     const canvas = document.createElement('canvas');
@@ -1087,31 +1157,68 @@ async fn run_live_scan_mobile(
 }
 
 #[cfg(feature = "web")]
-async fn read_file_bytes_web(filename: &str) -> Result<Vec<u8>, String> {
+async fn read_file_bytes_web(input_id: &str, raw_value: &str) -> Result<Vec<u8>, String> {
     use wasm_bindgen::JsCast;
     use wasm_bindgen_futures::JsFuture;
 
     let window = web_sys::window().ok_or("no window")?;
     let document = window.document().ok_or("no document")?;
 
+    // 1. Read directly from this scanner's own `<input id="{input_id}">` element
+    //    so `C:\fakepath\` prefixes on `HTMLInputElement.value` never cause a mismatch.
+    if let Some(el) = document.get_element_by_id(input_id)
+        && let Ok(input) = el.dyn_into::<web_sys::HtmlInputElement>()
+        && let Some(files) = input.files()
+        && let Some(file) = files.get(0)
+    {
+        let array_buffer = JsFuture::from(file.array_buffer())
+            .await
+            .map_err(|e| format!("arrayBuffer failed: {e:?}"))?;
+        let uint8 = js_sys::Uint8Array::new(&array_buffer);
+        let mut bytes = vec![0u8; uint8.length() as usize];
+        uint8.copy_to(&mut bytes);
+        // Clear value so picking the same image filename again re-triggers `onchange`.
+        input.set_value("");
+        return Ok(bytes);
+    }
+
+    // 2. Fallback: scan file inputs matching by basename (`C:\fakepath\foo.png` -> `foo.png`).
+    let expected_name = file_basename(raw_value);
     let inputs = document
         .query_selector_all("input[type='file']")
         .map_err(|e| format!("querySelectorAll failed: {e:?}"))?;
     for i in 0..inputs.length() {
         if let Some(input) = inputs.get(i)
             && let Ok(input) = input.dyn_into::<web_sys::HtmlInputElement>()
-                && let Some(files) = input.files()
-                    && let Some(file) = files.get(0)
-                        && file.name() == filename {
-                            let array_buffer = JsFuture::from(file.array_buffer())
-                                .await
-                                .map_err(|e| format!("arrayBuffer failed: {e:?}"))?;
-                            let uint8 = js_sys::Uint8Array::new(&array_buffer);
-                            let mut bytes = vec![0u8; uint8.length() as usize];
-                            uint8.copy_to(&mut bytes);
-                            return Ok(bytes);
-                        }
+            && let Some(files) = input.files()
+            && let Some(file) = files.get(0)
+            && file.name() == expected_name
+        {
+            let array_buffer = JsFuture::from(file.array_buffer())
+                .await
+                .map_err(|e| format!("arrayBuffer failed: {e:?}"))?;
+            let uint8 = js_sys::Uint8Array::new(&array_buffer);
+            let mut bytes = vec![0u8; uint8.length() as usize];
+            uint8.copy_to(&mut bytes);
+            input.set_value("");
+            return Ok(bytes);
+        }
     }
-    Err(format!("Could not find file {filename:?} in any file input"))
+    Err(format!(
+        "Could not find file {expected_name:?} in any file input"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_basename_strips_fakepath_and_directory_prefixes() {
+        assert_eq!(file_basename(r"C:\fakepath\invoice-qr.png"), "invoice-qr.png");
+        assert_eq!(file_basename("/tmp/uploads/scan.jpg"), "scan.jpg");
+        assert_eq!(file_basename("plain.webp"), "plain.webp");
+        assert_eq!(file_basename(""), "");
+    }
 }
 

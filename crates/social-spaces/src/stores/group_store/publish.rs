@@ -262,8 +262,64 @@ pub async fn remove_user_from_group(
     Ok(ev.id.to_hex())
 }
 
-/// Edit NIP-29 group metadata (`kind:9002`), including optional `banner` and
-/// optional subgroup `parent` tag.
+/// Append ordered `child` tags from an existing group onto a `kind:9002` tag
+/// list (NIP-29 subgroup relays MUST reject `kind:9002` edits that omit any
+/// existing `child` tag).
+fn append_preserved_child_tags(tags: &mut Vec<Tag>, child_ids: &[String]) {
+    let mut seen: Vec<&str> = Vec::new();
+    for raw in child_ids {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !seen.contains(&trimmed) {
+            seen.push(trimmed);
+            tags.push(Tag::custom("child", vec![trimmed.to_string()]));
+        }
+    }
+}
+
+/// Build a NIP-29 `kind:9002` metadata edit preserving existing `child` tags
+/// (and preserving existing `parent` when `parent_id` is `None`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_edit_group_metadata_builder(
+    group_id: &str,
+    name: Option<&str>,
+    about: Option<&str>,
+    picture: Option<&str>,
+    banner: Option<&str>,
+    parent_id: Option<&str>,
+    existing: Option<&Group>,
+) -> EventBuilder {
+    let mut tags: Vec<Tag> = vec![Tag::custom("h", vec![group_id.to_string()])];
+    if let Some(n) = name {
+        tags.push(Tag::custom("name", vec![n.to_string()]));
+    }
+    if let Some(a) = about {
+        tags.push(Tag::custom("about", vec![a.to_string()]));
+    }
+    if let Some(p) = picture {
+        tags.push(Tag::custom("picture", vec![p.to_string()]));
+    }
+    if let Some(b) = banner {
+        tags.push(Tag::custom("banner", vec![b.to_string()]));
+    }
+    let effective_parent = match parent_id {
+        Some(p) => (!p.trim().is_empty()).then(|| p.trim().to_string()),
+        None => existing
+            .and_then(|g| g.parent_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+    };
+    if let Some(parent) = effective_parent {
+        tags.push(Tag::custom("parent", vec![parent]));
+    }
+    if let Some(g) = existing {
+        append_preserved_child_tags(&mut tags, &g.child_ids);
+    }
+    EventBuilder::new(Kind::Custom(KIND_EDIT_METADATA), "").tags(tags)
+}
+
+/// Edit NIP-29 group metadata (`kind:9002`), including optional `banner`,
+/// optional subgroup `parent` tag, and preserving existing `child` tags.
 #[allow(clippy::too_many_arguments)]
 pub async fn edit_group_metadata(
     relay_url: &str,
@@ -278,23 +334,16 @@ pub async fn edit_group_metadata(
     if !is_group_admin(relay_url, group_id, &current_pubkey) {
         return Err("You are not an admin of this group".to_string());
     }
-    let mut tags: Vec<Tag> = vec![Tag::custom("h", vec![group_id.to_string()])];
-    if let Some(n) = name {
-        tags.push(Tag::custom("name", vec![n.to_string()]));
-    }
-    if let Some(a) = about {
-        tags.push(Tag::custom("about", vec![a.to_string()]));
-    }
-    if let Some(p) = picture {
-        tags.push(Tag::custom("picture", vec![p.to_string()]));
-    }
-    if let Some(b) = banner {
-        tags.push(Tag::custom("banner", vec![b.to_string()]));
-    }
-    if let Some(parent) = parent_id.filter(|s| !s.trim().is_empty()) {
-        tags.push(Tag::custom("parent", vec![parent.trim().to_string()]));
-    }
-    let builder = EventBuilder::new(Kind::Custom(KIND_EDIT_METADATA), "").tags(tags);
+    let existing = get_cached_group(relay_url, group_id);
+    let builder = build_edit_group_metadata_builder(
+        group_id,
+        name,
+        about,
+        picture,
+        banner,
+        parent_id,
+        existing.as_ref(),
+    );
     let ev = sign_and_send_strict(relay_url, builder).await?;
     if let Some(mut cached) = get_cached_group(relay_url, group_id) {
         if let Some(n) = name {
@@ -399,15 +448,18 @@ pub async fn toggle_server_pin_message(
     Ok(!already)
 }
 
+static GROUP_STATUS_PUBLISH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub(crate) fn build_edit_group_status_builder(
     group_id: &str,
     is_private: bool,
     is_closed: bool,
     is_restricted: bool,
     is_hidden: bool,
+    existing: Option<&Group>,
 ) -> EventBuilder {
     let empty: Vec<String> = Vec::new();
-    let tags: Vec<Tag> = vec![
+    let mut tags: Vec<Tag> = vec![
         Tag::custom("h", vec![group_id.to_string()]),
         Tag::custom(if is_private { "private" } else { "public" }, empty.clone()),
         Tag::custom(if is_closed { "closed" } else { "open" }, empty.clone()),
@@ -421,6 +473,12 @@ pub(crate) fn build_edit_group_status_builder(
         ),
         Tag::custom(if is_hidden { "hidden" } else { "visible" }, empty),
     ];
+    if let Some(g) = existing {
+        if let Some(parent) = g.parent_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            tags.push(Tag::custom("parent", vec![parent.to_string()]));
+        }
+        append_preserved_child_tags(&mut tags, &g.child_ids);
+    }
     EventBuilder::new(Kind::Custom(KIND_EDIT_METADATA), "").tags(tags)
 }
 
@@ -432,16 +490,19 @@ pub async fn edit_group_status(
     is_restricted: bool,
     is_hidden: bool,
 ) -> std::result::Result<String, String> {
+    let _serialized = GROUP_STATUS_PUBLISH_LOCK.lock().await;
     let current_pubkey = crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
     if !is_group_admin(relay_url, group_id, &current_pubkey) {
         return Err("You are not an admin of this group".to_string());
     }
+    let existing = get_cached_group(relay_url, group_id);
     let builder = build_edit_group_status_builder(
         group_id,
         is_private,
         is_closed,
         is_restricted,
         is_hidden,
+        existing.as_ref(),
     );
     let ev = sign_and_send_strict(relay_url, builder).await?;
     if let Some(mut cached) = get_cached_group(relay_url, group_id) {
@@ -743,5 +804,72 @@ mod user_groups_list_tests {
             &tag(&["group", "rust", RELAY, "Rust Devs"])
         ));
         assert!(!lists_group(RELAY, "other", &tag(&["group", "rust", RELAY])));
+    }
+
+    #[test]
+    fn edit_metadata_and_status_builders_preserve_parent_and_child_tags() {
+        let keys = Keys::generate();
+        let existing = Group {
+            id: "nostr".to_string(),
+            relay_url: RELAY.to_string(),
+            name: Some("Nostr".to_string()),
+            about: None,
+            picture: None,
+            banner: None,
+            is_private: false,
+            is_restricted: false,
+            is_hidden: false,
+            is_closed: false,
+            supported_kinds: Vec::new(),
+            has_livekit: false,
+            parent_id: Some("tech".to_string()),
+            child_ids: vec!["nip29".to_string(), "nip51".to_string()],
+            created_at: 100,
+            event: None,
+            relay_verified: true,
+        };
+
+        // Metadata edit with parent_id = None preserves existing parent + ordered children.
+        let meta_ev = build_edit_group_metadata_builder(
+            "nostr",
+            Some("Nostr Dev"),
+            None,
+            None,
+            None,
+            None,
+            Some(&existing),
+        )
+        .finalize(&keys)
+        .unwrap();
+        let tag_vecs: Vec<Vec<String>> = meta_ev.tags.iter().map(|t| t.as_slice().to_vec()).collect();
+        assert!(tag_vecs.contains(&vec!["parent".to_string(), "tech".to_string()]));
+        let child_vals: Vec<&str> = tag_vecs
+            .iter()
+            .filter(|t| t.first().map(String::as_str) == Some("child"))
+            .filter_map(|t| t.get(1).map(String::as_str))
+            .collect();
+        assert_eq!(child_vals, vec!["nip29", "nip51"]);
+
+        // Status edit preserves both parent and ordered children so subgroup relays accept it.
+        let status_ev = build_edit_group_status_builder(
+            "nostr",
+            true,
+            true,
+            false,
+            false,
+            Some(&existing),
+        )
+        .finalize(&keys)
+        .unwrap();
+        let status_tags: Vec<Vec<String>> = status_ev.tags.iter().map(|t| t.as_slice().to_vec()).collect();
+        assert!(status_tags.contains(&vec!["parent".to_string(), "tech".to_string()]));
+        let status_children: Vec<&str> = status_tags
+            .iter()
+            .filter(|t| t.first().map(String::as_str) == Some("child"))
+            .filter_map(|t| t.get(1).map(String::as_str))
+            .collect();
+        assert_eq!(status_children, vec!["nip29", "nip51"]);
+        assert!(status_tags.contains(&vec!["private".to_string()]));
+        assert!(status_tags.contains(&vec!["closed".to_string()]));
     }
 }

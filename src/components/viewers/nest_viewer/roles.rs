@@ -2,7 +2,6 @@
 //! publishing for [`super::NestViewer`].
 
 use crate::stores::nest_room_store::{NestRoomStateStoreExt, NEST_ROOM};
-#[cfg(test)]
 use crate::utils::nips::nip53::MeetingSpace;
 use dioxus::prelude::ReadableExt;
 
@@ -122,6 +121,14 @@ impl SpeakerPromotion {
     }
 }
 
+/// Only the room host (the `kind:30312` event's author) may publish updated
+/// `kind:30312` speaker/admin role tags. A non-host `admin` signing a
+/// `kind:30312` under their own pubkey creates a forked ghost room instead of
+/// updating the host's addressable event.
+pub(super) fn can_publish_role_update(ms: &MeetingSpace, actor_pubkey: &str) -> bool {
+    ms.is_host(actor_pubkey)
+}
+
 /// Republish the room's kind 30312 event with `pubkey` assigned `role`
 /// (`"speaker"`, `"admin"`, or `"participant"`), preserving a strictly monotonic
 /// timestamp so same-second edits are never silently dropped.
@@ -130,6 +137,16 @@ pub(super) async fn publish_role_update(pubkey: &str, role: &str) {
         Some(ms) => ms,
         None => return,
     };
+    let Some(my_pk) = crate::stores::auth_store::get_pubkey() else {
+        log::warn!("role update to '{role}' blocked: no signed-in pubkey");
+        return;
+    };
+    if !can_publish_role_update(&ms, &my_pk) {
+        log::warn!(
+            "role update to '{role}' blocked: only room host may republish kind 30312"
+        );
+        return;
+    }
     let room_relays = NEST_ROOM.resolve().room_relays().peek().clone();
     let now_secs = crate::platform::timestamp::now_secs();
     let ts = nostr::types::time::Timestamp::from_secs(std::cmp::max(ms.created_at + 1, now_secs));
@@ -331,5 +348,24 @@ mod tests {
             &"cc".repeat(32),
             Some("speaker")
         )));
+    }
+
+    #[test]
+    fn only_room_host_may_publish_role_updates() {
+        let admin_pk = "cc".repeat(32);
+        let ms = joinable_space(&admin_pk, Some("admin"));
+        let host_pk = ms.pubkey.clone();
+        assert!(
+            can_publish_role_update(&ms, &host_pk),
+            "room owner (kind 30312 author) may update speaker/admin tags"
+        );
+        assert!(
+            !can_publish_role_update(&ms, &admin_pk),
+            "non-host admin must not publish forked kind 30312 role updates"
+        );
+        assert!(
+            !can_publish_role_update(&ms, &"dd".repeat(32)),
+            "unrelated listener must not publish kind 30312 role updates"
+        );
     }
 }

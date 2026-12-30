@@ -227,9 +227,9 @@ pub fn CodeRepoProjects(naddr: String) -> Element {
         .as_ref()
         .is_some_and(|r| permissions::is_owner(&user_pubkey, r));
     let can_manage_boards = can_write
-        && repo_opt
-            .as_ref()
-            .is_some_and(|r| permissions::is_maintainer(&user_pubkey, r));
+        && repo_opt.as_ref().is_some_and(|r| {
+            permissions::is_owner(&user_pubkey, r) || permissions::is_maintainer(&user_pubkey, r)
+        });
 
     let grouped_read = grouped.read();
     let (ref draft, ref open, ref applied, ref closed) = *grouped_read;

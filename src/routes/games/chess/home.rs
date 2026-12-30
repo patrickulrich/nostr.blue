@@ -55,17 +55,25 @@ pub fn ChessHome() -> Element {
         let Some(content) = JesterContent::parse(&event.content) else {
             return;
         };
-        if content.kind != JESTER_CONTENT_KIND_START {
+        if content.kind != JESTER_CONTENT_KIND_START || !content.history.is_empty() {
             return;
         }
+        let is_public = state_reconstructor::is_public_open_challenge(event);
         let game_id = event.id;
         let challenger_pubkey = event.pubkey;
-        let opponent_pubkey = event
-            .tags
-            .iter()
-            .find(|t| t.kind() == "p")
-            .and_then(|t| t.content())
-            .and_then(|pk| PublicKey::from_hex(pk).ok());
+        let opponent_pubkey = state_reconstructor::get_ptag_opponent(event).or_else(|| {
+            my_pubkey.filter(|pk| {
+                *pk != challenger_pubkey
+                    && state_reconstructor::has_private_start_ref_for(event, pk)
+            })
+        });
+        let involves_me = my_pubkey.as_ref().is_some_and(|pk| {
+            *pk == challenger_pubkey || opponent_pubkey.as_ref() == Some(pk)
+        });
+        // Never leak strangers' private/direct challenges into the public lobby.
+        if !is_public && !involves_me {
+            return;
+        }
         let challenger_color = match content.player_color.as_deref() {
             Some("black") => rschess::Color::Black,
             _ => rschess::Color::White,
@@ -78,29 +86,31 @@ pub fn ChessHome() -> Element {
             challenger_color,
             created_at: event.created_at.as_secs(),
         };
-        let (white_pk, black_pk) = if challenger_color == rschess::Color::White {
-            (challenger_pubkey, opponent_pubkey)
-        } else {
-            (
-                opponent_pubkey.unwrap_or(challenger_pubkey),
-                Some(challenger_pubkey),
-            )
-        };
-        let pub_game = PublicGame {
-            game_id,
-            white_pubkey: white_pk,
-            black_pubkey: black_pk,
-            move_count: content.history.len(),
-            last_move_at: event.created_at.as_secs(),
-            is_active: opponent_pubkey.is_none() || content.history.is_empty(),
-        };
 
         let mut lobby = CHESS_LOBBY.write();
         if !lobby.challenges.iter().any(|c| c.game_id == game_id) {
             lobby.challenges.insert(0, challenge);
         }
-        if !lobby.public_games.iter().any(|g| g.game_id == game_id) {
-            lobby.public_games.insert(0, pub_game);
+        if is_public {
+            let (white_pk, black_pk) = if challenger_color == rschess::Color::White {
+                (challenger_pubkey, opponent_pubkey)
+            } else {
+                (
+                    opponent_pubkey.unwrap_or(challenger_pubkey),
+                    Some(challenger_pubkey),
+                )
+            };
+            let pub_game = PublicGame {
+                game_id,
+                white_pubkey: white_pk,
+                black_pubkey: black_pk,
+                move_count: content.history.len(),
+                last_move_at: event.created_at.as_secs(),
+                is_active: opponent_pubkey.is_none() || content.history.is_empty(),
+            };
+            if !lobby.public_games.iter().any(|g| g.game_id == game_id) {
+                lobby.public_games.insert(0, pub_game);
+            }
         }
     });
 
@@ -174,18 +184,22 @@ pub fn ChessHome() -> Element {
                             Some(c) => c,
                             None => continue,
                         };
-                        if content.kind != JESTER_CONTENT_KIND_START {
+                        if content.kind != JESTER_CONTENT_KIND_START || !content.history.is_empty()
+                        {
                             continue;
                         }
 
+                        let is_public = state_reconstructor::is_public_open_challenge(&event);
                         let game_id = event.id;
                         let challenger_pubkey = event.pubkey;
-                        let opponent_pubkey = event
-                            .tags
-                            .iter()
-                            .find(|t| t.kind() == "p")
-                            .and_then(|t| t.content())
-                            .and_then(|pk| PublicKey::from_hex(pk).ok());
+                        let opponent_pubkey = state_reconstructor::get_ptag_opponent(&event);
+                        let is_my_game = my_pubkey.as_ref().is_some_and(|pk| {
+                            *pk == challenger_pubkey || opponent_pubkey.as_ref() == Some(pk)
+                        });
+                        // Never leak strangers' directed/private challenges into the public lobby.
+                        if !is_public && !is_my_game {
+                            continue;
+                        }
 
                         let challenger_color = match content.player_color.as_deref() {
                             Some("black") => rschess::Color::Black,
@@ -201,31 +215,32 @@ pub fn ChessHome() -> Element {
                             created_at: event.created_at.as_secs(),
                         };
 
-                        let is_my_game = my_pubkey.as_ref().is_some_and(|pk| {
-                            *pk == challenger_pubkey || opponent_pubkey.as_ref() == Some(pk)
-                        });
+                        if !challenges.iter().any(|c: &ChessChallenge| c.game_id == game_id) {
+                            challenges.push(challenge);
+                        }
 
-                        challenges.push(challenge);
+                        if is_public {
+                            let (white_pk, black_pk) =
+                                if challenger_color == rschess::Color::White {
+                                    (challenger_pubkey, opponent_pubkey)
+                                } else {
+                                    (
+                                        opponent_pubkey.unwrap_or(challenger_pubkey),
+                                        Some(challenger_pubkey),
+                                    )
+                                };
 
-                        let (white_pk, black_pk) = if challenger_color == rschess::Color::White {
-                            (challenger_pubkey, opponent_pubkey)
-                        } else {
-                            (
-                                opponent_pubkey.unwrap_or(challenger_pubkey),
-                                Some(challenger_pubkey),
-                            )
-                        };
+                            public_games.push(PublicGame {
+                                game_id,
+                                white_pubkey: white_pk,
+                                black_pubkey: black_pk,
+                                move_count: content.history.len(),
+                                last_move_at: event.created_at.as_secs(),
+                                is_active: opponent_pubkey.is_none() || content.history.is_empty(),
+                            });
+                        }
 
-                        public_games.push(PublicGame {
-                            game_id,
-                            white_pubkey: white_pk,
-                            black_pubkey: black_pk,
-                            move_count: content.history.len(),
-                            last_move_at: event.created_at.as_secs(),
-                            is_active: opponent_pubkey.is_none() || content.history.is_empty(),
-                        });
-
-                        if is_my_game {
+                        if is_my_game && !personal_game_ids.contains(&game_id) {
                             personal_game_ids.push(game_id);
                         }
                     }
@@ -238,46 +253,75 @@ pub fn ChessHome() -> Element {
                             Some(c) => c,
                             None => continue,
                         };
-                        if content.kind != JESTER_CONTENT_KIND_START {
-                            continue;
+                        if content.kind == JESTER_CONTENT_KIND_START && content.history.is_empty() {
+                            let game_id = event.id;
+                            let challenger_pubkey = event.pubkey;
+                            let opponent_pubkey =
+                                state_reconstructor::get_ptag_opponent(&event).or_else(|| {
+                                    my_pubkey.filter(|pk| {
+                                        *pk != challenger_pubkey
+                                            && state_reconstructor::has_private_start_ref_for(
+                                                &event, pk,
+                                            )
+                                    })
+                                });
+                            let involves_me = my_pubkey.as_ref().is_some_and(|pk| {
+                                *pk == challenger_pubkey || opponent_pubkey.as_ref() == Some(pk)
+                            });
+                            if !involves_me {
+                                continue;
+                            }
+                            if !personal_game_ids.contains(&game_id) && seen_ids.insert(game_id) {
+                                personal_game_ids.push(game_id);
+                            }
+
+                            let challenger_color = match content.player_color.as_deref() {
+                                Some("black") => rschess::Color::Black,
+                                _ => rschess::Color::White,
+                            };
+
+                            if !challenges.iter().any(|c| c.game_id == game_id) {
+                                challenges.push(ChessChallenge {
+                                    event_id: event.id,
+                                    game_id,
+                                    challenger_pubkey,
+                                    opponent_pubkey,
+                                    challenger_color,
+                                    created_at: event.created_at.as_secs(),
+                                });
+                            }
+                        } else {
+                            // Move or control event authored by or tagging us: extract its root
+                            // `e`-tag (`start_event_id`) so accepted open challenges and older
+                            // correspondence games are always fetched and reconstructed.
+                            if let Some(root_hex) = event
+                                .tags
+                                .iter()
+                                .find(|t| t.kind() == "e")
+                                .and_then(|t| t.content())
+                                && !root_hex.eq_ignore_ascii_case(
+                                    crate::utils::nips::chess::JESTER_START_POSITION_HASH,
+                                )
+                                && let Ok(root_gid) = EventId::from_hex(root_hex)
+                                && !personal_game_ids.contains(&root_gid)
+                                && seen_ids.insert(root_gid)
+                            {
+                                personal_game_ids.push(root_gid);
+                            }
                         }
-
-                        let game_id = event.id;
-                        if personal_game_ids.contains(&game_id) || !seen_ids.insert(game_id) {
-                            continue;
-                        }
-                        personal_game_ids.push(game_id);
-
-                        let challenger_pubkey = event.pubkey;
-                        let opponent_pubkey = event
-                            .tags
-                            .iter()
-                            .find(|t| t.kind() == "p")
-                            .and_then(|t| t.content())
-                            .and_then(|pk| PublicKey::from_hex(pk).ok());
-
-                        let challenger_color = match content.player_color.as_deref() {
-                            Some("black") => rschess::Color::Black,
-                            _ => rschess::Color::White,
-                        };
-
-                        challenges.push(ChessChallenge {
-                            event_id: event.id,
-                            game_id,
-                            challenger_pubkey,
-                            opponent_pubkey,
-                            challenger_color,
-                            created_at: event.created_at.as_secs(),
-                        });
                     }
                 }
 
                 let mut active_games = vec![];
                 let mut completed_games = vec![];
+                let mut started_or_finished_ids: std::collections::HashSet<EventId> =
+                    std::collections::HashSet::new();
 
                 if !personal_game_ids.is_empty() {
                     let filters = filter_builder::active_game_filters(&personal_game_ids);
                     let mut all_vec: Vec<nostr::event::Event> = vec![];
+                    let mut seen_event_ids: std::collections::HashSet<EventId> =
+                        std::collections::HashSet::new();
                     for f in filters {
                         if let Ok(events) =
                             crate::stores::nostr_client::fetching::fetch_chess_events(
@@ -286,19 +330,27 @@ pub fn ChessHome() -> Element {
                             )
                             .await
                         {
-                            all_vec.extend(events);
+                            for ev in events {
+                                if seen_event_ids.insert(ev.id) {
+                                    all_vec.push(ev);
+                                }
+                            }
                         }
                     }
 
                     if !all_vec.is_empty() {
                         for game_id in &personal_game_ids {
                             let gid_hex = game_id.to_hex();
+                            // Keep BOTH the start event (`e.id == *game_id`) and all move/control
+                            // events referencing it (`["e", gid_hex]`).
                             let game_events: Vec<_> = all_vec
                                 .iter()
                                 .filter(|e| {
-                                    e.tags.iter().any(|t| {
-                                        t.kind() == "e" && t.content() == Some(gid_hex.as_str())
-                                    })
+                                    e.id == *game_id
+                                        || e.tags.iter().any(|t| {
+                                            t.kind() == "e"
+                                                && t.content() == Some(gid_hex.as_str())
+                                        })
                                 })
                                 .cloned()
                                 .collect();
@@ -307,98 +359,71 @@ pub fn ChessHome() -> Element {
                                 continue;
                             }
 
-                            let start_ev = state_reconstructor::find_start_event(&game_events);
-                            let best_move = state_reconstructor::find_best_move_event(&game_events);
-
-                            let Some(start_ev) = start_ev else { continue };
-
-                            let start_content = match JesterContent::parse(&start_ev.content) {
-                                Some(c) if c.kind == JESTER_CONTENT_KIND_START => c,
-                                _ => continue,
+                            let Ok(reconstructed) = state_reconstructor::reconstruct_for_game_at(
+                                &game_events,
+                                Some(game_id),
+                                my_pubkey.as_ref(),
+                                Some(now),
+                                None,
+                            ) else {
+                                continue;
                             };
 
-                            let challenger_color = match start_content.player_color.as_deref() {
-                                Some("black") => rschess::Color::Black,
-                                _ => rschess::Color::White,
+                            let Some(ref my_pk) = my_pubkey else {
+                                continue;
                             };
+                            let is_participant = reconstructed.white_pubkey.as_ref()
+                                == Some(my_pk)
+                                || reconstructed.black_pubkey.as_ref() == Some(my_pk);
+                            if !is_participant {
+                                continue;
+                            }
 
-                            let opponent_from_ptag =
-                                state_reconstructor::get_ptag_opponent(start_ev);
-                            let opponent_from_move =
-                                best_move.map(|e| e.pubkey).filter(|p| *p != start_ev.pubkey);
-                            let opponent_pk = opponent_from_move.or(opponent_from_ptag);
+                            let move_count = reconstructed.move_history.len();
+                            let side_to_move = reconstructed.game_state.side_to_move();
+                            let is_my_turn = !reconstructed.is_game_over
+                                && matches!(
+                                    (reconstructed.viewer_role, side_to_move),
+                                    (ViewerRole::WhitePlayer, rschess::Color::White)
+                                        | (ViewerRole::BlackPlayer, rschess::Color::Black)
+                                );
 
-                            let (white_pk, black_pk) =
-                                if challenger_color == rschess::Color::White {
-                                    (start_ev.pubkey, opponent_pk)
-                                } else {
-                                    (opponent_pk.unwrap_or(start_ev.pubkey), Some(start_ev.pubkey))
-                                };
-
-                            let move_count = best_move
-                                .and_then(|e| JesterContent::parse(&e.content))
-                                .map(|c| c.history.len())
-                                .unwrap_or(0);
-
-                            let result = best_move
-                                .and_then(|e| JesterContent::parse(&e.content))
-                                .and_then(|c| c.result);
-
-                            let is_my_turn = {
-                                let my_pk = match my_pubkey {
-                                    Some(ref pk) => pk,
-                                    None => continue,
-                                };
-                                let viewer_color = if *my_pk == white_pk {
-                                    rschess::Color::White
-                                } else if black_pk.as_ref() == Some(my_pk) {
-                                    rschess::Color::Black
-                                } else {
-                                    continue;
-                                };
-                                let side_to_move = if move_count.is_multiple_of(2) {
-                                    rschess::Color::White
-                                } else {
-                                    rschess::Color::Black
-                                };
-                                result.is_none() && viewer_color == side_to_move
-                            };
-
-                            if let Some(ref result_str) = result {
+                            if reconstructed.is_game_over {
+                                started_or_finished_ids.insert(*game_id);
                                 completed_games.push(CompletedGame {
                                     game_id: *game_id,
-                                    white_pubkey: white_pk,
-                                    black_pubkey: black_pk,
+                                    white_pubkey: reconstructed
+                                        .white_pubkey
+                                        .or(reconstructed.black_pubkey)
+                                        .unwrap_or(*my_pk),
+                                    black_pubkey: reconstructed.black_pubkey,
                                     move_count,
-                                    result: result_str.clone(),
-                                    last_move_at: best_move
-                                        .map(|e| e.created_at.as_secs())
-                                        .unwrap_or(start_ev.created_at.as_secs()),
+                                    result: reconstructed
+                                        .result
+                                        .unwrap_or_else(|| "*".to_string()),
+                                    last_move_at: reconstructed.last_move_at,
                                     is_pgn: false,
                                 });
                             } else if move_count > 0 {
+                                started_or_finished_ids.insert(*game_id);
                                 active_games.push(ActiveGame {
                                     game_id: *game_id,
-                                    start_event_id: start_ev.id,
-                                    white_pubkey: white_pk,
-                                    black_pubkey: black_pk,
-                                    viewer_role: if my_pubkey.as_ref() == Some(&white_pk) {
-                                        ViewerRole::WhitePlayer
-                                    } else {
-                                        ViewerRole::BlackPlayer
-                                    },
+                                    start_event_id: reconstructed.start_event_id,
+                                    white_pubkey: reconstructed.white_pubkey,
+                                    black_pubkey: reconstructed.black_pubkey,
+                                    viewer_role: reconstructed.viewer_role,
                                     move_count,
-                                    last_move_san: best_move
-                                        .and_then(|e| JesterContent::parse(&e.content))
-                                        .and_then(|c| c.mv),
+                                    last_move_san: reconstructed.move_history.last().cloned(),
                                     is_my_turn,
-                                    last_move_at: best_move
-                                        .map(|e| e.created_at.as_secs())
-                                        .unwrap_or(start_ev.created_at.as_secs()),
+                                    last_move_at: reconstructed.last_move_at,
                                 });
                             }
                         }
                     }
+                }
+
+                if !started_or_finished_ids.is_empty() {
+                    challenges.retain(|c| !started_or_finished_ids.contains(&c.game_id));
                 }
 
                 if let Some(events) = pgn_result {
@@ -574,7 +599,11 @@ pub fn ChessHome() -> Element {
                             for game in active_games {
                                 {
                                     let gid = game.game_id.to_hex();
-                                    let white_name = resolve_display_name(&game.white_pubkey);
+                                    let white_name = game
+                                        .white_pubkey
+                                        .as_ref()
+                                        .map(resolve_display_name)
+                                        .unwrap_or_else(|| "Waiting...".to_string());
                                     let black_name = game
                                         .black_pubkey
                                         .as_ref()

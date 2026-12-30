@@ -523,77 +523,58 @@ pub fn is_image_url(url: &str) -> bool {
         || path.ends_with(".avif")
         || path.ends_with(".ico")
 }
+/// Extract a validated resource ID from an exact Wavlake URL:
+/// `https://[www.]wavlake.com/{kind}/{id}`.
+///
+/// Strictly enforces an exact host allowlist (`wavlake.com`, `www.wavlake.com`),
+/// HTTP(S) scheme, exact two-segment path, no raw path traversal or percent-encoding,
+/// and safe slug/UUID characters (`[A-Za-z0-9_-]`, 1..=64).
+fn extract_wavlake_resource_id(url: &str, expected_kind: &str) -> Option<String> {
+    let authority_and_path = url.split_once("://")?.1;
+    let raw_before_qf = authority_and_path.split(['?', '#']).next().unwrap_or("");
+    if raw_before_qf.contains("..")
+        || raw_before_qf.contains('\\')
+        || raw_before_qf.contains('%')
+    {
+        return None;
+    }
+    let parsed = Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if !matches!(host.as_str(), "wavlake.com" | "www.wavlake.com") {
+        return None;
+    }
+    let segments: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if segments.len() != 2 || !segments[0].eq_ignore_ascii_case(expected_kind) {
+        return None;
+    }
+    let id = segments[1];
+    if !is_safe_embed_slug(id, 64) {
+        return None;
+    }
+    Some(id.to_string())
+}
 /// Extract track ID from Wavlake URLs
 /// Supports: https://wavlake.com/track/{id}
 fn extract_wavlake_track_id(url: &str) -> Option<String> {
-    let lower = url.to_lowercase();
-    if lower.contains("wavlake.com/track/")
-        && let Some(track_part) = url.split("/track/").nth(1) {
-            let track_id = track_part
-                .split('?')
-                .next()
-                .unwrap_or(track_part)
-                .trim_end_matches('/')
-                .to_string();
-            if !track_id.is_empty() {
-                return Some(track_id);
-            }
-        }
-    None
+    extract_wavlake_resource_id(url, "track")
 }
 /// Extract album ID from Wavlake URLs
 /// Supports: https://wavlake.com/album/{id}
 fn extract_wavlake_album_id(url: &str) -> Option<String> {
-    let lower = url.to_lowercase();
-    if lower.contains("wavlake.com/album/")
-        && let Some(album_part) = url.split("/album/").nth(1) {
-            let album_id = album_part
-                .split('?')
-                .next()
-                .unwrap_or(album_part)
-                .trim_end_matches('/')
-                .to_string();
-            if !album_id.is_empty() {
-                return Some(album_id);
-            }
-        }
-    None
+    extract_wavlake_resource_id(url, "album")
 }
 /// Extract artist ID from Wavlake URLs
 /// Supports: https://wavlake.com/artist/{id}
 fn extract_wavlake_artist_id(url: &str) -> Option<String> {
-    let lower = url.to_lowercase();
-    if lower.contains("wavlake.com/artist/")
-        && let Some(artist_part) = url.split("/artist/").nth(1) {
-            let artist_id = artist_part
-                .split('?')
-                .next()
-                .unwrap_or(artist_part)
-                .trim_end_matches('/')
-                .to_string();
-            if !artist_id.is_empty() {
-                return Some(artist_id);
-            }
-        }
-    None
+    extract_wavlake_resource_id(url, "artist")
 }
 /// Extract playlist ID from Wavlake URLs
 /// Supports: https://wavlake.com/playlist/{id}
 fn extract_wavlake_playlist_id(url: &str) -> Option<String> {
-    let lower = url.to_lowercase();
-    if lower.contains("wavlake.com/playlist/")
-        && let Some(playlist_part) = url.split("/playlist/").nth(1) {
-            let playlist_id = playlist_part
-                .split('?')
-                .next()
-                .unwrap_or(playlist_part)
-                .trim_end_matches('/')
-                .to_string();
-            if !playlist_id.is_empty() {
-                return Some(playlist_id);
-            }
-        }
-    None
+    extract_wavlake_resource_id(url, "playlist")
 }
 /// Check if a URL points to a video file (not YouTube - handled separately)
 fn is_video_url(url: &str) -> bool {
@@ -1632,5 +1613,48 @@ mod tests {
         assert!(mentions[0].contains(&inline_nevent));
         assert!(mentions[1].starts_with("nostr:nevent1"));
         assert!(mentions[2].starts_with("nostr:naddr1"));
+    }
+
+    #[test]
+    fn test_wavlake_extractors_enforce_host_allowlist_and_reject_path_traversal() {
+        let uuid = "12345678-1234-5678-9abc-123456789abc";
+        assert_eq!(
+            extract_wavlake_track_id(&format!("https://wavlake.com/track/{uuid}")).as_deref(),
+            Some(uuid)
+        );
+        assert_eq!(
+            extract_wavlake_album_id(&format!("https://www.wavlake.com/album/{uuid}?ref=share#top"))
+                .as_deref(),
+            Some(uuid)
+        );
+        assert_eq!(
+            extract_wavlake_artist_id(&format!("https://wavlake.com/artist/{uuid}/")).as_deref(),
+            Some(uuid)
+        );
+        assert_eq!(
+            extract_wavlake_playlist_id(&format!("https://www.wavlake.com/playlist/{uuid}"))
+                .as_deref(),
+            Some(uuid)
+        );
+
+        // Host spoofing and path traversal / encoding injections must all be rejected.
+        for bad in [
+            "https://evil.com/wavlake.com/track/12345678-1234-5678-9abc-123456789abc",
+            "https://evil-wavlake.com/track/12345678-1234-5678-9abc-123456789abc",
+            "https://wavlake.com.evil.com/track/12345678-1234-5678-9abc-123456789abc",
+            "https://wavlake.com@evil.com/track/12345678-1234-5678-9abc-123456789abc",
+            "https://wavlake.com/track/../../lnurl",
+            "https://wavlake.com/track/..%2F..%2Flnurl",
+            "https://wavlake.com/track/abc/def",
+            "https://wavlake.com/track/abc%23evil",
+            "https://wavlake.com/track/abc..def",
+        ] {
+            assert_eq!(extract_wavlake_track_id(bad), None, "must reject {bad}");
+            let tokens = parse_content(bad, &[]);
+            assert!(
+                !tokens.iter().any(|t| matches!(t, ContentToken::WavlakeTrack(_))),
+                "must not emit WavlakeTrack for {bad}"
+            );
+        }
     }
 }

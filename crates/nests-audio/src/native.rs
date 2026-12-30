@@ -9,6 +9,8 @@ use super::AudioDeviceInfo;
 
 const SAMPLE_RATE: u32 = 48000;
 const OPUS_FRAME_SIZE: usize = 960;
+const AUDIO_BITRATE_BPS: u32 = 64_000;
+const QUIC_KEEP_ALIVE_SECS: u64 = 10;
 const MAX_DECODE_SAMPLES: usize = 5760;
 /// Playback latency cap, in samples (0.5 s at 48 kHz): audio buffered
 /// beyond this is dropped from the front by the output callback.
@@ -34,6 +36,352 @@ const FRAME_DURATION_US: u64 = 20_000;
 /// joiner waits ≤ 1 group boundary (1 s) for their first frame, and a
 /// stream RST loses ≤ 1 s of audio.
 const FRAMES_PER_GROUP: usize = 50;
+
+/// Build the informative `"catalog.json"` payload matching `public/moq-nest.js`
+/// so external MoQ watchers can discover the native Opus audio track.
+fn build_catalog_json_bytes() -> Vec<u8> {
+    format!(
+        r#"{{"audio":{{"renditions":{{"audio/data":{{"codec":"opus","sampleRate":{},"numberOfChannels":1,"bitrate":{},"container":{{"kind":"legacy"}}}}}}}}}}"#,
+        SAMPLE_RATE, AUDIO_BITRATE_BPS
+    )
+    .into_bytes()
+}
+
+fn is_public_ipv4(addr: &std::net::Ipv4Addr) -> bool {
+    let o = addr.octets();
+    if o[0] == 0
+        || addr.is_private()
+        || addr.is_loopback()
+        || addr.is_link_local()
+        || addr.is_broadcast()
+        || addr.is_multicast()
+        || addr.is_documentation()
+        || (o[0] == 100 && (o[1] & 0xc0) == 64) // CGNAT 100.64.0.0/10
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // IETF protocol assignments
+        || (o[0] == 198 && (o[1] & 0xfe) == 18) // Benchmarking 198.18.0.0/15
+        || o[0] >= 240 // Reserved / Class E
+    {
+        return false;
+    }
+    true
+}
+
+fn is_public_ipv6(addr: &std::net::Ipv6Addr) -> bool {
+    if let Some(v4) = addr.to_ipv4_mapped() {
+        return is_public_ipv4(&v4);
+    }
+    let s = addr.segments();
+    // Deprecated IPv4-compatible IPv6 (`::a.b.c.d`)
+    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+        return false;
+    }
+    // Well-known NAT64 prefix (`64:ff9b::/96`)
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+        let v4 = std::net::Ipv4Addr::new(
+            (s[6] >> 8) as u8,
+            (s[6] & 0xff) as u8,
+            (s[7] >> 8) as u8,
+            (s[7] & 0xff) as u8,
+        );
+        return is_public_ipv4(&v4);
+    }
+    if addr.is_unspecified()
+        || addr.is_loopback()
+        || addr.is_multicast()
+        || (s[0] & 0xfe00) == 0xfc00 // Unique local (ULA) fc00::/7
+        || (s[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
+        || (s[0] & 0xffc0) == 0xfec0 // Site-local fec0::/10
+        || (s[0] == 0x2001 && s[1] == 0x0db8) // Documentation 2001:db8::/32
+    {
+        return false;
+    }
+    true
+}
+
+fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_public_ipv4(&v4),
+        std::net::IpAddr::V6(v6) => is_public_ipv6(&v6),
+    }
+}
+
+fn is_public_hostname(host: &str) -> bool {
+    let trimmed = host.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".lan")
+        || lower.ends_with(".home.arpa")
+        || lower.ends_with(".localdomain")
+    {
+        return false;
+    }
+    // Reject single-label intranet hostnames.
+    lower.contains('.')
+}
+
+/// Validate that a Nests MoQ relay URL is an `https://` endpoint on a public
+/// host with no embedded credentials.
+fn validate_public_https_url(raw: &str) -> Result<url::Url, String> {
+    let url = url::Url::parse(raw.trim()).map_err(|e| format!("Invalid URL: {}", e))?;
+    if url.scheme() != "https" {
+        return Err("Relay URL must use https://".to_string());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Relay URL must not contain embedded credentials".to_string());
+    }
+    let host_ok = match url.host() {
+        Some(url::Host::Domain(domain)) => is_public_hostname(domain),
+        Some(url::Host::Ipv4(v4)) => is_public_ipv4(&v4),
+        Some(url::Host::Ipv6(v6)) => is_public_ipv6(&v6),
+        None => false,
+    };
+    if !host_ok {
+        return Err("Relay URL host must be a public address".to_string());
+    }
+    Ok(url)
+}
+
+/// Fail-closed SSRF gate on resolved DNS addresses: every returned IP must be
+/// globally routable before any QUIC socket connects to a pinned address.
+fn validate_resolved_addrs(
+    addrs: Vec<std::net::SocketAddr>,
+) -> Result<Vec<std::net::SocketAddr>, String> {
+    if addrs.is_empty() {
+        return Err("Relay host resolved to no addresses".to_string());
+    }
+    for addr in &addrs {
+        if !is_public_ip(addr.ip()) {
+            return Err(format!(
+                "Blocked non-public relay IP address: {}",
+                addr.ip()
+            ));
+        }
+    }
+    Ok(addrs)
+}
+
+async fn resolve_public_relay_addrs(
+    url: &url::Url,
+) -> Result<(String, Vec<std::net::SocketAddr>), String> {
+    let port = url.port().unwrap_or(443);
+    match url
+        .host()
+        .ok_or_else(|| "Relay URL missing host".to_string())?
+    {
+        url::Host::Domain(domain) => {
+            let host = domain.to_string();
+            let host_for_lookup = host.clone();
+            let addrs = tokio::task::spawn_blocking(move || {
+                use std::net::ToSocketAddrs;
+                (host_for_lookup.as_str(), port)
+                    .to_socket_addrs()
+                    .map(|iter| iter.collect::<Vec<_>>())
+            })
+            .await
+            .map_err(|e| format!("DNS resolution task failed: {}", e))?
+            .map_err(|e| format!("DNS lookup failed for {}: {}", host, e))?;
+            let validated = validate_resolved_addrs(addrs)?;
+            Ok((host, validated))
+        }
+        url::Host::Ipv4(ip) => {
+            let ip_addr = std::net::IpAddr::V4(ip);
+            if !is_public_ip(ip_addr) {
+                return Err(format!("Blocked non-public relay IP address: {}", ip_addr));
+            }
+            Ok((
+                ip.to_string(),
+                vec![std::net::SocketAddr::new(ip_addr, port)],
+            ))
+        }
+        url::Host::Ipv6(ip) => {
+            let ip_addr = std::net::IpAddr::V6(ip);
+            if !is_public_ip(ip_addr) {
+                return Err(format!("Blocked non-public relay IP address: {}", ip_addr));
+            }
+            Ok((
+                ip.to_string(),
+                vec![std::net::SocketAddr::new(ip_addr, port)],
+            ))
+        }
+    }
+}
+
+fn load_certs_from_pem_file(
+    path: &std::path::Path,
+    roots: &mut web_transport_quinn::quinn::rustls::RootCertStore,
+) {
+    use web_transport_quinn::quinn::rustls::pki_types::pem::PemObject;
+    use web_transport_quinn::quinn::rustls::pki_types::CertificateDer;
+    if let Ok(iter) = CertificateDer::pem_file_iter(path) {
+        for cert in iter.flatten() {
+            let _ = roots.add(cert);
+        }
+    }
+}
+
+fn load_certs_from_dir(
+    dir: &std::path::Path,
+    roots: &mut web_transport_quinn::quinn::rustls::RootCertStore,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            load_certs_from_pem_file(&path, roots);
+        }
+    }
+}
+
+fn load_system_root_certs() -> Result<web_transport_quinn::quinn::rustls::RootCertStore, String> {
+    let mut roots = web_transport_quinn::quinn::rustls::RootCertStore::empty();
+
+    // Respect standard OpenSSL env overrides first when present.
+    if let Some(cert_file) = std::env::var_os("SSL_CERT_FILE") {
+        load_certs_from_pem_file(std::path::Path::new(&cert_file), &mut roots);
+    }
+    if let Some(cert_dirs) = std::env::var_os("SSL_CERT_DIR") {
+        for dir in std::env::split_paths(&cert_dirs) {
+            load_certs_from_dir(&dir, &mut roots);
+        }
+    }
+
+    if roots.is_empty() {
+        // Standard Linux, Android (7–15+), and macOS CA bundles/directories.
+        const CA_FILES: &[&str] = &[
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/ca-bundle.pem",
+            "/etc/pki/tls/cacert.pem",
+            "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+            "/etc/ssl/cert.pem",
+            "/var/lib/ca-certificates/ca-bundle.pem",
+        ];
+        for file in CA_FILES {
+            let path = std::path::Path::new(file);
+            if path.is_file() {
+                load_certs_from_pem_file(path, &mut roots);
+                if !roots.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+
+    if roots.is_empty() {
+        const CA_DIRS: &[&str] = &[
+            "/apex/com.android.conscrypt/cacerts",
+            "/system/etc/security/cacerts",
+            "/etc/ssl/certs",
+            "/etc/pki/tls/certs",
+        ];
+        for dir in CA_DIRS {
+            let path = std::path::Path::new(dir);
+            if path.is_dir() {
+                load_certs_from_dir(path, &mut roots);
+            }
+        }
+    }
+
+    if roots.is_empty() {
+        return Err("No system root CA certificates found for WebTransport TLS".to_string());
+    }
+    Ok(roots)
+}
+
+fn build_quic_client_config() -> Result<web_transport_quinn::quinn::ClientConfig, String> {
+    let roots = load_system_root_certs()?;
+    let provider = web_transport_quinn::crypto::default_provider();
+    let mut tls_config = web_transport_quinn::quinn::rustls::ClientConfig::builder_with_provider(
+        provider,
+    )
+    .with_protocol_versions(&[&web_transport_quinn::quinn::rustls::version::TLS13])
+    .map_err(|e| format!("TLS protocol config failed: {}", e))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    // HTTP/3 ALPN for WebTransport over QUIC; `moq-lite` protocol versions are
+    // negotiated via WebTransport `WT-Available-Protocols` on `ConnectRequest`.
+    tls_config.alpn_protocols = vec![web_transport_quinn::ALPN.as_bytes().to_vec()];
+
+    let quic_crypto =
+        web_transport_quinn::quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
+            .map_err(|e| format!("QUIC TLS config failed: {}", e))?;
+    let mut client_config = web_transport_quinn::quinn::ClientConfig::new(Arc::new(quic_crypto));
+
+    let mut transport = web_transport_quinn::quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(std::time::Duration::from_secs(QUIC_KEEP_ALIVE_SECS)));
+    client_config.transport_config(Arc::new(transport));
+
+    Ok(client_config)
+}
+
+fn build_webtransport_connect_request(
+    url: url::Url,
+) -> web_transport_quinn::proto::ConnectRequest {
+    web_transport_quinn::proto::ConnectRequest::new(url)
+        .with_protocols(moq_lite::ALPNS.iter().map(|s| (*s).to_string()))
+}
+
+async fn dial_pinned_webtransport(
+    url: url::Url,
+) -> Result<
+    (
+        web_transport_quinn::quinn::Endpoint,
+        web_transport_quinn::Session,
+    ),
+    String,
+> {
+    let (sni_host, addrs) = resolve_public_relay_addrs(&url).await?;
+    let client_config = build_quic_client_config()?;
+    let connect_req = build_webtransport_connect_request(url);
+
+    let mut last_err = String::from("No verified public relay addresses reachable");
+    for addr in addrs {
+        let bind_addr = if addr.is_ipv6() {
+            std::net::SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)
+        } else {
+            std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
+        };
+        let endpoint = match web_transport_quinn::quinn::Endpoint::client(bind_addr) {
+            Ok(ep) => ep,
+            Err(e) => {
+                last_err = format!("QUIC endpoint bind failed for {}: {}", addr, e);
+                continue;
+            }
+        };
+        let connecting = match endpoint.connect_with(client_config.clone(), addr, &sni_host) {
+            Ok(c) => c,
+            Err(e) => {
+                endpoint.close(0u32.into(), b"connect_failed");
+                last_err = format!("QUIC connect init failed for {}: {}", addr, e);
+                continue;
+            }
+        };
+        let quic_conn = match connecting.await {
+            Ok(conn) => conn,
+            Err(e) => {
+                endpoint.close(0u32.into(), b"handshake_failed");
+                last_err = format!("QUIC handshake failed for {}: {}", addr, e);
+                continue;
+            }
+        };
+        match web_transport_quinn::Session::connect(quic_conn, connect_req.clone()).await {
+            Ok(wt_session) => return Ok((endpoint, wt_session)),
+            Err(e) => {
+                endpoint.close(0u32.into(), b"wt_connect_failed");
+                last_err = format!("WebTransport connect failed: {}", e);
+            }
+        }
+    }
+    Err(last_err)
+}
 
 /// Encode a value as an RFC 9000 §16 QUIC varint (2-bit length prefix:
 /// `<64`→1B, `<2^14`→2B, `<2^30`→4B, else 8B).
@@ -730,9 +1078,13 @@ impl NativeBridge {
             rt.block_on(async move {
                 let mut engine = Engine {
                     cmd_rx,
+                    quic_endpoint: None,
                     moq_session: None,
-                    origin: None,
+                    pub_origin: None,
+                    sub_origin: None,
+                    local_pubkey: None,
                     broadcast: None,
+                    catalog_track: None,
                     track: None,
                     input_stream: None,
                     selected_input_device: None,
@@ -925,9 +1277,16 @@ impl Default for NativeBridge {
 
 struct Engine {
     cmd_rx: mpsc::UnboundedReceiver<NativeCmd>,
+    quic_endpoint: Option<web_transport_quinn::quinn::Endpoint>,
     moq_session: Option<moq_lite::Session>,
-    origin: Option<moq_lite::OriginProducer>,
+    /// Dedicated publish origin (outgoing local speaker broadcasts only).
+    pub_origin: Option<moq_lite::OriginProducer>,
+    /// Dedicated subscribe origin (incoming remote speaker broadcasts only).
+    sub_origin: Option<moq_lite::OriginProducer>,
+    local_pubkey: Option<String>,
     broadcast: Option<moq_lite::BroadcastProducer>,
+    #[allow(dead_code)]
+    catalog_track: Option<moq_lite::TrackProducer>,
     track: Option<moq_lite::TrackProducer>,
     input_stream: Option<cpal::Stream>,
     selected_input_device: Option<String>,
@@ -1066,7 +1425,7 @@ impl Engine {
         // and mixer channels before establishing a fresh connection.
         self.do_disconnect();
 
-        let mut url = url::Url::parse(relay_url).map_err(|e| format!("Invalid URL: {}", e))?;
+        let mut url = validate_public_https_url(relay_url)?;
 
         // The MoQ convention puts the namespace in the
         // URL path: `https://moq.nostrnests.com:4443/nests/30312:<pk>:<d>?jwt=...`
@@ -1080,50 +1439,34 @@ impl Engine {
             url.query_pairs_mut().append_pair("jwt", jwt);
         }
 
-        let wt_client = web_transport_quinn::ClientBuilder::new()
-            .with_system_roots()
-            .map_err(|e| format!("TLS config failed: {}", e))?;
+        let (quic_endpoint, wt_session) = dial_pinned_webtransport(url).await?;
 
-        let wt_session = wt_client
-            .connect(url)
-            .await
-            .map_err(|e| format!("WebTransport connect failed: {}", e))?;
+        // Separate publish and subscribe origins so local broadcasts never echo
+        // back into remote discovery and passive listeners never announce a
+        // phantom local broadcast.
+        let pub_origin = moq_lite::Origin::random().produce();
+        let sub_origin = moq_lite::Origin::random().produce();
 
-        let origin = moq_lite::Origin::random();
-        let origin_producer = origin.produce();
+        let client = moq_lite::Client::new()
+            .with_publish(pub_origin.consume())
+            .with_consume(sub_origin.clone());
+        let session = match client.connect(wt_session).await {
+            Ok(session) => session,
+            Err(e) => {
+                quic_endpoint.close(0u32.into(), b"moq_connect_failed");
+                return Err(format!("MoQ connect failed: {}", e));
+            }
+        };
 
-        let client = moq_lite::Client::new().with_origin(origin_producer.clone());
-        let session = client
-            .connect(wt_session)
-            .await
-            .map_err(|e| format!("MoQ connect failed: {}", e))?;
-
-        let broadcast = moq_lite::Broadcast::new();
-        let mut broadcast_producer = broadcast.produce();
-        // Track name is the literal `"audio/data"` — verified at
-        // `@moq/publish/src/audio/encoder.ts:31` (`Audio.Encoder.TRACK`).
-        // The web path (`moq-nest.js`) already uses this name; this fix makes
-        // desktop and web wire-compatible with each other and with the
-        // reference impl.
-        let track = broadcast_producer
-            .create_track(moq_lite::Track::new("audio/data"))
-            .map_err(|e| format!("Create track failed: {}", e))?;
-
-        // Broadcast path is the local user's hex pubkey — other clients
-        // subscribe via `consume({pubkey})` then `subscribe_track("audio/data")`.
-        // (Ecosystem MoQ track layout.)
-        // (Prior code published under `namespace`, which was wire-incompatible
-        // with the web backend.)
-        origin_producer.publish_broadcast(my_pubkey, broadcast_producer.consume());
-
-        // Spawn MoQ ANNOUNCE discovery task watching remote speaker broadcasts.
+        // Spawn MoQ ANNOUNCE discovery task watching remote speaker broadcasts
+        // strictly on the subscribe origin.
         if let Some(old_announce) = self.announce_task.take() {
             old_announce.abort();
         }
         if let Ok(mut set) = self.announced_participants.lock() {
             set.clear();
         }
-        let mut announce_consumer = origin_producer.consume();
+        let mut announce_consumer = sub_origin.consume();
         let announced_set = self.announced_participants.clone();
         let my_pk_owned = my_pubkey.to_string();
         let announce_handle = tokio::spawn(async move {
@@ -1143,31 +1486,110 @@ impl Engine {
         });
         self.announce_task = Some(announce_handle.abort_handle());
 
+        self.quic_endpoint = Some(quic_endpoint);
         self.moq_session = Some(session);
-        self.origin = Some(origin_producer);
-        self.broadcast = Some(broadcast_producer);
-        self.track = Some(track);
+        self.pub_origin = Some(pub_origin);
+        self.sub_origin = Some(sub_origin);
+        self.local_pubkey = Some(my_pubkey.to_string());
 
         Ok(())
     }
 
+    /// Lazily create and announce the local speaker broadcast (`audio/data` +
+    /// `catalog.json`) strictly when publishing starts — never for listeners.
+    fn ensure_local_broadcast(&mut self) -> Result<(), String> {
+        if self.track.is_some() {
+            return Ok(());
+        }
+        let pub_origin = self
+            .pub_origin
+            .as_ref()
+            .ok_or_else(|| NO_TRACK_ERROR.to_string())?
+            .clone();
+        let my_pubkey = self
+            .local_pubkey
+            .as_deref()
+            .filter(|pk| !pk.is_empty())
+            .ok_or_else(|| NO_TRACK_ERROR.to_string())?
+            .to_string();
+
+        let mut broadcast_producer = moq_lite::Broadcast::new().produce();
+        // Track name is the literal `"audio/data"` — wire-compatible with
+        // `public/moq-nest.js` and external MoQ watchers.
+        let track = broadcast_producer
+            .create_track(moq_lite::Track::new("audio/data"))
+            .map_err(|e| format!("Create audio track failed: {}", e))?;
+
+        // Publish informative `"catalog.json"` matching `public/moq-nest.js`
+        // so external MoQ watchers can discover and configure Opus decoding.
+        let mut catalog_track = broadcast_producer
+            .create_track(moq_lite::Track::new("catalog.json"))
+            .map_err(|e| format!("Create catalog track failed: {}", e))?;
+        let mut catalog_group = catalog_track
+            .append_group()
+            .map_err(|e| format!("Create catalog group failed: {}", e))?;
+        catalog_group
+            .write_frame(build_catalog_json_bytes())
+            .map_err(|e| format!("Write catalog frame failed: {}", e))?;
+        let _ = catalog_group.finish();
+
+        // Broadcast path is the local user's hex pubkey — other clients
+        // subscribe via `consume({pubkey})` then `subscribe_track("audio/data")`.
+        pub_origin.publish_broadcast(my_pubkey.as_str(), broadcast_producer.consume());
+        self.broadcast = Some(broadcast_producer);
+        self.catalog_track = Some(catalog_track);
+        self.track = Some(track);
+        Ok(())
+    }
+
+    fn teardown_local_broadcast(&mut self) {
+        self.track = None;
+        self.catalog_track = None;
+        self.broadcast = None;
+    }
+
     fn do_start_publishing(&mut self) -> Result<(), String> {
+        let can_publish = self.pub_origin.is_some()
+            && self
+                .local_pubkey
+                .as_deref()
+                .is_some_and(|pk| !pk.is_empty());
         match decide_publish_start(
-            self.track.is_some(),
+            can_publish,
             self.is_muted.load(Ordering::Relaxed),
             self.publishing_armed,
         ) {
-            // Decided before the device is touched: without a track there
-            // is nothing to publish into, and the microphone must not open.
-            PublishStart::MissingTrack => Err(NO_TRACK_ERROR.to_string()),
+            // Decided before the device is touched: without a connected publish
+            // origin there is nothing to publish into, and the microphone must not open.
+            PublishStart::MissingTrack => {
+                self.publishing_armed = false;
+                Err(NO_TRACK_ERROR.to_string())
+            }
             // A (re)start always builds a fresh stream, so an existing one
             // does not count as open here. While muted the microphone stays
             // closed: the first unmute (`SetMuted`) opens it.
             PublishStart::KeepMicClosed => {
+                if let Err(e) = self.ensure_local_broadcast() {
+                    self.teardown_local_broadcast();
+                    self.publishing_armed = false;
+                    return Err(e);
+                }
                 log::info!("Nests: publishing armed muted; the microphone stays closed until unmute");
                 Ok(())
             }
-            PublishStart::OpenInput => self.open_input_stream(),
+            PublishStart::OpenInput => {
+                if let Err(e) = self.ensure_local_broadcast() {
+                    self.teardown_local_broadcast();
+                    self.publishing_armed = false;
+                    return Err(e);
+                }
+                if let Err(e) = self.open_input_stream() {
+                    self.teardown_local_broadcast();
+                    self.publishing_armed = false;
+                    return Err(e);
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1452,7 +1874,7 @@ impl Engine {
     }
 
     async fn do_subscribe(&mut self, pubkey: &str) -> Result<(), String> {
-        let origin = self.origin.as_ref().ok_or("Not connected")?.clone();
+        let origin = self.sub_origin.as_ref().ok_or("Not connected")?.clone();
         let consumer = origin.consume();
         let broadcast_consumer = if let Some(bc) = consumer.get_broadcast(pubkey) {
             bc
@@ -1612,8 +2034,7 @@ impl Engine {
         self.input_stream = None;
         self.output_stream = None;
         self.publishing_armed = false;
-        self.track = None;
-        self.broadcast = None;
+        self.teardown_local_broadcast();
         if let Some(announce) = self.announce_task.take() {
             announce.abort();
         }
@@ -1637,7 +2058,12 @@ impl Engine {
             map.clear();
         }
         self.moq_session = None;
-        self.origin = None;
+        self.pub_origin = None;
+        self.sub_origin = None;
+        self.local_pubkey = None;
+        if let Some(ep) = self.quic_endpoint.take() {
+            ep.close(0u32.into(), b"disconnect");
+        }
     }
 }
 
@@ -2246,5 +2672,86 @@ mod tests {
             "every frame in every multi-frame MoQ group must be consumed"
         );
         assert_eq!(received, expected_frames);
+    }
+
+    #[test]
+    fn validate_public_https_url_blocks_ssrf_and_allows_public() {
+        assert!(validate_public_https_url("https://moq.nostrnests.com:4443").is_ok());
+        assert!(validate_public_https_url("https://1.1.1.1:4443").is_ok());
+        assert!(validate_public_https_url("http://moq.nostrnests.com:4443").is_err());
+        assert!(validate_public_https_url("https://user:pass@moq.nostrnests.com").is_err());
+        assert!(validate_public_https_url("https://127.0.0.1:4443").is_err());
+        assert!(validate_public_https_url("https://10.0.0.1:4443").is_err());
+        assert!(validate_public_https_url("https://169.254.169.254").is_err());
+        assert!(validate_public_https_url("https://192.168.1.5").is_err());
+        assert!(validate_public_https_url("https://100.64.0.1").is_err());
+        assert!(validate_public_https_url("https://[::1]:4443").is_err());
+        assert!(validate_public_https_url("https://[fd00::1]:4443").is_err());
+        assert!(validate_public_https_url("https://[fe80::1]:4443").is_err());
+        assert!(validate_public_https_url("https://[::ffff:127.0.0.1]:4443").is_err());
+        assert!(validate_public_https_url("https://localhost:4443").is_err());
+        assert!(validate_public_https_url("https://relay.internal:4443").is_err());
+        assert!(validate_public_https_url("https://intranet:4443").is_err());
+    }
+
+    #[test]
+    fn validate_resolved_addrs_rejects_private_and_empty() {
+        assert!(validate_resolved_addrs(vec![]).is_err());
+        let public = std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34)),
+            4443,
+        );
+        let private = std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2)),
+            4443,
+        );
+        assert_eq!(validate_resolved_addrs(vec![public]).unwrap(), vec![public]);
+        assert!(validate_resolved_addrs(vec![public, private]).is_err());
+    }
+
+    #[test]
+    fn catalog_json_matches_web_schema() {
+        let raw = String::from_utf8(build_catalog_json_bytes()).expect("valid utf-8");
+        assert!(raw.contains(r#""audio/data""#));
+        assert!(raw.contains(r#""codec":"opus""#));
+        assert!(raw.contains(r#""sampleRate":48000"#));
+        assert!(raw.contains(r#""numberOfChannels":1"#));
+        assert!(raw.contains(r#""bitrate":64000"#));
+        assert!(raw.contains(r#""kind":"legacy""#));
+    }
+
+    #[test]
+    fn connect_request_includes_moq_lite_alpns() {
+        let url = url::Url::parse("https://moq.nostrnests.com:4443/nests/test").unwrap();
+        let req = build_webtransport_connect_request(url);
+        for alpn in moq_lite::ALPNS {
+            assert!(
+                req.protocols.iter().any(|p| p == alpn),
+                "missing moq-lite ALPN {alpn}"
+            );
+        }
+    }
+
+    #[test]
+    fn separate_publish_and_subscribe_origins_do_not_echo() {
+        let pub_origin = moq_lite::Origin::random().produce();
+        let sub_origin = moq_lite::Origin::random().produce();
+        let mut broadcast = moq_lite::Broadcast::new().produce();
+        let _audio = broadcast
+            .create_track(moq_lite::Track::new("audio/data"))
+            .unwrap();
+        let mut catalog = broadcast
+            .create_track(moq_lite::Track::new("catalog.json"))
+            .unwrap();
+        let mut grp = catalog.append_group().unwrap();
+        grp.write_frame(build_catalog_json_bytes()).unwrap();
+        let _ = grp.finish();
+
+        let my_pk = "aa".repeat(32);
+        pub_origin.publish_broadcast(my_pk.as_str(), broadcast.consume());
+
+        // Publish origin exposes the broadcast; subscribe origin stays clean (no local echo).
+        assert!(pub_origin.consume().get_broadcast(my_pk.as_str()).is_some());
+        assert!(sub_origin.consume().get_broadcast(my_pk.as_str()).is_none());
     }
 }

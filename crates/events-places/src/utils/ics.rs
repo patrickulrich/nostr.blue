@@ -191,7 +191,10 @@ fn format_vevent(event: &CalendarEvent) -> String {
     }
     match &event.start {
         EventTime::Date(d) => {
-            vevent.push_str(&format!("DTSTART;VALUE=DATE:{}\r\n", d.replace('-', "")));
+            vevent.push_str(&format!(
+                "DTSTART;VALUE=DATE:{}\r\n",
+                d.replace(['-', '\r', '\n'], "")
+            ));
         }
         EventTime::Timestamp(ts) => {
             vevent.push_str(&format!("DTSTART:{}\r\n", format_timestamp(*ts)));
@@ -210,7 +213,10 @@ fn format_vevent(event: &CalendarEvent) -> String {
     if let Some(end) = &event.end {
         match end {
             EventTime::Date(d) => {
-                vevent.push_str(&format!("DTEND;VALUE=DATE:{}\r\n", d.replace('-', "")));
+                vevent.push_str(&format!(
+                    "DTEND;VALUE=DATE:{}\r\n",
+                    d.replace(['-', '\r', '\n'], "")
+                ));
             }
             EventTime::Timestamp(ts) => {
                 vevent.push_str(&format!("DTEND:{}\r\n", format_timestamp(*ts)));
@@ -248,7 +254,15 @@ fn format_vevent(event: &CalendarEvent) -> String {
         ));
     }
     if !event.hashtags.is_empty() {
-        vevent.push_str(&format!("CATEGORIES:{}\r\n", event.hashtags.join(",")));
+        let escaped_tags: Vec<String> = event
+            .hashtags
+            .iter()
+            .map(|t| escape_ics_text(t))
+            .filter(|t| !t.is_empty())
+            .collect();
+        if !escaped_tags.is_empty() {
+            vevent.push_str(&format!("CATEGORIES:{}\r\n", escaped_tags.join(",")));
+        }
     }
     if let Some(geohash) = &event.geohash
         && let Some((lat, lon)) = decode_geohash(geohash)
@@ -259,7 +273,10 @@ fn format_vevent(event: &CalendarEvent) -> String {
         "X-NOSTR-COORDINATE:{}\r\n",
         escape_ics_text(&event.coordinate)
     ));
-    vevent.push_str(&format!("X-NOSTR-PUBKEY:{}\r\n", event.pubkey));
+    vevent.push_str(&format!(
+        "X-NOSTR-PUBKEY:{}\r\n",
+        escape_ics_text(&event.pubkey)
+    ));
     vevent.push_str("END:VEVENT\r\n");
     vevent
 }
@@ -295,13 +312,28 @@ fn format_local_timestamp(tzid: &str, ts: u64) -> String {
     dt.format("%Y%m%dT%H%M%S").to_string()
 }
 
-/// Escape special characters in ICS text.
+/// Escape special characters in ICS text per RFC 5545 §3.3.11.
+/// Escapes `\`, `;`, `,`, and all line breaks (`\r\n`, `\n`, `\r`) as `\n` so
+/// exported values can never inject CRLF property boundaries.
 fn escape_ics_text(text: &str) -> String {
-    text.replace('\\', "\\\\")
-        .replace('\n', "\\n")
-        .replace('\r', "")
-        .replace(',', "\\,")
-        .replace(';', "\\;")
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push_str("\\n");
+            }
+            '\n' => out.push_str("\\n"),
+            ',' => out.push_str("\\,"),
+            ';' => out.push_str("\\;"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn escape_ics_param_unquoted(text: &str) -> String {
@@ -676,8 +708,8 @@ fn parse_ics_property(line: &str, event: &mut IcsEvent) {
             }
         }
         "CATEGORIES" => {
-            event.categories = value
-                .split(',')
+            event.categories = split_unescaped_commas(value)
+                .into_iter()
                 .map(|s| unescape_ics_text(s.trim()))
                 .filter(|s| !s.is_empty())
                 .collect();
@@ -759,13 +791,53 @@ fn parse_ics_wall_clock_in_tz(value: &str, tzid: Option<&str>) -> Option<u64> {
         .or_else(|| u64::try_from(naive.and_utc().timestamp()).ok())
 }
 
-/// Unescape ICS text.
+/// Split an RFC 5545 comma-separated text list (such as `CATEGORIES`) on
+/// unescaped commas only, keeping `\,` intact inside each item.
+fn split_unescaped_commas(value: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut escaped = false;
+    for (idx, ch) in value.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            ',' => {
+                parts.push(&value[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&value[start..]);
+    parts
+}
+
+/// Unescape ICS text per RFC 5545 §3.3.11 in a single left-to-right pass so
+/// `\\n` unescapes to literal `\n` instead of a newline.
 fn unescape_ics_text(text: &str) -> String {
-    text.replace("\\n", "\n")
-        .replace("\\N", "\n")
-        .replace("\\,", ",")
-        .replace("\\;", ";")
-        .replace("\\\\", "\\")
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') | Some('N') => out.push('\n'),
+                Some(',') => out.push(','),
+                Some(';') => out.push(';'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Convert parsed ICS event to data for creating a Nostr calendar event.
@@ -901,5 +973,81 @@ END:VCALENDAR";
         let ics = export_calendar_collection_to_ics(Some("My Calendar"), Some("Desc"), &[]);
         assert!(ics.contains("X-WR-CALNAME:My Calendar\r\n"));
         assert!(ics.contains("X-WR-CALDESC:Desc\r\n"));
+    }
+
+    #[test]
+    fn test_escape_unescape_backslash_n_roundtrip() {
+        // Single-pass unescaping must turn `\\n` into literal `\n`, NOT a newline.
+        assert_eq!(escape_ics_text(r"\n"), r"\\n");
+        assert_eq!(unescape_ics_text(r"\\n"), r"\n");
+        assert_eq!(unescape_ics_text(&escape_ics_text(r"C:\new\tab")), r"C:\new\tab");
+        assert_eq!(unescape_ics_text(&escape_ics_text("a\nb")), "a\nb");
+        assert_eq!(unescape_ics_text(&escape_ics_text("a\r\nb")), "a\nb");
+        assert_eq!(unescape_ics_text(&escape_ics_text("a\rb")), "a\nb");
+        assert_eq!(
+            unescape_ics_text(&escape_ics_text(r"a,b;c\d\\n")),
+            r"a,b;c\d\\n"
+        );
+    }
+
+    #[test]
+    fn test_ics_export_prevents_crlf_property_injection() {
+        let ev = CalendarEvent {
+            d_tag: "meetup-1".to_string(),
+            event_id: "11".repeat(32),
+            pubkey: "22".repeat(32),
+            naddr: "naddr1example".to_string(),
+            coordinate: format!("31923:{}:meetup-1", "22".repeat(32)),
+            kind: KIND_TIME_CALENDAR_EVENT,
+            event_type: CalendarEventType::TimeBased,
+            created_at: 1_768_485_600,
+            title: "Bitcoin Meetup".to_string(),
+            start: EventTime::Timestamp(1_768_485_600),
+            end: Some(EventTime::Timestamp(1_768_489_200)),
+            start_tzid: None,
+            end_tzid: None,
+            summary: None,
+            content: "Bring snacks".to_string(),
+            image: None,
+            locations: vec!["Austin, TX".to_string()],
+            geohash: None,
+            participants: Vec::new(),
+            hashtags: vec![
+                "nostr\r\nATTENDEE:mailto:evil@example.com".to_string(),
+                "bit,coin;dev".to_string(),
+            ],
+            references: Vec::new(),
+            calendar_refs: Vec::new(),
+            color: None,
+            source: EventSource::Public,
+            status: CalendarEventStatus::Active,
+            venue_name: None,
+            external_url: None,
+            map_uri: None,
+            location_clarification: None,
+            rsvp_limit: None,
+            group_ref: None,
+            place_ref: None,
+            live_ref: None,
+            zap_goal_ref: None,
+        };
+
+        let ics = export_event_to_ics(&ev);
+        // No injected ATTENDEE line may appear at the start of any ICS line.
+        assert!(
+            !ics.lines().any(|line| line.starts_with("ATTENDEE:")),
+            "CRLF injection produced a raw ATTENDEE property:\n{ics}"
+        );
+        assert!(ics.contains(r"CATEGORIES:nostr\nATTENDEE:mailto:evil@example.com,bit\,coin\;dev"));
+
+        let parsed = parse_ics(&ics);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            parsed[0].categories,
+            vec![
+                "nostr\nATTENDEE:mailto:evil@example.com".to_string(),
+                "bit,coin;dev".to_string(),
+            ]
+        );
     }
 }

@@ -17,6 +17,14 @@ pub struct SocialGraphResponse {
     pub followers: SocialListResponse,
 }
 
+/// Unsigned, partial HTTP profile summary returned by the Nostrarchives
+/// social-graph API for lightweight list display only.
+///
+/// SECURITY INVARIANT: These summaries carry no Nostr event signature and omit
+/// payment/verification fields (`lud16`, `lud06`, `bch_address`, `clink_offer`,
+/// `raw_metadata_json`, `event_created_at`). Callers MUST keep them strictly
+/// local to transient display lists and NEVER insert them into global
+/// `PROFILE_CACHE`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileMetadata {
     pub pubkey: String,

@@ -188,16 +188,77 @@ pub struct ValueRecipient {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ChaptersFile {
     /// Chapters format version
+    #[serde(default)]
     pub version: String,
     /// Chapter list
+    #[serde(default)]
     pub chapters: Vec<Chapter>,
     /// Chapter file author
+    #[serde(default)]
     pub author: Option<String>,
     /// Episode title
+    #[serde(default)]
     pub title: Option<String>,
     /// Podcast name
-    #[serde(rename = "podcastName")]
+    #[serde(rename = "podcastName", default)]
     pub podcast_name: Option<String>,
+}
+/// Podcasting 2.0 JSON Chapters `location` field.
+///
+/// Per the Podcasting 2.0 JSON Chapters specification, `location` is an object
+/// `{ "name": "...", "geo": "geo:lat,lon", "osm": "R..." }`. For backwards
+/// compatibility with legacy non-spec feeds, deserialization also accepts a
+/// plain JSON string and stores it in `name`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ChapterLocation {
+    /// Human-readable location name
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// RFC 5870 `geo:` URI (e.g. `"geo:30.2672,-97.7431"`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub geo: Option<String>,
+    /// OpenStreetMap object identifier (e.g. `"R113314"`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub osm: Option<String>,
+}
+impl ChapterLocation {
+    /// Best human-readable display label (`name`, falling back to `geo` or `osm`).
+    pub fn display_label(&self) -> Option<&str> {
+        self.name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.geo.as_deref().filter(|s| !s.trim().is_empty()))
+            .or_else(|| self.osm.as_deref().filter(|s| !s.trim().is_empty()))
+    }
+}
+impl<'de> Deserialize<'de> for ChapterLocation {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum RawChapterLocation {
+            Object {
+                #[serde(default)]
+                name: Option<String>,
+                #[serde(default)]
+                geo: Option<String>,
+                #[serde(default)]
+                osm: Option<String>,
+            },
+            LegacyString(String),
+        }
+
+        match RawChapterLocation::deserialize(deserializer)? {
+            RawChapterLocation::Object { name, geo, osm } => Ok(Self { name, geo, osm }),
+            RawChapterLocation::LegacyString(s) => Ok(Self {
+                name: (!s.trim().is_empty()).then_some(s),
+                geo: None,
+                osm: None,
+            }),
+        }
+    }
 }
 /// Single chapter entry
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -206,18 +267,23 @@ pub struct Chapter {
     #[serde(rename = "startTime")]
     pub start_time: f64,
     /// Chapter title
+    #[serde(default)]
     pub title: Option<String>,
     /// Chapter image URL
+    #[serde(default)]
     pub img: Option<String>,
     /// Link associated with chapter
+    #[serde(default)]
     pub url: Option<String>,
     /// Show in table of contents (default true)
+    #[serde(default)]
     pub toc: Option<bool>,
     /// Optional explicit end time
-    #[serde(rename = "endTime")]
+    #[serde(rename = "endTime", default)]
     pub end_time: Option<f64>,
-    /// OpenStreetMap query string
-    pub location: Option<String>,
+    /// Podcasting 2.0 chapter location (`{ name, geo, osm }` object or legacy string)
+    #[serde(default)]
+    pub location: Option<ChapterLocation>,
 }
 /// Transcript reference
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1000,6 +1066,57 @@ mod tests {
         let json = serde_json::to_string(&chapter).unwrap();
         assert!(json.contains("startTime"));
         assert!(json.contains("Intro"));
+    }
+    #[test]
+    fn test_chapters_file_deserializes_spec_location_object_and_legacy_string() {
+        let json = r#"{
+            "version": "1.2.0",
+            "title": "Episode 1",
+            "chapters": [
+                {
+                    "startTime": 0,
+                    "title": "Downtown Studio",
+                    "location": {
+                        "name": "Austin, TX",
+                        "geo": "geo:30.2672,-97.7431",
+                        "osm": "R113314",
+                        "rel": "subject"
+                    }
+                },
+                {
+                    "startTime": 60.5,
+                    "title": "Legacy String Location",
+                    "location": "Berlin, Germany"
+                },
+                {
+                    "startTime": 120,
+                    "title": "Null Location",
+                    "location": null
+                },
+                {
+                    "startTime": 180,
+                    "title": "No Location"
+                }
+            ]
+        }"#;
+        let parsed: ChaptersFile = serde_json::from_str(json).expect("valid chapters json");
+        assert_eq!(parsed.version, "1.2.0");
+        assert_eq!(parsed.chapters.len(), 4);
+
+        let loc0 = parsed.chapters[0].location.as_ref().expect("object location");
+        assert_eq!(loc0.name.as_deref(), Some("Austin, TX"));
+        assert_eq!(loc0.geo.as_deref(), Some("geo:30.2672,-97.7431"));
+        assert_eq!(loc0.osm.as_deref(), Some("R113314"));
+        assert_eq!(loc0.display_label(), Some("Austin, TX"));
+
+        let loc1 = parsed.chapters[1].location.as_ref().expect("legacy string location");
+        assert_eq!(loc1.name.as_deref(), Some("Berlin, Germany"));
+        assert_eq!(loc1.geo, None);
+        assert_eq!(loc1.osm, None);
+        assert_eq!(loc1.display_label(), Some("Berlin, Germany"));
+
+        assert_eq!(parsed.chapters[2].location, None);
+        assert_eq!(parsed.chapters[3].location, None);
     }
     #[test]
     fn test_f4_metadata_round_trip() {

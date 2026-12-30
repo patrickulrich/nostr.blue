@@ -60,7 +60,10 @@ pub fn AddToListModal(props: AddToListModalProps) -> Element {
         lists_signal
             .read()
             .iter()
-            .filter(|list| list.kind == NAMED_PEOPLE)
+            .filter(|list| {
+                list.kind == NAMED_PEOPLE
+                    && list.identifier != nostrblue_protocol::close_friends::CLOSE_FRIENDS_D_TAG
+            })
             .cloned()
             .collect::<Vec<_>>()
     });
@@ -158,6 +161,18 @@ pub fn AddToListModal(props: AddToListModalProps) -> Element {
                 } else {
                     let list = selected_people_list.read().clone();
                     match list {
+                        Some(l)
+                            if l.kind == NAMED_PEOPLE
+                                && l.identifier
+                                    == nostrblue_protocol::close_friends::CLOSE_FRIENDS_D_TAG =>
+                        {
+                            error_msg.set(Some(
+                                "Close Friends is encrypted; manage it from the Close Friends dialog."
+                                    .to_string(),
+                            ));
+                            loading.set(false);
+                            return;
+                        }
                         Some(l) => {
                             let is_private = *add_as_private.read();
                             add_person_to_list(&l.event, &pubkey, is_private).await
@@ -387,6 +402,9 @@ pub fn AddToListModal(props: AddToListModalProps) -> Element {
                                     onchange: move |e| {
                                         let value = e.value();
                                         let list = people_lists.read().iter().find(|l| l.id == value).cloned();
+                                        if list.as_ref().is_some_and(|l| l.has_private_content) {
+                                            add_as_private.set(true);
+                                        }
                                         selected_people_list.set(list);
                                     },
                                     option { value: "", "Select a list..." }

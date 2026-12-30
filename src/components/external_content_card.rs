@@ -519,10 +519,14 @@ struct BitcoinTxCardProps {
 #[component]
 fn BitcoinTxCard(props: BitcoinTxCardProps) -> Element {
     let txid = props.txid.clone();
+    let txid_valid = mempool::is_valid_txid(txid.trim());
     let mut expanded = use_signal(|| false);
     let mut tx_data = use_signal(|| None::<Result<mempool::BitcoinTransaction, String>>);
     let mempool_endpoint = settings_store::get_mempool_endpoint();
-    let mempool_url = format!("{}/tx/{}", mempool_endpoint.trim_end_matches("/api"), txid,);
+    let mempool_url = txid_valid
+        .then(|| mempool::build_mempool_web_url(&mempool_endpoint, "tx", txid.trim()))
+        .flatten()
+        .and_then(|u| safe_external_href(&u));
     let short_txid = if txid.chars().count() > 16 {
         let start: String = txid.chars().take(8).collect();
         let end: String = txid
@@ -540,6 +544,10 @@ fn BitcoinTxCard(props: BitcoinTxCardProps) -> Element {
             let txid = txid.clone();
             let endpoint = endpoint.clone();
             expanded.set(true);
+            if !txid_valid {
+                tx_data.set(Some(Err("Invalid Bitcoin transaction ID".to_string())));
+                return;
+            }
             let should_fetch = match &*tx_data.read() {
                 None => true,
                 Some(Err(_)) => true,
@@ -554,12 +562,20 @@ fn BitcoinTxCard(props: BitcoinTxCardProps) -> Element {
         }
     };
     if props.compact {
+        if let Some(ref href) = mempool_url {
+            return rsx! {
+                a {
+                    href: "{href}",
+                    target: "_blank",
+                    rel: "noopener noreferrer",
+                    class: "inline-flex items-center gap-1.5 px-2 py-1 text-xs bg-orange-500/10 text-orange-600 dark:text-orange-400 rounded-full hover:bg-orange-500/20 transition font-mono",
+                    icons::BitcoinIcon { class: "w-3.5 h-3.5" }
+                    "{short_txid}"
+                }
+            };
+        }
         return rsx! {
-            a {
-                href: "{mempool_url}",
-                target: "_blank",
-                rel: "noopener noreferrer",
-                class: "inline-flex items-center gap-1.5 px-2 py-1 text-xs bg-orange-500/10 text-orange-600 dark:text-orange-400 rounded-full hover:bg-orange-500/20 transition font-mono",
+            span { class: "inline-flex items-center gap-1.5 px-2 py-1 text-xs bg-muted text-muted-foreground rounded-full font-mono",
                 icons::BitcoinIcon { class: "w-3.5 h-3.5" }
                 "{short_txid}"
             }
@@ -617,25 +633,29 @@ fn BitcoinTxCard(props: BitcoinTxCardProps) -> Element {
                                         }
                                     }
                                 }
-                                a {
-                                    href: "{mempool_url}",
-                                    target: "_blank",
-                                    rel: "noopener noreferrer",
-                                    class: "flex items-center gap-1 text-primary hover:underline mt-2",
-                                    "View on Mempool"
-                                    icons::ExternalLinkIcon { class: "w-3 h-3" }
+                                if let Some(ref href) = mempool_url {
+                                    a {
+                                        href: "{href}",
+                                        target: "_blank",
+                                        rel: "noopener noreferrer",
+                                        class: "flex items-center gap-1 text-primary hover:underline mt-2",
+                                        "View on Mempool"
+                                        icons::ExternalLinkIcon { class: "w-3 h-3" }
+                                    }
                                 }
                             }
                         },
                         Some(Err(e)) => rsx! {
                             div { class: "text-sm text-destructive", "Error: {e}" }
-                            a {
-                                href: "{mempool_url}",
-                                target: "_blank",
-                                rel: "noopener noreferrer",
-                                class: "flex items-center gap-1 text-primary hover:underline text-sm mt-2",
-                                "View on Mempool"
-                                icons::ExternalLinkIcon { class: "w-3 h-3" }
+                            if let Some(ref href) = mempool_url {
+                                a {
+                                    href: "{href}",
+                                    target: "_blank",
+                                    rel: "noopener noreferrer",
+                                    class: "flex items-center gap-1 text-primary hover:underline text-sm mt-2",
+                                    "View on Mempool"
+                                    icons::ExternalLinkIcon { class: "w-3 h-3" }
+                                }
                             }
                         },
                         None => rsx! {
@@ -660,14 +680,14 @@ struct BitcoinAddressCardProps {
 #[component]
 fn BitcoinAddressCard(props: BitcoinAddressCardProps) -> Element {
     let address = props.address.clone();
+    let addr_valid = mempool::is_valid_bitcoin_address(address.trim());
     let mut expanded = use_signal(|| false);
     let mut addr_data = use_signal(|| None::<Result<mempool::BitcoinAddress, String>>);
     let mempool_endpoint = settings_store::get_mempool_endpoint();
-    let mempool_url = format!(
-        "{}/address/{}",
-        mempool_endpoint.trim_end_matches("/api"),
-        address,
-    );
+    let mempool_url = addr_valid
+        .then(|| mempool::build_mempool_web_url(&mempool_endpoint, "address", address.trim()))
+        .flatten()
+        .and_then(|u| safe_external_href(&u));
     let short_addr = {
         let chars: Vec<char> = address.chars().collect();
         if chars.len() > 20 {
@@ -685,6 +705,10 @@ fn BitcoinAddressCard(props: BitcoinAddressCardProps) -> Element {
             let address = address.clone();
             let endpoint = endpoint.clone();
             expanded.set(true);
+            if !addr_valid {
+                addr_data.set(Some(Err("Invalid Bitcoin address".to_string())));
+                return;
+            }
             let should_fetch = match &*addr_data.read() {
                 None => true,
                 Some(Err(_)) => true,
@@ -699,12 +723,20 @@ fn BitcoinAddressCard(props: BitcoinAddressCardProps) -> Element {
         }
     };
     if props.compact {
+        if let Some(ref href) = mempool_url {
+            return rsx! {
+                a {
+                    href: "{href}",
+                    target: "_blank",
+                    rel: "noopener noreferrer",
+                    class: "inline-flex items-center gap-1.5 px-2 py-1 text-xs bg-orange-500/10 text-orange-600 dark:text-orange-400 rounded-full hover:bg-orange-500/20 transition font-mono",
+                    icons::BitcoinIcon { class: "w-3.5 h-3.5" }
+                    "{short_addr}"
+                }
+            };
+        }
         return rsx! {
-            a {
-                href: "{mempool_url}",
-                target: "_blank",
-                rel: "noopener noreferrer",
-                class: "inline-flex items-center gap-1.5 px-2 py-1 text-xs bg-orange-500/10 text-orange-600 dark:text-orange-400 rounded-full hover:bg-orange-500/20 transition font-mono",
+            span { class: "inline-flex items-center gap-1.5 px-2 py-1 text-xs bg-muted text-muted-foreground rounded-full font-mono",
                 icons::BitcoinIcon { class: "w-3.5 h-3.5" }
                 "{short_addr}"
             }
@@ -758,26 +790,30 @@ fn BitcoinAddressCard(props: BitcoinAddressCardProps) -> Element {
                                         span { class: "text-muted-foreground", "Transactions" }
                                         span { class: "font-mono", "{addr.chain_stats.tx_count}" }
                                     }
-                                    a {
-                                        href: "{mempool_url}",
-                                        target: "_blank",
-                                        rel: "noopener noreferrer",
-                                        class: "flex items-center gap-1 text-primary hover:underline mt-2",
-                                        "View on Mempool"
-                                        icons::ExternalLinkIcon { class: "w-3 h-3" }
+                                    if let Some(ref href) = mempool_url {
+                                        a {
+                                            href: "{href}",
+                                            target: "_blank",
+                                            rel: "noopener noreferrer",
+                                            class: "flex items-center gap-1 text-primary hover:underline mt-2",
+                                            "View on Mempool"
+                                            icons::ExternalLinkIcon { class: "w-3 h-3" }
+                                        }
                                     }
                                 }
                             }
                         }
                         Some(Err(e)) => rsx! {
                             div { class: "text-sm text-destructive", "Error: {e}" }
-                            a {
-                                href: "{mempool_url}",
-                                target: "_blank",
-                                rel: "noopener noreferrer",
-                                class: "flex items-center gap-1 text-primary hover:underline text-sm mt-2",
-                                "View on Mempool"
-                                icons::ExternalLinkIcon { class: "w-3 h-3" }
+                            if let Some(ref href) = mempool_url {
+                                a {
+                                    href: "{href}",
+                                    target: "_blank",
+                                    rel: "noopener noreferrer",
+                                    class: "flex items-center gap-1 text-primary hover:underline text-sm mt-2",
+                                    "View on Mempool"
+                                    icons::ExternalLinkIcon { class: "w-3 h-3" }
+                                }
                             }
                         },
                         None => rsx! {

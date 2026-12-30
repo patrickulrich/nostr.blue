@@ -231,7 +231,7 @@ fn parse_diff_git_header(line: &str) -> (Option<String>, Option<String>) {
 fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize, usize)> {
     let rest = line.strip_prefix("@@ ")?;
     let end_markers = rest.find(" @@")?;
-    let range_spec = &rest[..end_markers];
+    let range_spec = rest.get(..end_markers)?;
     let mut parts = range_spec.split_whitespace();
     let old_part = parts.next()?.strip_prefix('-')?;
     let new_part = parts.next()?.strip_prefix('+')?;
@@ -276,8 +276,8 @@ pub fn parse_unified_diff(input: &str) -> ParsedDiff {
                       hunk: &mut Option<ParsedDiffHunk>| {
         flush_hunk(file, hunk);
         if let Some(f) = file.take() {
-            res.total_additions += f.additions;
-            res.total_deletions += f.deletions;
+            res.total_additions = res.total_additions.saturating_add(f.additions);
+            res.total_deletions = res.total_deletions.saturating_add(f.deletions);
             res.files.push(f);
         }
     };
@@ -314,9 +314,9 @@ pub fn parse_unified_diff(input: &str) -> ParsedDiff {
                         });
                     }
                     if let Some(f) = current_file.as_mut() {
-                        f.additions += 1;
+                        f.additions = f.additions.saturating_add(1);
                     }
-                    new_line += 1;
+                    new_line = new_line.saturating_add(1);
                     new_remaining -= 1;
                     idx += 1;
                     continue;
@@ -333,9 +333,9 @@ pub fn parse_unified_diff(input: &str) -> ParsedDiff {
                         });
                     }
                     if let Some(f) = current_file.as_mut() {
-                        f.deletions += 1;
+                        f.deletions = f.deletions.saturating_add(1);
                     }
-                    old_line += 1;
+                    old_line = old_line.saturating_add(1);
                     old_remaining -= 1;
                     idx += 1;
                     continue;
@@ -344,7 +344,7 @@ pub fn parse_unified_diff(input: &str) -> ParsedDiff {
                     && old_remaining > 0
                     && new_remaining > 0
                 {
-                    let content = if line.is_empty() { "" } else { &line[1..] };
+                    let content = line.strip_prefix(' ').unwrap_or("");
                     if let Some(h) = current_hunk.as_mut() {
                         h.lines.push(ParsedDiffLine {
                             kind: DiffLineKind::Context,
@@ -353,8 +353,8 @@ pub fn parse_unified_diff(input: &str) -> ParsedDiff {
                             content: content.to_string(),
                         });
                     }
-                    old_line += 1;
-                    new_line += 1;
+                    old_line = old_line.saturating_add(1);
+                    new_line = new_line.saturating_add(1);
                     old_remaining -= 1;
                     new_remaining -= 1;
                     idx += 1;
@@ -513,9 +513,20 @@ fn split_diff_lines(text: &str) -> (Vec<&str>, bool) {
     (lines, has_trailing_nl)
 }
 
+/// Maximum Myers edit distance before falling back to replace-all.
+///
+/// With triangular band storage (`2 * d + 1` entries at step `d`), `512` caps
+/// trace memory at `(513^2) * size_of::<usize>()` (~1 MiB on wasm32, ~2 MiB on
+/// 64-bit) instead of 134–268 MiB.
+const MAX_MYERS_EDITS: usize = 512;
+
+/// Maximum combined non-matching line count (`mn + mm`) before bypassing the
+/// Myers grid directly in favor of the linear replace-all fallback.
+const MAX_MYERS_INPUT_LINES: usize = 20_000;
+
 /// Compute a minimal edit script between `old` and `new` lines using Myers' O(ND) algorithm
-/// (with an upper-bound fallback to replace-all for pathological >4000-edit diffs so WASM
-/// never stalls on massive generated files).
+/// (with strict memory and input-size bounds so WASM never OOMs or stalls on
+/// massive generated or adversarial files).
 fn myers_diff(old: &[&str], new: &[&str]) -> Vec<EditOp> {
     let n = old.len();
     let m = new.len();
@@ -547,7 +558,7 @@ fn myers_diff(old: &[&str], new: &[&str]) -> Vec<EditOp> {
     let mn = mid_old.len();
     let mm = mid_new.len();
 
-    let mut ops = Vec::with_capacity(n + m);
+    let mut ops = Vec::with_capacity(n.saturating_add(m));
     for idx in 0..prefix {
         ops.push(EditOp::Equal(idx, idx));
     }
@@ -560,8 +571,15 @@ fn myers_diff(old: &[&str], new: &[&str]) -> Vec<EditOp> {
         for i in 0..mn {
             ops.push(EditOp::Delete(prefix + i));
         }
+    } else if mn.saturating_add(mm) > MAX_MYERS_INPUT_LINES {
+        for i in 0..mn {
+            ops.push(EditOp::Delete(prefix + i));
+        }
+        for j in 0..mm {
+            ops.push(EditOp::Insert(prefix + j));
+        }
     } else {
-        let max_d = (mn + mm).min(4096);
+        let max_d = mn.saturating_add(mm).min(MAX_MYERS_EDITS);
         let offset = max_d as isize;
         let width = 2 * max_d + 1;
         let mut v = vec![0usize; width];
@@ -569,7 +587,9 @@ fn myers_diff(old: &[&str], new: &[&str]) -> Vec<EditOp> {
         let mut found_d: Option<usize> = None;
 
         'outer: for d in 0..=max_d {
-            trace.push(v.clone());
+            // Store only the active `[-d..=+d]` diagonal band to keep peak
+            // memory triangular (`~1 MiB` on wasm32 / `~2 MiB` on 64-bit).
+            trace.push(v[max_d - d..=max_d + d].to_vec());
             let d_i = d as isize;
             let mut k = -d_i;
             while k <= d_i {
@@ -577,9 +597,11 @@ fn myers_diff(old: &[&str], new: &[&str]) -> Vec<EditOp> {
                 let mut x = if k == -d_i || (k != d_i && v[k_idx - 1] < v[k_idx + 1]) {
                     v[k_idx + 1]
                 } else {
-                    v[k_idx - 1] + 1
+                    v[k_idx - 1].saturating_add(1)
                 };
-                let mut y = (x as isize - k) as usize;
+                let Some(mut y) = (x as isize).checked_sub(k).and_then(|val| usize::try_from(val).ok()) else {
+                    break 'outer;
+                };
                 while x < mn && y < mm && mid_old[x] == mid_new[y] {
                     x += 1;
                     y += 1;
@@ -597,18 +619,45 @@ fn myers_diff(old: &[&str], new: &[&str]) -> Vec<EditOp> {
             let mut mid_ops = Vec::new();
             let mut x = mn;
             let mut y = mm;
+            let mut backtrack_ok = true;
             for d in (1..=d_final).rev() {
-                let prev_v = &trace[d];
+                let Some(prev_v) = trace.get(d) else {
+                    backtrack_ok = false;
+                    break;
+                };
                 let d_i = d as isize;
                 let k = x as isize - y as isize;
-                let k_idx = (k + offset) as usize;
-                let prev_k = if k == -d_i || (k != d_i && prev_v[k_idx - 1] < prev_v[k_idx + 1]) {
+                let Some(k_idx) = k.checked_add(d_i).and_then(|val| usize::try_from(val).ok()) else {
+                    backtrack_ok = false;
+                    break;
+                };
+                let prev_k = if k == -d_i
+                    || (k != d_i
+                        && prev_v.get(k_idx.saturating_sub(1)).copied().unwrap_or(0)
+                            < prev_v.get(k_idx + 1).copied().unwrap_or(0))
+                {
                     k + 1
                 } else {
                     k - 1
                 };
-                let prev_x = prev_v[(prev_k + offset) as usize];
-                let prev_y = (prev_x as isize - prev_k) as usize;
+                let Some(prev_k_idx) = prev_k
+                    .checked_add(d_i)
+                    .and_then(|val| usize::try_from(val).ok())
+                else {
+                    backtrack_ok = false;
+                    break;
+                };
+                let Some(&prev_x) = prev_v.get(prev_k_idx) else {
+                    backtrack_ok = false;
+                    break;
+                };
+                let Some(prev_y) = (prev_x as isize)
+                    .checked_sub(prev_k)
+                    .and_then(|val| usize::try_from(val).ok())
+                else {
+                    backtrack_ok = false;
+                    break;
+                };
 
                 while x > prev_x && y > prev_y {
                     x -= 1;
@@ -616,20 +665,37 @@ fn myers_diff(old: &[&str], new: &[&str]) -> Vec<EditOp> {
                     mid_ops.push(EditOp::Equal(prefix + x, prefix + y));
                 }
                 if x == prev_x {
+                    if y == 0 {
+                        backtrack_ok = false;
+                        break;
+                    }
                     y -= 1;
                     mid_ops.push(EditOp::Insert(prefix + y));
                 } else {
+                    if x == 0 {
+                        backtrack_ok = false;
+                        break;
+                    }
                     x -= 1;
                     mid_ops.push(EditOp::Delete(prefix + x));
                 }
             }
-            while x > 0 && y > 0 {
-                x -= 1;
-                y -= 1;
-                mid_ops.push(EditOp::Equal(prefix + x, prefix + y));
+            if backtrack_ok {
+                while x > 0 && y > 0 {
+                    x -= 1;
+                    y -= 1;
+                    mid_ops.push(EditOp::Equal(prefix + x, prefix + y));
+                }
+                mid_ops.reverse();
+                ops.extend(mid_ops);
+            } else {
+                for i in 0..mn {
+                    ops.push(EditOp::Delete(prefix + i));
+                }
+                for j in 0..mm {
+                    ops.push(EditOp::Insert(prefix + j));
+                }
             }
-            mid_ops.reverse();
-            ops.extend(mid_ops);
         } else {
             // Bounded fallback for gigantic un-alignable files
             for i in 0..mn {
@@ -682,10 +748,16 @@ pub fn generate_unified_diff(
         ranges.push((start, ops.len()));
     } else {
         let mut cur_start = change_indices[0].saturating_sub(context_lines);
-        let mut cur_end = (change_indices[0] + context_lines + 1).min(ops.len());
+        let mut cur_end = change_indices[0]
+            .saturating_add(context_lines)
+            .saturating_add(1)
+            .min(ops.len());
         for &ci in &change_indices[1..] {
             let next_start = ci.saturating_sub(context_lines);
-            let next_end = (ci + context_lines + 1).min(ops.len());
+            let next_end = ci
+                .saturating_add(context_lines)
+                .saturating_add(1)
+                .min(ops.len());
             if next_start <= cur_end {
                 cur_end = cur_end.max(next_end);
             } else {
@@ -703,7 +775,9 @@ pub fn generate_unified_diff(
     out.push_str(&format!("+++ {b_path}\n"));
 
     for (start, end) in ranges {
-        let slice = &ops[start..end];
+        let Some(slice) = ops.get(start..end) else {
+            continue;
+        };
         let mut old_start = None;
         let mut new_start = None;
         let mut old_count = 0usize;
@@ -712,7 +786,7 @@ pub fn generate_unified_diff(
         // Track coordinates before `start` in case a hunk is insert-only or delete-only.
         let mut pre_old = 0usize;
         let mut pre_new = 0usize;
-        for op in &ops[..start] {
+        for op in ops.get(..start).unwrap_or(&[]) {
             match op {
                 EditOp::Equal(_, _) => {
                     pre_old += 1;
@@ -851,11 +925,15 @@ pub fn check_hunk_conflicts(base_content: &str, hunks: &[ParsedDiffHunk]) -> Vec
 }
 
 fn find_contiguous_match(base: &[&str], expected: &[&str], hint_one_based: usize) -> bool {
+    if expected.is_empty() {
+        return true;
+    }
     if expected.len() > base.len() {
         return false;
     }
     let hint_idx = hint_one_based.saturating_sub(1);
-    if hint_idx + expected.len() <= base.len() && &base[hint_idx..hint_idx + expected.len()] == expected
+    if let Some(hint_end) = hint_idx.checked_add(expected.len())
+        && base.get(hint_idx..hint_end) == Some(expected)
     {
         return true;
     }
@@ -934,5 +1012,43 @@ mod tests {
         // Modified middle line conflicts even though first line `b` still exists!
         let conflicts = check_hunk_conflicts("a\nb\nDIFFERENT\nd\n", hunks);
         assert_eq!(conflicts.len(), 1);
+    }
+
+    #[test]
+    fn wraparound_hunk_hints_never_panic_in_parser_or_conflict_checker() {
+        let max_u = usize::MAX;
+        let crafted = format!(
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -{max_u},3 +{max_u},3 @@\n line1\n-line2\n+line2_new\n line3\n"
+        );
+        let parsed = parse_unified_diff(&crafted);
+        assert_eq!(parsed.files.len(), 1);
+        assert_eq!(parsed.files[0].hunks.len(), 1);
+        assert_eq!(parsed.files[0].hunks[0].old_start, max_u);
+
+        // Must match via shifted-window scan without overflowing `hint_idx + expected.len()`.
+        assert!(check_hunk_conflicts("line1\nline2\nline3\n", &parsed.files[0].hunks).is_empty());
+        // And report a conflict cleanly without panicking when content differs.
+        let conflicts = check_hunk_conflicts("other\ncontent\n", &parsed.files[0].hunks);
+        assert_eq!(conflicts.len(), 1);
+        // Empty expected slice in `find_contiguous_match` must never panic on `windows(0)`.
+        assert!(find_contiguous_match(&["a"], &[], usize::MAX));
+    }
+
+    #[test]
+    fn myers_diff_bounds_memory_on_oversized_and_divergent_inputs() {
+        // Exceeds MAX_MYERS_EDITS (512): triggers bounded fallback cleanly.
+        let old_big: String = (0..600).map(|i| format!("old_line_{i}\n")).collect();
+        let new_big: String = (0..600).map(|i| format!("new_line_{i}\n")).collect();
+        let diff = generate_unified_diff("big.txt", &old_big, &new_big, 3);
+        let parsed = parse_unified_diff(&diff);
+        assert_eq!(parsed.files.len(), 1);
+        assert_eq!(parsed.total_deletions, 600);
+        assert_eq!(parsed.total_additions, 600);
+
+        // Exceeds MAX_MYERS_INPUT_LINES (20_000): bypasses DP grid immediately.
+        let old_huge: String = (0..10_005).map(|i| format!("a{i}\n")).collect();
+        let new_huge: String = (0..10_005).map(|i| format!("b{i}\n")).collect();
+        let huge_diff = generate_unified_diff("huge.txt", &old_huge, &new_huge, 1);
+        assert!(huge_diff.contains("@@ -1,10005 +1,10005 @@"));
     }
 }

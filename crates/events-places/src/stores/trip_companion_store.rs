@@ -115,25 +115,28 @@ fn mark_board_hydrated_for_gen(board_a_tag: &str, generation: u64) {
     }
 }
 
-/// Return (or lazily generate) a per-account 32-byte random secret salt for
-/// secret-keyed Trip Scratchpad `d` tags so relays cannot link private scratchpads
-/// to public Trip Board coordinates.
-fn scratchpad_salt_for_account(pubkey_hex: &str) -> Vec<u8> {
+const TRIP_SCRATCHPAD_ACCOUNT_DOMAIN: &str = "nostr.blue/trip-pad-account-v1";
+
+/// Derive a deterministic, account-scoped NIP-78 `d`-tag from the canonical
+/// Trip Board coordinate and normalized account pubkey so private trip
+/// scratchpads sync reliably across devices without a device-local random salt.
+pub fn deterministic_trip_scratchpad_d_tag(board_a_tag: &str, pubkey_hex: &str) -> String {
+    let canonical_board = board_a_tag.trim();
+    let canonical_pk = pubkey_hex.trim().to_ascii_lowercase();
+    let key_material = format!("{TRIP_SCRATCHPAD_ACCOUNT_DOMAIN}:{canonical_pk}");
+    trip_scratchpad_d_tag_keyed(canonical_board, key_material.as_bytes())
+}
+
+/// Read-only lookup for any legacy device-local random salt written by earlier
+/// builds, used strictly as a backward-compatible read fallback during sync.
+fn legacy_salted_d_tag_if_present(board_a_tag: &str, pubkey_hex: &str) -> Option<String> {
     let salt_key = format!("nostrblue_trip_pad_salt_v2:{pubkey_hex}");
-    if let Ok(hex_salt) = storage::get::<String>(&salt_key)
-        && let Ok(bytes) = hex::decode(&hex_salt)
-        && bytes.len() == 32
-    {
-        return bytes;
+    let hex_salt = storage::get::<String>(&salt_key).ok()?;
+    let bytes = hex::decode(&hex_salt).ok()?;
+    if bytes.len() != 32 {
+        return None;
     }
-    let mut bytes = [0u8; 32];
-    if getrandom::getrandom(&mut bytes).is_err() {
-        // Fallback entropy via two UUID v4 values if OS CSPRNG is unavailable.
-        bytes[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-        bytes[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-    }
-    let _ = storage::set(&salt_key, &hex::encode(bytes));
-    bytes.to_vec()
+    Some(trip_scratchpad_d_tag_keyed(board_a_tag, &bytes))
 }
 
 async fn ensure_trip_scratchpad_hydrated_locked(
@@ -154,12 +157,21 @@ async fn ensure_trip_scratchpad_hydrated_locked(
 
     let pubkey_hex = auth_store::get_pubkey()
         .ok_or_else(|| "Sign in to sync trip companion notes.".to_string())?;
-    let salt = scratchpad_salt_for_account(&pubkey_hex);
-    let d_tag = trip_scratchpad_d_tag_keyed(board_a_tag, &salt);
+    let d_tag = deterministic_trip_scratchpad_d_tag(board_a_tag, &pubkey_hex);
     let legacy_d_tag = trip_scratchpad_d_tag(board_a_tag);
+    let legacy_salted_d_tag = legacy_salted_d_tag_if_present(board_a_tag, &pubkey_hex);
     let local_key = format!("nostrblue_trip_pad_v1:{pubkey_hex}:{d_tag}");
     let legacy_local_key = format!("nostrblue_trip_pad_v1:{pubkey_hex}:{legacy_d_tag}");
+    let legacy_salted_local_key = legacy_salted_d_tag
+        .as_deref()
+        .map(|tag| format!("nostrblue_trip_pad_v1:{pubkey_hex}:{tag}"));
     let mut best = storage::get::<TripScratchpad>(&local_key)
+        .or_else(|_| {
+            legacy_salted_local_key
+                .as_deref()
+                .ok_or_else(|| "no legacy salted key".to_string())
+                .and_then(storage::get::<TripScratchpad>)
+        })
         .or_else(|_| storage::get::<TripScratchpad>(&legacy_local_key))
         .unwrap_or_else(|_| TripScratchpad::new(board_a_tag.to_string(), 0));
 
@@ -167,11 +179,17 @@ async fn ensure_trip_scratchpad_hydrated_locked(
         return Err("Signer is not attached yet.".to_string());
     }
     let pk = PublicKey::parse(&pubkey_hex).map_err(|e| format!("Invalid pubkey: {e}"))?;
+    let mut identifiers = vec![d_tag.clone(), legacy_d_tag];
+    if let Some(salted) = legacy_salted_d_tag
+        && !identifiers.contains(&salted)
+    {
+        identifiers.push(salted);
+    }
     let filter = Filter::new()
         .author(pk)
         .kind(Kind::Custom(KIND_APP_DATA))
-        .identifiers([d_tag.clone(), legacy_d_tag])
-        .limit(4);
+        .identifiers(identifiers)
+        .limit(6);
     let events = nostr_client::fetch_private_outbox_events_verified(
         filter,
         "trip_companion_store::load_trip_scratchpad",
@@ -252,8 +270,7 @@ async fn persist_trip_scratchpad_locked(
     let Some(pubkey_hex) = auth_store::get_pubkey() else {
         return Ok(pad);
     };
-    let salt = scratchpad_salt_for_account(&pubkey_hex);
-    let d_tag = trip_scratchpad_d_tag_keyed(&pad.board, &salt);
+    let d_tag = deterministic_trip_scratchpad_d_tag(&pad.board, &pubkey_hex);
     let local_key = format!("nostrblue_trip_pad_v1:{pubkey_hex}:{d_tag}");
     let _ = storage::set(&local_key, &pad);
 
@@ -563,4 +580,37 @@ pub async fn publish_place_checkin(
     .await;
 
     Ok(ev.id.to_hex())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deterministic_trip_scratchpad_d_tag_syncs_across_devices() {
+        let board = "30003:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:tokyo-2026";
+        let pk_lower = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let pk_upper = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+        let other_pk = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        let other_board = "30003:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:osaka-2026";
+
+        let tag_device_a = deterministic_trip_scratchpad_d_tag(board, pk_lower);
+        let tag_device_b = deterministic_trip_scratchpad_d_tag(&format!("  {board}  "), pk_upper);
+
+        assert!(tag_device_a.starts_with("nostr.blue/trip-notes/v2:"));
+        assert_eq!(
+            tag_device_a, tag_device_b,
+            "fresh instances for the same account and trip coordinate must produce identical d-tags"
+        );
+        assert_ne!(
+            tag_device_a,
+            deterministic_trip_scratchpad_d_tag(board, other_pk),
+            "different accounts must be isolated into distinct d-tags"
+        );
+        assert_ne!(
+            tag_device_a,
+            deterministic_trip_scratchpad_d_tag(other_board, pk_lower),
+            "different trips must produce distinct d-tags"
+        );
+    }
 }

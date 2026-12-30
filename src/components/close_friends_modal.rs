@@ -32,7 +32,8 @@ use crate::utils::truncate_pubkey;
 pub fn CloseFriendsModal(show: Signal<bool>) -> Element {
     let mut show_sig = show;
     let toast = consume_toast();
-    let stale = use_stale_guard();
+    let follows_stale = use_stale_guard();
+    let reachability_stale = use_stale_guard();
 
     let mut search_query = use_signal(String::new);
     let mut following_pks = use_signal(Vec::<String>::new);
@@ -44,25 +45,29 @@ pub fn CloseFriendsModal(show: Signal<bool>) -> Element {
         let is_open = *show_sig.read();
         *CLOSE_FRIENDS_MODAL_OPEN.write() = is_open;
         if !is_open {
+            follows_stale.bump();
+            loading_follows.set(false);
             return;
         }
-        let generation = stale.bump();
+        let generation = follows_stale.bump();
         spawn(async move {
             let _ = ensure_close_friends_loaded().await;
-            if stale.is_stale(generation) {
+            if follows_stale.is_stale(generation) {
                 return;
             }
             if let Some(me) = auth_store::get_pubkey() {
                 loading_follows.set(true);
                 if let Ok(contacts) = nostr_client::fetch_contacts(me).await
-                    && !stale.is_stale(generation)
+                    && !follows_stale.is_stale(generation)
                 {
                     // Prefetch profiles for fast search & display.
                     let preview: Vec<String> = contacts.iter().take(120).cloned().collect();
                     crate::stores::profiles::prefetch_profiles(preview).await;
-                    following_pks.set(contacts);
+                    if !follows_stale.is_stale(generation) {
+                        following_pks.set(contacts);
+                    }
                 }
-                if !stale.is_stale(generation) {
+                if !follows_stale.is_stale(generation) {
                     loading_follows.set(false);
                 }
             }
@@ -74,19 +79,20 @@ pub fn CloseFriendsModal(show: Signal<bool>) -> Element {
         let is_open = *show_sig.read();
         let members = CLOSE_FRIENDS_MEMBERS.read().clone();
         if !is_open || members.is_empty() {
+            reachability_stale.bump();
             return;
         }
-        let generation = stale.bump();
+        let generation = reachability_stale.bump();
         spawn(async move {
             for pk in members {
-                if stale.is_stale(generation) {
+                if reachability_stale.is_stale(generation) {
                     return;
                 }
                 if reachability_map.peek().contains_key(&pk) {
                     continue;
                 }
                 let status = check_friend_reachability(&pk).await;
-                if stale.is_stale(generation) {
+                if reachability_stale.is_stale(generation) {
                     return;
                 }
                 reachability_map.write().insert(pk, status);

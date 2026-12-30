@@ -3,7 +3,6 @@ use crate::components::icons::{ShieldIcon, XMarkAlt3Icon};
 use crate::components::modal::ModalSize;
 use crate::components::Modal;
 use crate::hooks::use_stale_guard::use_stale_guard;
-use crate::platform::timestamp::now_secs;
 use crate::services::social_graph::{self, ProfileMetadata};
 use crate::stores::social::wot_store::{self, TrustVerdict};
 use crate::stores::{auth_store, nostr_client, profiles};
@@ -706,8 +705,10 @@ async fn resolve_pubkeys(pubkeys: Vec<String>) -> Vec<UserEntry> {
     }
 
     if !uncached.is_empty() {
-        let fetched_at =
-            chrono::DateTime::from_timestamp(now_secs() as i64, 0).unwrap_or_default();
+        // Keep unsigned HTTP summaries strictly local to this modal's display
+        // list — NEVER write them into global `PROFILE_CACHE`, where undated
+        // stubs would suppress signed Kind-0 fetches (and strip payment fields
+        // like `lud16`/`lud06`/`bch_address`/`clink_offer`) for 24 hours.
         let batch_size = 500;
         for chunk in uncached.chunks(batch_size) {
             let chunk_vec = chunk.to_vec();
@@ -720,33 +721,6 @@ async fn resolve_pubkeys(pubkeys: Vec<String>) -> Vec<UserEntry> {
                             .unwrap_or_else(|| meta.pubkey.clone());
                         let picture = get_picture_from_metadata(&meta);
                         let display_name = get_display_name_from_metadata(&meta);
-
-                        {
-                            let profile = profiles::Profile {
-                                pubkey: meta.pubkey.clone(),
-                                name: meta.name.clone(),
-                                display_name: meta.display_name.clone(),
-                                about: meta.about.clone(),
-                                picture: picture.clone(),
-                                banner: None,
-                                nip05: meta.nip05.clone(),
-                                lud16: None,
-                                lud06: None,
-                                bch_address: None,
-                                clink_offer: None,
-                                website: None,
-                                bot: None,
-                                birthday: None,
-                                event_created_at: None,
-                                fetched_at,
-                                last_revalidated_at: None,
-                                raw_metadata_json: None,
-                            };
-                            profiles::PROFILE_CACHE
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .put(meta.pubkey.clone(), profile);
-                        }
 
                         entries.push(UserEntry {
                             pubkey: meta.pubkey.clone(),

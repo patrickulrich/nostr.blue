@@ -170,35 +170,40 @@ pub(super) fn render_account_info() -> Element {
                             }
                         }
                     }
-                    div {
-                        div { class: "flex items-center justify-between mb-2",
-                            p { class: "inline-flex items-center gap-1.5 text-sm font-medium text-blue-700 dark:text-blue-300",
-                                KeyIcon { class: "w-4 h-4 shrink-0".to_string() }
-                                span { "App Public Key" }
-                            }
-                            button {
-                                r#type: "button",
-                                class: "inline-flex items-center gap-1.5 px-3 py-1 text-xs bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition",
-                                onclick: move |_| {
-                                    if let Ok(app_keys_str) = storage::get::<
-                                        String,
-                                    >("nostr_app_keys")
-                                        && let Ok(keys) = nostr::key::Keys::parse(&app_keys_str)
-                                        && let Ok(npub) = keys.public_key().to_bech32()
-                                    {
-                                        copy_to_clipboard(npub, "App public key");
+                    {
+                        // Subscribe to signer attachment so the live `local_keys()`
+                        // npub updates reactively as soon as NIP-46 reconnects.
+                        let _ = *crate::stores::nostr_client::HAS_SIGNER.read();
+                        let app_npub = auth_store::get_remote_signer_app_npub();
+                        rsx! {
+                            div {
+                                div { class: "flex items-center justify-between mb-2",
+                                    p { class: "inline-flex items-center gap-1.5 text-sm font-medium text-blue-700 dark:text-blue-300",
+                                        KeyIcon { class: "w-4 h-4 shrink-0".to_string() }
+                                        span { "App Public Key" }
                                     }
-                                },
-                                CopyIcon { class: "w-3.5 h-3.5".to_string() }
-                                span { "Copy" }
-                            }
-                        }
-                        if let Ok(app_keys_str) = storage::get::<String>("nostr_app_keys")
-                            && let Ok(keys) = nostr::key::Keys::parse(&app_keys_str)
-                            && let Ok(npub) = keys.public_key().to_bech32()
-                        {
-                            p { class: "font-mono text-xs text-foreground break-all",
-                                "{npub}"
+                                    button {
+                                        r#type: "button",
+                                        class: "inline-flex items-center gap-1.5 px-3 py-1 text-xs bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition disabled:opacity-50",
+                                        disabled: app_npub.is_none(),
+                                        onclick: move |_| {
+                                            if let Some(npub) = auth_store::get_remote_signer_app_npub() {
+                                                copy_to_clipboard(npub, "App public key");
+                                            }
+                                        },
+                                        CopyIcon { class: "w-3.5 h-3.5".to_string() }
+                                        span { "Copy" }
+                                    }
+                                }
+                                if let Some(ref npub) = app_npub {
+                                    p { class: "font-mono text-xs text-foreground break-all",
+                                        "{npub}"
+                                    }
+                                } else {
+                                    p { class: "text-xs text-muted-foreground",
+                                        "Unavailable until remote signer connects or vault is unlocked."
+                                    }
+                                }
                             }
                         }
                     }

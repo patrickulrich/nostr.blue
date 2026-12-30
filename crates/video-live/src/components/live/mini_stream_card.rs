@@ -160,7 +160,14 @@ pub fn MiniLiveStreamCard(
             // 16:9 Thumbnail inside SensitiveGuard
             div { class: "relative aspect-video bg-muted rounded-xl overflow-hidden mb-2.5 border border-border/60",
                 SensitiveGuard {
-                    reason: meta.content_warning.clone().map(Some),
+                    reason: meta.content_warning.as_deref().map(|r| {
+                        let trimmed = r.trim();
+                        if trimmed.is_empty() {
+                            "Sensitive Content".to_string()
+                        } else {
+                            trimmed.to_string()
+                        }
+                    }).map(Some),
                     Link {
                         to: crate::route_paths::address(&(naddr.clone())),
                         class: "block w-full h-full",
@@ -327,7 +334,9 @@ pub fn MiniLiveStreamCard(
                         ActionMenuPanel {
                             label: "Stream options".to_string(),
                             is_open: menu_open,
-                            if let Some((ref url, is_replay)) = mini_playable {
+                            if meta.content_warning.is_none()
+                                && let Some((ref url, is_replay)) = mini_playable
+                            {
                                 {
                                     let url = url.clone();
                                     let naddr_mini = naddr_for_mini.clone();

@@ -145,17 +145,25 @@ pub fn take_pending_deep_link() -> Option<String> {
     None
 }
 
-/// Suspend asynchronously until the next Android deep-link URI arrives.
-pub async fn wait_for_deep_link() -> String {
+/// Register a `Notify::notified()` waiter BEFORE checking `queue` so a
+/// `notify_waiters()` call arriving between the queue check and `.await`
+/// cannot be lost.
+async fn wait_on_queue<T>(queue: &Mutex<VecDeque<T>>, notify: &Notify) -> T {
     loop {
-        let notified = DEEP_LINK_NOTIFY.notified();
-        if let Ok(mut q) = DEEP_LINK_QUEUE.lock()
-            && let Some(uri) = q.pop_front()
+        let mut notified = std::pin::pin!(notify.notified());
+        notified.as_mut().enable();
+        if let Ok(mut q) = queue.lock()
+            && let Some(item) = q.pop_front()
         {
-            return uri;
+            return item;
         }
         notified.await;
     }
+}
+
+/// Suspend asynchronously until the next Android deep-link URI arrives.
+pub async fn wait_for_deep_link() -> String {
+    wait_on_queue(&DEEP_LINK_QUEUE, &DEEP_LINK_NOTIFY).await
 }
 
 /// Drain any queued or cold-start incoming share batch captured in `MainActivity.onCreate`.
@@ -200,15 +208,7 @@ pub fn take_pending_incoming_share() -> Option<AndroidIncomingShareBatch> {
 
 /// Suspend asynchronously until the next Android incoming share batch arrives.
 pub async fn wait_for_incoming_share() -> AndroidIncomingShareBatch {
-    loop {
-        let notified = SHARE_NOTIFY.notified();
-        if let Ok(mut q) = SHARE_QUEUE.lock()
-            && let Some(batch) = q.pop_front()
-        {
-            return batch;
-        }
-        notified.await;
-    }
+    wait_on_queue(&SHARE_QUEUE, &SHARE_NOTIFY).await
 }
 
 fn cache_dir_path() -> Result<PathBuf, String> {
@@ -382,5 +382,57 @@ mod tests {
         assert_eq!(parsed.batch_id, "abc123");
         assert_eq!(parsed.files.len(), 1);
         assert_eq!(parsed.files[0].mime_type, "image/jpeg");
+    }
+
+    #[tokio::test]
+    async fn wait_on_queue_never_loses_wakeup() {
+        use std::future::Future;
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Wake, Waker};
+        use std::time::Duration;
+
+        struct NoopWaker;
+        impl Wake for NoopWaker {
+            fn wake(self: Arc<Self>) {}
+        }
+
+        let queue: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+        let notify = Notify::new();
+
+        // 1. Pre-queued item resolves immediately.
+        queue.lock().unwrap().push_back("nostr:npub1first".to_string());
+        let immediate = tokio::time::timeout(
+            Duration::from_millis(200),
+            wait_on_queue(&queue, &notify),
+        )
+        .await
+        .expect("pre-queued item must resolve immediately");
+        assert_eq!(immediate, "nostr:npub1first");
+
+        // 2. Notification arriving while waiter is registered must never be lost.
+        let mut fut = std::pin::pin!(wait_on_queue(&queue, &notify));
+        let waker = Waker::from(Arc::new(NoopWaker));
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+
+        queue
+            .lock()
+            .unwrap()
+            .push_back("nostr:nevent1second".to_string());
+        notify.notify_waiters();
+
+        let delivered = tokio::time::timeout(Duration::from_millis(200), fut)
+            .await
+            .expect("wakeup must not be lost");
+        assert_eq!(delivered, "nostr:nevent1second");
+
+        // 3. `enable()` registers before first poll, catching a `notify_waiters()`
+        //    fired in the window between queue inspection and awaiting `notified`.
+        let mut enabled_notified = std::pin::pin!(notify.notified());
+        enabled_notified.as_mut().enable();
+        notify.notify_waiters();
+        tokio::time::timeout(Duration::from_millis(200), enabled_notified)
+            .await
+            .expect("enabled notified future must observe prior notify_waiters()");
     }
 }

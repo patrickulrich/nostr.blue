@@ -65,9 +65,9 @@ function isBinary(uint8Array) {
 }
 
 async function resolveRefWithFallback(dir, ref) {
-  // Try direct resolution first
+  // Try strict resolution first (including refs/heads/*, refs/remotes/origin/*, refs/tags/*, OIDs)
   try {
-    return await git.resolveRef({ fs, dir, ref });
+    return await resolveStrictRef(dir, ref, /* allowHeadFallback */ false);
   } catch (e) {
     // If HEAD resolution fails, try to find any available branch
     const branches = await git.listBranches({ fs, dir });
@@ -90,6 +90,65 @@ async function resolveRefWithFallback(dir, ref) {
 
     throw new Error('No branches found in repository');
   }
+}
+
+/**
+ * Resolve a specific git ref cleanly across local branches, fetched remote-tracking
+ * branches (`refs/remotes/origin/<ref>`), tags (`refs/tags/<ref>`), and commit OIDs
+ * (full 40-char or abbreviated hex), without silently substituting an unrelated branch.
+ */
+async function resolveStrictRef(dir, ref, allowHeadFallback = true) {
+  if (!ref || typeof ref !== 'string') {
+    throw new Error('Invalid git ref');
+  }
+  const trimmed = ref.trim();
+  if (!trimmed) {
+    throw new Error('Empty git ref');
+  }
+
+  const candidates = [trimmed];
+  if (!trimmed.startsWith('refs/') && trimmed !== 'HEAD') {
+    candidates.push(
+      `refs/heads/${trimmed}`,
+      `refs/remotes/origin/${trimmed}`,
+      `refs/tags/${trimmed}`
+    );
+  }
+
+  let lastErr = null;
+  for (const candidate of candidates) {
+    try {
+      const oid = await git.resolveRef({ fs, dir, ref: candidate });
+      if (oid) return oid;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+
+  // Direct full or abbreviated commit OID lookup
+  if (/^[0-9a-f]{7,40}$/i.test(trimmed)) {
+    const lower = trimmed.toLowerCase();
+    if (lower.length === 40) {
+      try {
+        await git.readCommit({ fs, dir, oid: lower });
+        return lower;
+      } catch (e) {
+        lastErr = e;
+      }
+    } else {
+      try {
+        return await git.expandOid({ fs, dir, oid: lower });
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+  }
+
+  if (allowHeadFallback && trimmed === 'HEAD') {
+    return await resolveRefWithFallback(dir, 'HEAD');
+  }
+
+  throw new Error(`Could not resolve ref '${ref}': ${lastErr ? lastErr.message : 'not found'}`);
 }
 
 // Domains that need CORS proxy (explicit allowlist — never send arbitrary/private
@@ -700,13 +759,8 @@ const methods = {
     // Validate and normalize directory path to prevent path traversal attacks
     dir = validateRepoDir(dir);
 
-    // Resolve ref to commit OID (strict - no fallback for user-specified refs)
-    let commitOid;
-    try {
-      commitOid = await git.resolveRef({ fs, dir, ref });
-    } catch (e) {
-      throw new Error(`Could not resolve ref '${ref}': ${e.message}`);
-    }
+    // Resolve ref to commit OID (strict - checks local, refs/heads, refs/remotes/origin, refs/tags, OIDs)
+    const commitOid = await resolveStrictRef(dir, ref);
 
     // Get all files at the resolved commit
     const files = await git.listFiles({ fs, dir, ref: commitOid });
@@ -753,12 +807,7 @@ const methods = {
       throw new Error(`Filepath contains control characters: ${sanitizeFilepath(filepath)}`);
     }
 
-    let commitOid;
-    try {
-      commitOid = await git.resolveRef({ fs, dir, ref });
-    } catch (e) {
-      throw new Error(`Could not resolve ref '${ref}': ${e.message}`);
-    }
+    const commitOid = await resolveStrictRef(dir, ref);
 
     try {
       const { blob } = await git.readBlob({
@@ -787,12 +836,7 @@ const methods = {
       throw new Error(`Filepath contains control characters: ${sanitizeFilepath(filepath)}`);
     }
 
-    let commitOid;
-    try {
-      commitOid = await git.resolveRef({ fs, dir, ref });
-    } catch (e) {
-      throw new Error(`Could not resolve ref '${ref}': ${e.message}`);
-    }
+    const commitOid = await resolveStrictRef(dir, ref);
 
     try {
       const { blob } = await git.readBlob({
@@ -816,7 +860,8 @@ const methods = {
 
     let commits;
     try {
-      commits = await git.log({ fs, dir, ref, depth });
+      const commitOid = await resolveStrictRef(dir, ref);
+      commits = await git.log({ fs, dir, ref: commitOid, depth });
     } catch (e) {
       throw new Error(`Could not get log for ref '${ref}': ${e.message}`);
     }
@@ -880,7 +925,7 @@ const methods = {
    */
   async commitDetail({ dir, sha }) {
     dir = validateRepoDir(dir);
-    const oid = await git.resolveRef({ fs, dir, ref: sha });
+    const oid = await resolveStrictRef(dir, sha, /* allowHeadFallback */ false);
     const { commit } = await git.readCommit({ fs, dir, oid });
     const parents = Array.isArray(commit.parent) ? commit.parent : [];
     let diff = '';
@@ -938,16 +983,7 @@ const methods = {
     // Validate and normalize directory path to prevent path traversal attacks
     dir = validateRepoDir(dir);
 
-    let commitOid;
-    try {
-      if (gitRef === 'HEAD') {
-        commitOid = await resolveRefWithFallback(dir, gitRef);
-      } else {
-        commitOid = await git.resolveRef({ fs, dir, ref: gitRef });
-      }
-    } catch (e) {
-      throw new Error(`Could not resolve ref '${gitRef}': ${e.message}`);
-    }
+    const commitOid = await resolveStrictRef(dir, gitRef);
 
     const files = await git.listFiles({ fs, dir, ref: commitOid });
     return files;
@@ -975,12 +1011,12 @@ const methods = {
 
     let baseOid, headOid;
     try {
-      baseOid = await git.resolveRef({ fs, dir, ref: base });
+      baseOid = await resolveStrictRef(dir, base);
     } catch (e) {
       throw new Error(`Could not resolve base ref '${base}': ${e.message}`);
     }
     try {
-      headOid = await git.resolveRef({ fs, dir, ref: head });
+      headOid = await resolveStrictRef(dir, head);
     } catch (e) {
       throw new Error(`Could not resolve head ref '${head}': ${e.message}`);
     }

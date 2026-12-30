@@ -105,7 +105,7 @@ pub fn reset_account_state() {
     *FOLLOWING_LIVE_LOADED.write() = false;
     *FOLLOWING_LIVE_NESTS.write() = Vec::new();
     *FOLLOWING_LIVE_NESTS_LOADED.write() = false;
-    *nostrblue_core::lifecycle::LIVE_MINI_PLAYER_ACTIVE.write() = false;
+    close_mini_player();
 }
 
 /// Open (or update) the floating mini-player for a live stream or replay.
@@ -139,11 +139,7 @@ pub fn open_mini_player(
 
 /// Close and tear down the floating mini-player.
 pub fn close_mini_player() {
-    let store = LIVE_MINI_PLAYER.resolve();
-    store.active().set(false);
-    store.stream_url().set(String::new());
-    store.coordinate().set(String::new());
-    store.naddr().set(String::new());
+    *LIVE_MINI_PLAYER.write() = LiveMiniPlayerState::default();
     *nostrblue_core::lifecycle::LIVE_MINI_PLAYER_ACTIVE.write() = false;
 }
 

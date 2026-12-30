@@ -188,9 +188,16 @@ async fn fetch_user_lists(pubkey_str: &str) -> Result<Vec<UserList>, String> {
     .await
     .map_err(|e| format!("Failed to fetch events: {}", e))?;
     // Deduplicate replaceable & addressable lists by (kind, identifier), keeping newest.
+    // Exclude the reserved encrypted Close Friends follow set (`kind:30000`, `d="close-friends"`)
+    // so generic NIP-51 list pickers never expose it for plaintext additions.
     let mut newest_by_key: std::collections::HashMap<(u16, String), UserList> =
         std::collections::HashMap::new();
     for list in events.into_iter().filter_map(UserList::from_event) {
+        if list.kind == NAMED_PEOPLE
+            && list.identifier == nostrblue_protocol::close_friends::CLOSE_FRIENDS_D_TAG
+        {
+            continue;
+        }
         let key = (list.kind, list.identifier.clone());
         newest_by_key
             .entry(key)

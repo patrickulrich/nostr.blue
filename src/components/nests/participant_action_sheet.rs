@@ -232,7 +232,7 @@ pub fn ParticipantActionSheet(props: ParticipantActionSheetProps) -> Element {
                             p { class: "px-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground",
                                 "Moderation"
                             }
-                            if !props.is_target_on_stage {
+                            if props.is_owner && !props.is_target_on_stage {
                                 button {
                                     r#type: "button",
                                     class: "w-full flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-accent transition text-left text-emerald-600 dark:text-emerald-400 cursor-pointer",
@@ -243,7 +243,8 @@ pub fn ParticipantActionSheet(props: ParticipantActionSheetProps) -> Element {
                                     MicrophoneIcon { class: "w-4 h-4 shrink-0".to_string() }
                                     span { class: "text-sm font-medium", "Invite to speak" }
                                 }
-                            } else {
+                            }
+                            if props.is_target_on_stage {
                                 button {
                                     r#type: "button",
                                     class: "w-full flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-accent transition text-left text-foreground cursor-pointer",
@@ -254,15 +255,17 @@ pub fn ParticipantActionSheet(props: ParticipantActionSheetProps) -> Element {
                                     MicrophoneOffIcon { class: "w-4 h-4 shrink-0 text-amber-500".to_string() }
                                     span { class: "text-sm font-medium", "Mute speaker" }
                                 }
-                                button {
-                                    r#type: "button",
-                                    class: "w-full flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-accent transition text-left text-foreground cursor-pointer",
-                                    onclick: move |_| {
-                                        props.on_demote.call(pk_for_demote.clone());
-                                        props.on_close.call(());
-                                    },
-                                    ChevronDownIcon { class: "w-4 h-4 shrink-0 text-muted-foreground".to_string() }
-                                    span { class: "text-sm font-medium", "Move to audience" }
+                                if props.is_owner {
+                                    button {
+                                        r#type: "button",
+                                        class: "w-full flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-accent transition text-left text-foreground cursor-pointer",
+                                        onclick: move |_| {
+                                            props.on_demote.call(pk_for_demote.clone());
+                                            props.on_close.call(());
+                                        },
+                                        ChevronDownIcon { class: "w-4 h-4 shrink-0 text-muted-foreground".to_string() }
+                                        span { class: "text-sm font-medium", "Move to audience" }
+                                    }
                                 }
                             }
                             if props.is_owner {

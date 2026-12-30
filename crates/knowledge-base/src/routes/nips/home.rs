@@ -4,12 +4,12 @@ use crate::components::composer::{
     ComposerWidth, NostrOptionsCaps, NostrOptionsState, NostrPublishOptionsBar,
 };
 use crate::components::icons::{
-    BookOpenIcon, CompassIcon, ExternalLinkIcon, FileTextIcon, InfoIcon, PenSquareIcon, SearchIcon,
-    XIcon,
+    BookOpenIcon, CloudIcon, CompassIcon, ExternalLinkIcon, FileTextIcon, InfoIcon, PenSquareIcon,
+    RefreshIcon, SearchIcon, SpinnerIcon, TrashIcon, XIcon,
 };
 use crate::components::{
-    CustomNipCard, LoadMoreNotice, MarkdownEditor, NipCardSkeleton, PublishQueueIndicator,
-    SupportedSpecCard, WotTogglePill,
+    CustomNipCard, LoadMoreNotice, MarkdownEditor, Modal, ModalSize, NipCardSkeleton,
+    PublishQueueIndicator, SupportedSpecCard, WotTogglePill,
 };
 use crate::hooks::{
     use_mute_block_cache, use_paginated_feed, use_stale_guard, FeedPage, Paint,
@@ -649,7 +649,7 @@ fn NipsEmptyState(
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct NipLocalDraft {
     title: String,
     identifier: String,
@@ -658,10 +658,68 @@ struct NipLocalDraft {
     saved_at: u64,
 }
 
+impl NipLocalDraft {
+    fn fingerprint(&self) -> u64 {
+        let rk = self.related_kinds.join(",");
+        crate::hooks::calculate_multi_hash(&[&self.title, &self.identifier, &self.content, &rk])
+    }
+}
+
 impl Draft for NipLocalDraft {
     fn saved_at(&self) -> u64 {
         self.saved_at
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct NipCloudDraft {
+    identifier: String,
+    title: String,
+    content: String,
+    related_kinds: Vec<String>,
+    updated_at: u64,
+}
+
+fn parse_nip_cloud_draft(d_tag: &str, json: &str, updated_at: u64) -> Option<NipCloudDraft> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let content = value
+        .get("content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let created_at = value
+        .get("created_at")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(updated_at);
+    let mut identifier = String::new();
+    let mut title = String::new();
+    let mut related_kinds = Vec::new();
+    if let Some(tags) = value.get("tags").and_then(|v| v.as_array()) {
+        for tag in tags {
+            if let Some(arr) = tag.as_array()
+                && arr.len() >= 2
+            {
+                let key = arr[0].as_str().unwrap_or("");
+                let val = arr[1].as_str().unwrap_or("");
+                match key {
+                    "d" => identifier = val.to_string(),
+                    "title" => title = val.to_string(),
+                    "k" if !val.trim().is_empty() => related_kinds.push(val.to_string()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    if identifier.is_empty() {
+        identifier = d_tag.to_string();
+    }
+    Some(NipCloudDraft {
+        identifier,
+        title,
+        content,
+        related_kinds,
+        updated_at: updated_at.max(created_at),
+    })
 }
 
 const NIP_DRAFT_STORE: LocalDraftStore<NipLocalDraft> = LocalDraftStore::new("nip_draft");
@@ -688,7 +746,55 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
     let mut draft_badge = use_signal(|| None::<ComposerDraftBadge>);
     let mut error = use_signal(|| None::<String>);
     let mut hydrated = use_signal(|| false);
+    let mut pending_local_draft = use_signal(|| None::<NipLocalDraft>);
+    let mut remote_baseline_hash = use_signal(|| None::<u64>);
+    let mut cloud_drafts = use_signal(Vec::<NipCloudDraft>::new);
+    let loading_cloud_drafts = use_signal(|| false);
+    let mut show_cloud_drafts = use_signal(|| false);
+    let mut active_cloud_draft_id = use_signal(|| None::<String>);
+    let cloud_drafts_guard = use_stale_guard();
     let edit_stale = use_stale_guard();
+
+    // Load NIP-37 custom NIP cloud drafts (`kind 31234`, `k = "30817"`) once signer & relays are ready.
+    let refresh_cloud_drafts = move || {
+        if !*nostr_client::HAS_SIGNER.peek() {
+            return;
+        }
+        let mut loading_cloud_drafts = loading_cloud_drafts;
+        let mut cloud_drafts = cloud_drafts;
+        let token = cloud_drafts_guard.bump();
+        loading_cloud_drafts.set(true);
+        spawn(async move {
+            match draft_store::load_generic_drafts(nostr_client::KIND_CUSTOM_NIP).await {
+                Ok(raw) => {
+                    if cloud_drafts_guard.is_stale(token) {
+                        return;
+                    }
+                    let mut parsed: Vec<NipCloudDraft> = raw
+                        .into_iter()
+                        .filter_map(|(d_tag, json, ts)| parse_nip_cloud_draft(&d_tag, &json, ts))
+                        .collect();
+                    parsed.sort_compact_by(|a, b| b.updated_at.cmp(&a.updated_at));
+                    cloud_drafts.set(parsed);
+                }
+                Err(e) => {
+                    log::warn!("Failed to load custom NIP cloud drafts: {e}");
+                }
+            }
+            if !cloud_drafts_guard.is_stale(token) {
+                loading_cloud_drafts.set(false);
+            }
+        });
+    };
+
+    use_effect(move || {
+        let has_signer = *nostr_client::HAS_SIGNER.read();
+        let relays_ready = *USER_RELAYS_APPLIED.read();
+        if !has_signer || !relays_ready {
+            return;
+        }
+        refresh_cloud_drafts();
+    });
 
     // Restore local autosave draft (for new NIPs) or hydrate an existing kind 30817 event (`?edit=<naddr>`).
     let edit_for_effect = edit.clone();
@@ -705,43 +811,74 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
                 return;
             }
             let addr = edit_naddr.clone();
+            let acc = account_for_restore.clone();
+            let scope = scope_for_restore.clone();
             let token = edit_stale.bump();
             spawn(async move {
+                // Read any crash-saved local draft BEFORE hydration finishes so autosave
+                // can never overwrite it with initial/remote state.
+                let saved_local = NIP_DRAFT_STORE.read(&[&acc, &scope]);
                 match nostr_client::fetch_custom_nip_by_naddr(&addr).await {
                     Ok(Some(ev)) => {
                         if edit_stale.is_stale(token) {
                             return;
                         }
-                        if let Some(t) = ev
+                        let remote_title = ev
                             .tags
                             .iter()
                             .find(|t| t.kind() == "title")
                             .and_then(|t| t.content())
-                        {
-                            title.set(t.to_string());
-                        }
-                        if let Some(d) = ev.tags.identifier() {
-                            identifier.set(d.to_string());
-                        }
-                        content.set(ev.content.clone());
+                            .unwrap_or("")
+                            .to_string();
+                        let remote_id = ev.tags.identifier().unwrap_or_default();
+                        let remote_content = ev.content.clone();
                         let kinds: Vec<String> = ev
                             .tags
                             .iter()
                             .filter(|t| t.kind() == "k")
                             .filter_map(|t| t.content().map(str::to_string))
                             .collect();
+                        let remote_fp = NipLocalDraft {
+                            title: remote_title.clone(),
+                            identifier: remote_id.clone(),
+                            content: remote_content.clone(),
+                            related_kinds: kinds.clone(),
+                            saved_at: 0,
+                        }
+                        .fingerprint();
+                        remote_baseline_hash.set(Some(remote_fp));
+
+                        if !remote_title.is_empty() {
+                            title.set(remote_title);
+                        }
+                        if !remote_id.is_empty() {
+                            identifier.set(remote_id);
+                        }
+                        content.set(remote_content);
                         related_kinds.set(kinds);
+                        if let Some(saved) = saved_local
+                            && (!saved.title.trim().is_empty() || !saved.content.trim().is_empty())
+                            && saved.fingerprint() != remote_fp
+                        {
+                            pending_local_draft.set(Some(saved));
+                        }
                         hydrated.set(true);
                     }
                     Ok(None) => {
                         if !edit_stale.is_stale(token) {
                             error.set(Some("Could not find the existing NIP to edit.".to_string()));
+                            if let Some(saved) = saved_local {
+                                pending_local_draft.set(Some(saved));
+                            }
                             hydrated.set(true);
                         }
                     }
                     Err(e) => {
                         if !edit_stale.is_stale(token) {
                             error.set(Some(format!("Failed to load existing NIP: {e}")));
+                            if let Some(saved) = saved_local {
+                                pending_local_draft.set(Some(saved));
+                            }
                             hydrated.set(true);
                         }
                     }
@@ -760,31 +897,35 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
         hydrated.set(true);
     });
 
-    // Crash-safe local autosave whenever form fields change (after initial hydration).
+    // Crash-safe local autosave whenever form fields change (after initial hydration & no pending restore prompt).
     let account_for_autosave = account_key.clone();
     let scope_for_autosave = draft_scope.clone();
     use_effect(move || {
+        let is_hydrated = *hydrated.read();
+        let has_pending_prompt = pending_local_draft.read().is_some();
         let t = title.read().clone();
         let id = identifier.read().clone();
         let c = content.read().clone();
         let rk = related_kinds.read().clone();
-        if !*hydrated.peek() {
+        let baseline = *remote_baseline_hash.read();
+        if !is_hydrated || has_pending_prompt {
             return;
         }
         if t.trim().is_empty() && id.trim().is_empty() && c.trim().is_empty() && rk.is_empty() {
             NIP_DRAFT_STORE.clear(&[&account_for_autosave, &scope_for_autosave]);
             return;
         }
-        NIP_DRAFT_STORE.save(
-            &[&account_for_autosave, &scope_for_autosave],
-            &NipLocalDraft {
-                title: t,
-                identifier: id,
-                content: c,
-                related_kinds: rk,
-                saved_at: crate::platform::timestamp::now_secs(),
-            },
-        );
+        let snapshot = NipLocalDraft {
+            title: t,
+            identifier: id,
+            content: c,
+            related_kinds: rk,
+            saved_at: crate::platform::timestamp::now_secs(),
+        };
+        if baseline.is_some_and(|h| h == snapshot.fingerprint()) {
+            return;
+        }
+        NIP_DRAFT_STORE.save(&[&account_for_autosave, &scope_for_autosave], &snapshot);
     });
 
     let content_hash = use_memo(move || {
@@ -843,11 +984,12 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
         draft_badge.set(Some(ComposerDraftBadge::Saving));
         spawn(async move {
             let pubkey = auth_store::get_pubkey().unwrap_or_default();
+            let now = crate::platform::timestamp::now_secs();
             let mut tags = vec![
                 vec!["d".to_string(), id.clone()],
-                vec!["title".to_string(), t],
+                vec!["title".to_string(), t.clone()],
             ];
-            for k in rk {
+            for k in &rk {
                 if let Ok(num) = k.trim().parse::<u32>() {
                     tags.push(vec!["k".to_string(), num.to_string()]);
                 }
@@ -855,8 +997,8 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
             let payload = serde_json::json!({
                 "kind": nostr_client::KIND_CUSTOM_NIP,
                 "pubkey": pubkey,
-                "created_at": crate::platform::timestamp::now_secs(),
-                "content": c,
+                "created_at": now,
+                "content": &c,
                 "tags": tags,
             });
             match draft_store::save_generic_draft(
@@ -867,6 +1009,18 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
             .await
             {
                 Ok(_) => {
+                    active_cloud_draft_id.set(Some(id.clone()));
+                    let saved_entry = NipCloudDraft {
+                        identifier: id.clone(),
+                        title: t,
+                        content: c,
+                        related_kinds: rk,
+                        updated_at: now,
+                    };
+                    let mut list = cloud_drafts.write();
+                    list.retain(|d| d.identifier != id);
+                    list.insert(0, saved_entry);
+                    drop(list);
                     draft_badge.set(Some(ComposerDraftBadge::Saved("NIP-37 synced".to_string())));
                 }
                 Err(e) => {
@@ -910,6 +1064,14 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
             {
                 Ok((_result, event)) => {
                     NIP_DRAFT_STORE.clear(&[&acc, &scope]);
+                    let cloud_id_opt = active_cloud_draft_id.peek().clone();
+                    if let Some(cloud_id) = cloud_id_opt {
+                        let _ = draft_store::delete_generic_draft(
+                            nostr_client::KIND_CUSTOM_NIP,
+                            &cloud_id,
+                        )
+                        .await;
+                    }
                     unsaved.mark_saved(*content_hash.peek());
                     is_publishing.set(false);
                     let write_relays: Vec<String> = relay::nip65::get_write_relays()
@@ -973,6 +1135,25 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
             on_submit: handle_publish,
             draft_badge: draft_badge.read().clone(),
             header_actions: Some(rsx! {
+                if *nostr_client::HAS_SIGNER.read() {
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium bg-muted/70 text-foreground hover:bg-accent transition cursor-pointer",
+                        title: "Load or manage encrypted NIP-37 cloud drafts",
+                        onclick: move |_| show_cloud_drafts.set(true),
+                        CloudIcon { class: "w-3.5 h-3.5".to_string() }
+                        span { class: "hidden sm:inline",
+                            {
+                                let count = cloud_drafts.read().len();
+                                if count > 0 {
+                                    format!("Drafts ({count})")
+                                } else {
+                                    "Drafts".to_string()
+                                }
+                            }
+                        }
+                    }
+                }
                 button {
                     r#type: "button",
                     disabled: *is_saving_draft.read() || (title.read().trim().is_empty() && content.read().trim().is_empty()),
@@ -985,6 +1166,49 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
             error: error.read().clone(),
             on_dismiss_error: move |_| error.set(None),
             has_unsaved_changes: *unsaved.is_dirty.read(),
+
+            if let Some(saved_draft) = pending_local_draft.read().clone() {
+                {
+                    let acc_discard = account_key.clone();
+                    let scope_discard = draft_scope.clone();
+                    let draft_to_apply = saved_draft.clone();
+                    rsx! {
+                        div { class: "rounded-2xl bg-amber-500/10 border border-amber-500/30 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-sm",
+                            div { class: "space-y-0.5 min-w-0",
+                                p { class: "font-semibold text-foreground", "Unsaved local autosave found" }
+                                p { class: "text-xs text-muted-foreground",
+                                    "You have newer unsaved specification edits stored locally for this NIP."
+                                }
+                            }
+                            div { class: "flex items-center gap-2 shrink-0",
+                                button {
+                                    r#type: "button",
+                                    class: "px-3 py-1.5 rounded-lg text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 transition cursor-pointer",
+                                    onclick: move |_| {
+                                        title.set(draft_to_apply.title.clone());
+                                        identifier.set(draft_to_apply.identifier.clone());
+                                        content.set(draft_to_apply.content.clone());
+                                        related_kinds.set(draft_to_apply.related_kinds.clone());
+                                        pending_local_draft.set(None);
+                                        draft_badge.set(Some(ComposerDraftBadge::Saved("Local draft restored".to_string())));
+                                    },
+                                    "Restore Draft"
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "px-3 py-1.5 rounded-lg text-xs font-medium border border-border hover:bg-accent transition cursor-pointer",
+                                    onclick: move |_| {
+                                        NIP_DRAFT_STORE.clear(&[&acc_discard, &scope_discard]);
+                                        pending_local_draft.set(None);
+                                        draft_badge.set(None);
+                                    },
+                                    "Discard"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             ComposerCard {
                 title: Some("NIP Metadata".to_string()),
@@ -1051,6 +1275,118 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
                 caps: NostrOptionsCaps::CODE,
                 event_kind: nostr_client::KIND_CUSTOM_NIP,
                 preview_tags: preview_tags(),
+            }
+
+            if *show_cloud_drafts.read() {
+                Modal {
+                    open: show_cloud_drafts,
+                    title: Some("Custom NIP Cloud Drafts (NIP-37)".to_string()),
+                    size: Some(ModalSize::Lg),
+                    on_close: move |_| show_cloud_drafts.set(false),
+                    div { class: "space-y-4 p-4",
+                        div { class: "flex items-center justify-between gap-2",
+                            p { class: "text-xs text-muted-foreground",
+                                "Encrypted drafts stored on your private relays (kind 31234 · target 30817)."
+                            }
+                            button {
+                                r#type: "button",
+                                disabled: *loading_cloud_drafts.read(),
+                                class: "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border border-border hover:bg-accent disabled:opacity-50 transition cursor-pointer shrink-0",
+                                onclick: move |_| refresh_cloud_drafts(),
+                                if *loading_cloud_drafts.read() {
+                                    SpinnerIcon { class: "w-3.5 h-3.5 animate-spin".to_string() }
+                                } else {
+                                    RefreshIcon { class: "w-3.5 h-3.5".to_string() }
+                                }
+                                "Refresh"
+                            }
+                        }
+
+                        if *loading_cloud_drafts.read() && cloud_drafts.read().is_empty() {
+                            div { class: "py-10 flex items-center justify-center gap-2 text-sm text-muted-foreground",
+                                SpinnerIcon { class: "w-4 h-4 animate-spin".to_string() }
+                                "Loading cloud drafts…"
+                            }
+                        } else if cloud_drafts.read().is_empty() {
+                            div { class: "py-10 text-center text-sm text-muted-foreground border border-dashed border-border rounded-xl",
+                                "No saved NIP cloud drafts found."
+                            }
+                        } else {
+                            div { class: "space-y-2 max-h-80 overflow-y-auto scrollbar-styled",
+                                for draft in cloud_drafts.read().clone() {
+                                    {
+                                        let draft_load = draft.clone();
+                                        let del_id = draft.identifier.clone();
+                                        let display_title = if draft.title.trim().is_empty() {
+                                            "Untitled NIP Draft".to_string()
+                                        } else {
+                                            draft.title.clone()
+                                        };
+                                        let snippet: String = draft.content.chars().take(120).collect();
+                                        rsx! {
+                                            div {
+                                                key: "{draft.identifier}",
+                                                class: "rounded-xl border border-border bg-card p-3 flex items-start justify-between gap-3",
+                                                div { class: "min-w-0 flex-1 space-y-1",
+                                                    div { class: "flex items-center gap-2",
+                                                        span { class: "text-sm font-semibold text-foreground truncate", "{display_title}" }
+                                                        span { class: "text-[11px] font-mono text-muted-foreground truncate", "{draft.identifier}" }
+                                                    }
+                                                    if !snippet.trim().is_empty() {
+                                                        p { class: "text-xs text-muted-foreground line-clamp-2", "{snippet}" }
+                                                    }
+                                                }
+                                                div { class: "flex items-center gap-1.5 shrink-0",
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "px-2.5 py-1 rounded-lg text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 transition cursor-pointer",
+                                                        onclick: move |_| {
+                                                            pending_local_draft.set(None);
+                                                            title.set(draft_load.title.clone());
+                                                            identifier.set(draft_load.identifier.clone());
+                                                            content.set(draft_load.content.clone());
+                                                            related_kinds.set(draft_load.related_kinds.clone());
+                                                            active_cloud_draft_id.set(Some(draft_load.identifier.clone()));
+                                                            draft_badge.set(Some(ComposerDraftBadge::Saved("Cloud draft loaded".to_string())));
+                                                            show_cloud_drafts.set(false);
+                                                        },
+                                                        "Load"
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        title: "Delete cloud draft",
+                                                        aria_label: "Delete cloud draft",
+                                                        class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
+                                                        onclick: move |_| {
+                                                            let id_to_delete = del_id.clone();
+                                                            spawn(async move {
+                                                                match draft_store::delete_generic_draft(
+                                                                    nostr_client::KIND_CUSTOM_NIP,
+                                                                    &id_to_delete,
+                                                                )
+                                                                .await
+                                                                {
+                                                                    Ok(()) => {
+                                                                        cloud_drafts.write().retain(|d| d.identifier != id_to_delete);
+                                                                        if active_cloud_draft_id.peek().as_deref() == Some(id_to_delete.as_str()) {
+                                                                            active_cloud_draft_id.set(None);
+                                                                        }
+                                                                    }
+                                                                    Err(e) => error.set(Some(format!("Failed to delete cloud draft: {e}"))),
+                                                                }
+                                                            });
+                                                        },
+                                                        TrashIcon { class: "w-3.5 h-3.5".to_string() }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

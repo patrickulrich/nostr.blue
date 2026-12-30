@@ -1906,12 +1906,79 @@ pub async fn search_publications(
         .collect())
 }
 
+/// Build canonical NKBIP-01 / NKBIP-06 / NKBIP-08 tags for a `kind 30041`
+/// publication section.
+///
+/// NKBIP-08 book identity tags (`C`/`T`/`c`/`s`/`v`) are emitted ONLY from the
+/// section's own canonical `book_identity` metadata (or its own title slug when
+/// standalone) — NEVER copied from outbound prose `book::` citations, which
+/// would pollute global book resolution queries.
+pub(crate) fn build_publication_section_tags(
+    title: &str,
+    content: &str,
+    d_tag: &str,
+    book_identity: Option<&BookReference>,
+    publish_options: Option<&PublishOptions>,
+) -> Vec<Tag> {
+    let mut tags: Vec<Tag> = vec![
+        Tag::identifier(d_tag),
+        Tag::custom("title", vec![title.trim().to_string()]),
+        Tag::custom("m", vec!["text/asciidoc".to_string()]),
+        Tag::custom(
+            "M",
+            vec![build_mime_filter_tag(
+                CATEGORY_ARTICLE,
+                USE_PUBLICATION_CONTENT,
+                true,
+            )],
+        ),
+        Tag::custom("alt", vec![format!("Publication section: {}", title.trim())]),
+    ];
+
+    if let Some(meta) = book_identity {
+        tags.extend(meta.to_tags());
+    } else {
+        let title_slug = normalize_wiki_dtag(title);
+        if !title_slug.is_empty() {
+            tags.push(Tag::custom("T", vec![title_slug]));
+        }
+    }
+
+    // Emit relay-indexable `["w", normalized_slug]` backlink tags shared with `/wiki`!
+    let mut emitted_w: HashSet<String> = HashSet::new();
+    for link in crate::utils::nip54::extract_wikilinks(content) {
+        let norm = normalize_wiki_dtag(&link.target);
+        if !norm.is_empty() && emitted_w.insert(norm.clone()) {
+            tags.push(Tag::custom("w", vec![norm]));
+        }
+    }
+
+    if let Some(opts) = publish_options {
+        tags.extend(opts.to_nostr_tags());
+    }
+
+    tags
+}
+
 /// Publish a NKBIP-01 section (`kind 30041`), returning canonical [`PublishedSectionRef`]
 /// with `"30041:<pubkey>:<d>"` coordinate AND 4th-element `event_id` for version pinning!
 pub async fn publish_publication_section(
     title: &str,
     content: &str,
     identifier: Option<&str>,
+    publish_options: Option<&PublishOptions>,
+) -> StdResult<PublishedSectionRef, String> {
+    publish_publication_section_with_metadata(title, content, identifier, None, publish_options)
+        .await
+}
+
+/// Publish a NKBIP-01 section (`kind 30041`) with explicit canonical NKBIP-08
+/// book identity metadata (`C`/`T`/`c`/`s`/`v`) for the section itself.
+pub async fn publish_publication_section_with_metadata(
+    title: &str,
+    content: &str,
+    identifier: Option<&str>,
+    book_identity: Option<&BookReference>,
     publish_options: Option<&PublishOptions>,
 ) -> StdResult<PublishedSectionRef, String> {
     let _client = nostr_client::get_client().ok_or("Client not initialized")?;
@@ -1925,42 +1992,8 @@ pub async fn publish_publication_section(
     if d_tag.is_empty() {
         return Err("Section identifier could not be derived".to_string());
     }
-    let title_slug = normalize_wiki_dtag(title);
 
-    let mut tags: Vec<Tag> = vec![
-        Tag::identifier(&d_tag),
-        Tag::custom("title", vec![title.trim().to_string()]),
-        Tag::custom("m", vec!["text/asciidoc".to_string()]),
-        Tag::custom(
-            "M",
-            vec![build_mime_filter_tag(
-                CATEGORY_ARTICLE,
-                USE_PUBLICATION_CONTENT,
-                true,
-            )],
-        ),
-        Tag::custom("alt", vec![format!("Publication section: {}", title.trim())]),
-    ];
-    if !title_slug.is_empty() {
-        tags.push(Tag::custom("T", vec![title_slug]));
-    }
-
-    // Emit relay-indexable `["w", normalized_slug]` backlink tags shared with `/wiki`!
-    let mut emitted_w: HashSet<String> = HashSet::new();
-    for link in crate::utils::nip54::extract_wikilinks(content) {
-        let norm = normalize_wiki_dtag(&link.target);
-        if !norm.is_empty() && emitted_w.insert(norm.clone()) {
-            tags.push(Tag::custom("w", vec![norm]));
-        }
-    }
-
-    for book_ref in extract_book_wikilinks(content) {
-        tags.extend(book_ref.to_tags());
-    }
-
-    if let Some(opts) = publish_options {
-        tags.extend(opts.to_nostr_tags());
-    }
+    let tags = build_publication_section_tags(title, content, &d_tag, book_identity, publish_options);
 
     let builder = EventBuilder::new(Kind::Custom(KIND_CONTENT), content).tags(tags);
     let event = crate::stores::publish_queue::enqueue_builder(
@@ -2324,5 +2357,56 @@ mod tests {
         assert_eq!(report.total_leaves, 3);
         assert_eq!(report.resolved_leaves, 1);
         assert_eq!(report.missing_addresses, vec![ch2, ch3]);
+    }
+
+    #[test]
+    fn test_section_tags_never_copy_outbound_book_citations() {
+        let prose = "As written in [[book::bible:genesis 1:1-3 | kjv]] and [[Nostr]].";
+
+        // Standalone section citing Genesis 1:1-3 must NOT receive Genesis's C/T/c/s/v tags.
+        let standalone_tags =
+            build_publication_section_tags("Commentary Note", prose, "commentary-note", None, None);
+        let tag_pairs: Vec<(String, String)> = standalone_tags
+            .iter()
+            .filter_map(|t| {
+                let s = t.as_slice();
+                Some((s.first()?.clone(), s.get(1)?.clone()))
+            })
+            .collect();
+        assert!(tag_pairs.contains(&("T".to_string(), "commentary-note".to_string())));
+        assert!(tag_pairs.contains(&("w".to_string(), "nostr".to_string())));
+        assert!(!tag_pairs.iter().any(|(k, v)| k == "C" && v == "bible"));
+        assert!(!tag_pairs.iter().any(|(k, v)| k == "T" && v == "genesis"));
+        assert!(!tag_pairs.iter().any(|(k, v)| k == "c" && v == "1"));
+        assert!(!tag_pairs.iter().any(|(k, v)| k == "s" && v == "1"));
+        assert!(!tag_pairs.iter().any(|(k, v)| k == "v" && v == "kjv"));
+
+        // Section with its own canonical book identity emits ONLY its own C/T/c/s/v tags.
+        let own_meta = BookReference::new("My Commentary")
+            .with_collection("essays")
+            .with_chapter("2")
+            .with_section("intro")
+            .with_version("1-0");
+        let book_tags = build_publication_section_tags(
+            "Introduction",
+            prose,
+            "my-commentary-intro",
+            Some(&own_meta),
+            None,
+        );
+        let book_pairs: Vec<(String, String)> = book_tags
+            .iter()
+            .filter_map(|t| {
+                let s = t.as_slice();
+                Some((s.first()?.clone(), s.get(1)?.clone()))
+            })
+            .collect();
+        assert!(book_pairs.contains(&("C".to_string(), "essays".to_string())));
+        assert!(book_pairs.contains(&("T".to_string(), "my-commentary".to_string())));
+        assert!(book_pairs.contains(&("c".to_string(), "2".to_string())));
+        assert!(book_pairs.contains(&("s".to_string(), "intro".to_string())));
+        assert!(book_pairs.contains(&("v".to_string(), "1-0".to_string())));
+        assert!(!book_pairs.iter().any(|(k, v)| k == "C" && v == "bible"));
+        assert!(!book_pairs.iter().any(|(k, v)| k == "T" && v == "genesis"));
     }
 }

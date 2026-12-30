@@ -54,6 +54,97 @@ pub struct ScheduledPost {
     pub synced_to_relay: bool,
 }
 
+impl ScheduledPost {
+    /// Serialize as a valid NIP-37 unsigned kind-1 Nostr event JSON payload
+    /// (`{ kind, pubkey, created_at, content, tags }`) with `created_at` set to
+    /// `publish_at_secs` and NIP-36 (`content-warning`) / NIP-70 (`-`) tags preserved.
+    pub fn to_unsigned_event_json(&self, pubkey: &str) -> Result<String, String> {
+        let mut tags = self.tags.clone();
+        if let Some(ref cw) = self.content_warning
+            && !tags
+                .iter()
+                .any(|t| t.first().is_some_and(|k| k == "content-warning"))
+        {
+            tags.push(vec!["content-warning".to_string(), cw.clone()]);
+        }
+        if self.is_protected && !tags.iter().any(|t| t.first().is_some_and(|k| k == "-")) {
+            tags.push(vec!["-".to_string()]);
+        }
+        let unsigned = serde_json::json!({
+            "kind": KIND_TEXT_NOTE,
+            "pubkey": pubkey,
+            "created_at": self.publish_at_secs,
+            "content": self.content,
+            "tags": tags,
+        });
+        serde_json::to_string(&unsigned)
+            .map_err(|e| format!("Failed to serialize scheduled draft event: {e}"))
+    }
+
+    /// Parse a decrypted NIP-37 scheduled draft payload, supporting standard
+    /// unsigned kind-1 Nostr event JSON as well as legacy internal-struct JSON
+    /// so existing scheduled drafts are never lost.
+    pub fn from_draft_payload(
+        expected_id: &str,
+        decrypted_json: &str,
+        draft_event_created_at: u64,
+    ) -> Result<Self, String> {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(decrypted_json)
+            && value.get("kind").and_then(|v| v.as_u64()) == Some(u64::from(KIND_TEXT_NOTE))
+            && let Some(content) = value.get("content").and_then(|v| v.as_str())
+            && let Some(raw_tags) = value.get("tags").and_then(|v| v.as_array())
+            && let Some(publish_at_secs) = value.get("created_at").and_then(|v| v.as_u64())
+        {
+            let mut tags: Vec<Vec<String>> = Vec::new();
+            let mut content_warning: Option<String> = None;
+            let mut is_protected = false;
+            for tag_val in raw_tags {
+                let Some(arr) = tag_val.as_array() else {
+                    continue;
+                };
+                let str_tag: Vec<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+                if str_tag.is_empty() {
+                    continue;
+                }
+                match str_tag[0].as_str() {
+                    "content-warning" => {
+                        content_warning = Some(str_tag.get(1).cloned().unwrap_or_default());
+                    }
+                    "-" if str_tag.len() == 1 => {
+                        is_protected = true;
+                    }
+                    _ => tags.push(str_tag),
+                }
+            }
+            return Ok(Self {
+                id: expected_id.to_string(),
+                content: content.to_string(),
+                tags,
+                content_warning,
+                is_protected,
+                publish_at_secs,
+                created_at: draft_event_created_at,
+                synced_to_relay: true,
+            });
+        }
+
+        // Legacy fallback: previously encrypted raw `ScheduledPost` struct JSON.
+        let mut legacy = serde_json::from_str::<ScheduledPost>(decrypted_json)
+            .map_err(|e| format!("Failed to parse scheduled post draft: {e}"))?;
+        if legacy.id != expected_id {
+            return Err(format!(
+                "Mismatched scheduled draft id: expected {expected_id}, got {}",
+                legacy.id
+            ));
+        }
+        legacy.synced_to_relay = true;
+        Ok(legacy)
+    }
+}
+
 fn storage_key_for(pubkey_hex: &str) -> String {
     format!("nostr_blue_scheduled_posts_{pubkey_hex}")
 }
@@ -195,8 +286,8 @@ pub async fn schedule_post(
     posts.push(item.clone());
     save_scheduled_posts(&pk, &posts);
 
-    // Best-effort encrypted NIP-37 draft backup (kind 31234, d = "scheduled-<id>").
-    if let Ok(payload_json) = serde_json::to_string(&item)
+    // Best-effort encrypted NIP-37 draft backup (kind 31234, unsigned kind-1 event JSON).
+    if let Ok(payload_json) = item.to_unsigned_event_json(&pk)
         && draft_store::save_generic_draft(KIND_TEXT_NOTE, &draft_d_tag(&id), &payload_json)
             .await
             .is_ok()
@@ -295,7 +386,7 @@ pub async fn hydrate_scheduled_posts_from_relays() -> Result<usize, String> {
             if !auth_store::session_current(session_gen) {
                 return Ok(0);
             }
-            if let Ok(payload) = serde_json::to_string(&post)
+            if let Ok(payload) = post.to_unsigned_event_json(&pk)
                 && draft_store::save_generic_draft(KIND_TEXT_NOTE, &draft_d_tag(&post.id), &payload)
                     .await
                     .is_ok()
@@ -324,20 +415,16 @@ pub async fn hydrate_scheduled_posts_from_relays() -> Result<usize, String> {
 
     let current_tombstones = load_pending_tombstones(&pk);
     let mut remote_posts: Vec<ScheduledPost> = Vec::new();
-    for (d_tag, decrypted_json, _created_at) in drafts {
+    for (d_tag, decrypted_json, draft_created_at) in drafts {
         let Some(expected_id) = d_tag.strip_prefix("scheduled-") else {
             continue;
         };
         if current_tombstones.contains(expected_id) {
             continue;
         }
-        match serde_json::from_str::<ScheduledPost>(&decrypted_json) {
-            Ok(mut post) if post.id == expected_id => {
-                post.synced_to_relay = true;
+        match ScheduledPost::from_draft_payload(expected_id, &decrypted_json, draft_created_at) {
+            Ok(post) => {
                 remote_posts.push(post);
-            }
-            Ok(_) => {
-                log::warn!("Ignoring scheduled draft with mismatched id for d-tag {d_tag}");
             }
             Err(e) => {
                 log::warn!("Failed to parse scheduled post draft {d_tag}: {e}");
@@ -496,5 +583,44 @@ mod tests {
         assert!(merged[0].synced_to_relay);
         assert!(!merged[1].synced_to_relay);
         assert!(merged[2].synced_to_relay);
+    }
+
+    #[test]
+    fn scheduled_post_nip37_unsigned_event_roundtrip_and_legacy_fallback() {
+        let original = ScheduledPost {
+            id: "abc-123".to_string(),
+            content: "Hello future Nostr!".to_string(),
+            tags: vec![vec!["t".to_string(), "nostr".to_string()]],
+            content_warning: Some("spoilers".to_string()),
+            is_protected: true,
+            publish_at_secs: 1_900_000_000,
+            created_at: 1_800_000_000,
+            synced_to_relay: false,
+        };
+        let unsigned_json = original
+            .to_unsigned_event_json("0000000000000000000000000000000000000000000000000000000000000001")
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&unsigned_json).unwrap();
+        assert_eq!(val["kind"], 1);
+        assert_eq!(val["created_at"], 1_900_000_000);
+        assert_eq!(val["content"], "Hello future Nostr!");
+
+        let restored =
+            ScheduledPost::from_draft_payload("abc-123", &unsigned_json, 1_800_000_000).unwrap();
+        assert_eq!(restored.id, "abc-123");
+        assert_eq!(restored.content, original.content);
+        assert_eq!(restored.tags, original.tags);
+        assert_eq!(restored.content_warning, original.content_warning);
+        assert_eq!(restored.is_protected, original.is_protected);
+        assert_eq!(restored.publish_at_secs, original.publish_at_secs);
+        assert_eq!(restored.created_at, 1_800_000_000);
+        assert!(restored.synced_to_relay);
+
+        // Legacy raw struct JSON still deserializes cleanly.
+        let legacy_json = serde_json::to_string(&original).unwrap();
+        let legacy_restored =
+            ScheduledPost::from_draft_payload("abc-123", &legacy_json, 1_800_000_000).unwrap();
+        assert_eq!(legacy_restored.content, original.content);
+        assert!(legacy_restored.synced_to_relay);
     }
 }

@@ -807,6 +807,19 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
                         let raid_ev_opt = latest_raid.read().clone();
                         let goal_opt = resolved_goal.read().clone();
                         let active_tab = *info_tab.read();
+                        let raid_author_hex = event.pubkey.to_hex();
+                        let raid_stream_coord = meta.coordinate.clone();
+                        let raid_meta_for_cb = meta.clone();
+                        let raid_author_for_cb = raid_author_hex.clone();
+                        let raid_coord_for_cb = raid_stream_coord.clone();
+                        let cw_reason = meta.content_warning.as_deref().map(|r| {
+                            let trimmed = r.trim();
+                            if trimmed.is_empty() {
+                                "Sensitive Content".to_string()
+                            } else {
+                                trimmed.to_string()
+                            }
+                        });
 
                         #[cfg(feature = "marketplace")]
                         let shop_list = shop_products.read().clone();
@@ -826,14 +839,21 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
                                         "lg:flex-1 flex flex-col overflow-hidden lg:overflow-y-auto scrollbar-minimal min-h-0"
                                     },
                                     div { class: "p-3 sm:p-4 space-y-3.5",
-                                        // Raid Alert Banner
-                                        if let Some(ref raid_ev) = raid_ev_opt {
+                                        // Raid Alert Banner (authorized outgoing host raids only)
+                                        if let Some(ref raid_ev) = raid_ev_opt
+                                            && crate::components::live::chat::is_authorized_outgoing_raid(
+                                                raid_ev,
+                                                &raid_author_hex,
+                                                &raid_stream_coord,
+                                                Some(meta),
+                                            )
+                                        {
                                             LiveRaidCard { event: raid_ev.clone(), compact: false }
                                         }
 
                                         // Video Player / Countdown / Ended Stage inside NIP-36 SensitiveGuard
                                         SensitiveGuard {
-                                            reason: meta.content_warning.clone().map(Some),
+                                            reason: cw_reason.map(Some),
                                             if let Some(ref play_url) = play_url_opt {
                                                 LiveStreamPlayer {
                                                     stream_url: play_url.clone(),
@@ -1227,6 +1247,14 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
                                                 .then_some(on_quick_zap_cb),
                                             on_pin_message: pin_handler,
                                             on_raid_detected: move |ev: Event| {
+                                                if !crate::components::live::chat::is_authorized_outgoing_raid(
+                                                    &ev,
+                                                    &raid_author_for_cb,
+                                                    &raid_coord_for_cb,
+                                                    Some(&raid_meta_for_cb),
+                                                ) {
+                                                    return;
+                                                }
                                                 let newer = latest_raid
                                                     .peek()
                                                     .as_ref()

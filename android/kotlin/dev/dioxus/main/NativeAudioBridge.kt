@@ -41,7 +41,7 @@ import com.google.common.collect.ImmutableList
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelChildren
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -80,8 +80,8 @@ object NativeAudioBridge {
 
     private val speedCycleSteps = floatArrayOf(1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
 
-    private var scopeJob = SupervisorJob()
-    private val scope get() = CoroutineScope(scopeJob + Dispatchers.IO)
+    private val scopeJob = SupervisorJob()
+    private val scope = CoroutineScope(scopeJob + Dispatchers.IO)
 
     private val queue = mutableListOf<NativeQueueItem>()
     private var player: ExoPlayer? = null
@@ -156,9 +156,19 @@ object NativeAudioBridge {
     fun detachService(service: MediaPlaybackService) {
         if (serviceRef?.get() === service) {
             serviceRef = null
-            scopeJob.cancel()
-            scopeJob = SupervisorJob()
+            // Cancel only child coroutines (e.g. in-flight searches) without
+            // permanently cancelling `scopeJob` so subsequent MediaPlaybackService
+            // lifetimes keep `scope` and Android Auto `onSearch` functional.
+            scopeJob.cancelChildren()
         }
+    }
+
+    /** True while MediaPlaybackService is attached with active or pending playback. */
+    @Synchronized
+    fun isForegroundServiceActive(): Boolean {
+        if (serviceRef?.get() == null) return false
+        if (playWhenReady || pendingPrepare) return true
+        return Looper.myLooper() == Looper.getMainLooper() && (player?.isPlaying == true)
     }
 
     @Synchronized
@@ -604,7 +614,7 @@ object NativeAudioBridge {
             .setDataSourceFactory(DefaultDataSource.Factory(context, okHttpDataSourceFactory))
             .build()
         return MediaLibraryService.MediaLibrarySession.Builder(
-            service, player, libraryCallback
+            service, player, createLibraryCallback()
         )
             .setBitmapLoader(bitmapLoader)
             .setSessionActivity(
@@ -783,7 +793,7 @@ object NativeAudioBridge {
     }
 
     @Suppress("UnstableApiUsage")
-    private val libraryCallback: MediaLibraryService.MediaLibrarySession.Callback =
+    private fun createLibraryCallback(): MediaLibraryService.MediaLibrarySession.Callback =
         AutoMediaBridge.buildLibraryCallback(
             getAppContext = { appContext },
             isTrustedController = ::isTrustedMediaController,

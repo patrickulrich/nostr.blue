@@ -239,6 +239,10 @@ pub async fn complete_nostr_connect_pairing_with_cancel(
     if is_cancelled() {
         return Err("NIP-46 pairing was cancelled".to_string());
     }
+    ensure_desktop_fallback_vault_unlocked(login_gen).await?;
+    if is_cancelled() || !session_current(login_gen) {
+        return Err("NIP-46 pairing was cancelled".to_string());
+    }
     crate::platform::storage::set(STORAGE_KEY_BUNKER_URI, &clean_bunker_uri)
         .map_err(|e| format!("Failed to store bunker URI: {e}"))?;
     let app_keys_bech32 = crate::utils::zeroize_string::ZeroizeString(
@@ -281,6 +285,27 @@ pub async fn complete_nostr_connect_pairing_with_cancel(
     );
     run_post_login_init();
     Ok(())
+}
+
+/// Resolve the active NIP-46 transport App Public Key (`npub1...`) for display
+/// and copy in Settings → Account.
+///
+/// Prefers `nostr_connect.local_keys().public_key()` from the live
+/// `SignerType::NostrConnect` session when connected, falling back to
+/// `ZeroizeString`-wrapped `secure_storage` (or legacy plain `storage`) only
+/// when disconnected.
+pub fn get_remote_signer_app_npub() -> Option<String> {
+    if dioxus::core::Runtime::try_current().is_some()
+        && let Some(SignerType::NostrConnect(nc)) =
+            crate::stores::signer::CURRENT_SIGNER.peek().as_ref()
+    {
+        return nc.local_keys().public_key().to_bech32().ok();
+    }
+    let raw = crate::platform::secure_storage::get_secret(STORAGE_KEY_APP_KEYS)
+        .or_else(|| crate::platform::storage::get::<String>(STORAGE_KEY_APP_KEYS).ok())?;
+    let app_keys_str = crate::utils::zeroize_string::ZeroizeString(raw);
+    let keys = Keys::parse(&app_keys_str).ok()?;
+    keys.public_key().to_bech32().ok()
 }
 
 /// Login with NIP-46 remote signer (`bunker://` URI)

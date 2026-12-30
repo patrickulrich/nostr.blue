@@ -39,6 +39,18 @@ async fn read_target_file(repo: &Repository, path: &str, target_ref: &str) -> Re
         .await
 }
 
+/// Upper bound on files inspected from a single remote patch to prevent
+/// unbounded remote fetches on adversarial diffs.
+const MAX_CONFLICT_FILES: usize = 200;
+
+fn is_safe_repo_rel_path(path: &str) -> bool {
+    !path.is_empty()
+        && path != "/dev/null"
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && !path.split('/').any(|seg| seg == ".." || seg == ".")
+}
+
 /// Detect potential merge conflicts by comparing the PR's diff against the
 /// target repository's current `HEAD` (ignoring stale `parent_commit` arguments
 /// unless explicitly passing a branch name).
@@ -59,9 +71,9 @@ pub async fn detect_conflicts(repo: &Repository, diff: &str, base_ref: &str) -> 
         }
     };
 
-    for file in &parsed.files {
+    for file in parsed.files.iter().take(MAX_CONFLICT_FILES) {
         let path = file.display_path();
-        if path.is_empty() || path == "/dev/null" {
+        if !is_safe_repo_rel_path(path) {
             continue;
         }
 
@@ -98,7 +110,7 @@ pub async fn detect_conflicts(repo: &Repository, diff: &str, base_ref: &str) -> 
                 conflict_type: ConflictType::ContextMismatch,
                 details: format!(
                     "Hunk #{} (near line {}) no longer matches target branch: \"{}\"",
-                    first.hunk_index + 1,
+                    first.hunk_index.saturating_add(1),
                     first.old_start,
                     first.expected_preview
                 ),

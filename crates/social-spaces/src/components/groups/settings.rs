@@ -15,8 +15,8 @@ use crate::platform::clipboard::copy_to_clipboard;
 use crate::stores::profiles;
 use crate::stores::social::group_store::{
     add_user_to_group, admin_can, create_invite, delete_group, edit_group_metadata,
-    edit_group_status, get_cached_roles, remove_group_from_user_list, share_invite_uri, Group,
-    GroupAdminPermission,
+    edit_group_status, get_cached_group, get_cached_roles, remove_group_from_user_list,
+    share_invite_uri, Group, GroupAdminPermission,
 };
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
@@ -81,6 +81,31 @@ pub fn GroupSettings(group: Group, current_user: String) -> Element {
     // Delete Group confirmation
     let mut show_delete_confirm = use_signal(|| false);
     let mut deleting_group = use_signal(|| false);
+
+    // Shared group status flags & busy lock across all 4 StatusToggle buttons so
+    // sequential toggles always read the latest committed state and never race.
+    let mut status_flags = use_signal(|| {
+        (
+            group.is_private,
+            group.is_closed,
+            group.is_restricted,
+            group.is_hidden,
+        )
+    });
+    let status_busy = use_signal(|| false);
+    let status_sync_key = (
+        group.relay_url.clone(),
+        group.id.clone(),
+        group.is_private,
+        group.is_closed,
+        group.is_restricted,
+        group.is_hidden,
+    );
+    use_effect(use_reactive(&status_sync_key, move |(_, _, p, c, r, h)| {
+        if !*status_busy.peek() {
+            status_flags.set((p, c, r, h));
+        }
+    }));
 
     let relay_url = group.relay_url.clone();
     let group_id = group.id.clone();
@@ -225,26 +250,38 @@ pub fn GroupSettings(group: Group, current_user: String) -> Element {
                         StatusToggle {
                             label: "Private",
                             description: "Only members can read messages",
-                            group: group.clone(),
+                            relay_url: relay_url.clone(),
+                            group_id: group_id.clone(),
                             field: "private",
+                            status_flags,
+                            status_busy,
                         }
                         StatusToggle {
                             label: "Invite Only (Closed)",
                             description: "Ignore uninvited join requests",
-                            group: group.clone(),
+                            relay_url: relay_url.clone(),
+                            group_id: group_id.clone(),
                             field: "closed",
+                            status_flags,
+                            status_busy,
                         }
                         StatusToggle {
                             label: "Restricted Writes",
                             description: "Only members can post messages",
-                            group: group.clone(),
+                            relay_url: relay_url.clone(),
+                            group_id: group_id.clone(),
                             field: "restricted",
+                            status_flags,
+                            status_busy,
                         }
                         StatusToggle {
                             label: "Hidden",
                             description: "Hide metadata from directory listings",
-                            group: group.clone(),
+                            relay_url: relay_url.clone(),
+                            group_id: group_id.clone(),
                             field: "hidden",
+                            status_flags,
+                            status_busy,
                         }
                     }
                 }
@@ -551,53 +588,56 @@ pub fn GroupSettings(group: Group, current_user: String) -> Element {
 fn StatusToggle(
     label: &'static str,
     description: &'static str,
-    group: Group,
+    relay_url: String,
+    group_id: String,
     field: &'static str,
+    mut status_flags: Signal<(bool, bool, bool, bool)>,
+    mut status_busy: Signal<bool>,
 ) -> Element {
     let toast = consume_toast();
-    let initial = match field {
-        "private" => group.is_private,
-        "closed" => group.is_closed,
-        "restricted" => group.is_restricted,
-        "hidden" => group.is_hidden,
+    let (priv_now, closed_now, rest_now, hid_now) = *status_flags.read();
+    let is_enabled = match field {
+        "private" => priv_now,
+        "closed" => closed_now,
+        "restricted" => rest_now,
+        "hidden" => hid_now,
         _ => false,
     };
-    let mut enabled = use_signal(|| initial);
-    let mut busy = use_signal(|| false);
 
     rsx! {
         button {
             r#type: "button",
-            disabled: *busy.read(),
-            class: if *enabled.read() {
+            disabled: *status_busy.read(),
+            class: if is_enabled {
                 "text-left p-3 rounded-xl border border-blue-500/40 bg-blue-500/8 transition cursor-pointer disabled:opacity-50"
             } else {
                 "text-left p-3 rounded-xl border border-border/60 bg-background hover:bg-accent/40 transition cursor-pointer disabled:opacity-50"
             },
             onclick: move |_| {
-                if *busy.peek() {
+                if *status_busy.peek() {
                     return;
                 }
-                let next = !*enabled.peek();
-                let mut priv_v = group.is_private;
-                let mut closed_v = group.is_closed;
-                let mut rest_v = group.is_restricted;
-                let mut hid_v = group.is_hidden;
+                let relay = relay_url.clone();
+                let gid = group_id.clone();
+                // Always base the delta on the latest committed group state so
+                // sequential toggles never clobber an earlier toggle.
+                let (mut priv_v, mut closed_v, mut rest_v, mut hid_v) =
+                    get_cached_group(&relay, &gid)
+                        .map(|g| (g.is_private, g.is_closed, g.is_restricted, g.is_hidden))
+                        .unwrap_or_else(|| *status_flags.peek());
                 match field {
-                    "private" => priv_v = next,
-                    "closed" => closed_v = next,
-                    "restricted" => rest_v = next,
-                    "hidden" => hid_v = next,
-                    _ => {}
+                    "private" => priv_v = !priv_v,
+                    "closed" => closed_v = !closed_v,
+                    "restricted" => rest_v = !rest_v,
+                    "hidden" => hid_v = !hid_v,
+                    _ => return,
                 }
-                let relay = group.relay_url.clone();
-                let gid = group.id.clone();
                 let toast_c = toast;
-                busy.set(true);
+                status_busy.set(true);
                 spawn(async move {
                     match edit_group_status(&relay, &gid, priv_v, closed_v, rest_v, hid_v).await {
                         Ok(_) => {
-                            enabled.set(next);
+                            status_flags.set((priv_v, closed_v, rest_v, hid_v));
                             toast_c.success(
                                 format!("{label} updated"),
                                 ToastOptions::new().duration(Duration::from_secs(2)),
@@ -608,18 +648,18 @@ fn StatusToggle(
                             ToastOptions::new().duration(Duration::from_secs(3)),
                         ),
                     }
-                    busy.set(false);
+                    status_busy.set(false);
                 });
             },
             div { class: "flex items-center justify-between gap-2",
                 span { class: "text-xs font-semibold text-foreground", "{label}" }
                 span {
-                    class: if *enabled.read() {
+                    class: if is_enabled {
                         "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-blue-500 text-white"
                     } else {
                         "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-muted text-muted-foreground"
                     },
-                    if *enabled.read() { "On" } else { "Off" }
+                    if is_enabled { "On" } else { "Off" }
                 }
             }
             p { class: "text-[11px] text-muted-foreground mt-1", "{description}" }

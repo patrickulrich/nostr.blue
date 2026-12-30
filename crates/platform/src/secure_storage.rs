@@ -98,10 +98,40 @@ pub fn delete_secret(key: &str) -> Result<(), String> {
 /// Clear and zeroize any in-memory secret cache (used on desktop logout so
 /// plaintext secrets do not remain resident in heap memory after sign-out).
 ///
+/// On headless Linux desktop fallback vaults this also zeroizes and drops the
+/// in-memory passphrase-derived master key and locks the vault until re-unlocked.
 /// Never deletes persistent secrets from OS keyring, Android Keystore, or
 /// IndexedDB.
 pub fn clear_memory_cache() {
     backend::clear_memory_cache();
+}
+
+static VAULT_STATE_CHANGE_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Register a UI callback invoked whenever the local encrypted vault
+/// transitions lock/passphrase state (e.g. headless Desktop fallback locking
+/// on logout or unlocking via passphrase).
+pub fn register_vault_state_change_hook(hook: fn()) {
+    let _ = VAULT_STATE_CHANGE_HOOK.set(hook);
+}
+
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub(crate) fn notify_vault_state_changed() {
+    if let Some(hook) = VAULT_STATE_CHANGE_HOOK.get() {
+        hook();
+    }
+}
+
+/// Suspend until a locked headless Desktop fallback vault is unlocked (or reset).
+///
+/// Surfaces the unlock modal via the registered vault state-change hook before
+/// awaiting. Returns immediately on non-desktop targets or when the vault is
+/// already unlocked.
+pub async fn wait_for_desktop_vault_unlock() {
+    #[cfg(feature = "desktop")]
+    {
+        backend::wait_for_desktop_vault_unlock().await;
+    }
 }
 
 /// True when the active secure-storage backend writes to an encrypted store
@@ -160,7 +190,19 @@ pub fn get_or_migrate(key: &str) -> Option<String> {
 /// filesystem I/O onto `tokio::task::spawn_blocking` on native targets and
 /// awaits the encrypted IndexedDB commit on Web WASM.
 pub async fn set_secret_async(key: &str, value: &str) -> Result<(), String> {
-    #[cfg(feature = "native")]
+    #[cfg(feature = "desktop")]
+    {
+        let key = key.to_string();
+        let value = ZeroizeString(value.to_string());
+        let res = tokio::task::spawn_blocking(move || set_secret(&key, &value))
+            .await
+            .map_err(|e| format!("secure_storage::set_secret task failed: {e}"))?;
+        if res.is_err() && backend::desktop_vault_info().locked {
+            notify_vault_state_changed();
+        }
+        res
+    }
+    #[cfg(all(feature = "native", not(feature = "desktop")))]
     {
         let key = key.to_string();
         let value = ZeroizeString(value.to_string());
@@ -182,7 +224,18 @@ pub async fn set_secret_async(key: &str, value: &str) -> Result<(), String> {
 /// Async wrapper around [`delete_secret`] that offloads blocking I/O on native
 /// targets and awaits the encrypted IndexedDB commit on Web WASM.
 pub async fn delete_secret_async(key: &str) -> Result<(), String> {
-    #[cfg(feature = "native")]
+    #[cfg(feature = "desktop")]
+    {
+        let key = key.to_string();
+        let res = tokio::task::spawn_blocking(move || delete_secret(&key))
+            .await
+            .map_err(|e| format!("secure_storage::delete_secret task failed: {e}"))?;
+        if res.is_err() && backend::desktop_vault_info().locked {
+            notify_vault_state_changed();
+        }
+        res
+    }
+    #[cfg(all(feature = "native", not(feature = "desktop")))]
     {
         let key = key.to_string();
         tokio::task::spawn_blocking(move || delete_secret(&key))
@@ -255,9 +308,13 @@ pub async fn enable_web_vault_passphrase(passphrase: &str) -> Result<(), String>
     #[cfg(feature = "desktop")]
     {
         let pass = ZeroizeString(passphrase.to_string());
-        tokio::task::spawn_blocking(move || backend::setup_desktop_passphrase(&pass))
+        let res = tokio::task::spawn_blocking(move || backend::setup_desktop_passphrase(&pass))
             .await
-            .map_err(|e| format!("desktop vault task failed: {e}"))?
+            .map_err(|e| format!("desktop vault task failed: {e}"))?;
+        if res.is_ok() {
+            notify_vault_state_changed();
+        }
+        res
     }
     #[cfg(not(any(all(feature = "web", target_arch = "wasm32"), feature = "desktop")))]
     {
@@ -275,9 +332,13 @@ pub async fn unlock_web_vault_with_passphrase(passphrase: &str) -> Result<(), St
     #[cfg(feature = "desktop")]
     {
         let pass = ZeroizeString(passphrase.to_string());
-        tokio::task::spawn_blocking(move || backend::unlock_desktop_with_passphrase(&pass))
+        let res = tokio::task::spawn_blocking(move || backend::unlock_desktop_with_passphrase(&pass))
             .await
-            .map_err(|e| format!("desktop vault unlock task failed: {e}"))?
+            .map_err(|e| format!("desktop vault unlock task failed: {e}"))?;
+        if res.is_ok() {
+            notify_vault_state_changed();
+        }
+        res
     }
     #[cfg(not(any(all(feature = "web", target_arch = "wasm32"), feature = "desktop")))]
     {
@@ -297,9 +358,13 @@ pub async fn change_web_vault_passphrase(current: &str, next: &str) -> Result<()
     {
         let cur = ZeroizeString(current.to_string());
         let nxt = ZeroizeString(next.to_string());
-        tokio::task::spawn_blocking(move || backend::change_desktop_passphrase(&cur, &nxt))
+        let res = tokio::task::spawn_blocking(move || backend::change_desktop_passphrase(&cur, &nxt))
             .await
-            .map_err(|e| format!("desktop vault change-passphrase task failed: {e}"))?
+            .map_err(|e| format!("desktop vault change-passphrase task failed: {e}"))?;
+        if res.is_ok() {
+            notify_vault_state_changed();
+        }
+        res
     }
     #[cfg(not(any(all(feature = "web", target_arch = "wasm32"), feature = "desktop")))]
     {
@@ -348,9 +413,13 @@ pub async fn reset_locked_web_vault() -> Result<(), String> {
     }
     #[cfg(feature = "desktop")]
     {
-        tokio::task::spawn_blocking(backend::reset_desktop_fallback_vault)
+        let res = tokio::task::spawn_blocking(backend::reset_desktop_fallback_vault)
             .await
-            .map_err(|e| format!("desktop vault reset task failed: {e}"))?
+            .map_err(|e| format!("desktop vault reset task failed: {e}"))?;
+        if res.is_ok() {
+            notify_vault_state_changed();
+        }
+        res
     }
     #[cfg(not(any(all(feature = "web", target_arch = "wasm32"), feature = "desktop")))]
     {
@@ -2176,20 +2245,35 @@ mod backend {
     const SCRYPT_P: u32 = 1;
 
     #[derive(Default)]
-    struct DesktopVaultRuntime {
-        initialized: bool,
-        using_fallback: bool,
-        locked: bool,
-        needs_migration: bool,
-        passphrase_key: Option<Zeroizing<[u8; 32]>>,
-        salt: Option<[u8; 16]>,
+    pub(super) struct DesktopVaultRuntime {
+        pub(super) initialized: bool,
+        pub(super) using_fallback: bool,
+        pub(super) locked: bool,
+        pub(super) needs_migration: bool,
+        pub(super) passphrase_key: Option<Zeroizing<[u8; 32]>>,
+        pub(super) salt: Option<[u8; 16]>,
         /// Temporary plaintext JSON read from a legacy pre-encryption `vault.secure`
         /// waiting for the user to choose a passphrase to encrypt it at rest.
-        legacy_plaintext: Option<BTreeMap<String, ZeroizeString>>,
+        pub(super) legacy_plaintext: Option<BTreeMap<String, ZeroizeString>>,
+    }
+
+    impl DesktopVaultRuntime {
+        /// Zeroize and drop the in-memory passphrase key, salt, and any legacy
+        /// plaintext buffer on logout/account switch, and mark the fallback
+        /// vault locked whenever an encrypted fallback file exists on disk.
+        pub(super) fn clear_fallback_key_for_logout(&mut self, fallback_file_exists: bool) {
+            self.passphrase_key = None;
+            self.salt = None;
+            self.legacy_plaintext = None;
+            if self.using_fallback {
+                self.locked = fallback_file_exists;
+            }
+        }
     }
 
     static VAULT_CACHE: OnceLock<Mutex<Option<BTreeMap<String, ZeroizeString>>>> = OnceLock::new();
     static RUNTIME: OnceLock<Mutex<DesktopVaultRuntime>> = OnceLock::new();
+    static UNLOCK_NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
 
     fn cache() -> &'static Mutex<Option<BTreeMap<String, ZeroizeString>>> {
         VAULT_CACHE.get_or_init(|| Mutex::new(None))
@@ -2197,6 +2281,24 @@ mod backend {
 
     fn runtime() -> &'static Mutex<DesktopVaultRuntime> {
         RUNTIME.get_or_init(|| Mutex::new(DesktopVaultRuntime::default()))
+    }
+
+    fn unlock_notify() -> &'static tokio::sync::Notify {
+        UNLOCK_NOTIFY.get_or_init(tokio::sync::Notify::new)
+    }
+
+    pub async fn wait_for_desktop_vault_unlock() {
+        let notify = unlock_notify();
+        loop {
+            let mut notified = std::pin::pin!(notify.notified());
+            notified.as_mut().enable();
+            let info = desktop_vault_info();
+            if !info.is_desktop_fallback || !info.locked {
+                return;
+            }
+            super::notify_vault_state_changed();
+            notified.await;
+        }
     }
 
     pub fn is_distinct_from_plain_storage() -> bool {
@@ -2230,15 +2332,27 @@ mod backend {
             // Dropping the BTreeMap runs Drop on every ZeroizeString value.
             *guard = None;
         }
+        // Also zeroize and drop any headless fallback master key held in RAM
+        // so logout / account switches never retain decrypted key material.
+        if let Some(mutex) = RUNTIME.get() {
+            let fallback_exists = fallback_path().exists();
+            let mut rt = mutex.lock().unwrap_or_else(|e| e.into_inner());
+            rt.clear_fallback_key_for_logout(fallback_exists);
+        }
     }
 
     pub fn lock_desktop_vault_now() {
         clear_memory_cache();
-        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
-        if rt.using_fallback {
-            rt.passphrase_key = None;
-            rt.locked = true;
+        {
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            if rt.using_fallback {
+                rt.passphrase_key = None;
+                rt.salt = None;
+                rt.legacy_plaintext = None;
+                rt.locked = true;
+            }
         }
+        super::notify_vault_state_changed();
     }
 
     fn keyring_entry() -> Result<keyring::Entry, String> {
@@ -2303,6 +2417,26 @@ mod backend {
     }
 
     pub(super) type DecryptedDesktopVault = (ZeroizeString, Zeroizing<[u8; 32]>, [u8; 16]);
+
+    pub(super) fn decrypt_envelope_with_key(
+        raw: &[u8],
+        key: &[u8; 32],
+    ) -> Result<ZeroizeString, String> {
+        if raw.len() < ENVELOPE_HEADER_LEN + 16 || &raw[..5] != ENVELOPE_MAGIC {
+            return Err("Invalid encrypted desktop vault header".to_string());
+        }
+        let nonce = Nonce::from_slice(&raw[30..42]);
+        let ciphertext = &raw[42..];
+        let cipher = ChaCha20Poly1305::new(key.into());
+        let plain_bytes = Zeroizing::new(
+            cipher
+                .decrypt(nonce, ciphertext)
+                .map_err(|_| "Desktop vault key mismatch".to_string())?,
+        );
+        let json = String::from_utf8(plain_bytes.to_vec())
+            .map_err(|e| format!("Decrypted vault is not valid UTF-8: {e}"))?;
+        Ok(ZeroizeString(json))
+    }
 
     pub(super) fn decrypt_envelope(
         raw: &[u8],
@@ -2449,13 +2583,16 @@ mod backend {
             .map_err(|e| format!("Failed to write encrypted vault file: {e}"))?;
 
         *cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(map);
-        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
-        rt.using_fallback = true;
-        rt.initialized = true;
-        rt.locked = false;
-        rt.needs_migration = false;
-        rt.passphrase_key = Some(key);
-        rt.salt = Some(salt);
+        {
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            rt.using_fallback = true;
+            rt.initialized = true;
+            rt.locked = false;
+            rt.needs_migration = false;
+            rt.passphrase_key = Some(key);
+            rt.salt = Some(salt);
+        }
+        unlock_notify().notify_waiters();
         Ok(())
     }
 
@@ -2475,12 +2612,15 @@ mod backend {
         let map = serde_json::from_str::<BTreeMap<String, ZeroizeString>>(&json)
             .map_err(|e| format!("Corrupt encrypted desktop vault JSON: {e}"))?;
         *cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(map);
-        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
-        rt.using_fallback = true;
-        rt.locked = false;
-        rt.needs_migration = false;
-        rt.passphrase_key = Some(key);
-        rt.salt = Some(salt);
+        {
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            rt.using_fallback = true;
+            rt.locked = false;
+            rt.needs_migration = false;
+            rt.passphrase_key = Some(key);
+            rt.salt = Some(salt);
+        }
+        unlock_notify().notify_waiters();
         Ok(())
     }
 
@@ -2504,23 +2644,29 @@ mod backend {
             .map_err(|e| format!("Failed to re-encrypt desktop vault: {e}"))?;
 
         *cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(map);
-        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
-        rt.passphrase_key = Some(new_key);
-        rt.salt = Some(new_salt);
-        rt.locked = false;
-        rt.needs_migration = false;
+        {
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            rt.passphrase_key = Some(new_key);
+            rt.salt = Some(new_salt);
+            rt.locked = false;
+            rt.needs_migration = false;
+        }
+        unlock_notify().notify_waiters();
         Ok(())
     }
 
     pub fn reset_desktop_fallback_vault() -> Result<(), String> {
         let _ = std::fs::remove_file(fallback_path());
         *cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(BTreeMap::new());
-        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
-        rt.locked = false;
-        rt.needs_migration = false;
-        rt.passphrase_key = None;
-        rt.salt = None;
-        rt.legacy_plaintext = None;
+        {
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            rt.locked = false;
+            rt.needs_migration = false;
+            rt.passphrase_key = None;
+            rt.salt = None;
+            rt.legacy_plaintext = None;
+        }
+        unlock_notify().notify_waiters();
         Ok(())
     }
 
@@ -2549,13 +2695,15 @@ mod backend {
     }
 
     fn load_vault_from_backend() -> Result<LoadedVault, String> {
-        {
+        let locked_fallback = {
             let rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
-            if rt.using_fallback && rt.locked {
-                return Err(
-                    "Desktop fallback vault is locked; unlock with your vault passphrase".to_string(),
-                );
-            }
+            rt.using_fallback && rt.locked
+        };
+        if locked_fallback {
+            super::notify_vault_state_changed();
+            return Err(
+                "Desktop fallback vault is locked; unlock with your vault passphrase".to_string(),
+            );
         }
 
         let mut keyring_error: Option<keyring::Error> = None;
@@ -2583,25 +2731,51 @@ mod backend {
         match std::fs::read(&path) {
             Ok(bytes) => {
                 if bytes.starts_with(ENVELOPE_MAGIC) {
-                    let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
-                    rt.using_fallback = true;
-                    rt.locked = true;
+                    let active_key = {
+                        let rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+                        if !rt.locked {
+                            rt.passphrase_key.as_ref().map(|k| Zeroizing::new(**k))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(key) = active_key
+                        && let Ok(json) = decrypt_envelope_with_key(&bytes, &key)
+                        && let Ok(map) =
+                            serde_json::from_str::<BTreeMap<String, ZeroizeString>>(&json)
+                    {
+                        return Ok(LoadedVault::Confirmed(map));
+                    }
+                    {
+                        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+                        rt.using_fallback = true;
+                        rt.passphrase_key = None;
+                        rt.salt = None;
+                        rt.locked = true;
+                    }
+                    super::notify_vault_state_changed();
                     return Err(
                         "Desktop fallback vault is locked; unlock with your vault passphrase"
                             .to_string(),
                     );
                 }
                 // Legacy plaintext file present: refuse silent plaintext use; require migration.
-                let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
-                rt.using_fallback = true;
-                rt.locked = true;
-                rt.needs_migration = true;
-                if let Ok(text) = String::from_utf8(bytes)
-                    && let Ok(map) =
-                        serde_json::from_str::<BTreeMap<String, ZeroizeString>>(&ZeroizeString(text))
                 {
-                    rt.legacy_plaintext = Some(map);
+                    let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+                    rt.using_fallback = true;
+                    rt.passphrase_key = None;
+                    rt.salt = None;
+                    rt.locked = true;
+                    rt.needs_migration = true;
+                    if let Ok(text) = String::from_utf8(bytes)
+                        && let Ok(map) = serde_json::from_str::<BTreeMap<String, ZeroizeString>>(
+                            &ZeroizeString(text),
+                        )
+                    {
+                        rt.legacy_plaintext = Some(map);
+                    }
                 }
+                super::notify_vault_state_changed();
                 Err("Legacy unencrypted desktop vault requires passphrase encryption".to_string())
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -2696,20 +2870,26 @@ mod backend {
         }
 
         // NEVER write plaintext JSON to `vault.secure`: require an unlocked AEAD key.
-        let (key_copy, salt) = {
+        let key_and_salt = {
             let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
             rt.using_fallback = true;
             match (&rt.passphrase_key, rt.salt) {
-                (Some(k), Some(s)) => (Zeroizing::new(**k), s),
+                (Some(k), Some(s)) if !rt.locked => Some((Zeroizing::new(**k), s)),
                 _ => {
+                    rt.passphrase_key = None;
+                    rt.salt = None;
                     rt.locked = true;
-                    rt.needs_migration = true;
-                    return Err(
-                        "No OS keyring service available; set a local vault passphrase to encrypt secrets at rest"
-                            .to_string(),
-                    );
+                    rt.needs_migration = !path.exists();
+                    None
                 }
             }
+        };
+        let Some((key_copy, salt)) = key_and_salt else {
+            super::notify_vault_state_changed();
+            return Err(
+                "No OS keyring service available; unlock or set a local vault passphrase to encrypt secrets at rest"
+                    .to_string(),
+            );
         };
 
         let encrypted = encrypt_envelope_with_key(json.as_bytes(), &key_copy, &salt)?;
@@ -2974,5 +3154,44 @@ mod tests {
         assert_eq!(&*decrypted, plaintext);
         assert_eq!(out_salt, salt);
         assert!(backend::decrypt_envelope(&enc_def, "wrong passphrase").is_err());
+
+        // Direct key-based decryption succeeds with matching key and fails with wrong key.
+        let decrypted_direct =
+            backend::decrypt_envelope_with_key(&enc_def, &key_def).expect("decrypt with key");
+        assert_eq!(&*decrypted_direct, plaintext);
+        let wrong_key = [0x99u8; 32];
+        assert!(backend::decrypt_envelope_with_key(&enc_def, &wrong_key).is_err());
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn desktop_fallback_logout_zeroizes_master_key_and_locks_when_file_exists() {
+        let mut rt = backend::DesktopVaultRuntime {
+            initialized: true,
+            using_fallback: true,
+            locked: false,
+            needs_migration: false,
+            passphrase_key: Some(zeroize::Zeroizing::new([0xABu8; 32])),
+            salt: Some([0xCDu8; 16]),
+            legacy_plaintext: Some(std::collections::BTreeMap::new()),
+        };
+
+        // When an encrypted fallback file exists on disk, logout wipes the
+        // master key + salt + legacy buffer and marks the fallback vault locked.
+        rt.clear_fallback_key_for_logout(true);
+        assert!(rt.passphrase_key.is_none());
+        assert!(rt.salt.is_none());
+        assert!(rt.legacy_plaintext.is_none());
+        assert!(rt.locked);
+
+        // When no fallback file exists on disk, key material is still wiped
+        // without stranding the vault locked.
+        rt.passphrase_key = Some(zeroize::Zeroizing::new([0x11u8; 32]));
+        rt.salt = Some([0x22u8; 16]);
+        rt.locked = false;
+        rt.clear_fallback_key_for_logout(false);
+        assert!(rt.passphrase_key.is_none());
+        assert!(rt.salt.is_none());
+        assert!(!rt.locked);
     }
 }

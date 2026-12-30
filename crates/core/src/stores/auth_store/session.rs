@@ -152,7 +152,6 @@ fn teardown_cancelled_session() {
     clear_nip46_auth_url();
     crate::lifecycle::run_logout_sync_hooks(account.as_deref());
     crate::stores::signer::clear_signer();
-    crate::platform::secure_storage::clear_memory_cache();
     let teardown_account = account.clone();
     crate::platform::spawn::spawn_forever_catch_unwind("cancel_password_prompt_teardown", async move {
         let _ = nostr_client::set_read_only().await;
@@ -160,6 +159,10 @@ fn teardown_cancelled_session() {
         crate::stores::nwc_store::disconnect_nwc_async(false).await;
         crate::lifecycle::run_pre_clear_auth_hooks().await;
         let _ = crate::lifecycle::run_post_logout_async_hooks(teardown_account).await;
+        // Clear & zeroize secure-storage memory cache AFTER async logout hooks
+        // finish deleting session secrets so headless desktop fallback vaults
+        // can commit deletions before wiping their in-memory master key.
+        crate::platform::secure_storage::clear_memory_cache();
     });
 }
 
@@ -465,6 +468,27 @@ pub(super) async fn stop_and_flush_session_before_supersede() {
     supersede_session();
 }
 
+/// On headless Linux desktop fallback vaults, logout zeroizes the in-memory
+/// passphrase key and locks the vault. Before a newly signed-in or switched
+/// account writes secrets, prompt to unlock the fallback vault and wait for
+/// unlock (aborting cleanly if the session generation changes).
+pub(super) async fn ensure_desktop_fallback_vault_unlocked(
+    expected_gen: u64,
+) -> Result<(), String> {
+    let info = crate::platform::secure_storage::web_vault_info();
+    if !info.is_desktop_fallback || !info.locked {
+        return Ok(());
+    }
+    log::info!(
+        "Desktop fallback vault is locked; awaiting passphrase unlock before continuing sign-in"
+    );
+    crate::platform::secure_storage::wait_for_desktop_vault_unlock().await;
+    if !session_current(expected_gen) {
+        return Err("Session changed while waiting for vault unlock".to_string());
+    }
+    Ok(())
+}
+
 /// Logout and clear credentials.
 ///
 /// Returns an error if local AI chat history could not be cleared so the caller can
@@ -506,9 +530,11 @@ pub async fn logout() -> Result<(), String> {
     // effect can re-populate the reset state while the account is still signed in.
     crate::lifecycle::run_logout_sync_hooks(account.as_deref());
     crate::stores::signer::clear_signer();
+    let post_logout_res = crate::lifecycle::run_post_logout_async_hooks(account).await;
+    // Wipe & zeroize cached secrets and any headless desktop fallback master key
+    // AFTER post-logout async hooks finish deleting session secrets.
     crate::platform::secure_storage::clear_memory_cache();
-    crate::lifecycle::run_post_logout_async_hooks(account).await?;
-    Ok(())
+    post_logout_res
 }
 /// Clear authentication state
 pub fn clear_auth() {
@@ -561,6 +587,7 @@ pub async fn restore_with_password(password: &str) -> Result<(), String> {
                             let res = async {
                                 logout().await?;
                                 let switch_gen = session_generation();
+                                ensure_desktop_fallback_vault_unlocked(switch_gen).await?;
                                 crate::platform::storage::set(
                                     STORAGE_KEY_NCRYPTSEC,
                                     &ncryptsec_owned,
@@ -881,11 +908,13 @@ pub async fn switch_to_account(target_pubkey_hex: &str) -> Result<(), String> {
             public_key,
         } => {
             let switch_gen = session_generation();
-            let _ = crate::platform::secure_storage::set_secret_async(
+            ensure_desktop_fallback_vault_unlocked(switch_gen).await?;
+            crate::platform::secure_storage::set_secret_async(
                 STORAGE_KEY_APP_KEYS,
                 &app_keys,
             )
-            .await;
+            .await
+            .map_err(|e| format!("Failed to store app keys in secure storage: {e}"))?;
             if !session_current(switch_gen) {
                 return Err("Session changed during remote signer switch".to_string());
             }

@@ -4,9 +4,7 @@
 //! Uses NIP-34 RepoState (30618) + forge REST fast-paths before falling back to
 //! `GitService` clone, preserves slashed branch names (`feature/foo`), and exposes
 //! "Find file", "New File", and "Upload" actions inside `CodeRepoShell`.
-use crate::components::code::{
-    decode_git_ref_param, encode_git_ref_param, CodeRepoShell, FuzzyFinder,
-};
+use crate::components::code::{decode_git_ref_param, CodeRepoShell, FuzzyFinder};
 use crate::components::icons;
 use crate::components::{BranchSelector, CodeFileTree, FilePathBreadcrumb, FileTreeSkeleton};
 use crate::hooks::use_stale_guard::use_stale_guard;
@@ -31,7 +29,6 @@ use wasm_bindgen::JsCast;
 pub fn CodeRepoTree(naddr: String, git_ref: String, path: Vec<String>) -> Element {
     let path = path.join("/");
     let decoded_ref = decode_git_ref_param(&git_ref);
-    let encoded_ref = encode_git_ref_param(&decoded_ref);
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| None::<String>);
     let mut files = use_signal(Vec::<FileEntry>::new);
@@ -354,13 +351,13 @@ pub fn CodeRepoTree(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
                     BranchSelector {
                         branches: branches(),
                         tags: tags(),
-                        current_ref: encoded_ref.clone(),
+                        current_ref: decoded_ref.clone(),
                         naddr: naddr.clone(),
                         path: path.clone(),
                     }
                     FilePathBreadcrumb {
                         naddr: naddr.clone(),
-                        git_ref: encoded_ref.clone(),
+                        git_ref: decoded_ref.clone(),
                         path: path.clone(),
                     }
                 }
@@ -393,7 +390,7 @@ pub fn CodeRepoTree(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
                     CodeFileTree {
                         entries: files(),
                         naddr: naddr.clone(),
-                        git_ref: encoded_ref.clone(),
+                        git_ref: decoded_ref.clone(),
                         current_path: path.clone(),
                     }
                 }
@@ -402,7 +399,7 @@ pub fn CodeRepoTree(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
                 FuzzyFinder {
                     files: all_file_paths(),
                     naddr: naddr.clone(),
-                    git_ref: encoded_ref.clone(),
+                    git_ref: decoded_ref.clone(),
                     on_close: move |_| show_fuzzy_finder.set(false),
                 }
             }

@@ -198,6 +198,8 @@ pub fn NestSessionHost() -> Element {
         } else {
             None
         };
+        let expected_author = room_author.clone();
+        let expected_d_tag = room_d_tag.clone();
         use_relay_subscription_to(
             space_filter,
             None,
@@ -207,14 +209,39 @@ pub fn NestSessionHost() -> Element {
                     return;
                 }
                 if let Ok(ms) = parse_meeting_space(event) {
-                    let was_open = NEST_ROOM
+                    if !ms.pubkey.eq_ignore_ascii_case(&expected_author)
+                        || ms.d_tag != expected_d_tag
+                    {
+                        return;
+                    }
+                    let (was_open, prev_created_at) = NEST_ROOM
                         .resolve()
                         .space()
                         .peek()
                         .as_ref()
-                        .is_some_and(|old| old.status != RoomStatus::Closed);
+                        .map(|old| (old.status != RoomStatus::Closed, old.created_at))
+                        .unwrap_or((false, 0));
+                    if ms.created_at < prev_created_at {
+                        return;
+                    }
                     let now_closed = ms.status == RoomStatus::Closed;
                     let joined_now = *NEST_ROOM.resolve().is_joined().peek();
+                    if !now_closed && !is_joinable(&ms) {
+                        log::warn!(
+                            "Rejecting mid-session kind-30312 update for {} with unsafe audio endpoint",
+                            ms.coordinate
+                        );
+                        if joined_now {
+                            nest_room_store::set_audio_error(Some(
+                                "Disconnected: host updated room to a non-public audio endpoint."
+                                    .to_string(),
+                            ));
+                            spawn(async move {
+                                leave_active_nest_session().await;
+                            });
+                        }
+                        return;
+                    }
                     let new_relays = ms.relays.clone();
                     nest_room_store::set_space(Some(ms));
                     if !new_relays.is_empty() {
@@ -429,6 +456,9 @@ pub fn NestSessionHost() -> Element {
                     let auth_url = ms.service_url.clone();
                     let relay_url = ms.endpoint_url.clone().unwrap_or_default();
                     let namespace = format!("nests/{}", ms.coordinate);
+                    let endpoints_safe = nostrblue_protocol::validation::is_public_media_url(
+                        &auth_url,
+                    ) && nostrblue_protocol::validation::is_public_media_url(&relay_url);
                     spawn(async move {
                         let prev_subs = nests_audio::reconnect::tracked_subscriptions(&pid);
                         let _ = nests_audio::room::mute(&pid).await;
@@ -441,6 +471,14 @@ pub fn NestSessionHost() -> Element {
                         nest_room_store::clear_subscribed_pubkeys();
                         nest_room_store::clear_last_frame_at();
                         let _ = nests_audio::room::leave_room(&pid).await;
+                        if !endpoints_safe {
+                            nest_room_store::set_audio_error(Some(
+                                "Disconnected: room audio endpoints are not public HTTPS URLs."
+                                    .to_string(),
+                            ));
+                            leave_active_nest_session().await;
+                            return;
+                        }
                         if *NEST_ROOM.resolve().is_joined().peek()
                             && nests_audio::room::join_room_with_retry(
                                 &pid,

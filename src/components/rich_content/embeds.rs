@@ -237,6 +237,9 @@ pub(super) fn WavlakeTrackRenderer(track_id: String) -> Element {
     let track_resource = use_resource(move || {
         let id = track_id.clone();
         async move {
+            if !crate::services::wavlake::is_valid_wavlake_id(&id) {
+                return Err("Invalid Wavlake track ID".to_string());
+            }
             let api = WavlakeAPI::new();
             api.get_track(&id).await
         }
@@ -341,6 +344,9 @@ pub(super) fn WavlakeAlbumRenderer(album_id: String) -> Element {
     let album_resource = use_resource(move || {
         let id = album_id.clone();
         async move {
+            if !crate::services::wavlake::is_valid_wavlake_id(&id) {
+                return Err("Invalid Wavlake album ID".to_string());
+            }
             let api = WavlakeAPI::new();
             api.get_album(&id).await
         }
@@ -511,6 +517,9 @@ pub(super) fn WavlakeArtistRenderer(artist_id: String) -> Element {
     let artist_resource = use_resource(move || {
         let id = artist_id.clone();
         async move {
+            if !crate::services::wavlake::is_valid_wavlake_id(&id) {
+                return Err("Invalid Wavlake artist ID".to_string());
+            }
             let api = WavlakeAPI::new();
             api.get_artist(&id).await
         }
@@ -625,6 +634,9 @@ pub(super) fn WavlakePlaylistRenderer(playlist_id: String) -> Element {
     let playlist_resource = use_resource(move || {
         let id = playlist_id.clone();
         async move {
+            if !crate::services::wavlake::is_valid_wavlake_id(&id) {
+                return Err("Invalid Wavlake playlist ID".to_string());
+            }
             let api = WavlakeAPI::new();
             api.get_playlist(&id).await
         }
@@ -1699,19 +1711,25 @@ pub(super) fn PodcastEpisodeRenderer(guid: String) -> Element {
 #[component]
 pub(super) fn BitcoinTxRenderer(txid: String) -> Element {
     let mempool_endpoint = crate::stores::settings_store::get_mempool_endpoint();
-    let base_url = mempool_endpoint
-        .trim_end_matches("/api")
-        .trim_end_matches('/');
-    let tx_url = format!("{}/tx/{}", base_url, txid);
+    let tx_url = crate::services::mempool::build_mempool_web_url(&mempool_endpoint, "tx", &txid)
+        .and_then(|u| crate::utils::validation::safe_external_href(&u));
     let truncated = crate::services::mempool::truncate_bitcoin_id(&txid);
-    rsx! {
-        a {
-            href: "{tx_url}",
-            target: "_blank",
-            rel: "noopener noreferrer",
-            class: "inline-flex items-center gap-1.5 px-2 py-1 bg-orange-100 dark:bg-orange-900/30 text-orange-800 dark:text-orange-200 rounded hover:bg-orange-200 dark:hover:bg-orange-800/40 transition text-sm font-mono",
-            onclick: move |e: MouseEvent| e.stop_propagation(),
-            span { "TX: {truncated}" }
+    if let Some(href) = tx_url {
+        rsx! {
+            a {
+                href: "{href}",
+                target: "_blank",
+                rel: "noopener noreferrer",
+                class: "inline-flex items-center gap-1.5 px-2 py-1 bg-orange-100 dark:bg-orange-900/30 text-orange-800 dark:text-orange-200 rounded hover:bg-orange-200 dark:hover:bg-orange-800/40 transition text-sm font-mono",
+                onclick: move |e: MouseEvent| e.stop_propagation(),
+                span { "TX: {truncated}" }
+            }
+        }
+    } else {
+        rsx! {
+            span { class: "inline-flex items-center gap-1.5 px-2 py-1 bg-muted text-muted-foreground rounded text-sm font-mono",
+                span { "TX: {truncated}" }
+            }
         }
     }
 }
@@ -1720,19 +1738,26 @@ pub(super) fn BitcoinTxRenderer(txid: String) -> Element {
 #[component]
 pub(super) fn BitcoinAddressRenderer(address: String) -> Element {
     let mempool_endpoint = crate::stores::settings_store::get_mempool_endpoint();
-    let base_url = mempool_endpoint
-        .trim_end_matches("/api")
-        .trim_end_matches('/');
-    let addr_url = format!("{}/address/{}", base_url, address);
+    let addr_url =
+        crate::services::mempool::build_mempool_web_url(&mempool_endpoint, "address", &address)
+            .and_then(|u| crate::utils::validation::safe_external_href(&u));
     let truncated = crate::services::mempool::truncate_bitcoin_id(&address);
-    rsx! {
-        a {
-            href: "{addr_url}",
-            target: "_blank",
-            rel: "noopener noreferrer",
-            class: "inline-flex items-center gap-1.5 px-2 py-1 bg-orange-100 dark:bg-orange-900/30 text-orange-800 dark:text-orange-200 rounded hover:bg-orange-200 dark:hover:bg-orange-800/40 transition text-sm font-mono",
-            onclick: move |e: MouseEvent| e.stop_propagation(),
-            span { "Addr: {truncated}" }
+    if let Some(href) = addr_url {
+        rsx! {
+            a {
+                href: "{href}",
+                target: "_blank",
+                rel: "noopener noreferrer",
+                class: "inline-flex items-center gap-1.5 px-2 py-1 bg-orange-100 dark:bg-orange-900/30 text-orange-800 dark:text-orange-200 rounded hover:bg-orange-200 dark:hover:bg-orange-800/40 transition text-sm font-mono",
+                onclick: move |e: MouseEvent| e.stop_propagation(),
+                span { "Addr: {truncated}" }
+            }
+        }
+    } else {
+        rsx! {
+            span { class: "inline-flex items-center gap-1.5 px-2 py-1 bg-muted text-muted-foreground rounded text-sm font-mono",
+                span { "Addr: {truncated}" }
+            }
         }
     }
 }

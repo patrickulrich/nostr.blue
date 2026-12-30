@@ -378,12 +378,8 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
         let token = request_guard.current();
         loading_more.set(true);
         spawn(async move {
-            if matches!(src, VertsSessionSource::SingleVideo { .. }) {
-                if *up_next_loaded.peek() {
-                    has_more.set(false);
-                    loading_more.set(false);
-                    return;
-                }
+            let is_single_src = matches!(src, VertsSessionSource::SingleVideo { .. });
+            if is_single_src && !*up_next_loaded.peek() {
                 let anchor_opt = events.peek().first().cloned();
                 if let Some(anchor) = anchor_opt {
                     let existing: HashSet<EventId> =
@@ -394,25 +390,45 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                     }
                     up_next_loaded.set(true);
                     if !next_batch.is_empty() {
+                        let ts: Vec<u64> = next_batch
+                            .iter()
+                            .map(|e| e.created_at.as_secs())
+                            .filter(|t| !is_likely_future_secs(*t))
+                            .collect();
+                        let next_cursor = safe_cursor_from_timestamps(&ts)
+                            .or_else(|| Some(anchor.created_at.as_secs()));
                         let mut cur = events.peek().clone();
-                        // SingleVideoSession invariant: index 0 is never touched or reordered.
+                        // SingleVideoSession invariant: index 0 stays pinned to the
+                        // anchored permalink short; never overwrite `source` to
+                        // `Discover` (which would re-trigger the primary loader and
+                        // replace index 0).
                         cur.extend(next_batch);
                         events.set(cur);
-                        let oldest = events.peek().last().map(|e| e.created_at.as_secs());
-                        oldest_timestamp.set(oldest);
-                        // Switch future pagination cursor to Discover once Up-Next is loaded
-                        // so infinite vertical scrolling continues beyond batch 1.
-                        source.set(VertsSessionSource::Discover);
+                        oldest_timestamp.set(next_cursor);
+                        has_more.set(next_cursor.is_some());
                     } else {
-                        has_more.set(false);
+                        // Allow subsequent pagination to continue into Discover below
+                        // the anchored video if Up-Next returned no author/hashtag hits.
+                        oldest_timestamp.set(Some(anchor.created_at.as_secs()));
+                        has_more.set(true);
                     }
+                } else {
+                    up_next_loaded.set(true);
+                    has_more.set(false);
                 }
                 loading_more.set(false);
                 return;
             }
 
+            // For `SingleVideo` after batch 1 (`up_next_loaded == true`), paginate
+            // Discover windows and append them strictly AFTER index 0.
+            let page_source = if is_single_src {
+                VertsSessionSource::Discover
+            } else {
+                src
+            };
             let until = *oldest_timestamp.peek();
-            let res = load_verts_window_deep(&src, until, wot).await;
+            let res = load_verts_window_deep(&page_source, until, wot).await;
             if request_guard.current() != token {
                 return;
             }
@@ -458,8 +474,9 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
         }
         let remaining = len.saturating_sub(idx + 1);
         let src_is_single = matches!(*source.peek(), VertsSessionSource::SingleVideo { .. });
-        if (src_is_single && !*up_next_loaded.peek() && len == 1)
-            || (!src_is_single && remaining <= 5 && *has_more.peek())
+        let up_next_done = *up_next_loaded.peek();
+        if (src_is_single && !up_next_done && len == 1)
+            || ((!src_is_single || up_next_done) && remaining <= 5 && *has_more.peek())
         {
             trigger_load_more();
         }

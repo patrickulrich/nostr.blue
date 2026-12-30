@@ -21,6 +21,7 @@ fn ensure_audio_chunk_initialized() {
         nostrblue_audio::stores::audio::music_player::init_player();
         nostrblue_audio::stores::downloads::store::init_downloads();
         lifecycle::register_vertical_signal_reset_hook(|| {
+            nostrblue_audio::stores::audio::music_player::reset();
             #[cfg(feature = "podcasts")]
             nostrblue_audio::stores::audio::podcast_subscription::reset();
             nostrblue_audio::stores::audio::podcast_favorites::reset();

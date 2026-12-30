@@ -124,6 +124,11 @@ impl Profile {
     ///   `fetched_at` (undated entries: stubs, NIP-05 seeds, empty
     ///   profiles) — so an infrequent poster's profile is checked at most
     ///   once per TTL instead of on every view.
+    ///
+    /// **Cache integrity invariant**: Because undated entries suppress
+    /// revalidation for `CACHE_TTL_SECONDS` (24h), callers MUST NOT insert
+    /// unsigned, payment-stripped third-party HTTP profile stubs (such as
+    /// social-graph directory summaries) into `PROFILE_CACHE`.
     pub fn needs_revalidation(&self) -> bool {
         let last_check = self
             .last_revalidated_at

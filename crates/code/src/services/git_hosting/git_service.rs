@@ -491,15 +491,23 @@ impl GitService {
                     .find_remote("origin")
                     .or_else(|_| git_repo.remote_anonymous(&clone_url))
                     .map_err(|e| e.to_string())?;
-                let refspecs: Vec<String> = match ref_owned {
-                    Some(r) if !r.is_empty() && r != "HEAD" => vec![
-                        format!("+refs/heads/{r}:refs/heads/{r}"),
-                        format!("+refs/tags/{r}:refs/tags/{r}"),
-                    ],
-                    _ => vec!["+refs/heads/*:refs/remotes/origin/*".to_string()],
+                let fetch_result = match ref_owned {
+                    Some(r) if !r.is_empty() && r != "HEAD" => {
+                        let branch_spec = format!("+refs/heads/{r}:refs/heads/{r}");
+                        let tag_spec = format!("+refs/tags/{r}:refs/tags/{r}");
+                        remote
+                            .fetch(&[branch_spec.as_str()], Some(&mut fetch_opts), None)
+                            .or_else(|_| {
+                                remote.fetch(&[tag_spec.as_str()], Some(&mut fetch_opts), None)
+                            })
+                    }
+                    _ => remote.fetch(
+                        &["+refs/heads/*:refs/remotes/origin/*"],
+                        Some(&mut fetch_opts),
+                        None,
+                    ),
                 };
-                let refs: Vec<&str> = refspecs.iter().map(String::as_str).collect();
-                match remote.fetch(&refs, Some(&mut fetch_opts), None) {
+                match fetch_result {
                     Ok(()) => Ok(()),
                     Err(e) => {
                         if limit_exceeded.load(std::sync::atomic::Ordering::SeqCst) {
@@ -590,7 +598,14 @@ impl GitService {
         let git_ref_str = git_ref.unwrap_or("HEAD").to_string();
         #[cfg(feature = "web")]
         {
-            GitWorkerManager::read_file_bytes(&dir, filepath, &git_ref_str).await
+            match GitWorkerManager::read_file_bytes(&dir, filepath, &git_ref_str).await {
+                Ok(bytes) => Ok(bytes),
+                Err(_) if git_ref_str != "HEAD" => {
+                    let _ = self.fetch_ref(repo, Some(&git_ref_str), 1).await;
+                    GitWorkerManager::read_file_bytes(&dir, filepath, &git_ref_str).await
+                }
+                Err(e) => Err(e),
+            }
         }
         #[cfg(all(
             not(feature = "web"),
@@ -599,11 +614,32 @@ impl GitService {
         {
             let filepath = filepath.to_string();
             let dir_clone = Self::native_path(&dir);
-            tokio::task::spawn_blocking(move || {
-                crate::services::git_native::read_file_bytes(&dir_clone, &filepath, &git_ref_str)
+            let res = tokio::task::spawn_blocking({
+                let dir_clone = dir_clone.clone();
+                let filepath = filepath.clone();
+                let git_ref_str = git_ref_str.clone();
+                move || {
+                    crate::services::git_native::read_file_bytes(&dir_clone, &filepath, &git_ref_str)
+                }
             })
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+            match res {
+                Ok(bytes) => Ok(bytes),
+                Err(_) if git_ref_str != "HEAD" => {
+                    let _ = self.fetch_ref(repo, Some(&git_ref_str), 1).await;
+                    tokio::task::spawn_blocking(move || {
+                        crate::services::git_native::read_file_bytes(
+                            &dir_clone,
+                            &filepath,
+                            &git_ref_str,
+                        )
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?
+                }
+                Err(e) => Err(e),
+            }
         }
         #[cfg(not(any(feature = "web", feature = "desktop", feature = "mobile_platform")))]
         {
@@ -623,7 +659,14 @@ impl GitService {
         let git_ref_str = git_ref.unwrap_or("HEAD").to_string();
         #[cfg(feature = "web")]
         {
-            GitWorkerManager::read_file(&dir, filepath, &git_ref_str).await
+            match GitWorkerManager::read_file(&dir, filepath, &git_ref_str).await {
+                Ok(content) => Ok(content),
+                Err(_) if git_ref_str != "HEAD" => {
+                    let _ = self.fetch_ref(repo, Some(&git_ref_str), 1).await;
+                    GitWorkerManager::read_file(&dir, filepath, &git_ref_str).await
+                }
+                Err(e) => Err(e),
+            }
         }
         #[cfg(all(
             not(feature = "web"),
@@ -632,11 +675,26 @@ impl GitService {
         {
             let filepath = filepath.to_string();
             let dir_clone = Self::native_path(&dir);
-            tokio::task::spawn_blocking(move || {
-                crate::services::git_native::read_file(&dir_clone, &filepath, &git_ref_str)
+            let res = tokio::task::spawn_blocking({
+                let dir_clone = dir_clone.clone();
+                let filepath = filepath.clone();
+                let git_ref_str = git_ref_str.clone();
+                move || crate::services::git_native::read_file(&dir_clone, &filepath, &git_ref_str)
             })
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+            match res {
+                Ok(content) => Ok(content),
+                Err(_) if git_ref_str != "HEAD" => {
+                    let _ = self.fetch_ref(repo, Some(&git_ref_str), 1).await;
+                    tokio::task::spawn_blocking(move || {
+                        crate::services::git_native::read_file(&dir_clone, &filepath, &git_ref_str)
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?
+                }
+                Err(e) => Err(e),
+            }
         }
         #[cfg(not(any(feature = "web", feature = "desktop", feature = "mobile_platform")))]
         {
@@ -706,7 +764,14 @@ impl GitService {
         let git_ref_str = git_ref.unwrap_or("HEAD").to_string();
         #[cfg(feature = "web")]
         {
-            let mut log = GitWorkerManager::get_log(&dir, &git_ref_str, count).await?;
+            let mut log = match GitWorkerManager::get_log(&dir, &git_ref_str, count).await {
+                Ok(entries) => entries,
+                Err(_) if git_ref_str != "HEAD" => {
+                    let _ = self.fetch_ref(repo, Some(&git_ref_str), count).await;
+                    GitWorkerManager::get_log(&dir, &git_ref_str, count).await?
+                }
+                Err(e) => return Err(e),
+            };
             if log.len() <= 1
                 && count > 1
                 && self.fetch_ref(repo, git_ref, count).await.is_ok()
@@ -722,13 +787,29 @@ impl GitService {
         ))]
         {
             let dir_clone = Self::native_path(&dir);
-            let mut log = tokio::task::spawn_blocking({
+            let first = tokio::task::spawn_blocking({
                 let dir_clone = dir_clone.clone();
                 let git_ref_str = git_ref_str.clone();
                 move || crate::services::git_native::get_log(&dir_clone, &git_ref_str, count)
             })
             .await
-            .map_err(|e| e.to_string())??;
+            .map_err(|e| e.to_string())?;
+            let mut log = match first {
+                Ok(entries) => entries,
+                Err(_) if git_ref_str != "HEAD" => {
+                    let _ = self.fetch_ref(repo, Some(&git_ref_str), count).await;
+                    tokio::task::spawn_blocking({
+                        let dir_clone = dir_clone.clone();
+                        let git_ref_str = git_ref_str.clone();
+                        move || {
+                            crate::services::git_native::get_log(&dir_clone, &git_ref_str, count)
+                        }
+                    })
+                    .await
+                    .map_err(|e| e.to_string())??
+                }
+                Err(e) => return Err(e),
+            };
             if log.len() <= 1
                 && count > 1
                 && self.fetch_ref(repo, git_ref, count).await.is_ok()
@@ -823,7 +904,14 @@ impl GitService {
         }
         #[cfg(feature = "web")]
         {
-            let content = GitWorkerManager::read_file(&dir, filepath, &git_ref_str).await?;
+            let content = match GitWorkerManager::read_file(&dir, filepath, &git_ref_str).await {
+                Ok(c) => c,
+                Err(_) if git_ref_str != "HEAD" => {
+                    let _ = self.fetch_ref(repo, Some(&git_ref_str), 1).await;
+                    GitWorkerManager::read_file(&dir, filepath, &git_ref_str).await?
+                }
+                Err(e) => return Err(e),
+            };
             let latest = GitWorkerManager::get_log(&dir, &git_ref_str, 1)
                 .await
                 .ok()
@@ -875,7 +963,14 @@ impl GitService {
         let git_ref_str = git_ref.unwrap_or("HEAD").to_string();
         #[cfg(feature = "web")]
         {
-            GitWorkerManager::list_all_paths(&dir, &git_ref_str).await
+            match GitWorkerManager::list_all_paths(&dir, &git_ref_str).await {
+                Ok(paths) => Ok(paths),
+                Err(_) if git_ref_str != "HEAD" => {
+                    let _ = self.fetch_ref(repo, Some(&git_ref_str), 1).await;
+                    GitWorkerManager::list_all_paths(&dir, &git_ref_str).await
+                }
+                Err(e) => Err(e),
+            }
         }
         #[cfg(all(
             not(feature = "web"),
@@ -883,11 +978,25 @@ impl GitService {
         ))]
         {
             let dir_clone = Self::native_path(&dir);
-            tokio::task::spawn_blocking(move || {
-                crate::services::git_native::list_all_paths(&dir_clone, &git_ref_str)
+            let res = tokio::task::spawn_blocking({
+                let dir_clone = dir_clone.clone();
+                let git_ref_str = git_ref_str.clone();
+                move || crate::services::git_native::list_all_paths(&dir_clone, &git_ref_str)
             })
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+            match res {
+                Ok(paths) => Ok(paths),
+                Err(_) if git_ref_str != "HEAD" => {
+                    let _ = self.fetch_ref(repo, Some(&git_ref_str), 1).await;
+                    tokio::task::spawn_blocking(move || {
+                        crate::services::git_native::list_all_paths(&dir_clone, &git_ref_str)
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?
+                }
+                Err(e) => Err(e),
+            }
         }
         #[cfg(not(any(feature = "web", feature = "desktop", feature = "mobile_platform")))]
         {

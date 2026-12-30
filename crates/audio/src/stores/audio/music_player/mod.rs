@@ -173,6 +173,14 @@ const STORAGE_KEY_SHOW_PREFS_PREFIX: &str = "podcast_show_prefs:";
 static VOLUME_PERSIST_GEN: AtomicU64 = AtomicU64::new(0);
 static QUEUE_SAVE_GEN: AtomicU64 = AtomicU64::new(0);
 const PROGRESS_STEP_SECS: u64 = 5;
+/// Whether `init_player()` should restore the persisted queue snapshot.
+/// Returns `false` if a track was already loaded or started playing (e.g., an
+/// embedded track played before the lazy audio chunk finished initializing),
+/// preventing the persisted queue from clobbering active playback.
+fn should_restore_persisted_queue(state: &MusicPlayerState) -> bool {
+    state.current_track.is_none() && state.playlist.is_empty() && !state.is_playing
+}
+
 /// Initialize music player from localStorage
 pub fn init_player() {
     let mut state = MUSIC_PLAYER.write();
@@ -195,7 +203,8 @@ pub fn init_player() {
         #[cfg(feature = "mobile_platform")]
         let _ = android_media::set_voice_boost(voice_boost);
     }
-    if let Some(queue) = super::queue_state::load_queue()
+    if should_restore_persisted_queue(&state)
+        && let Some(queue) = super::queue_state::load_queue()
         && !queue.playlist.is_empty() {
             let idx = queue.current_index.min(queue.playlist.len() - 1);
             state.playlist = queue.playlist;
@@ -1841,6 +1850,47 @@ pub fn close_player() {
         clear_music_status().await;
     });
 }
+
+/// Synchronously stop active playback and clear player state on account logout.
+///
+/// Keeps `MUSIC_PLAYER`, `AUDIO_PLAYER_CHROME`, `PLAYBACK_SNAPSHOT`, and the
+/// native Android ExoPlayer bridge in sync without spawning async tasks (safe
+/// to invoke from synchronous vertical reset hooks and unit tests).
+pub fn reset() {
+    let (volume, is_muted, playback_speed, skip_silence, voice_boost) = {
+        let mut state = MUSIC_PLAYER.write();
+        restore_pre_fade_volume(&mut state);
+        (
+            state.volume,
+            state.is_muted,
+            state.playback_speed,
+            state.skip_silence,
+            state.voice_boost,
+        )
+    };
+    let fresh = MusicPlayerState {
+        volume,
+        is_muted,
+        playback_speed,
+        skip_silence,
+        voice_boost,
+        ..MusicPlayerState::default()
+    };
+    *MUSIC_PLAYER.write() = fresh;
+    *nostrblue_core::lifecycle::AUDIO_PLAYER_CHROME.write() =
+        nostrblue_core::lifecycle::AudioPlayerChrome::default();
+    *nostrblue_core::lifecycle::PLAYBACK_SNAPSHOT.write() =
+        nostrblue_core::lifecycle::PlaybackSnapshot::default();
+    #[cfg(feature = "mobile_platform")]
+    {
+        if let Err(e) = android_media::stop() {
+            log::error!("Failed to stop native Android playback on logout: {}", e);
+        }
+        if let Err(e) = android_media::clear_queue() {
+            log::error!("Failed to clear native Android playback queue on logout: {}", e);
+        }
+    }
+}
 fn sync_chrome_from_store() {
     let store = MUSIC_PLAYER.resolve();
     let is_visible = *store.is_visible().peek();
@@ -2395,3 +2445,61 @@ pub fn sync_native_playback_snapshot(snapshot: AndroidPlaybackSnapshot) {
 
 #[cfg(test)]
 mod snapshot_sync_tests;
+
+#[cfg(test)]
+mod init_guard_tests {
+    use super::*;
+
+    fn dummy_track(id: &str) -> MusicTrack {
+        MusicTrack {
+            id: id.to_string(),
+            title: "Embedded Track".to_string(),
+            artist: "Artist".to_string(),
+            album: None,
+            media_url: "https://audio.example.com/track.mp3".to_string(),
+            album_art_url: None,
+            artist_art_url: None,
+            duration: Some(180),
+            artist_id: None,
+            album_id: None,
+            artist_npub: None,
+            msat_total: None,
+            created_at: None,
+            source: TrackSource::Wavlake {
+                artist_id: "artist-1".to_string(),
+                album_id: "album-1".to_string(),
+            },
+            is_podcast: false,
+            is_live_stream: false,
+            value_block: None,
+            chapters_url: None,
+            transcripts: Vec::new(),
+            description: None,
+            alternate_enclosures: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn persisted_queue_restore_skips_when_track_already_loaded_or_playing() {
+        let empty = MusicPlayerState::default();
+        assert!(should_restore_persisted_queue(&empty));
+
+        let with_track = MusicPlayerState {
+            current_track: Some(dummy_track("embedded-1")),
+            ..MusicPlayerState::default()
+        };
+        assert!(!should_restore_persisted_queue(&with_track));
+
+        let with_playlist = MusicPlayerState {
+            playlist: vec![dummy_track("embedded-2")],
+            ..MusicPlayerState::default()
+        };
+        assert!(!should_restore_persisted_queue(&with_playlist));
+
+        let playing = MusicPlayerState {
+            is_playing: true,
+            ..MusicPlayerState::default()
+        };
+        assert!(!should_restore_persisted_queue(&playing));
+    }
+}

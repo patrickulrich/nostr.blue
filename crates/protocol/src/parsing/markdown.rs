@@ -1022,36 +1022,77 @@ fn decode_ascii_percent(input: &str) -> String {
     out
 }
 
+/// Trim leading/trailing whitespace and C0/Unicode control characters matching
+/// WHATWG URL preprocessing.
+fn trim_url_edges(value: &str) -> &str {
+    value.trim_matches(|c: char| c.is_whitespace() || c.is_control())
+}
+
+/// Returns `true` when `value` is a protocol-relative URL (including leading
+/// whitespace/control padding or backslash variants such as `" //evil"`,
+/// `"/\\evil"`, `"\\/evil"`, `"\\\\evil"`, or `"\\evil"`) that browsers
+/// normalize into scheme-relative network navigations or loads.
+fn is_protocol_relative_url(value: &str) -> bool {
+    let trimmed = trim_url_edges(value);
+    if trimmed.is_empty() {
+        return false;
+    }
+    // WHATWG URL parsing strips ASCII tabs, CR, and LF anywhere in the input.
+    let stripped: String = trimmed
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 2
+        && matches!(bytes[0], b'/' | b'\\')
+        && matches!(bytes[1], b'/' | b'\\')
+    {
+        return true;
+    }
+    bytes.first() == Some(&b'\\')
+}
+
 /// Returns `true` when a URL targets the internal `/__nsite__/` Service Worker
-/// namespace (via relative path, path traversal, percent-encoding, or same-host
-/// absolute URL).
+/// namespace (via relative path, path traversal, backslash normalization,
+/// percent-encoding, or same-host absolute URL).
 fn is_forbidden_nsite_url(value: &str) -> bool {
-    let trimmed = value.trim();
+    let trimmed = trim_url_edges(value);
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        if let Some((_, rest)) = lower.split_once("://")
-            && let Some(slash_idx) = rest.find('/')
-        {
-            let decoded_path = decode_ascii_percent(&rest[slash_idx..]).to_ascii_lowercase();
-            return decoded_path.starts_with("/__nsite__")
-                || decoded_path.contains("/__nsite__/");
-        }
-        return false;
-    }
+    let cleaned: String = trimmed
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let lower = cleaned.to_ascii_lowercase();
     if lower.starts_with("mailto:") {
         return false;
     }
-    let decoded = decode_ascii_percent(&lower).to_ascii_lowercase();
+    let normalized = lower.replace('\\', "/");
+    if normalized.starts_with("http://") || normalized.starts_with("https://") {
+        if let Some((_, rest)) = normalized.split_once("://")
+            && let Some(slash_idx) = rest.find('/')
+        {
+            let decoded_path = decode_ascii_percent(&rest[slash_idx..])
+                .to_ascii_lowercase()
+                .replace('\\', "/");
+            return decoded_path
+                .split(['/', '?', '#'])
+                .any(|seg| seg == "__nsite__")
+                || decoded_path.contains("/__nsite__");
+        }
+        return false;
+    }
+    let decoded = decode_ascii_percent(&normalized)
+        .to_ascii_lowercase()
+        .replace('\\', "/");
     decoded.contains("__nsite__")
 }
 
 /// Resolve a safe relative image `src` against a validated `https://.../` base URL.
 fn resolve_relative_image_src(src: &str, raw_base: &str) -> Option<String> {
-    let trimmed = src.trim();
-    if trimmed.is_empty() {
+    let trimmed = trim_url_edges(src);
+    if trimmed.is_empty() || is_protocol_relative_url(trimmed) {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -1311,7 +1352,7 @@ pub(crate) fn sanitize_html_with_options_and_image_base(
                 .then_some(Cow::Borrowed(value));
             }
             if element == "img" && attribute == "src" {
-                if value.starts_with("//") || is_forbidden_nsite_url(value) {
+                if is_protocol_relative_url(value) || is_forbidden_nsite_url(value) {
                     return None;
                 }
                 if let Some(ref base) = image_base
@@ -1321,14 +1362,16 @@ pub(crate) fn sanitize_html_with_options_and_image_base(
                 }
             }
             if element == "a" && attribute == "href" {
-                // Reject protocol-relative URLs (e.g. `//evil.example`) and any
-                // link targeting the internal `/__nsite__/` Service Worker namespace.
-                if value.starts_with("//") || is_forbidden_nsite_url(value) {
+                // Reject protocol-relative URLs (including whitespace-padded or
+                // backslash-normalized variants like `" //evil"`, `"/\\evil"`,
+                // `"\\evil"`) and any link targeting the internal `/__nsite__/`
+                // Service Worker namespace.
+                if is_protocol_relative_url(value) || is_forbidden_nsite_url(value) {
                     return None;
                 }
                 // Prefix EVERY in-document fragment (including `#fn*` / `#en*`)
                 // so jump links match `id_prefix("user-content-")` on DOM targets.
-                if let Some(frag) = value.strip_prefix('#')
+                if let Some(frag) = trim_url_edges(value).strip_prefix('#')
                     && !frag.is_empty()
                     && !frag.starts_with("user-content-")
                 {
@@ -1774,5 +1817,36 @@ Key quote about sovereign publishing lives here."#;
         assert!(html.contains(r#"rel="noopener noreferrer""#), "rel missing: {html}");
         assert!(!html.contains("javascript:"), "javascript scheme leaked: {html}");
         assert!(!html.contains("<script"), "script tag leaked: {html}");
+    }
+
+    #[test]
+    fn sanitize_blocks_protocol_relative_and_nsite_backslash_bypasses() {
+        let payloads = [
+            r#"<a href=" //evil.com/phish">space-proto-rel</a>"#,
+            "<a href=\"\t//evil.com/phish\">tab-proto-rel</a>",
+            r#"<a href="/\evil.com/phish">slash-backslash</a>"#,
+            r#"<a href="\/evil.com/phish">backslash-slash</a>"#,
+            r#"<a href="\evil.com/phish">leading-backslash</a>"#,
+            r#"<a href="\\evil.com/phish">double-backslash</a>"#,
+            r#"<img src=" //evil.com/pixel.png">"#,
+            r#"<img src="/\evil.com/pixel.png">"#,
+            r#"<img src="\evil.com/pixel.png">"#,
+            r#"<a href="/__nsite__/..\evil">nsite-backslash-rel</a>"#,
+            r#"<a href="https://nostr.blue\__nsite__\s-123/index.html">nsite-backslash-abs</a>"#,
+            r#"<a href="https://nostr.blue/%5c__nsite__/s-123">nsite-pct-backslash</a>"#,
+            r#"<a href="https://nostr.blue/foo/../__nsite__">nsite-traversal-abs</a>"#,
+        ];
+        for payload in payloads {
+            let cleaned = sanitize_html(payload);
+            assert!(
+                !cleaned.contains("href=") && !cleaned.contains("src="),
+                "bypass survived in `{cleaned}` for payload `{payload}`"
+            );
+        }
+
+        // Legitimate links remain intact.
+        let safe = sanitize_html(r#"<a href="https://example.com/ok">ok</a> <a href="/wiki/nsite">wiki</a>"#);
+        assert!(safe.contains(r#"href="https://example.com/ok""#), "{safe}");
+        assert!(safe.contains(r#"href="/wiki/nsite""#), "{safe}");
     }
 }

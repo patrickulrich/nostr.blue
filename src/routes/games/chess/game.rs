@@ -4,6 +4,8 @@
 //! `use_relay_subscription_to` on `chess_relay_urls()`, `use_stale_guard()`,
 //! semantic status styling, and 3-day Abandonment Victory claim.
 
+use std::collections::HashMap;
+
 use nostrblue_protocol::CompactSortExt;
 use dioxus::prelude::*;
 use dioxus::core::Task;
@@ -12,7 +14,7 @@ use nostr_sdk::prelude::{EventId, PublicKey};
 use crate::components::chess::ChessBoard;
 use crate::components::icons::{ArrowLeftIcon, AwardIcon, CrownIcon, SpinnerIcon};
 use crate::components::modal::{DialogTitle, ModalSize};
-use crate::components::Modal;
+use crate::components::{Modal, UserAvatar};
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::hooks::{use_pinned_since, use_relay_subscription_to};
 use crate::routes::Route;
@@ -34,26 +36,41 @@ fn resolve_display_name(pubkey: &PublicKey) -> String {
     crate::utils::format::truncate_pubkey(&pk_hex)
 }
 
+fn resolve_avatar_picture(pubkey: &PublicKey) -> Option<String> {
+    let pk_hex = pubkey.to_hex();
+    crate::stores::profiles::get_cached_profile_tracked(&pk_hex).and_then(|p| p.picture)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn merge_and_reconstruct(
     incoming: &[nostr::event::Event],
     expected_game_id: Option<EventId>,
     my_pubkey: Option<PublicKey>,
+    record_live_observed: bool,
     mut game_events: Signal<Vec<nostr::event::Event>>,
+    mut observed_timestamps: Signal<HashMap<EventId, u64>>,
     mut game_state: Signal<GameState>,
     mut viewer_role: Signal<ViewerRole>,
     mut start_event_id: Signal<Option<EventId>>,
     mut head_event_id: Signal<Option<EventId>>,
     mut last_move_at: Signal<u64>,
+    mut abandonment_anchor_at: Signal<u64>,
+    mut opponent_has_participated: Signal<bool>,
+    mut white_player_pubkey: Signal<Option<PublicKey>>,
+    mut black_player_pubkey: Signal<Option<PublicKey>>,
     mut opponent_pubkey: Signal<Option<PublicKey>>,
     mut draw_offered_by_opponent: Signal<bool>,
     mut desync_warning: Signal<Option<String>>,
     mut game_title: Signal<String>,
 ) -> bool {
+    let now = crate::platform::timestamp::now_secs();
     {
         let mut stored = game_events.write();
         for ev in incoming {
             if !stored.iter().any(|existing| existing.id == ev.id) {
+                if record_live_observed {
+                    observed_timestamps.write().entry(ev.id).or_insert(now);
+                }
                 stored.push(ev.clone());
             }
         }
@@ -72,10 +89,13 @@ fn merge_and_reconstruct(
     }
 
     let snapshot_events = game_events.peek().clone();
-    let Ok(reconstructed) = crate::stores::chess::state_reconstructor::reconstruct_for_game(
+    let observed_snapshot = observed_timestamps.peek().clone();
+    let Ok(reconstructed) = crate::stores::chess::state_reconstructor::reconstruct_for_game_at(
         &snapshot_events,
         expected_game_id.as_ref(),
         my_pubkey.as_ref(),
+        Some(now),
+        Some(&observed_snapshot),
     ) else {
         return false;
     };
@@ -98,18 +118,20 @@ fn merge_and_reconstruct(
         game_state.set(reconstructed.game_state);
         head_event_id.set(Some(reconstructed.head_event_id));
         last_move_at.set(reconstructed.last_move_at);
+        abandonment_anchor_at.set(reconstructed.abandonment_anchor_at);
+        opponent_has_participated.set(reconstructed.opponent_has_participated);
     }
 
     viewer_role.set(reconstructed.viewer_role);
     start_event_id.set(Some(reconstructed.start_event_id));
+    white_player_pubkey.set(reconstructed.white_pubkey);
+    black_player_pubkey.set(reconstructed.black_pubkey);
 
     if let Some(my_pk) = my_pubkey {
-        let opponent = if reconstructed.white_pubkey == my_pk {
-            reconstructed.black_pubkey
-        } else if reconstructed.black_pubkey == Some(my_pk) {
-            Some(reconstructed.white_pubkey)
-        } else {
-            None
+        let opponent = match reconstructed.viewer_role {
+            ViewerRole::WhitePlayer => reconstructed.black_pubkey,
+            ViewerRole::BlackPlayer => reconstructed.white_pubkey,
+            ViewerRole::Spectator => None,
         };
         opponent_pubkey.set(opponent);
         draw_offered_by_opponent.set(
@@ -122,7 +144,11 @@ fn merge_and_reconstruct(
         draw_offered_by_opponent.set(false);
     }
 
-    let w = resolve_display_name(&reconstructed.white_pubkey);
+    let w = reconstructed
+        .white_pubkey
+        .as_ref()
+        .map(resolve_display_name)
+        .unwrap_or_else(|| "Waiting...".to_string());
     let b = reconstructed
         .black_pubkey
         .as_ref()
@@ -139,6 +165,51 @@ fn merge_and_reconstruct(
 }
 
 #[component]
+fn ChessPlayerBar(pubkey: Option<PublicKey>, is_white: bool, is_turn: bool) -> Element {
+    let display_name = pubkey
+        .as_ref()
+        .map(resolve_display_name)
+        .unwrap_or_else(|| "Waiting for opponent...".to_string());
+    let avatar_pic = pubkey.as_ref().and_then(resolve_avatar_picture);
+    let pk_hex = pubkey.as_ref().map(|pk| pk.to_hex());
+    let color_label = if is_white { "White" } else { "Black" };
+
+    rsx! {
+        div { class: "flex items-center justify-between gap-2 px-1 py-1",
+            div { class: "flex items-center gap-2.5 min-w-0",
+                if let Some(hex) = pk_hex {
+                    UserAvatar {
+                        picture: avatar_pic,
+                        name: display_name.clone(),
+                        author_pubkey: Some(hex),
+                        class: "w-7 h-7 rounded-full shrink-0".to_string(),
+                    }
+                } else {
+                    div { class: "w-7 h-7 rounded-full bg-muted border border-border flex items-center justify-center text-xs text-muted-foreground shrink-0",
+                        "?"
+                    }
+                }
+                div {
+                    class: if is_white {
+                        "w-3 h-3 rounded-full bg-white border border-border shrink-0"
+                    } else {
+                        "w-3 h-3 rounded-full bg-zinc-800 border border-border shrink-0"
+                    },
+                    title: "{color_label}",
+                }
+                span { class: "text-sm font-medium text-foreground truncate", "{display_name}" }
+                span { class: "text-xs text-muted-foreground shrink-0", "({color_label})" }
+            }
+            if is_turn {
+                span { class: "px-2 py-0.5 text-[11px] font-semibold rounded-full bg-primary/12 text-primary shrink-0",
+                    "To move"
+                }
+            }
+        }
+    }
+}
+
+#[component]
 pub fn ChessGameDetail(game_id: String) -> Element {
     let open = use_signal(|| true);
     let game_state: Signal<GameState> = use_signal(GameState::new_game);
@@ -148,12 +219,17 @@ pub fn ChessGameDetail(game_id: String) -> Element {
     let start_event_id: Signal<Option<EventId>> = use_signal(|| None);
     let head_event_id: Signal<Option<EventId>> = use_signal(|| None);
     let last_move_at: Signal<u64> = use_signal(|| 0);
+    let abandonment_anchor_at: Signal<u64> = use_signal(|| 0);
+    let opponent_has_participated: Signal<bool> = use_signal(|| false);
+    let white_player_pubkey: Signal<Option<PublicKey>> = use_signal(|| None);
+    let black_player_pubkey: Signal<Option<PublicKey>> = use_signal(|| None);
     let opponent_pubkey: Signal<Option<PublicKey>> = use_signal(|| None);
     let publish_error: Signal<Option<String>> = use_signal(|| None);
     let desync_warning: Signal<Option<String>> = use_signal(|| None);
     let mut show_resign_confirm = use_signal(|| false);
     let mut draw_offered_by_opponent: Signal<bool> = use_signal(|| false);
     let mut game_events: Signal<Vec<nostr::event::Event>> = use_signal(Vec::new);
+    let observed_timestamps: Signal<HashMap<EventId, u64>> = use_signal(HashMap::new);
 
     let mut poll_task: Signal<Option<Task>> = use_signal(|| None);
     let guard = use_stale_guard();
@@ -169,20 +245,43 @@ pub fn ChessGameDetail(game_id: String) -> Element {
         .and_then(|pk| PublicKey::from_hex(&pk).ok());
 
     let move_count = game_state.read().san_list().len();
+    let side_to_move = game_state.read().side_to_move();
     let is_game_over = game_state.read().is_game_over()
         || game_title.read().contains("Game Over");
     let is_interactive = !matches!(*viewer_role.read(), ViewerRole::Spectator) && !is_game_over;
+    let both_seats_bound =
+        white_player_pubkey.read().is_some() && black_player_pubkey.read().is_some();
     let is_my_turn = match *viewer_role.read() {
         ViewerRole::WhitePlayer => move_count.is_multiple_of(2),
         ViewerRole::BlackPlayer => !move_count.is_multiple_of(2),
         ViewerRole::Spectator => false,
     };
-    let last_ts = *last_move_at.read();
+    let anchor_ts = *abandonment_anchor_at.read();
     let can_claim_abandonment = is_interactive
+        && both_seats_bound
         && !is_my_turn
         && move_count > 0
-        && last_ts > 0
-        && crate::platform::timestamp::now_secs().saturating_sub(last_ts) >= ABANDONMENT_CLAIM_SECS;
+        && *opponent_has_participated.read()
+        && anchor_ts > 0
+        && crate::platform::timestamp::now_secs().saturating_sub(anchor_ts) >= ABANDONMENT_CLAIM_SECS;
+
+    // Prefetch Nostr profiles for both players so players AND spectators always see
+    // real display names and avatars.
+    use_effect(move || {
+        let w = *white_player_pubkey.read();
+        let b = *black_player_pubkey.read();
+        if !*crate::stores::nostr_client::CLIENT_INITIALIZED.read() {
+            return;
+        }
+        for pk in [w, b].into_iter().flatten() {
+            let pk_hex = pk.to_hex();
+            if crate::stores::profiles::get_cached_profile(&pk_hex).is_none() {
+                spawn(async move {
+                    let _ = crate::stores::profiles::fetch_profile(pk_hex).await;
+                });
+            }
+        }
+    });
 
     let move_since = use_pinned_since(event_id);
     let sub_filter = event_id.map(|eid| {
@@ -200,12 +299,18 @@ pub fn ChessGameDetail(game_id: String) -> Element {
             std::slice::from_ref(event),
             event_id,
             my_pubkey,
+            true,
             game_events,
+            observed_timestamps,
             game_state,
             viewer_role,
             start_event_id,
             head_event_id,
             last_move_at,
+            abandonment_anchor_at,
+            opponent_has_participated,
+            white_player_pubkey,
+            black_player_pubkey,
             opponent_pubkey,
             draw_offered_by_opponent,
             desync_warning,
@@ -268,12 +373,18 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                 &all_events,
                 Some(eid),
                 my_pubkey,
+                false,
                 game_events,
+                observed_timestamps,
                 game_state,
                 viewer_role,
                 start_event_id,
                 head_event_id,
                 last_move_at,
+                abandonment_anchor_at,
+                opponent_has_participated,
+                white_player_pubkey,
+                black_player_pubkey,
                 opponent_pubkey,
                 draw_offered_by_opponent,
                 desync_warning,
@@ -307,12 +418,18 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                         &poll_events,
                         Some(eid),
                         my_pubkey,
+                        false,
                         game_events,
+                        observed_timestamps,
                         game_state,
                         viewer_role,
                         start_event_id,
                         head_event_id,
                         last_move_at,
+                        abandonment_anchor_at,
+                        opponent_has_participated,
+                        white_player_pubkey,
+                        black_player_pubkey,
                         opponent_pubkey,
                         draw_offered_by_opponent,
                         desync_warning,
@@ -329,38 +446,16 @@ pub fn ChessGameDetail(game_id: String) -> Element {
         _ => rschess::Color::White,
     };
 
-    let white_pubkey = {
-        let role = *viewer_role.read();
-        let opp = *opponent_pubkey.read();
-        match role {
-            ViewerRole::WhitePlayer => my_pubkey,
-            ViewerRole::BlackPlayer => opp,
-            ViewerRole::Spectator => None,
-        }
-    };
-    let black_pubkey = {
-        let role = *viewer_role.read();
-        let opp = *opponent_pubkey.read();
-        match role {
-            ViewerRole::BlackPlayer => my_pubkey,
-            ViewerRole::WhitePlayer => opp,
-            ViewerRole::Spectator => None,
-        }
-    };
-
-    let white_name = white_pubkey
-        .as_ref()
-        .map(resolve_display_name)
-        .unwrap_or_else(|| "White".to_string());
-    let black_name = black_pubkey
-        .as_ref()
-        .map(resolve_display_name)
-        .unwrap_or_else(|| "Black".to_string());
+    let white_pk = *white_player_pubkey.read();
+    let black_pk = *black_player_pubkey.read();
 
     let on_move_cb = use_callback(move |san: String| {
         let mut game_state = game_state;
         let mut head_event_id = head_event_id;
         let mut last_move_at = last_move_at;
+        let mut abandonment_anchor_at = abandonment_anchor_at;
+        let mut white_player_pubkey = white_player_pubkey;
+        let mut black_player_pubkey = black_player_pubkey;
         let mut publish_error = publish_error;
         let mut game_title = game_title;
         let mut draw_offered_by_opponent = draw_offered_by_opponent;
@@ -382,10 +477,15 @@ pub fn ChessGameDetail(game_id: String) -> Element {
         let start = *start_event_id.peek();
         let head = *head_event_id.peek();
         let opponent = *opponent_pubkey.peek();
-        let (Some(start_eid), Some(head_eid), Some(opp_pk)) = (start, head, opponent) else {
+        let (Some(start_eid), Some(head_eid)) = (start, head) else {
             publish_error.set(Some("Cannot publish move: missing game context".to_string()));
             return;
         };
+        // Only ply 1 on an open challenge is allowed without a bound opponent.
+        if opponent.is_none() && current_moves > 0 {
+            publish_error.set(Some("Cannot publish move: opponent not bound yet".to_string()));
+            return;
+        }
 
         // Capture clean pre-move snapshot and pre-move history BEFORE applying `san`,
         // because `JesterContent::new_move` appends `san` onto the provided history.
@@ -430,18 +530,37 @@ pub fn ChessGameDetail(game_id: String) -> Element {
             content.termination = Some(termination.to_string());
         }
 
+        let current_my_pk = crate::stores::auth_store::AUTH_STATE
+            .peek()
+            .pubkey
+            .clone()
+            .and_then(|pk| PublicKey::from_hex(&pk).ok());
+
         spawn(async move {
             match crate::stores::chess::publish::publish_move(
                 &start_eid,
                 &head_eid,
-                &opp_pk,
+                opponent.as_ref(),
                 content,
             )
             .await
             {
                 Ok(new_event_id) => {
+                    let now = crate::platform::timestamp::now_secs();
                     head_event_id.set(Some(new_event_id));
-                    last_move_at.set(crate::platform::timestamp::now_secs());
+                    last_move_at.set(now);
+                    abandonment_anchor_at.set(now);
+                    if let Some(pk) = current_my_pk {
+                        match role {
+                            ViewerRole::WhitePlayer if white_player_pubkey.peek().is_none() => {
+                                white_player_pubkey.set(Some(pk));
+                            }
+                            ViewerRole::BlackPlayer if black_player_pubkey.peek().is_none() => {
+                                black_player_pubkey.set(Some(pk));
+                            }
+                            _ => {}
+                        }
+                    }
                     publish_error.set(None);
                 }
                 Err(e) => {
@@ -464,39 +583,20 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                     game_title.set(title);
                 }
 
-                let white_pk = match role {
-                    ViewerRole::WhitePlayer => crate::stores::auth_store::AUTH_STATE
-                        .read()
-                        .pubkey
-                        .clone()
-                        .and_then(|pk| PublicKey::from_hex(&pk).ok())
-                        .unwrap_or_else(|| {
-                            PublicKey::from_hex(
-                                "0000000000000000000000000000000000000000000000000000000000000001",
-                            )
-                            .unwrap()
-                        }),
-                    ViewerRole::BlackPlayer => opp_pk,
-                    ViewerRole::Spectator => return,
-                };
-                let black_pk = match role {
-                    ViewerRole::BlackPlayer => crate::stores::auth_store::AUTH_STATE
-                        .read()
-                        .pubkey
-                        .clone()
-                        .and_then(|pk| PublicKey::from_hex(&pk).ok())
-                        .unwrap_or_else(|| {
-                            PublicKey::from_hex(
-                                "0000000000000000000000000000000000000000000000000000000000000001",
-                            )
-                            .unwrap()
-                        }),
-                    ViewerRole::WhitePlayer => opp_pk,
+                let (w_opt, b_opt) = match role {
+                    ViewerRole::WhitePlayer => (current_my_pk, opponent),
+                    ViewerRole::BlackPlayer => (opponent, current_my_pk),
                     ViewerRole::Spectator => return,
                 };
 
-                let white_name = resolve_display_name(&white_pk);
-                let black_name = resolve_display_name(&black_pk);
+                let white_name = w_opt
+                    .as_ref()
+                    .map(resolve_display_name)
+                    .unwrap_or_else(|| "White".to_string());
+                let black_name = b_opt
+                    .as_ref()
+                    .map(resolve_display_name)
+                    .unwrap_or_else(|| "Black".to_string());
                 let alt = format!("Chess: {} vs {} — {}", white_name, black_name, result_str);
 
                 let tags = vec![
@@ -508,7 +608,7 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                 if let Ok(pgn_text) = pgn_res {
                     let _ = crate::stores::chess::publish::publish_pgn_game(
                         pgn_text,
-                        Some(opp_pk),
+                        opponent,
                         alt,
                         Some(start_eid),
                     )
@@ -528,9 +628,8 @@ pub fn ChessGameDetail(game_id: String) -> Element {
         let mut publish_error = publish_error;
         move |_| {
             let start = *start_event_id.read();
-            let head = *head_event_id.read();
             let opponent = *opponent_pubkey.read();
-            let (Some(start_eid), Some(head_eid), Some(opp_pk)) = (start, head, opponent) else {
+            let (Some(start_eid), Some(opp_pk)) = (start, opponent) else {
                 publish_error.set(Some("Cannot offer draw: missing game context".to_string()));
                 return;
             };
@@ -539,16 +638,13 @@ pub fn ChessGameDetail(game_id: String) -> Element {
             let history = gs.san_list().to_vec();
             drop(gs);
 
-            // Standalone draw offer at the current ply (do NOT duplicate the last SAN onto history).
-            let mut content = JesterContent::new_terminal(&fen, &history, "", "");
-            content.result = None;
-            content.termination = None;
-            content.draw_offered = Some(true);
+            // Upstream Jester v0 compatible standalone draw offer (`content.kind = 2`,
+            // single `start_event_id` `e`-tag — never a move event missing `"move"`).
+            let content = JesterContent::new_draw_offer(&fen, &history);
 
             spawn(async move {
-                if let Err(e) = crate::stores::chess::publish::publish_move(
+                if let Err(e) = crate::stores::chess::publish::publish_game_control(
                     &start_eid,
-                    &head_eid,
                     &opp_pk,
                     content,
                 )
@@ -565,10 +661,9 @@ pub fn ChessGameDetail(game_id: String) -> Element {
         let mut publish_error = publish_error;
         move |_| {
             let start = *start_event_id.read();
-            let head = *head_event_id.read();
             let opponent = *opponent_pubkey.read();
             let role = *viewer_role.read();
-            let (Some(start_eid), Some(head_eid), Some(opp_pk)) = (start, head, opponent) else {
+            let (Some(start_eid), Some(opp_pk)) = (start, opponent) else {
                 publish_error.set(Some(
                     "Cannot claim abandonment: missing game context".to_string(),
                 ));
@@ -588,7 +683,6 @@ pub fn ChessGameDetail(game_id: String) -> Element {
             spawn(async move {
                 match crate::stores::chess::publish::publish_game_end(
                     &start_eid,
-                    &head_eid,
                     &opp_pk,
                     content,
                 )
@@ -608,6 +702,19 @@ pub fn ChessGameDetail(game_id: String) -> Element {
             });
         }
     };
+
+    let (top_pk, top_is_white, bottom_pk, bottom_is_white) = if perspective == rschess::Color::White
+    {
+        (black_pk, false, white_pk, true)
+    } else {
+        (white_pk, true, black_pk, false)
+    };
+    let top_is_turn = !is_game_over
+        && ((top_is_white && side_to_move == rschess::Color::White)
+            || (!top_is_white && side_to_move == rschess::Color::Black));
+    let bottom_is_turn = !is_game_over
+        && ((bottom_is_white && side_to_move == rschess::Color::White)
+            || (!bottom_is_white && side_to_move == rschess::Color::Black));
 
     rsx! {
         div { class: "min-h-screen bg-background pb-24 lg:pb-12",
@@ -633,10 +740,11 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                         SpinnerIcon { class: "w-8 h-8 animate-spin text-primary".to_string() }
                     }
                 } else {
-                    // Black player info (top)
-                    div { class: "flex items-center gap-2 px-1",
-                        div { class: "w-4 h-4 rounded-full bg-zinc-800 border border-border" }
-                        span { class: "text-sm font-medium text-foreground", {black_name.clone()} }
+                    // Top player info (opponent for players; Black for spectators)
+                    ChessPlayerBar {
+                        pubkey: top_pk,
+                        is_white: top_is_white,
+                        is_turn: top_is_turn,
                     }
 
                     // Board
@@ -648,10 +756,11 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                         on_move: on_move_handler,
                     }
 
-                    // White player info (bottom)
-                    div { class: "flex items-center gap-2 px-1",
-                        div { class: "w-4 h-4 rounded-full bg-white border border-border" }
-                        span { class: "text-sm font-medium text-foreground", {white_name.clone()} }
+                    // Bottom player info (current player; White for spectators)
+                    ChessPlayerBar {
+                        pubkey: bottom_pk,
+                        is_white: bottom_is_white,
+                        is_turn: bottom_is_turn,
                     }
 
                     // Move history
@@ -700,12 +809,18 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                                                     &resync_events,
                                                     Some(event_id),
                                                     my_pk,
+                                                    false,
                                                     game_events,
+                                                    observed_timestamps,
                                                     game_state,
                                                     viewer_role,
                                                     start_event_id,
                                                     head_event_id,
                                                     last_move_at,
+                                                    abandonment_anchor_at,
+                                                    opponent_has_participated,
+                                                    white_player_pubkey,
+                                                    black_player_pubkey,
                                                     opponent_pubkey,
                                                     draw_offered_by_opponent,
                                                     desync_warning,
@@ -734,9 +849,8 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                                         move |_| {
                                             draw_offered_by_opponent.set(false);
                                             let start = *start_event_id.read();
-                                            let head = *head_event_id.read();
                                             let opponent = *opponent_pubkey.read();
-                                            let (Some(start_eid), Some(head_eid), Some(opp_pk)) = (start, head, opponent) else {
+                                            let (Some(start_eid), Some(opp_pk)) = (start, opponent) else {
                                                 return;
                                             };
                                             let gs = game_state.read();
@@ -760,7 +874,6 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                                             spawn(async move {
                                                 if let Err(e) = crate::stores::chess::publish::publish_game_end(
                                                     &start_eid,
-                                                    &head_eid,
                                                     &opp_pk,
                                                     content,
                                                 )
@@ -791,9 +904,9 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                         }
                     }
 
-                    // Actions
+                    // Actions (only once both players are seated; an unbound joiner interacts via the board)
                     div { class: "flex flex-wrap gap-2 mt-4",
-                        if is_interactive {
+                        if is_interactive && both_seats_bound {
                             button {
                                 class: "px-4 py-2 border border-primary/30 text-primary rounded-xl text-sm font-medium hover:bg-primary/10 transition cursor-pointer",
                                 onclick: on_draw_offer,
@@ -846,11 +959,10 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                                         move |_| {
                                             show_resign_confirm.set(false);
                                             let start = *start_event_id.read();
-                                            let head = *head_event_id.read();
                                             let opponent = *opponent_pubkey.read();
                                             let role = *viewer_role.read();
 
-                                            let (Some(start_eid), Some(head_eid), Some(opp_pk)) = (start, head, opponent) else {
+                                            let (Some(start_eid), Some(opp_pk)) = (start, opponent) else {
                                                 publish_error.set(Some("Cannot resign: missing game context".to_string()));
                                                 return;
                                             };
@@ -876,7 +988,6 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                                             spawn(async move {
                                                 match crate::stores::chess::publish::publish_game_end(
                                                     &start_eid,
-                                                    &head_eid,
                                                     &opp_pk,
                                                     end_content,
                                                 )

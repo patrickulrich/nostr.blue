@@ -277,16 +277,21 @@ pub fn get_image(event: &Event) -> Option<String> {
         .find(|tag| tag.kind() == "image")
         .and_then(|tag| tag.content().map(|s| s.to_string()))
 }
+fn strip_ascii_prefix_ignore_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    let p = prefix.as_bytes();
+    if input.len() >= p.len() && input.as_bytes()[..p.len()].eq_ignore_ascii_case(p) {
+        input.get(p.len()..)
+    } else {
+        None
+    }
+}
+
 /// Extract domain from URL (for display purposes)
 pub fn get_domain(url: &str) -> String {
     let trimmed = url.trim();
-    let without_scheme = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
-        &trimmed[8..]
-    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
-        &trimmed[7..]
-    } else {
-        trimmed
-    };
+    let without_scheme = strip_ascii_prefix_ignore_case(trimmed, "https://")
+        .or_else(|| strip_ascii_prefix_ignore_case(trimmed, "http://"))
+        .unwrap_or(trimmed);
     without_scheme
         .split('/')
         .next()
@@ -405,11 +410,9 @@ pub async fn load_global_webbookmarks(
 /// coordinate.
 pub fn normalize_bookmark_url(url: &str) -> String {
     let trimmed = url.trim();
-    if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
-        trimmed[8..].to_string()
-    } else {
-        trimmed.to_string()
-    }
+    strip_ascii_prefix_ignore_case(trimmed, "https://")
+        .unwrap_or(trimmed)
+        .to_string()
 }
 
 #[cfg(test)]
@@ -497,5 +500,16 @@ mod tests {
         );
         assert_eq!(safe_full_url("javascript:alert(1)"), None);
         assert_eq!(safe_full_url("data:text/html,hi"), None);
+    }
+
+    #[test]
+    fn multibyte_utf8_bookmark_urls_never_panic() {
+        assert_eq!(get_domain("🔥🔥🔥/path"), "🔥🔥🔥");
+        assert_eq!(get_domain("ééééééé.example/page"), "ééééééé.example");
+        assert_eq!(get_domain("HTTPS://Example.COM/foo"), "Example.COM");
+        assert_eq!(get_domain("HTTP://example.com/foo"), "example.com");
+        assert_eq!(normalize_bookmark_url("🔥🔥🔥/post"), "🔥🔥🔥/post");
+        assert_eq!(normalize_bookmark_url("ééééééé/post"), "ééééééé/post");
+        assert_eq!(normalize_bookmark_url("HTTPS://alice.blog/post"), "alice.blog/post");
     }
 }

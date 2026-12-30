@@ -930,8 +930,10 @@ pub fn parse_live_stream(event: &Event) -> Option<ParsedLiveStream> {
                     goal_event_id = Some(eid.to_hex());
                 }
             }
-            "content-warning" => {
-                content_warning = Some(val1.to_string());
+            "content-warning" | "content_warning" => {
+                if content_warning.as_deref().is_none_or(str::is_empty) || !val1.is_empty() {
+                    content_warning = Some(val1.to_string());
+                }
             }
             "a" if val1.starts_with("30402:") => {
                 if !product_coords.iter().any(|c| c == val1) {
@@ -1460,6 +1462,21 @@ pub fn build_nests_servers_tags(servers: &[NestsServer]) -> Vec<Tag> {
     }
     tags
 }
+/// Validate a Nests server relay URL (`https://` or legacy `wss://`) against
+/// SSRF and embedded credentials.
+fn is_safe_nests_relay_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "https" | "wss") {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    crate::validation::is_public_host(&parsed)
+}
+
 /// Parse a Kind 10112 event into a list of Nests servers.
 ///
 /// Accepts both 3-element `["server", relay_url, auth_url]` tags (the form
@@ -1467,6 +1484,8 @@ pub fn build_nests_servers_tags(servers: &[NestsServer]) -> Vec<Tag> {
 /// For the 2-element form, the auth URL is derived from the relay URL by
 /// replacing the leading `moq.` prefix with `moq-auth.` and dropping the port
 /// (ecosystem convention).
+///
+/// Filters out entries with non-public or non-HTTPS/WSS URLs to prevent SSRF.
 pub fn parse_nests_servers(event: &Event) -> Vec<NestsServer> {
     event
         .tags
@@ -1477,17 +1496,24 @@ pub fn parse_nests_servers(event: &Event) -> Vec<NestsServer> {
         })
         .filter_map(|t| {
             let slice = t.as_slice();
-            let relay_url = slice.get(1)?.to_string();
+            let relay_url = slice.get(1)?.trim().to_string();
+            if !is_safe_nests_relay_url(&relay_url) {
+                return None;
+            }
             let auth_url = if let Some(a) = slice.get(2) {
-                if a.is_empty() {
+                let trimmed = a.trim();
+                if trimmed.is_empty() {
                     derive_auth_url(&relay_url)?
                 } else {
-                    a.to_string()
+                    trimmed.to_string()
                 }
             } else {
                 // 2-element form — derive auth URL.
                 derive_auth_url(&relay_url)?
             };
+            if !crate::validation::is_public_media_url(&auth_url) {
+                return None;
+            }
             Some(NestsServer {
                 relay_url,
                 auth_url,
@@ -1503,14 +1529,22 @@ pub fn parse_nests_servers(event: &Event) -> Vec<NestsServer> {
 ///
 /// Ecosystem convention for auth-URL derivation.
 pub fn derive_auth_url(relay_url: &str) -> Option<String> {
-    let parsed = url::Url::parse(relay_url).ok()?;
+    let parsed = url::Url::parse(relay_url.trim()).ok()?;
+    if !matches!(parsed.scheme(), "https" | "wss")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || !crate::validation::is_public_host(&parsed)
+    {
+        return None;
+    }
     let host = parsed.host_str()?;
     let auth_host = if let Some(rest) = host.strip_prefix("moq.") {
         format!("moq-auth.{}", rest)
     } else {
         format!("moq-auth.{}", host)
     };
-    Some(format!("https://{}", auth_host))
+    let derived = format!("https://{}", auth_host);
+    crate::validation::is_public_media_url(&derived).then_some(derived)
 }
 /// Build tags for a Kind 4312 admin command event
 pub fn build_admin_command_tags(
@@ -2435,5 +2469,52 @@ mod tests {
         let clip = parse_live_clip(&clip_ev).expect("clip parses");
         assert_eq!(clip.title.as_deref(), Some("Epic clip"));
         assert_eq!(clip.clip_url.as_deref(), Some("https://cdn.example.com/clip.mp4"));
+    }
+
+    #[test]
+    fn test_parse_live_stream_content_warning_underscore_and_empty() {
+        let keys = Keys::generate();
+        let ev_underscore = EventBuilder::new(Kind::LiveEvent, "")
+            .tags(vec![
+                Tag::identifier("nsfw-underscore"),
+                Tag::custom("title", ["Late Night Stream"]),
+                Tag::custom("status", ["live"]),
+                Tag::custom("content_warning", ["NSFW"]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let parsed = parse_live_stream(&ev_underscore).expect("parses");
+        assert_eq!(parsed.content_warning.as_deref(), Some("NSFW"));
+
+        let ev_empty = EventBuilder::new(Kind::LiveEvent, "")
+            .tags(vec![
+                Tag::identifier("nsfw-empty"),
+                Tag::custom("status", ["live"]),
+                Tag::custom("content_warning", Vec::<String>::new()),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let parsed_empty = parse_live_stream(&ev_empty).expect("parses");
+        assert_eq!(parsed_empty.content_warning.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn test_parse_nests_servers_rejects_ssrf_urls() {
+        let keys = Keys::generate();
+        let event = EventBuilder::new(Kind::Custom(10112), "")
+            .tags(vec![
+                Tag::custom("server", ["https://127.0.0.1:4443", "https://moq-auth.example.com"]),
+                Tag::custom("server", ["https://moq.example.com:4443", "https://169.254.169.254"]),
+                Tag::custom("server", ["http://moq.example.com:4443", "https://moq-auth.example.com"]),
+                Tag::custom("server", ["https://moq.example.com:4443", "http://moq-auth.example.com"]),
+                Tag::custom("server", ["https://localhost:4443"]),
+                Tag::custom("server", ["https://moq.nostrnests.com:4443", "https://moq-auth.nostrnests.com"]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let servers = parse_nests_servers(&event);
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].relay_url, "https://moq.nostrnests.com:4443");
+        assert_eq!(servers[0].auth_url, "https://moq-auth.nostrnests.com");
     }
 }

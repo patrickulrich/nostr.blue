@@ -107,6 +107,15 @@ pub fn reset_all_account_state(pubkey: Option<&str>) {
     if let Some(pubkey) = pubkey {
         delete_per_pubkey_cache_keys(pubkey);
     }
+    #[cfg(feature = "mobile_platform")]
+    {
+        // Always stop/clear native Android audio playback and wipe account-scoped
+        // Android Auto BrowseCache on logout/account switch even when the lazy
+        // `audio` split chunk never mounted.
+        let _ = crate::platform::android_media::stop();
+        let _ = crate::platform::android_media::clear_queue();
+        let _ = crate::platform::android_media::save_browse_cache("__clear_all__", "");
+    }
 }
 
 /// Reset every account-scoped in-memory signal and secret cache WITHOUT
@@ -135,7 +144,9 @@ pub async fn reset_all_account_state_async(outgoing_pubkey: Option<&str>) {
     #[cfg(feature = "web")]
     crate::services::nsite::web_bridge::clear_web_nsite_cache().await;
     #[cfg(feature = "web")]
-    crate::platform::web_share_target::clear_all_web_share_caches().await;
+    if !crate::stores::auth_store::should_preserve_staged_share_on_reset() {
+        crate::platform::web_share_target::clear_all_web_share_caches().await;
+    }
     #[cfg(feature = "places")]
     if crate::platform::secure_storage::delete_secret_async("btcmap_session_v4")
         .await
@@ -393,21 +404,25 @@ fn reset_platform_and_prompt_state() {
     nostrblue_core::stores::ui::clear_pending_group_invite();
     *crate::stores::ui::back_navigation::PENDING_CREATE_MODAL.write() = None;
     *crate::stores::ui::back_navigation::ACCOUNT_SWITCHER_OPEN.write() = false;
-    use crate::stores::ui::incoming_share;
-    let dropped_share = incoming_share::PENDING_INCOMING_SHARE.write().take();
-    #[cfg(feature = "mobile_platform")]
-    if let Some(payload) = dropped_share
-        && let incoming_share::IncomingShareOrigin::AndroidBatch(batch_id) = payload.origin
-    {
-        crate::platform::android_intents::cleanup_staged_share_batch(&batch_id);
+    if !crate::stores::auth_store::should_preserve_staged_share_on_reset() {
+        use crate::stores::ui::incoming_share;
+        let dropped_share = incoming_share::PENDING_INCOMING_SHARE.write().take();
+        #[cfg(feature = "mobile_platform")]
+        if let Some(payload) = dropped_share
+            && let incoming_share::IncomingShareOrigin::AndroidBatch(batch_id) = payload.origin
+        {
+            crate::platform::android_intents::cleanup_staged_share_batch(&batch_id);
+        }
+        #[cfg(not(feature = "mobile_platform"))]
+        let _ = dropped_share;
+        *incoming_share::PENDING_SHARE_SEED.write() = None;
     }
-    #[cfg(not(feature = "mobile_platform"))]
-    let _ = dropped_share;
-    *incoming_share::PENDING_SHARE_SEED.write() = None;
     *nostrblue_core::lifecycle::CART_DRAWER_OPEN.write() = false;
     *nostrblue_core::lifecycle::LIVE_MINI_PLAYER_ACTIVE.write() = false;
     *nostrblue_core::lifecycle::AUDIO_PLAYER_CHROME.write() =
         nostrblue_core::lifecycle::AudioPlayerChrome::default();
+    *nostrblue_core::lifecycle::PLAYBACK_SNAPSHOT.write() =
+        nostrblue_core::lifecycle::PlaybackSnapshot::default();
     *nostrblue_core::lifecycle::MOSTRO_ACTIVATED.write() = false;
     *nostrblue_core::lifecycle::MOSTRO_UNREAD_TOTAL.write() = 0;
     *nostrblue_core::lifecycle::MOSTRO_HAS_BLOCKERS.write() = false;
@@ -813,6 +828,9 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("crates/core/src/lifecycle.rs", "CART_DRAWER_OPEN", "stores/account_reset.rs"),
     ("crates/core/src/lifecycle.rs", "LIVE_MINI_PLAYER_ACTIVE", "stores/account_reset.rs"),
     ("crates/core/src/lifecycle.rs", "AUDIO_PLAYER_CHROME", "stores/account_reset.rs"),
+    ("crates/core/src/lifecycle.rs", "PLAYBACK_SNAPSHOT", "stores/account_reset.rs"),
+    ("crates/audio/src/stores/audio/music_player/mod.rs", "MUSIC_PLAYER", "crates/audio/src/stores/audio/music_player/mod.rs"),
+    ("crates/video-live/src/stores/live_store.rs", "LIVE_MINI_PLAYER", "crates/video-live/src/stores/live_store.rs"),
     ("crates/core/src/lifecycle.rs", "MOSTRO_ACTIVATED", "stores/account_reset.rs"),
     ("crates/core/src/lifecycle.rs", "MOSTRO_UNREAD_TOTAL", "stores/account_reset.rs"),
     ("crates/core/src/lifecycle.rs", "MOSTRO_HAS_BLOCKERS", "stores/account_reset.rs"),
@@ -995,12 +1013,9 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("crates/core/src/services/payments/lnurl.rs", "LNURL_PUBKEY_VERSION"),
     ("crates/core/src/services/payments/yadio.rs", "YADIO_LAST_FETCH"),
     ("crates/core/src/services/payments/yadio.rs", "YADIO_RATES"),
-    ("crates/audio/src/stores/audio/music_player/mod.rs", "MUSIC_PLAYER"),
-    ("crates/video-live/src/stores/live_store.rs", "LIVE_MINI_PLAYER"),
     ("crates/video-live/src/stores/live_store.rs", "LIVE_NOW_BY_HOST"),
     ("crates/video-live/src/stores/live_store.rs", "STREAM_LIVENESS"),
     ("stores/audio/voice_messages_store.rs", "VOICE_PLAYBACK"),
-    ("crates/core/src/lifecycle.rs", "PLAYBACK_SNAPSHOT"),
     ("crates/faith/src/stores/faith_store.rs", "AVAILABLE_COMMENTARIES"),
     ("crates/faith/src/stores/faith_store.rs", "VOTD_CATEGORIES"),
     ("crates/faith/src/stores/faith_store.rs", "VOTD_DATASET"),
@@ -3097,6 +3112,41 @@ mod tests {
             for (name, _, cleared) in listed() {
                 assert!(cleared(), "{name} survived the account reset");
             }
+        });
+    }
+
+    #[test]
+    fn preserve_staged_share_guard_keeps_share_across_reset() {
+        let _edits = EDIT_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _profiles = crate::stores::profiles::PROFILE_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _sub_assembler = crate::stores::sub_assembler::SUB_ASSEMBLER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
+            seed_incoming_share_state();
+            {
+                let _preserve = crate::stores::auth_store::PreserveStagedShareGuard::acquire();
+                assert!(crate::stores::auth_store::should_preserve_staged_share_on_reset());
+                reset_account_signals();
+                assert!(
+                    !incoming_share_state_cleared(),
+                    "staged incoming share must survive reset while PreserveStagedShareGuard is held"
+                );
+            }
+            assert!(!crate::stores::auth_store::should_preserve_staged_share_on_reset());
+            reset_account_signals();
+            assert!(
+                incoming_share_state_cleared(),
+                "staged incoming share must clear normally once guard drops"
+            );
         });
     }
 }

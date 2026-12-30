@@ -129,8 +129,8 @@ self.addEventListener('install', (event) => {
         console.warn('[SW] Failed to discover hashed assets:', err);
       }
     })
-    // Wait for explicit `skipWaiting` message from PwaUpdateBanner instead of
-    // force-reloading active tabs mid-session.
+    // Wait for explicit `SKIP_WAITING` / `skipWaiting` message from PwaUpdateBanner
+    // instead of force-reloading active tabs mid-session.
   );
 });
 
@@ -660,7 +660,10 @@ self.addEventListener('fetch', (event) => {
 
 // Handle messages from the app
 self.addEventListener('message', (event) => {
-  if (event.data === 'skipWaiting') {
+  if (
+    event.data === 'skipWaiting' ||
+    (event.data && event.data.type === 'SKIP_WAITING')
+  ) {
     self.skipWaiting();
   }
   // Phase 3: wake signal from the Mostro push server or from another tab.

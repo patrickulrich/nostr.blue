@@ -825,10 +825,10 @@ pub fn NestViewer(naddr: String) -> Element {
                             // Desktop-only inline Hands queue + Audience gallery in left column
                             if !is_pip {
                                 div { class: "hidden lg:block space-y-5 pt-2",
-                                    if can_moderate && !hand_raised_participants.is_empty() {
+                                    if is_host && !hand_raised_participants.is_empty() {
                                         SpeakerQueue {
                                             hand_raised_participants: hand_raised_participants.clone(),
-                                            is_host: can_moderate,
+                                            is_host,
                                             on_approve: handle_approve_speaker,
                                             on_deny: handle_deny_speaker,
                                         }
@@ -865,7 +865,7 @@ pub fn NestViewer(naddr: String) -> Element {
                                     room_relays: effective_relays.read().clone(),
                                     participants: participants.clone(),
                                     hand_raised_participants: hand_raised_participants.clone(),
-                                    is_host: can_moderate,
+                                    is_host,
                                     on_select_participant: move |pk: String| {
                                         participant_action_target.set(Some(pk));
                                     },
@@ -884,7 +884,7 @@ pub fn NestViewer(naddr: String) -> Element {
                                 is_host,
                                 can_moderate,
                                 hand_raised,
-                                speaker_request_count,
+                                speaker_request_count: if is_host { speaker_request_count } else { 0 },
                                 on_toggle_mute: handle_toggle_mute,
                                 on_leave_stage: handle_leave_stage,
                                 on_raise_hand: handle_raise_hand,

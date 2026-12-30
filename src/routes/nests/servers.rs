@@ -129,8 +129,18 @@ pub fn NestServers() -> Element {
     }
 
     let mut handle_probe_health = move |auth: String| {
-        let probe_url = format!("{}/health", auth.trim_end_matches('/'));
+        let trimmed = auth.trim().trim_end_matches('/');
+        let probe_url = format!("{}/health", trimmed);
         let key = auth.clone();
+        if !nostrblue_protocol::validation::is_public_media_url(trimmed)
+            || !nostrblue_protocol::validation::is_public_media_url(&probe_url)
+        {
+            health_map.write().insert(key, HealthStatus::Offline);
+            error.set(Some(
+                "Blocked health check: auth URL must be a public https:// endpoint".to_string(),
+            ));
+            return;
+        }
         health_map.write().insert(key.clone(), HealthStatus::Checking);
         spawn(async move {
             let status = match crate::platform::http::http_client() {
@@ -205,9 +215,19 @@ pub fn NestServers() -> Element {
         if *is_saving.read() {
             return;
         }
+        let servers_val = servers.read().clone();
+        if servers_val.iter().any(|s| {
+            !nostrblue_protocol::validation::is_public_media_url(&s.relay_url)
+                || !nostrblue_protocol::validation::is_public_media_url(&s.auth_url)
+        }) {
+            error.set(Some(
+                "All saved Nests relay and auth URLs must be public https:// endpoints."
+                    .to_string(),
+            ));
+            return;
+        }
         is_saving.set(true);
         error.set(None);
-        let servers_val = servers.read().clone();
         spawn(async move {
             let tags = crate::utils::nips::nip53::build_nests_servers_tags(&servers_val);
             let builder = EventBuilder::new(Kind::Custom(10112), "").tags(tags);

@@ -7,8 +7,12 @@ use crate::services::git_types::FileEntry;
 use dioxus::prelude::*;
 
 /// Encode a git ref name for safe single-segment URL routing (percent-encodes `/`, `#`, `?`, spaces, etc.).
+///
+/// Decodes once first so passing an already-encoded ref segment is idempotent and never
+/// produces double-encoded `%252F` sequences.
 pub fn encode_git_ref_param(git_ref: &str) -> String {
-    let trimmed = git_ref.trim();
+    let decoded = decode_git_ref_param(git_ref);
+    let trimmed = decoded.trim();
     if trimmed.is_empty() {
         "HEAD".to_string()
     } else {
@@ -16,11 +20,17 @@ pub fn encode_git_ref_param(git_ref: &str) -> String {
     }
 }
 
-/// Decode a URL-encoded git ref parameter back into its original git ref name.
+/// Decode a URL-encoded git ref parameter back into its original logical git ref name.
 pub fn decode_git_ref_param(encoded: &str) -> String {
-    urlencoding::decode(encoded)
+    let decoded = urlencoding::decode(encoded)
         .map(|s| s.into_owned())
-        .unwrap_or_else(|_| encoded.to_string())
+        .unwrap_or_else(|_| encoded.to_string());
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() {
+        "HEAD".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Split a slash-separated path string into safe route segments.
@@ -90,11 +100,11 @@ pub fn FileTreeEntry(
 ) -> Element {
     let indent_class = get_indent_class(depth);
     let is_dir = entry.is_directory();
-    let encoded_ref = encode_git_ref_param(&git_ref);
+    let logical_ref = decode_git_ref_param(&git_ref);
     let route = if is_dir {
-        crate::route_paths::code_repo_path(&(naddr.clone()), "tree", &(encoded_ref), &(split_path(&entry.path)))
+        crate::route_paths::code_repo_path(&(naddr.clone()), "tree", &logical_ref, &(split_path(&entry.path)))
     } else {
-        crate::route_paths::code_repo_path(&(naddr.clone()), "blob", &(encoded_ref), &(split_path(&entry.path)))
+        crate::route_paths::code_repo_path(&(naddr.clone()), "blob", &logical_ref, &(split_path(&entry.path)))
     };
     rsx! {
         Link {
@@ -135,7 +145,7 @@ pub fn CodeFileTree(
     git_ref: String,
     #[props(default = "".to_string())] current_path: String,
 ) -> Element {
-    let encoded_ref = encode_git_ref_param(&git_ref);
+    let logical_ref = decode_git_ref_param(&git_ref);
     if entries.is_empty() {
         return rsx! {
             div { class: "text-sm text-muted-foreground text-center py-6", "No files found" }
@@ -151,7 +161,7 @@ pub fn CodeFileTree(
                         .unwrap_or_default();
                     rsx! {
                         Link {
-                            to: crate::route_paths::code_repo_path(&(naddr.clone()), "tree", &(encoded_ref.clone()), &(split_path(&parent_path))),
+                            to: crate::route_paths::code_repo_path(&(naddr.clone()), "tree", &logical_ref, &(split_path(&parent_path))),
                             class: "flex items-center gap-2.5 px-3 py-2 hover:bg-accent/50 transition text-muted-foreground",
                             icons::ArrowUpIcon { class: "w-4 h-4 shrink-0".to_string() }
                             span { class: "text-sm font-mono", ".." }
@@ -164,7 +174,7 @@ pub fn CodeFileTree(
                     key: "{entry.path}",
                     entry,
                     naddr: naddr.clone(),
-                    git_ref: git_ref.clone(),
+                    git_ref: logical_ref.clone(),
                 }
             }
         }
@@ -175,13 +185,13 @@ pub fn CodeFileTree(
 #[component]
 pub fn FilePathBreadcrumb(naddr: String, git_ref: String, path: String) -> Element {
     let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    let encoded_ref = encode_git_ref_param(&git_ref);
+    let logical_ref = decode_git_ref_param(&git_ref);
     rsx! {
         nav {
             aria_label: "File path",
             class: "flex items-center gap-1 text-sm overflow-x-auto scrollbar-hide font-mono",
             Link {
-                to: crate::route_paths::code_repo_path(&(naddr.clone()), "tree", &(encoded_ref.clone()), &[]),
+                to: crate::route_paths::code_repo_path(&(naddr.clone()), "tree", &logical_ref, &[]),
                 class: "text-primary hover:underline shrink-0",
                 "root"
             }
@@ -196,7 +206,7 @@ pub fn FilePathBreadcrumb(naddr: String, git_ref: String, path: String) -> Eleme
                         } else {
                             Link {
                                 key: "part-{i}",
-                                to: crate::route_paths::code_repo_path(&(naddr.clone()), "tree", &(encoded_ref.clone()), &(split_path(&accumulated_path))),
+                                to: crate::route_paths::code_repo_path(&(naddr.clone()), "tree", &logical_ref, &(split_path(&accumulated_path))),
                                 class: "text-primary hover:underline truncate",
                                 "{part}"
                             }
@@ -307,11 +317,10 @@ pub fn BranchSelector(
                         } else {
                             for item in visible_items.iter() {
                                 {
-                                    let encoded = encode_git_ref_param(item);
                                     let target_route = if is_blob && !path.is_empty() {
-                                        crate::route_paths::code_repo_path(&(naddr.clone()), "blob", &(encoded), &(split_path(&path)))
+                                        crate::route_paths::code_repo_path(&(naddr.clone()), "blob", item, &(split_path(&path)))
                                     } else {
-                                        crate::route_paths::code_repo_path(&(naddr.clone()), "tree", &(encoded), &(split_path(&path)))
+                                        crate::route_paths::code_repo_path(&(naddr.clone()), "tree", item, &(split_path(&path)))
                                     };
                                     let is_selected = *item == decoded_current;
                                     rsx! {
@@ -351,5 +360,32 @@ pub fn BranchSelector(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slashed_branch_round_trips_without_double_encoding() {
+        let branch = "feature/sub/branch";
+        let encoded = encode_git_ref_param(branch);
+        assert_eq!(encoded, "feature%2Fsub%2Fbranch");
+        assert_eq!(decode_git_ref_param(&encoded), branch);
+        // Re-encoding an already-encoded segment must remain single-encoded.
+        assert_eq!(encode_git_ref_param(&encoded), encoded);
+
+        let tree_path = crate::route_paths::code_repo_path(
+            "naddr1repo",
+            "tree",
+            &decode_git_ref_param(&encoded),
+            &split_path("src/components/mod.rs"),
+        );
+        assert_eq!(
+            tree_path.as_str(),
+            "/code/repo/naddr1repo/tree/feature%2Fsub%2Fbranch/src/components/mod.rs"
+        );
+        assert!(!tree_path.as_str().contains("%252F"));
     }
 }

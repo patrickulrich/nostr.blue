@@ -29,6 +29,7 @@ import kotlinx.coroutines.launch
 object AutoMediaBridge {
     private const val TAG = "nostr.blue.AutoMedia"
     private const val REWIND_AFTER_PAUSE_MS = 3_000L
+    const val CLEAR_ALL_CACHE_KEY = "__clear_all__"
 
     val extraTrustedMediaPackages: Set<String> = setOf(
         "com.google.android.googlequicksearchbox",
@@ -42,6 +43,9 @@ object AutoMediaBridge {
     }
 
     fun saveBrowseCache(context: Context, key: String, json: String): String {
+        if (key == CLEAR_ALL_CACHE_KEY) {
+            return clearBrowseCache(context)
+        }
         return try {
             BrowseCache.save(context, key, json)
             notifyParentsForKey(key)
@@ -49,6 +53,39 @@ object AutoMediaBridge {
         } catch (e: Exception) {
             Log.e(TAG, "saveBrowseCache failed", e)
             "error:${e.message}"
+        }
+    }
+
+    fun clearBrowseCache(context: Context): String {
+        return try {
+            BrowseCache.clear(context)
+            notifyAllBrowseNodesChanged()
+            "ok"
+        } catch (e: Exception) {
+            Log.e(TAG, "clearBrowseCache failed", e)
+            "error:${e.message}"
+        }
+    }
+
+    private fun notifyAllBrowseNodesChanged() {
+        for (nodeId in listOf(
+            MediaBrowseTree.ROOT_ID,
+            MediaBrowseTree.TAB_HOME,
+            MediaBrowseTree.NODE_CONTINUE,
+            MediaBrowseTree.NODE_QUEUE,
+            MediaBrowseTree.NODE_DOWNLOADS,
+            MediaBrowseTree.TAB_PODCASTS,
+            MediaBrowseTree.NODE_PODCAST_SUBS,
+            MediaBrowseTree.NODE_TRENDING_PODCASTS,
+            MediaBrowseTree.TAB_MUSIC,
+            MediaBrowseTree.NODE_PLAYLISTS,
+            MediaBrowseTree.NODE_MUSIC_LIBRARY,
+            MediaBrowseTree.NODE_TRENDING_MUSIC,
+            MediaBrowseTree.TAB_RADIO,
+            MediaBrowseTree.NODE_RADIO_FAVORITES,
+            MediaBrowseTree.NODE_RADIO_FEATURED,
+        )) {
+            NativeAudioBridge.notifyBrowseChildrenChanged(nodeId)
         }
     }
 
@@ -375,14 +412,21 @@ object AutoMediaBridge {
             ): ListenableFuture<LibraryResult<Void>> {
                 val context = getAppContext() ?: return Futures.immediateFuture(LibraryResult.ofVoid())
                 scope.launch {
-                    val results = mutableListOf<MediaItem>()
-                    results.addAll(BrowseCache.searchCached(context, query))
                     try {
-                        results.addAll(WavlakeClient.search(context, query))
-                    } catch (_: Exception) {}
-                    val deduped = results.distinctBy { it.mediaMetadata.title?.toString()?.lowercase() }
-                    BrowseCache.saveSearchResults(context, query, deduped)
-                    session.notifySearchResultChanged(browser, query, deduped.size, params)
+                        val results = mutableListOf<MediaItem>()
+                        results.addAll(BrowseCache.searchCached(context, query))
+                        try {
+                            results.addAll(WavlakeClient.search(context, query))
+                        } catch (_: Exception) {}
+                        val deduped = results.distinctBy { it.mediaMetadata.title?.toString()?.lowercase() }
+                        BrowseCache.saveSearchResults(context, query, deduped)
+                        session.notifySearchResultChanged(browser, query, deduped.size, params)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "onSearch failed for query=$query", e)
+                        try {
+                            session.notifySearchResultChanged(browser, query, 0, params)
+                        } catch (_: Exception) {}
+                    }
                 }
                 return Futures.immediateFuture(LibraryResult.ofVoid())
             }

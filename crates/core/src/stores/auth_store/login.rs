@@ -388,6 +388,33 @@ async fn store_key_from_google_restore(
     Ok(())
 }
 
+static PRESERVE_STAGED_SHARE_DEPTH: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// True while a same-pubkey Read-Only (`npub`) -> authenticated sign-in upgrade
+/// or an active `/share` inline sign-in modal is running, telling `account_reset`
+/// to keep staged incoming share payloads and backing files intact.
+pub fn should_preserve_staged_share_on_reset() -> bool {
+    PRESERVE_STAGED_SHARE_DEPTH.load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
+/// RAII guard that preserves staged incoming share payloads and backing files
+/// across a Read-Only -> signed-in upgrade or inline `/share` sign-in flow.
+pub struct PreserveStagedShareGuard(());
+
+impl PreserveStagedShareGuard {
+    pub fn acquire() -> Self {
+        PRESERVE_STAGED_SHARE_DEPTH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(())
+    }
+}
+
+impl Drop for PreserveStagedShareGuard {
+    fn drop(&mut self) {
+        PRESERVE_STAGED_SHARE_DEPTH.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Cleanly tear down a previous account session when signing into a different
 /// account OR switching login methods for the same account (`D9`), and remove
 /// stale unrelated auth markers such as `STORAGE_KEY_GOOGLE_BACKUP_USER`.
@@ -407,9 +434,17 @@ pub(super) async fn prepare_for_login_transition(
         .as_deref()
         .is_some_and(|prev| !prev.eq_ignore_ascii_case(incoming_pubkey_hex));
     let method_changed = prev_account.is_some() && prev_method.as_ref() != Some(&incoming_method);
+    let is_read_only_upgrade = !pubkey_changed
+        && matches!(prev_method, Some(LoginMethod::ReadOnly))
+        && incoming_method.requires_signer();
     if let Some(ref prev) = prev_account
         && (pubkey_changed || method_changed)
     {
+        let _preserve_share = if is_read_only_upgrade {
+            Some(PreserveStagedShareGuard::acquire())
+        } else {
+            None
+        };
         log::info!(
             "Transitioning active session from {} ({:?}) to {} ({:?}); resetting previous account state",
             prev,
@@ -436,13 +471,15 @@ pub(super) async fn prepare_for_login_transition(
         clear_nip46_auth_url();
         crate::stores::nwc_store::disconnect_nwc_async(false).await;
         crate::lifecycle::run_pre_clear_auth_hooks().await;
-        crate::platform::secure_storage::clear_memory_cache();
         clear_auth();
         crate::lifecycle::run_logout_sync_hooks(Some(prev.as_str()));
         crate::stores::signer::clear_signer();
         if let Err(e) = crate::lifecycle::run_post_logout_async_hooks(Some(prev.clone())).await {
             log::warn!("Post-logout async cleanup warning during account switch: {}", e);
         }
+        // Wipe & zeroize secure-storage memory cache AFTER async hooks finish
+        // deleting outgoing session secrets.
+        crate::platform::secure_storage::clear_memory_cache();
     }
 }
 
@@ -462,6 +499,7 @@ pub async fn login_with_nsec(nsec: &str, password: &str) -> Result<(), String> {
         .map_err(|e| format!("Encryption failed: {}", e))?;
     prepare_for_login_transition(&pubkey_str, LoginMethod::PrivateKey, false).await;
     let login_gen = session_generation();
+    ensure_desktop_fallback_vault_unlocked(login_gen).await?;
     // Write credential keys BEFORE `write_auth_state` so `record_active_account`
     // mirrors this account's ncryptsec rather than missing it or copying a prior
     // account's ciphertext.
@@ -548,7 +586,6 @@ pub async fn login_with_npub(npub: &str) -> Result<(), String> {
     clear_nip46_auth_url();
     crate::stores::nwc_store::disconnect_nwc_async(false).await;
     crate::lifecycle::run_pre_clear_auth_hooks().await;
-    crate::platform::secure_storage::clear_memory_cache();
     if !session_current(login_gen) {
         return Err("Session changed during read-only login".to_string());
     }
@@ -558,6 +595,7 @@ pub async fn login_with_npub(npub: &str) -> Result<(), String> {
     if let Err(e) = crate::lifecycle::run_post_logout_async_hooks(prev_account.clone()).await {
         log::warn!("Post-logout async cleanup warning during read-only login: {}", e);
     }
+    crate::platform::secure_storage::clear_memory_cache();
     if !session_current(login_gen) {
         return Err("Session changed during read-only login".to_string());
     }

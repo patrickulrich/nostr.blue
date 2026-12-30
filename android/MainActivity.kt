@@ -34,8 +34,14 @@ import android.app.RemoteAction
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.IntentFilter
+import android.graphics.Bitmap
 import android.graphics.drawable.Icon
 import android.util.Rational
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
 
 import java.util.Locale
 import java.util.UUID
@@ -69,9 +75,76 @@ typealias BuildConfig = com.nostr.blue.BuildConfig
  */
 class MainActivity : WryActivity() {
 
+    // Disable WryActivity's default `onKeyDown(KEYCODE_BACK)` handler which
+    // bypasses `onBackPressedDispatcher` (breaking overlay dismissal) and reads
+    // `lateinit var mWebView` before `setWebView()` runs.
+    override val handleBackNavigation: Boolean = false
+
     private val backPressedCallback = object : OnBackPressedCallback(true) {
         override fun handleOnBackPressed() {
             handleAndroidBackPressed()
+        }
+    }
+
+    override fun onWebViewCreate(webView: WebView) {
+        super.onWebViewCreate(webView)
+        // WRY calls `activity.setWebView(webView)` just before attaching
+        // `RustWebViewClient` on the same UI-thread turn; posting once lets us
+        // wrap `RustWebViewClient` without replacing `Ipc`'s reference to it.
+        webView.post {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val current = webView.webViewClient
+                if (current !is NsiteSubframeWebViewClient) {
+                    webView.webViewClient = NsiteSubframeWebViewClient(current)
+                }
+            }
+        }
+    }
+
+    /**
+     * Delegating WebViewClient that prevents Dioxus's `https://` navigation
+     * handler from hijacking in-site `<a href>` navigations inside sandboxed
+     * NIP-5A/5D nsite iframes (`https://nsite.s-<32hex>.localhost/...` or
+     * legacy `https://nsite.localhost/s-<32hex>/...`) into an external browser.
+     */
+    private class NsiteSubframeWebViewClient(
+        private val delegate: WebViewClient,
+    ) : WebViewClient() {
+        override fun shouldInterceptRequest(
+            view: WebView,
+            request: WebResourceRequest,
+        ): WebResourceResponse? = delegate.shouldInterceptRequest(view, request)
+
+        override fun shouldOverrideUrlLoading(
+            view: WebView,
+            request: WebResourceRequest,
+        ): Boolean {
+            if (!request.isForMainFrame && isNsiteSubframeUrl(request.url)) {
+                return false
+            }
+            return delegate.shouldOverrideUrlLoading(view, request)
+        }
+
+        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+            if (view != null && url != null) {
+                delegate.onPageStarted(view, url, favicon)
+            }
+        }
+
+        override fun onPageFinished(view: WebView?, url: String?) {
+            if (view != null && url != null) {
+                delegate.onPageFinished(view, url)
+            }
+        }
+
+        override fun onReceivedError(
+            view: WebView?,
+            request: WebResourceRequest?,
+            error: WebResourceError?,
+        ) {
+            if (view != null && request != null && error != null) {
+                delegate.onReceivedError(view, request, error)
+            }
         }
     }
 
@@ -510,6 +583,7 @@ class MainActivity : WryActivity() {
                 ACTION_PIP_LEAVE -> {
                     val activity = synchronized(lock) { instance }
                     activity?.setNestActive(false)
+                    nestServiceActive = false
                     try {
                         context.stopService(Intent(context, NestForegroundService::class.java))
                     } catch (e: Exception) {
@@ -652,6 +726,41 @@ class MainActivity : WryActivity() {
         private var isActivityForeground: Boolean = false
 
         @Volatile
+        private var nestServiceActive: Boolean = false
+
+        @Volatile
+        private var notificationRelayServiceActive: Boolean = false
+
+        private fun isValidNsiteKey(key: String): Boolean {
+            if (!key.startsWith("s-") || key.length != 34) return false
+            for (i in 2 until key.length) {
+                val c = key[i]
+                val isHex = (c in '0'..'9') || (c in 'a'..'f') || (c in 'A'..'F')
+                if (!isHex) return false
+            }
+            return true
+        }
+
+        private fun isNsiteSubframeUrl(uri: Uri?): Boolean {
+            if (uri == null) return false
+            if (!uri.scheme.equals("https", ignoreCase = true)) return false
+            val host = uri.host?.lowercase(Locale.ROOT) ?: return false
+            if (host.startsWith("nsite.") && host.endsWith(".localhost")) {
+                val candidate = host.removePrefix("nsite.").removeSuffix(".localhost")
+                if (isValidNsiteKey(candidate)) {
+                    return true
+                }
+            }
+            if (host == "nsite.localhost") {
+                val firstSegment = uri.pathSegments.firstOrNull().orEmpty()
+                if (isValidNsiteKey(firstSegment)) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        @Volatile
         private var pendingPubkey: String? = null
 
         @Volatile
@@ -757,7 +866,17 @@ class MainActivity : WryActivity() {
             }
 
             activity.runOnUiThread {
-                activity.finish()
+                val hasActiveForegroundService =
+                    NativeAudioBridge.isForegroundServiceActive() ||
+                        activity.isNestActive ||
+                        nestServiceActive ||
+                        notificationRelayServiceActive
+                if (hasActiveForegroundService) {
+                    Log.i(TAG, "Foreground service active; moving task to back instead of finishing Activity")
+                    activity.moveTaskToBack(true)
+                } else {
+                    activity.finish()
+                }
             }
         }
 
@@ -2911,6 +3030,7 @@ class MainActivity : WryActivity() {
                 } else {
                     context.startService(intent)
                 }
+                nestServiceActive = true
                 "ok"
             } catch (e: Exception) {
                 Log.w(TAG, "startNestNotification failed", e)
@@ -2921,6 +3041,7 @@ class MainActivity : WryActivity() {
         @JvmStatic
         fun stopNestNotification(context: Context): String {
             return try {
+                nestServiceActive = false
                 context.stopService(Intent(context, NestForegroundService::class.java))
                 val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                 nm?.cancel(NEST_NOTIFICATION_ID)
@@ -3003,6 +3124,7 @@ class MainActivity : WryActivity() {
                 } else {
                     context.startService(intent)
                 }
+                notificationRelayServiceActive = true
             } catch (e: Exception) {
                 Log.w(TAG, "startNotificationRelayService failed", e)
             }
@@ -3011,6 +3133,7 @@ class MainActivity : WryActivity() {
         @JvmStatic
         fun stopNotificationRelayService(context: Context) {
             try {
+                notificationRelayServiceActive = false
                 context.stopService(Intent(context, NotificationRelayService::class.java))
             } catch (e: Exception) {
                 Log.w(TAG, "stopNotificationRelayService failed", e)

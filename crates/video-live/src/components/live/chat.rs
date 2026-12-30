@@ -122,6 +122,64 @@ fn collect_allowed_zap_recipients(
     recipients
 }
 
+/// Authorize a `kind:1312` live stream raid event for the top Raid Banner.
+///
+/// A raid may trigger the stream's Raid Banner ONLY when:
+/// 1. The event author is `stream_author_pubkey` (the `kind:30311` publisher) OR
+///    a cryptographically verified NIP-53 `Host` participant of `stream_meta`.
+/// 2. The event explicitly tags this stream coordinate with `"root"`
+///    (`["a", stream_coord, ..., "root"]`) and points to a distinct target
+///    stream (`to_coordinate != stream_coord`), blocking incoming raids and
+///    spoofed third-party `kind:1312` events.
+pub(crate) fn is_authorized_outgoing_raid(
+    event: &Event,
+    stream_author_pubkey: &str,
+    stream_coord: &str,
+    stream_meta: Option<&ParsedLiveStream>,
+) -> bool {
+    if event.kind.as_u16() != KIND_LIVE_RAID {
+        return false;
+    }
+    let author_hex = event.pubkey.to_hex();
+    let is_stream_author = author_hex.eq_ignore_ascii_case(stream_author_pubkey);
+    let is_verified_host = stream_meta.is_some_and(|meta| {
+        (meta.host_verified
+            && meta
+                .host_pubkey
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case(&author_hex)))
+            || meta.participants.iter().any(|p| {
+                p.role == LiveParticipantRole::Host
+                    && p.is_verified
+                    && p.pubkey.eq_ignore_ascii_case(&author_hex)
+            })
+    });
+    if !is_stream_author && !is_verified_host {
+        return false;
+    }
+
+    let has_explicit_root = event.tags.iter().any(|tag| {
+        let slice = tag.as_slice();
+        slice.first().map(|s| s.as_str()) == Some("a")
+            && slice.get(1).map(|s| s.trim()) == Some(stream_coord)
+            && slice
+                .get(3)
+                .is_some_and(|m| m.trim().eq_ignore_ascii_case("root"))
+    });
+    if !has_explicit_root {
+        return false;
+    }
+
+    let Some(raid) = nostrblue_protocol::nips::nip53::parse_live_raid(event) else {
+        return false;
+    };
+    raid.from_coordinate.as_deref() == Some(stream_coord)
+        && raid
+            .to_coordinate
+            .as_deref()
+            .is_some_and(|dst| !dst.is_empty() && dst != stream_coord)
+}
+
 fn build_room_filter(a_tag: &str) -> Filter {
     Filter::new()
         .kinds(vec![
@@ -200,6 +258,7 @@ pub fn LiveChat(
     {
         let connected_relays_clone = connected_relays.clone();
         let allowed_for_backfill = allowed_recipients.clone();
+        let meta_for_backfill = stream_meta.clone();
         use_effect(use_reactive(
             (&stream_author_pubkey, &stream_d_tag, &stream_relays),
             move |(author, dtag, relays)| {
@@ -213,6 +272,7 @@ pub fn LiveChat(
                 loading.set(true);
                 let connected_relays = connected_relays_clone.clone();
                 let allowed = allowed_for_backfill.clone();
+                let meta_snapshot = meta_for_backfill.clone();
                 spawn(async move {
                     if PublicKey::parse(&author).is_err() {
                         if !stream_switch_guard.is_stale(stamp) {
@@ -319,10 +379,18 @@ pub fn LiveChat(
                                         return false;
                                     }
                                     if ev.kind.as_u16() == KIND_LIVE_RAID {
-                                        if let Some(ref cb) = on_raid_detected {
-                                            cb.call(ev.clone());
+                                        if is_authorized_outgoing_raid(
+                                            ev,
+                                            &author,
+                                            &tag,
+                                            meta_snapshot.as_ref(),
+                                        ) {
+                                            if let Some(ref cb) = on_raid_detected {
+                                                cb.call(ev.clone());
+                                            }
+                                            return true;
                                         }
-                                        return true;
+                                        return false;
                                     }
                                     if ev.kind.as_u16() == KIND_LIVE_CLIP {
                                         if let Some(ref cb) = on_clip_detected {
@@ -384,13 +452,31 @@ pub fn LiveChat(
         };
         let a_tag_targeted = a_tag.clone();
         let allowed_targeted = allowed_recipients.clone();
+        let author_targeted = stream_author_pubkey.clone();
+        let meta_targeted = stream_meta.clone();
         use_relay_subscription_to(targeted_filter, None, targeted_urls, move |ev| {
-            ingest_room_event(ev, &a_tag_targeted, &allowed_targeted, sink);
+            ingest_room_event(
+                ev,
+                &author_targeted,
+                &a_tag_targeted,
+                meta_targeted.as_ref(),
+                &allowed_targeted,
+                sink,
+            );
         });
         let a_tag_pool = a_tag.clone();
         let allowed_pool = allowed_recipients.clone();
+        let author_pool = stream_author_pubkey.clone();
+        let meta_pool = stream_meta.clone();
         use_relay_subscription(pool_filter, move |ev| {
-            ingest_room_event(ev, &a_tag_pool, &allowed_pool, sink);
+            ingest_room_event(
+                ev,
+                &author_pool,
+                &a_tag_pool,
+                meta_pool.as_ref(),
+                &allowed_pool,
+                sink,
+            );
         });
     }
 
@@ -1098,7 +1184,9 @@ struct RoomIngestSink {
 
 fn ingest_room_event(
     event: &Event,
+    stream_author_pubkey: &str,
     a_tag: &str,
+    stream_meta: Option<&ParsedLiveStream>,
     allowed_recipients: &[PublicKey],
     mut sink: RoomIngestSink,
 ) {
@@ -1121,6 +1209,9 @@ fn ingest_room_event(
             return;
         }
     } else if event.kind.as_u16() == KIND_LIVE_RAID {
+        if !is_authorized_outgoing_raid(event, stream_author_pubkey, a_tag, stream_meta) {
+            return;
+        }
         if let Some(ref cb) = sink.on_raid_detected {
             cb.call(event.clone());
         }
@@ -1159,5 +1250,162 @@ fn ingest_room_event(
             let cur = *sink.unread_while_paused.peek();
             sink.unread_while_paused.set(cur.saturating_add(1));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr_sdk::prelude::{FinalizeEvent, Keys};
+    use nostrblue_protocol::nips::nip53::{LiveStatus, LiveStreamParticipant};
+
+    fn stream_meta_with_host(
+        author_pk: &str,
+        d_tag: &str,
+        host_pk: Option<&str>,
+        host_verified: bool,
+    ) -> ParsedLiveStream {
+        let mut participants = Vec::new();
+        if let Some(h) = host_pk {
+            participants.push(LiveStreamParticipant {
+                pubkey: h.to_string(),
+                relay_hint: None,
+                role: LiveParticipantRole::Host,
+                proof: None,
+                is_verified: host_verified,
+            });
+        }
+        ParsedLiveStream {
+            event_id: "00".repeat(32),
+            pubkey: author_pk.to_string(),
+            d_tag: d_tag.to_string(),
+            coordinate: format!("30311:{author_pk}:{d_tag}"),
+            created_at: 1_700_000_000,
+            title: Some("Test Stream".to_string()),
+            summary: None,
+            image: None,
+            streaming_url: Some("https://stream.example.com/live.m3u8".to_string()),
+            streaming_urls: vec!["https://stream.example.com/live.m3u8".to_string()],
+            recording_url: None,
+            recording_urls: Vec::new(),
+            raw_status: LiveStatus::Live,
+            current_participants: None,
+            total_participants: None,
+            starts: None,
+            ends: None,
+            tags: Vec::new(),
+            relays: Vec::new(),
+            pinned: Vec::new(),
+            goal_event_id: None,
+            content_warning: None,
+            product_coords: Vec::new(),
+            participants,
+            host_pubkey: host_pk.map(str::to_string),
+            host_verified,
+            service_url: None,
+        }
+    }
+
+    #[test]
+    fn raid_authorization_accepts_only_authorized_outgoing_raids() {
+        let stream_author = Keys::generate();
+        let verified_host = Keys::generate();
+        let unverified_host = Keys::generate();
+        let attacker = Keys::generate();
+        let target_stream = format!("30311:{}:target", Keys::generate().public_key().to_hex());
+
+        let author_hex = stream_author.public_key().to_hex();
+        let this_coord = format!("30311:{author_hex}:show1");
+        let meta_verified = stream_meta_with_host(
+            &author_hex,
+            "show1",
+            Some(&verified_host.public_key().to_hex()),
+            true,
+        );
+        let meta_unverified = stream_meta_with_host(
+            &author_hex,
+            "show1",
+            Some(&unverified_host.public_key().to_hex()),
+            false,
+        );
+
+        let build_raid = |signer: &Keys, root_coord: &str, mention_coord: &str| {
+            EventBuilder::new(Kind::Custom(KIND_LIVE_RAID), "Going to raid!")
+                .tags(vec![
+                    Tag::custom("a", [root_coord, "", "root"]),
+                    Tag::custom("a", [mention_coord, "", "mention"]),
+                ])
+                .finalize(signer)
+                .unwrap()
+        };
+
+        // 1. Stream author outgoing raid -> authorized.
+        let author_raid = build_raid(&stream_author, &this_coord, &target_stream);
+        assert!(is_authorized_outgoing_raid(
+            &author_raid,
+            &author_hex,
+            &this_coord,
+            Some(&meta_verified),
+        ));
+
+        // 2. Cryptographically verified Host participant outgoing raid -> authorized.
+        let host_raid = build_raid(&verified_host, &this_coord, &target_stream);
+        assert!(is_authorized_outgoing_raid(
+            &host_raid,
+            &author_hex,
+            &this_coord,
+            Some(&meta_verified),
+        ));
+
+        // 3. Unverified Host participant -> rejected.
+        let unverified_raid = build_raid(&unverified_host, &this_coord, &target_stream);
+        assert!(!is_authorized_outgoing_raid(
+            &unverified_raid,
+            &author_hex,
+            &this_coord,
+            Some(&meta_unverified),
+        ));
+
+        // 4. Random third-party attacker -> rejected.
+        let spoof_raid = build_raid(&attacker, &this_coord, &target_stream);
+        assert!(!is_authorized_outgoing_raid(
+            &spoof_raid,
+            &author_hex,
+            &this_coord,
+            Some(&meta_verified),
+        ));
+
+        // 5. Incoming raid (this stream is `mention`, other stream is `root`) -> rejected even if signed by author.
+        let incoming_raid = build_raid(&stream_author, &target_stream, &this_coord);
+        assert!(!is_authorized_outgoing_raid(
+            &incoming_raid,
+            &author_hex,
+            &this_coord,
+            Some(&meta_verified),
+        ));
+
+        // 6. Self-raid (root == mention == this stream) -> rejected.
+        let self_raid = build_raid(&stream_author, &this_coord, &this_coord);
+        assert!(!is_authorized_outgoing_raid(
+            &self_raid,
+            &author_hex,
+            &this_coord,
+            Some(&meta_verified),
+        ));
+
+        // 7. Unmarked `a` tags without explicit `"root"` -> rejected.
+        let unmarked = EventBuilder::new(Kind::Custom(KIND_LIVE_RAID), "Unmarked")
+            .tags(vec![
+                Tag::custom("a", [this_coord.as_str()]),
+                Tag::custom("a", [target_stream.as_str()]),
+            ])
+            .finalize(&stream_author)
+            .unwrap();
+        assert!(!is_authorized_outgoing_raid(
+            &unmarked,
+            &author_hex,
+            &this_coord,
+            Some(&meta_verified),
+        ));
     }
 }

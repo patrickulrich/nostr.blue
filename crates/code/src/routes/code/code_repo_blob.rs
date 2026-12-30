@@ -2,9 +2,7 @@
 //!
 //! Displays file content at a specific path and ref with REST fast-path, binary/image
 //! preview, pure-Rust syntax highlighting, Blame & Edit actions, and contextual AI handoff.
-use crate::components::code::{
-    decode_git_ref_param, encode_git_ref_param, CodeRepoShell,
-};
+use crate::components::code::{decode_git_ref_param, CodeRepoShell};
 use crate::components::icons;
 use crate::components::{
     BranchSelector, CodeFileViewer, CodeFileViewerSkeleton, FilePathBreadcrumb,
@@ -44,7 +42,6 @@ fn image_mime_for_filename(filename: &str) -> Option<&'static str> {
 pub fn CodeRepoBlob(naddr: String, git_ref: String, path: Vec<String>) -> Element {
     let path_str = path.join("/");
     let decoded_ref = decode_git_ref_param(&git_ref);
-    let encoded_ref = encode_git_ref_param(&decoded_ref);
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| None::<String>);
     let mut content = use_signal(String::new);
@@ -267,7 +264,7 @@ pub fn CodeRepoBlob(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
     ));
 
     use_effect(use_reactive(
-        (&naddr, &encoded_ref, &path, &path_str),
+        (&naddr, &decoded_ref, &path, &path_str),
         move |(naddr, git_ref, path, path_str)| {
             if *is_directory.read() && is_safe_path(&path_str) {
                 let nav = navigator();
@@ -302,7 +299,6 @@ pub fn CodeRepoBlob(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
         let f_ref = decoded_ref.clone();
         let f_naddr = naddr.clone();
         let f_path_vec = path.clone();
-        let f_encoded_ref = encoded_ref.clone();
         Some(rsx! {
             button {
                 r#type: "button",
@@ -319,7 +315,7 @@ pub fn CodeRepoBlob(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
                             system_context: format!(
                                 "Source file `{f_path}` (ref `{f_ref}`):\n\n```\n{preview}\n```"
                             ),
-                            source_path: Some(crate::route_paths::code_repo_path(&(f_naddr.clone()), "blob", &(f_encoded_ref.clone()), &(f_path_vec.clone()))),
+                            source_path: Some(crate::route_paths::code_repo_path(&(f_naddr.clone()), "blob", &(f_ref.clone()), &(f_path_vec.clone()))),
                             suggested_prompts: vec![
                                 nostrblue_core::lifecycle::AiQuickPrompt::new(
                                     "Explain file",
@@ -352,21 +348,21 @@ pub fn CodeRepoBlob(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
             title: filename.clone(),
             subtitle: Some(format!("{repo_name} · {decoded_ref}")),
             title_icon: Some(rsx! { icons::FileSheetIcon { class: "w-5 h-5".to_string() } }),
-            back_to: Some(crate::route_paths::code_repo_path(&naddr, "tree", &(encoded_ref.clone()), &(parent_segments))),
+            back_to: Some(crate::route_paths::code_repo_path(&naddr, "tree", &(decoded_ref.clone()), &(parent_segments))),
             back_label: "Back to directory".to_string(),
             active_tab: Some("code".to_string()),
             is_owner,
             trailing: Some(rsx! {
                 div { class: "flex items-center gap-1.5",
                     Link {
-                        to: crate::route_paths::code_repo_path(&(naddr.clone()), "blame", &(encoded_ref.clone()), &(path.clone())),
+                        to: crate::route_paths::code_repo_path(&(naddr.clone()), "blame", &(decoded_ref.clone()), &(path.clone())),
                         class: "inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium border border-border rounded-lg hover:bg-accent transition",
                         icons::ClockIcon { class: "w-3.5 h-3.5".to_string() }
                         span { class: "hidden sm:inline", "Blame" }
                     }
                     if *HAS_SIGNER.read() && image_data_url.read().is_none() {
                         Link {
-                            to: crate::route_paths::code_repo_path(&(naddr.clone()), "edit", &(encoded_ref.clone()), &(path.clone())),
+                            to: crate::route_paths::code_repo_path(&(naddr.clone()), "edit", &(decoded_ref.clone()), &(path.clone())),
                             class: "inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
                             icons::EditIcon { class: "w-3.5 h-3.5".to_string() }
                             span { class: "hidden sm:inline", "Edit" }
@@ -379,14 +375,14 @@ pub fn CodeRepoBlob(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
                     BranchSelector {
                         branches: branches(),
                         tags: tags(),
-                        current_ref: encoded_ref.clone(),
+                        current_ref: decoded_ref.clone(),
                         naddr: naddr.clone(),
                         path: path_str.clone(),
                         is_blob: true,
                     }
                     FilePathBreadcrumb {
                         naddr: naddr.clone(),
-                        git_ref: encoded_ref.clone(),
+                        git_ref: decoded_ref.clone(),
                         path: path_str.clone(),
                     }
                 }
@@ -408,7 +404,7 @@ pub fn CodeRepoBlob(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
                             "Retry"
                         }
                         Link {
-                            to: crate::route_paths::code_repo_path(&(naddr.clone()), "tree", &(encoded_ref.clone()), &[]),
+                            to: crate::route_paths::code_repo_path(&(naddr.clone()), "tree", &(decoded_ref.clone()), &[]),
                             class: "px-4 py-2 text-sm font-medium border border-border hover:bg-accent rounded-lg transition",
                             "Back to Repository Root"
                         }

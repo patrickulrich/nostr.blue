@@ -23,6 +23,131 @@ const JITTER_MIN_TARGET_S = 0.06;
 const JITTER_MAX_TARGET_S = 0.14;
 const JITTER_DRIFT_MAX_S = 0.35;
 
+function isPublicIpv4Parts(a, b, c, d) {
+    if ([a, b, c, d].some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+    if (a === 0 || a === 10 || a === 127) return false;
+    if (a === 100 && (b & 0xc0) === 64) return false; // CGNAT 100.64.0.0/10
+    if (a === 169 && b === 254) return false; // Link-local / metadata
+    if (a === 172 && b >= 16 && b <= 31) return false; // RFC 1918
+    if (a === 192 && b === 0 && c === 0) return false; // IETF protocol assignments
+    if (a === 192 && b === 0 && c === 2) return false; // TEST-NET-1
+    if (a === 192 && b === 168) return false; // RFC 1918
+    if (a === 198 && (b === 18 || b === 19)) return false; // Benchmarking
+    if (a === 198 && b === 51 && c === 100) return false; // TEST-NET-2
+    if (a === 203 && b === 0 && c === 113) return false; // TEST-NET-3
+    if (a >= 224) return false; // Multicast & reserved / broadcast
+    return true;
+}
+
+function isPublicIpv6(rawHost) {
+    const ip = rawHost.replace(/^\[|\]$/g, '').toLowerCase();
+    if (!ip || ip === '::' || ip === '::1') return false;
+    // IPv4-mapped IPv6 dotted form: ::ffff:a.b.c.d
+    const v4MappedDotted = ip.match(/^::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (v4MappedDotted) {
+        return isPublicIpv4Parts(
+            Number(v4MappedDotted[1]),
+            Number(v4MappedDotted[2]),
+            Number(v4MappedDotted[3]),
+            Number(v4MappedDotted[4]),
+        );
+    }
+    // IPv4-mapped IPv6 normalized hex form (what browser URL parser emits): ::ffff:hhhh:hhhh
+    const v4MappedHex = ip.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (v4MappedHex) {
+        const hi = parseInt(v4MappedHex[1], 16);
+        const lo = parseInt(v4MappedHex[2], 16);
+        return isPublicIpv4Parts((hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff);
+    }
+    // Expand first hextet(s) for prefix classification.
+    const parts = ip.split('::');
+    if (parts.length > 2) return false;
+    const head = parts[0] ? parts[0].split(':').filter(Boolean) : [];
+    const tail = parts.length === 2 && parts[1] ? parts[1].split(':').filter(Boolean) : [];
+    const missing = 8 - (head.length + tail.length);
+    if (parts.length === 1 && head.length !== 8) return false;
+    if (parts.length === 2 && missing < 0) return false;
+    const full = head
+        .concat(Array(Math.max(0, missing)).fill('0'))
+        .concat(tail)
+        .map((h) => parseInt(h, 16));
+    if (full.length !== 8 || full.some((n) => !Number.isInteger(n) || n < 0 || n > 0xffff)) {
+        return false;
+    }
+    // Unspecified, loopback, IPv4-compatible (::a.b.c.d)
+    if (full.slice(0, 6).every((n) => n === 0)) return false;
+    // NAT64 well-known prefix 64:ff9b::/96
+    if (full[0] === 0x0064 && full[1] === 0xff9b && full.slice(2, 6).every((n) => n === 0)) {
+        return isPublicIpv4Parts(
+            (full[6] >> 8) & 0xff,
+            full[6] & 0xff,
+            (full[7] >> 8) & 0xff,
+            full[7] & 0xff,
+        );
+    }
+    const first = full[0];
+    if ((first & 0xfe00) === 0xfc00) return false; // ULA fc00::/7
+    if ((first & 0xffc0) === 0xfe80) return false; // Link-local fe80::/10
+    if ((first & 0xffc0) === 0xfec0) return false; // Site-local fec0::/10
+    if ((first & 0xff00) === 0xff00) return false; // Multicast ff00::/8
+    if (first === 0x2001 && full[1] === 0x0db8) return false; // Documentation 2001:db8::/32
+    return true;
+}
+
+function isSafePublicHttpsUrl(raw) {
+    if (typeof raw !== 'string' || !raw.trim()) return false;
+    let url;
+    try {
+        url = new URL(raw.trim());
+    } catch (_) {
+        return false;
+    }
+    if (url.protocol !== 'https:') return false;
+    if (url.username || url.password) return false;
+    const host = (url.hostname || '').replace(/\.$/, '').toLowerCase();
+    if (!host) return false;
+    if (host.startsWith('[') || host.includes(':')) {
+        return isPublicIpv6(host);
+    }
+    const v4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (v4Match) {
+        return isPublicIpv4Parts(
+            Number(v4Match[1]),
+            Number(v4Match[2]),
+            Number(v4Match[3]),
+            Number(v4Match[4]),
+        );
+    }
+    if (
+        host === 'localhost' ||
+        host.endsWith('.localhost') ||
+        host.endsWith('.local') ||
+        host.endsWith('.internal') ||
+        host.endsWith('.lan') ||
+        host.endsWith('.home.arpa') ||
+        host.endsWith('.localdomain')
+    ) {
+        return false;
+    }
+    // Reject single-label intranet hostnames.
+    return host.includes('.');
+}
+
+function sanitizeTimestampUs(rawTs, lastTs) {
+    let ts;
+    if (typeof rawTs === 'number' && Number.isFinite(rawTs)) {
+        ts = Math.trunc(rawTs);
+    } else if (typeof rawTs === 'bigint') {
+        ts = Number(rawTs);
+    } else {
+        ts = lastTs >= 0 ? lastTs + 20_000 : 0;
+    }
+    if (!Number.isFinite(ts) || ts < 0) ts = 0;
+    if (lastTs >= 0 && ts < lastTs) ts = lastTs;
+    if (ts > Number.MAX_SAFE_INTEGER) ts = Number.MAX_SAFE_INTEGER;
+    return ts;
+}
+
 // Inline AudioWorklet processor source for Firefox 130+ (which ships WebCodecs
 // AudioEncoder + AudioData without Chromium's MediaStreamTrackProcessor).
 const CAPTURE_WORKLET_SOURCE = `
@@ -172,21 +297,24 @@ window.nestAudioManager = window.nestAudioManager || {
     async _loadMoq() {
         if (this._moqModule) return this._moqModule;
         if (this._moqLoading) return this._moqLoading;
-        this._moqLoading = (async () => {
+        const pending = (async () => {
             try {
                 // Vendored `@moq/net` (public/vendor/moq-net.esm.js, built by
                 // `npm run moq:build`) rather than a CDN import, so the page
                 // loads scripts from this origin only. Root-absolute path works
                 // on both Web and Android WebView (no `<base href="/">`) from
                 // nested routes like `/nests/<naddr>`.
-                this._moqModule = await import('/vendor/moq-net.esm.js');
-                return this._moqModule;
-            } catch (e) {
-                this._moqLoading = null;
-                throw e;
+                const mod = await import('/vendor/moq-net.esm.js');
+                this._moqModule = mod;
+                return mod;
+            } finally {
+                if (this._moqLoading === pending) {
+                    this._moqLoading = null;
+                }
             }
         })();
-        return this._moqLoading;
+        this._moqLoading = pending;
+        return pending;
     },
 
     _getConnection(publisherId) {
@@ -194,47 +322,57 @@ window.nestAudioManager = window.nestAudioManager || {
     },
 
     async init(publisherId) {
-        if (this.connections.has(publisherId)) return { type: 'success' };
-        this.connections.set(publisherId, {
-            state: 'disconnected',
-            connection: null,
-            myPubkeyHex: null,
-            publisherBroadcast: null,
-            publisherTracks: new Set(),
-            publisherGroupState: new Map(),
-            subscribers: new Map(),
-            speakerVolumes: new Map(),
-            masterVolume: 1.0,
-            isDeafened: false,
-            masterGainNode: null,
-            masterGainContext: null,
-            selectedDeviceId: null,
-            audioEncoder: null,
-            mediaStream: null,
-            captureActive: false,
-            captureReader: null,
-            captureAudioContext: null,
-            captureSourceNode: null,
-            captureWorkletNode: null,
-            captureScriptNode: null,
-            captureSilentGain: null,
-            // A publisher starts muted: nothing from the microphone is encoded
-            // or sent until the user unmutes.
-            micMuted: true,
-            micLevel: 0.0,
-            error: null,
-            participantTracks: [],
-            announcedParticipants: [],
-            announceTask: null,
-        });
+        let conn = this.connections.get(publisherId);
+        if (conn && this._moqModule && !conn.disconnected) {
+            return { type: 'success' };
+        }
+        if (!conn || conn.disconnected) {
+            conn = {
+                state: 'disconnected',
+                disconnected: false,
+                captureGen: 0,
+                lastEncodedTimestampUs: -1,
+                connection: null,
+                myPubkeyHex: null,
+                publisherBroadcast: null,
+                publisherTracks: new Set(),
+                publisherGroupState: new Map(),
+                subscribers: new Map(),
+                speakerVolumes: new Map(),
+                masterVolume: 1.0,
+                isDeafened: false,
+                masterGainNode: null,
+                masterGainContext: null,
+                selectedDeviceId: null,
+                audioEncoder: null,
+                mediaStream: null,
+                captureActive: false,
+                captureReader: null,
+                captureAudioContext: null,
+                captureSourceNode: null,
+                captureWorkletNode: null,
+                captureScriptNode: null,
+                captureSilentGain: null,
+                // A publisher starts muted: nothing from the microphone is encoded
+                // or sent until the user unmutes.
+                micMuted: true,
+                micLevel: 0.0,
+                error: null,
+                participantTracks: [],
+                announcedParticipants: [],
+                announceTask: null,
+            };
+            this.connections.set(publisherId, conn);
+        }
         try {
             await this._loadMoq();
+            if (conn.disconnected || this.connections.get(publisherId) !== conn) {
+                return { type: 'error', error: 'Disconnected during initialization' };
+            }
             return { type: 'success' };
         } catch (e) {
-            const conn = this._getConnection(publisherId);
-            if (conn) {
-                conn.state = 'error';
-                conn.error = 'Failed to load MoQ library: ' + (e.message || e);
+            if (this.connections.get(publisherId) === conn && !conn.connection) {
+                this.connections.delete(publisherId);
             }
             return { type: 'error', error: 'Failed to load MoQ library: ' + (e.message || e) };
         }
@@ -242,10 +380,23 @@ window.nestAudioManager = window.nestAudioManager || {
 
     async connect(publisherId, authUrl, relayUrl, namespace, jwt, myPubkeyHex) {
         const conn = this._getConnection(publisherId);
-        if (!conn) return { type: 'error', error: 'Not initialized' };
+        if (!conn || conn.disconnected) return { type: 'error', error: 'Not initialized' };
+        if (!isSafePublicHttpsUrl(relayUrl)) {
+            conn.state = 'error';
+            conn.error = 'Nest MoQ relay URL must be a public https:// endpoint';
+            return { type: 'error', error: conn.error };
+        }
+        if (authUrl && !isSafePublicHttpsUrl(authUrl)) {
+            conn.state = 'error';
+            conn.error = 'Nest auth service URL must be a public https:// endpoint';
+            return { type: 'error', error: conn.error };
+        }
         try {
             conn.state = 'connecting';
-            const Moq = this._moqModule;
+            const Moq = this._moqModule || (await this._loadMoq());
+            if (conn.disconnected || this.connections.get(publisherId) !== conn) {
+                return { type: 'error', error: 'Disconnected during connect' };
+            }
             const url = new URL(relayUrl);
             url.pathname = '/' + namespace;
             // WebTransport does not support custom headers on HTTP/3 CONNECT,
@@ -254,8 +405,14 @@ window.nestAudioManager = window.nestAudioManager || {
 
             // QMux-over-WebSocket fallback races WebTransport vs WebSocket for
             // browsers and Android WebView versions without WebTransport.
-            conn.connection = await Moq.Connection.connect(url, { websocket: {} });
+            const wtConn = await Moq.Connection.connect(url, { websocket: {} });
+            if (conn.disconnected || this.connections.get(publisherId) !== conn) {
+                try { wtConn.close(); } catch (_) {}
+                return { type: 'error', error: 'Disconnected during connect' };
+            }
+            conn.connection = wtConn;
             conn.myPubkeyHex = myPubkeyHex;
+            conn.lastEncodedTimestampUs = -1;
             conn.state = 'connected';
 
             // EGG-03 ANNOUNCE subscription for real-time speaker discovery.
@@ -274,9 +431,11 @@ window.nestAudioManager = window.nestAudioManager || {
             }
             closeOpenGroups(conn);
             conn.publisherTracks.clear();
-            conn.state = 'error';
-            conn.error = e.message || String(e);
-            return { type: 'error', error: conn.error };
+            if (!conn.disconnected) {
+                conn.state = 'error';
+                conn.error = e.message || String(e);
+            }
+            return { type: 'error', error: e.message || String(e) };
         }
     },
 
@@ -338,11 +497,23 @@ window.nestAudioManager = window.nestAudioManager || {
 
     async _startMicCapture(conn) {
         stopCapturePipeline(conn);
+        if (conn.disconnected) {
+            throw new Error('Disconnected before microphone capture');
+        }
+        const captureGen = ++conn.captureGen;
         conn.captureActive = true;
-        conn.mediaStream = await this._openMicStream(conn.selectedDeviceId);
+        const stream = await this._openMicStream(conn.selectedDeviceId);
+        if (conn.disconnected || !conn.captureActive || conn.captureGen !== captureGen) {
+            stream.getTracks().forEach((t) => {
+                try { t.stop(); } catch (_) {}
+            });
+            throw new Error('Disconnected during microphone prompt');
+        }
+        conn.mediaStream = stream;
 
         const audioTrack = conn.mediaStream.getAudioTracks()[0];
         if (!audioTrack) {
+            stopCapturePipeline(conn);
             throw new Error('No audio track returned by microphone');
         }
 
@@ -351,32 +522,81 @@ window.nestAudioManager = window.nestAudioManager || {
             const processor = new MediaStreamTrackProcessor({ track: audioTrack });
             const reader = processor.readable.getReader();
             conn.captureReader = reader;
-            let peakBuffer = new Float32Array(960);
+            let planeScratch = new Float32Array(960);
+            let monoScratch = new Float32Array(960);
+            let lastInputTsUs = -1;
 
             (async () => {
                 try {
-                    while (conn.captureActive) {
+                    while (conn.captureActive && !conn.disconnected && conn.captureGen === captureGen) {
                         const result = await reader.read();
-                        if (result.done || !conn.captureActive) {
+                        if (result.done || !conn.captureActive || conn.disconnected || conn.captureGen !== captureGen) {
                             if (result.value) result.value.close();
                             break;
                         }
                         if (!conn.micMuted && conn.audioEncoder && conn.audioEncoder.state === 'configured') {
+                            const rawData = result.value;
+                            const numFrames = rawData.numberOfFrames;
+                            const numChannels = Math.max(1, rawData.numberOfChannels || 1);
+                            const needsSanitize =
+                                typeof rawData.timestamp !== 'number' ||
+                                !Number.isFinite(rawData.timestamp) ||
+                                rawData.timestamp < 0 ||
+                                numChannels > 1;
+                            if (numFrames > planeScratch.length) {
+                                planeScratch = new Float32Array(numFrames);
+                            }
+                            if (needsSanitize && numFrames > monoScratch.length) {
+                                monoScratch = new Float32Array(numFrames);
+                            }
+                            let peak = 0.0;
+                            let downmixedOk = false;
                             try {
-                                const numFrames = result.value.numberOfFrames;
-                                if (numFrames > peakBuffer.length) {
-                                    peakBuffer = new Float32Array(numFrames);
+                                const planeView = planeScratch.subarray(0, numFrames);
+                                const monoView = needsSanitize ? monoScratch.subarray(0, numFrames) : null;
+                                if (monoView) monoView.fill(0.0);
+                                for (let ch = 0; ch < numChannels; ch++) {
+                                    rawData.copyTo(planeView, {
+                                        planeIndex: ch,
+                                        format: 'f32-planar',
+                                    });
+                                    for (let i = 0; i < numFrames; i++) {
+                                        const sample = planeView[i];
+                                        const abs = Math.abs(sample);
+                                        if (abs > peak) peak = abs;
+                                        if (monoView) monoView[i] += sample;
+                                    }
                                 }
-                                result.value.copyTo(peakBuffer, { planeIndex: 0 });
-                                let peak = 0.0;
-                                for (let i = 0; i < numFrames; i++) {
-                                    const abs = Math.abs(peakBuffer[i]);
-                                    if (abs > peak) peak = abs;
+                                if (monoView && numChannels > 1) {
+                                    const inv = 1.0 / numChannels;
+                                    for (let i = 0; i < numFrames; i++) {
+                                        monoView[i] *= inv;
+                                    }
                                 }
                                 conn.micLevel = peak;
+                                downmixedOk = !!monoView;
                             } catch (_) {}
                             try {
-                                conn.audioEncoder.encode(result.value);
+                                if (needsSanitize && downmixedOk && typeof window.AudioData === 'function') {
+                                    const safeTs = sanitizeTimestampUs(rawData.timestamp, lastInputTsUs);
+                                    lastInputTsUs = safeTs;
+                                    const sanitized = new AudioData({
+                                        format: 'f32-planar',
+                                        sampleRate: rawData.sampleRate,
+                                        numberOfFrames: numFrames,
+                                        numberOfChannels: 1,
+                                        timestamp: safeTs,
+                                        data: monoScratch.subarray(0, numFrames),
+                                    });
+                                    try {
+                                        conn.audioEncoder.encode(sanitized);
+                                    } finally {
+                                        sanitized.close();
+                                    }
+                                } else {
+                                    lastInputTsUs = sanitizeTimestampUs(rawData.timestamp, lastInputTsUs);
+                                    conn.audioEncoder.encode(rawData);
+                                }
                             } catch (encErr) {
                                 console.warn('[MoQ Nest] Encode error:', encErr);
                             }
@@ -386,7 +606,7 @@ window.nestAudioManager = window.nestAudioManager || {
                         result.value.close();
                     }
                 } catch (e) {
-                    if (conn.captureActive && conn.state === 'publishing') {
+                    if (conn.captureActive && !conn.disconnected && conn.state === 'publishing') {
                         console.error('[MoQ Nest] Audio read loop error:', e);
                     }
                 }
@@ -396,12 +616,18 @@ window.nestAudioManager = window.nestAudioManager || {
 
         // Path B: Pure-JS AudioWorkletNode PCM capture fallback (Firefox 130+ desktop).
         if (typeof window.AudioData !== 'function') {
+            stopCapturePipeline(conn);
             throw new Error('This browser does not support WebCodecs AudioData for live speaking');
         }
 
         const captureCtx = new AudioContext({ sampleRate: AUDIO_ENCODER_CONFIG.sampleRate });
         if (captureCtx.state === 'suspended') {
             await captureCtx.resume().catch(() => {});
+        }
+        if (conn.disconnected || !conn.captureActive || conn.captureGen !== captureGen) {
+            try { captureCtx.close(); } catch (_) {}
+            stopCapturePipeline(conn);
+            throw new Error('Disconnected during audio context setup');
         }
         conn.captureAudioContext = captureCtx;
         const source = captureCtx.createMediaStreamSource(conn.mediaStream);
@@ -415,8 +641,8 @@ window.nestAudioManager = window.nestAudioManager || {
         let frameIndex = 0;
         const sampleRate = captureCtx.sampleRate || AUDIO_ENCODER_CONFIG.sampleRate;
         const handlePcmChunk = (pcm) => {
-            if (!conn.captureActive) return;
-            const timestampUs = Math.round((frameIndex * pcm.length * 1_000_000) / sampleRate);
+            if (!conn.captureActive || conn.disconnected) return;
+            const timestampUs = Math.max(0, Math.round((frameIndex * pcm.length * 1_000_000) / sampleRate));
             frameIndex += 1;
             if (conn.micMuted || !conn.audioEncoder || conn.audioEncoder.state !== 'configured') {
                 conn.micLevel = 0.0;
@@ -430,7 +656,7 @@ window.nestAudioManager = window.nestAudioManager || {
             conn.micLevel = peak;
             try {
                 const audioData = new AudioData({
-                    format: 'f32',
+                    format: 'f32-planar',
                     sampleRate,
                     numberOfFrames: pcm.length,
                     numberOfChannels: 1,
@@ -451,6 +677,10 @@ window.nestAudioManager = window.nestAudioManager || {
                     this._workletBlobUrl = URL.createObjectURL(blob);
                 }
                 await captureCtx.audioWorklet.addModule(this._workletBlobUrl);
+                if (conn.disconnected || !conn.captureActive || conn.captureGen !== captureGen) {
+                    stopCapturePipeline(conn);
+                    throw new Error('Disconnected during AudioWorklet setup');
+                }
                 const workletNode = new AudioWorkletNode(captureCtx, 'nest-pcm-capture', {
                     numberOfInputs: 1,
                     numberOfOutputs: 1,
@@ -466,6 +696,9 @@ window.nestAudioManager = window.nestAudioManager || {
                 conn.captureWorkletNode = workletNode;
                 return;
             } catch (workletErr) {
+                if (conn.disconnected || !conn.captureActive || conn.captureGen !== captureGen) {
+                    throw workletErr;
+                }
                 console.warn('[MoQ Nest] AudioWorklet fallback unavailable, trying ScriptProcessor:', workletErr);
             }
         }
@@ -483,12 +716,13 @@ window.nestAudioManager = window.nestAudioManager || {
             return;
         }
 
+        stopCapturePipeline(conn);
         throw new Error('No supported microphone capture pipeline available in this browser');
     },
 
     async publishAudio(publisherId) {
         const conn = this._getConnection(publisherId);
-        if (!conn) return { type: 'error', error: 'Not initialized' };
+        if (!conn || conn.disconnected) return { type: 'error', error: 'Not initialized' };
         if (!conn.connection) return { type: 'error', error: 'Not connected' };
         if (conn.publisherBroadcast) return { type: 'success' };
         if (typeof window.AudioEncoder !== 'function') {
@@ -500,6 +734,7 @@ window.nestAudioManager = window.nestAudioManager || {
         try {
             const Moq = this._moqModule;
             conn.state = 'publishing';
+            conn.lastEncodedTimestampUs = -1;
 
             const broadcast = new Moq.Broadcast();
             conn.publisherBroadcast = broadcast;
@@ -542,7 +777,12 @@ window.nestAudioManager = window.nestAudioManager || {
                     const buffer = new ArrayBuffer(chunk.byteLength);
                     chunk.copyTo(buffer);
                     const data = new Uint8Array(buffer);
-                    const varintBytes = Moq.Varint.encode(chunk.timestamp);
+                    const safeTs = sanitizeTimestampUs(
+                        chunk.timestamp,
+                        conn.lastEncodedTimestampUs,
+                    );
+                    conn.lastEncodedTimestampUs = safeTs;
+                    const varintBytes = Moq.Varint.encode(safeTs);
                     const frame = new Uint8Array(varintBytes.length + data.length);
                     frame.set(varintBytes, 0);
                     frame.set(data, varintBytes.length);
@@ -557,6 +797,9 @@ window.nestAudioManager = window.nestAudioManager || {
             conn.audioEncoder.configure(AUDIO_ENCODER_CONFIG);
 
             await this._startMicCapture(conn);
+            if (conn.disconnected || this.connections.get(publisherId) !== conn) {
+                throw new Error('Disconnected during publish setup');
+            }
             return { type: 'success' };
         } catch (e) {
             if (conn.audioEncoder) {
@@ -570,9 +813,11 @@ window.nestAudioManager = window.nestAudioManager || {
             }
             closeOpenGroups(conn);
             conn.publisherTracks.clear();
-            conn.state = 'error';
-            conn.error = e.message || String(e);
-            return { type: 'error', error: conn.error };
+            if (!conn.disconnected) {
+                conn.state = conn.connection ? 'connected' : 'error';
+                conn.error = e.message || String(e);
+            }
+            return { type: 'error', error: e.message || String(e) };
         }
     },
 
@@ -642,20 +887,17 @@ window.nestAudioManager = window.nestAudioManager || {
             };
             const bufferPool = [];
             const POOL_SIZE = 10;
+            let decodeScratch = new Float32Array(960);
             subState.audioDecoder = new AudioDecoder({
                 output: (audioData) => {
                     try {
                         const numFrames = audioData.numberOfFrames;
-                        const numChannels = audioData.numberOfChannels;
+                        const numChannels = Math.max(1, audioData.numberOfChannels || 1);
                         const sampleRate = audioData.sampleRate;
-                        const buffer = new Float32Array(numFrames * numChannels);
-                        audioData.copyTo(buffer, { planeIndex: 0 });
-                        let peak = 0.0;
-                        for (let i = 0; i < buffer.length; i++) {
-                            const abs = Math.abs(buffer[i]);
-                            if (abs > peak) peak = abs;
+                        if (numFrames > decodeScratch.length) {
+                            decodeScratch = new Float32Array(numFrames);
                         }
-                        subState.level = peak;
+                        const planeView = decodeScratch.subarray(0, numFrames);
                         let audioBuffer;
                         while (bufferPool.length > 0) {
                             const cached = bufferPool.pop();
@@ -675,7 +917,19 @@ window.nestAudioManager = window.nestAudioManager || {
                                 sampleRate,
                             );
                         }
-                        audioBuffer.copyToChannel(buffer, 0);
+                        let peak = 0.0;
+                        for (let ch = 0; ch < numChannels; ch++) {
+                            audioData.copyTo(planeView, {
+                                planeIndex: ch,
+                                format: 'f32-planar',
+                            });
+                            for (let i = 0; i < numFrames; i++) {
+                                const abs = Math.abs(planeView[i]);
+                                if (abs > peak) peak = abs;
+                            }
+                            audioBuffer.copyToChannel(planeView, ch);
+                        }
+                        subState.level = peak;
                         const source = subState.audioContext.createBufferSource();
                         source.buffer = audioBuffer;
                         source.connect(subState.gainNode);
@@ -725,15 +979,18 @@ window.nestAudioManager = window.nestAudioManager || {
             });
             (async () => {
                 try {
+                    let lastDecodedTsUs = -1;
                     while (subState.active) {
                         const frame = await track.readFrame();
                         if (!subState.active || !frame) break;
                         subState.lastFrameMs = Date.now();
                         const [timestampUs, payload] = Moq.Varint.decode(frame);
                         if (subState.audioDecoder.state === 'configured') {
+                            const safeTs = sanitizeTimestampUs(timestampUs, lastDecodedTsUs);
+                            lastDecodedTsUs = safeTs;
                             const data = new EncodedAudioChunk({
                                 type: 'key',
-                                timestamp: timestampUs,
+                                timestamp: safeTs,
                                 data: payload,
                             });
                             subState.audioDecoder.decode(data);
@@ -876,6 +1133,9 @@ window.nestAudioManager = window.nestAudioManager || {
     async disconnect(publisherId) {
         const conn = this._getConnection(publisherId);
         if (!conn) return { type: 'success' };
+        conn.disconnected = true;
+        conn.captureGen = (conn.captureGen || 0) + 1;
+        this.connections.delete(publisherId);
         try {
             for (const [_pubkey, sub] of conn.subscribers.entries()) {
                 sub.active = false;
@@ -914,7 +1174,9 @@ window.nestAudioManager = window.nestAudioManager || {
         } catch (e) {
             console.error('[MoQ Nest] Disconnect error:', e);
         }
-        this.connections.delete(publisherId);
+        if (this.connections.get(publisherId) === conn) {
+            this.connections.delete(publisherId);
+        }
         return { type: 'success' };
     },
 

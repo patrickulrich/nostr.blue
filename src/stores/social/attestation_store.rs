@@ -194,12 +194,23 @@ fn resolve_records_from_events(events: &[Event]) -> Vec<AttestationRecord> {
 /// Merge newly observed kind-31871 events for a specific target with any already-cached
 /// raw events so revocations and status transitions always supersede older versions.
 fn merge_and_store_target(target_key: &str, incoming: &[Event]) -> Vec<AttestationRecord> {
-    let mut combined: Vec<Event> = ATTESTATIONS_CACHE
+    let existing_records = ATTESTATIONS_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .peek(target_key)
-        .map(|recs| recs.iter().map(|r| r.event.clone()).collect())
+        .cloned()
         .unwrap_or_default();
+    let mut prior_refs_by_slot: HashMap<(String, String), AssertionRef> = HashMap::new();
+    let mut combined: Vec<Event> = Vec::with_capacity(existing_records.len() + incoming.len());
+    for rec in existing_records {
+        if let Some(aref) = rec.parsed.assertion_ref {
+            prior_refs_by_slot.insert(
+                (rec.parsed.attestor_pubkey, rec.parsed.d_tag),
+                aref,
+            );
+        }
+        combined.push(rec.event);
+    }
     let mut seen: HashSet<String> = combined.iter().map(|e| e.id.to_hex()).collect();
     for ev in incoming {
         if seen.insert(ev.id.to_hex()) {
@@ -208,6 +219,18 @@ fn merge_and_store_target(target_key: &str, incoming: &[Event]) -> Vec<Attestati
     }
     let resolved: Vec<AttestationRecord> = resolve_records_from_events(&combined)
         .into_iter()
+        .map(|mut rec| {
+            // Preserve inherited target binding when a cached tagless `s=revoked`
+            // replacement outlives the older tagged assertion event on relays.
+            if rec.parsed.assertion_ref.is_none()
+                && rec.parsed.status == Some(AttestationStatus::Revoked)
+                && let Some(prev_ref) = prior_refs_by_slot
+                    .get(&(rec.parsed.attestor_pubkey.clone(), rec.parsed.d_tag.clone()))
+            {
+                rec.parsed.assertion_ref = Some(prev_ref.clone());
+            }
+            rec
+        })
         .filter(|rec| {
             rec.parsed
                 .assertion_ref
@@ -389,8 +412,79 @@ async fn publish_attestation_builder(
     Ok(event)
 }
 
+/// Build follow-up addressable-slot filters `(kind:31871, authors, #d)` WITHOUT
+/// target `#e`/`#a` filters so spec-compliant tagless `["s", "revoked"]`
+/// replacement events are always discovered across local DB and relays.
+fn build_replacement_filters_for_slots(slots: &HashSet<(PublicKey, String)>) -> Vec<Filter> {
+    if slots.is_empty() {
+        return Vec::new();
+    }
+    let mut by_author_named: HashMap<PublicKey, Vec<String>> = HashMap::new();
+    let mut empty_d_authors: Vec<PublicKey> = Vec::new();
+    for (pk, d_tag) in slots {
+        if d_tag.is_empty() {
+            if !empty_d_authors.contains(pk) {
+                empty_d_authors.push(*pk);
+            }
+        } else {
+            by_author_named.entry(*pk).or_default().push(d_tag.clone());
+        }
+    }
+
+    let mut filters: Vec<Filter> = Vec::new();
+    if by_author_named.len() <= 16 {
+        for (pk, mut d_tags) in by_author_named {
+            d_tags.sort_unstable();
+            d_tags.dedup();
+            for chunk in d_tags.chunks(50) {
+                let limit = (chunk.len() * 4).clamp(10, 200);
+                filters.push(
+                    Filter::new()
+                        .kind(Kind::Custom(KIND_ATTESTATION))
+                        .author(pk)
+                        .identifiers(chunk.iter().cloned())
+                        .limit(limit),
+                );
+            }
+        }
+    } else {
+        let entries: Vec<(PublicKey, Vec<String>)> = by_author_named.into_iter().collect();
+        for group in entries.chunks(16) {
+            let authors: Vec<PublicKey> = group.iter().map(|(pk, _)| *pk).collect();
+            let mut d_tags: Vec<String> = group
+                .iter()
+                .flat_map(|(_, ds)| ds.iter().cloned())
+                .collect();
+            d_tags.sort_unstable();
+            d_tags.dedup();
+            for d_chunk in d_tags.chunks(100) {
+                filters.push(
+                    Filter::new()
+                        .kind(Kind::Custom(KIND_ATTESTATION))
+                        .authors(authors.clone())
+                        .identifiers(d_chunk.iter().cloned())
+                        .limit(200),
+                );
+            }
+        }
+    }
+    for chunk in empty_d_authors.chunks(16) {
+        filters.push(
+            Filter::new()
+                .kind(Kind::Custom(KIND_ATTESTATION))
+                .authors(chunk.to_vec())
+                .limit(100),
+        );
+    }
+    filters
+}
+
 /// Fetch all kind-31871 attestations targeting a single `AssertionRef` and populate
 /// the O(1) reactive store [`ATTESTATIONS_BY_TARGET`].
+///
+/// Performs a second-pass addressable slot lookup (`(author, d_tag)` without
+/// `#e`/`#a` filter) across local DB and relays so spec-compliant tagless
+/// `["s", "revoked"]` replacement events supersede prior `Valid` assertions.
 pub async fn fetch_attestations_for_ref(
     target: &AssertionRef,
 ) -> Result<Vec<AttestationRecord>, String> {
@@ -408,9 +502,47 @@ pub async fn fetch_attestations_for_ref(
             .custom_tag(SingleLetterTag::from_char('a').expect("valid tag"), coord.clone())
             .limit(200),
     };
-    let events =
+    let mut events =
         fetch_from_attestation_and_read_relays(vec![filter], &[], FetchProfile::Ui).await?;
-    Ok(merge_and_store_target(&target.canonical_key(), &events))
+
+    let target_key = target.canonical_key();
+    let mut slots: HashSet<(PublicKey, String)> = HashSet::new();
+    for ev in &events {
+        if ev.kind.as_u16() == KIND_ATTESTATION {
+            let d_tag = ev.tags.identifier().unwrap_or_default().to_string();
+            slots.insert((ev.pubkey, d_tag));
+        }
+    }
+    if let Some(cached) = ATTESTATIONS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(&target_key)
+    {
+        for rec in cached {
+            if rec.event.kind.as_u16() == KIND_ATTESTATION {
+                let d_tag = rec.event.tags.identifier().unwrap_or_default().to_string();
+                slots.insert((rec.event.pubkey, d_tag));
+            }
+        }
+    }
+
+    let replacement_filters = build_replacement_filters_for_slots(&slots);
+    if !replacement_filters.is_empty()
+        && let Ok(replacements) =
+            fetch_from_attestation_and_read_relays(replacement_filters, &[], FetchProfile::Ui).await
+    {
+        for ev in replacements {
+            if ev.kind.as_u16() != KIND_ATTESTATION {
+                continue;
+            }
+            let d_tag = ev.tags.identifier().unwrap_or_default().to_string();
+            if slots.contains(&(ev.pubkey, d_tag)) {
+                events.push(ev);
+            }
+        }
+    }
+
+    Ok(merge_and_store_target(&target_key, &events))
 }
 
 /// Fetch recent kind-31871 attestations globally (for `/attestations` Feed tab).
@@ -1469,5 +1601,56 @@ mod tests {
             1,
         );
         assert_eq!(for_other, vec![global_att.public_key().to_hex()]);
+    }
+
+    #[test]
+    fn tagless_revocation_supersedes_valid_and_survives_subsequent_merges() {
+        let attestor = Keys::generate();
+        let target_id = nostr::event::EventId::from_slice(&[0x42; 32]).unwrap();
+        let target_ref = AssertionRef::EventId(target_id.to_hex());
+        let target_key = target_ref.canonical_key();
+
+        let valid_ev = EventBuilder::new(Kind::Custom(KIND_ATTESTATION), "verified")
+            .custom_created_at(Timestamp::from(100))
+            .tags(vec![
+                Tag::identifier("att-slot-1"),
+                Tag::event(target_id),
+                Tag::parse(["s", "valid"]).unwrap(),
+            ])
+            .finalize(&attestor)
+            .unwrap();
+
+        // Spec-compliant tagless revocation (same author + d_tag, NO `e`/`a` tag).
+        let revoked_ev = EventBuilder::new(Kind::Custom(KIND_ATTESTATION), "retracted")
+            .custom_created_at(Timestamp::from(200))
+            .tags(vec![
+                Tag::identifier("att-slot-1"),
+                Tag::parse(["s", "revoked"]).unwrap(),
+            ])
+            .finalize(&attestor)
+            .unwrap();
+
+        // Follow-up slot filter builder emits a tagless (author, #d) filter with non-zero limit.
+        let mut slots = HashSet::new();
+        slots.insert((attestor.public_key(), "att-slot-1".to_string()));
+        let filters = build_replacement_filters_for_slots(&slots);
+        assert_eq!(filters.len(), 1);
+        assert!(filters[0].limit.unwrap_or(0) > 0);
+        assert!(filters[0].authors.as_ref().is_some_and(|a| a.contains(&attestor.public_key())));
+
+        // Merging both events flips the attestation to Revoked on the target.
+        let merged = merge_and_store_target(&target_key, &[valid_ev, revoked_ev.clone()]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].parsed.status, Some(AttestationStatus::Revoked));
+        assert_eq!(merged[0].parsed.assertion_ref, Some(target_ref.clone()));
+
+        // A later merge when only the tagless revocation remains keeps Revoked intact.
+        let after_second_merge = merge_and_store_target(&target_key, &[revoked_ev]);
+        assert_eq!(after_second_merge.len(), 1);
+        assert_eq!(
+            after_second_merge[0].parsed.status,
+            Some(AttestationStatus::Revoked)
+        );
+        assert_eq!(after_second_merge[0].parsed.assertion_ref, Some(target_ref));
     }
 }

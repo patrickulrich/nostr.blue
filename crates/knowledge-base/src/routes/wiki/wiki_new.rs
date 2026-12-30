@@ -5,17 +5,19 @@
 //! document format on `?edit=` or `?fork=`), crash-safe `LocalDraftStore`
 //! autosave, optional NIP-37 encrypted cloud draft sync (`kind 31234`),
 //! `NostrPublishOptionsBar`, `ComposerTagChips`, and live unified preview.
+use nostrblue_protocol::CompactSortExt;
 use crate::components::composer::{
     ComposerCard, ComposerDraftBadge, ComposerField, ComposerSegmentedControl, ComposerShell,
     ComposerTagChips, ComposerWidth, NostrOptionsCaps, NostrOptionsState, NostrPublishOptionsBar,
     SegmentedOption,
 };
 use crate::components::icons::{
-    BookOpenIcon, BookmarkIcon, FileTextIcon, Link2Icon, Repeat2Icon,
+    BookOpenIcon, BookmarkIcon, CloudIcon, FileTextIcon, Link2Icon, RefreshIcon, Repeat2Icon,
+    SpinnerIcon, TrashIcon,
 };
 use crate::components::{
-    AsciiDocContent, BookPickerModal, BookSelection, CitationPickerModal, CitationSelection,
-    WikilinksList,
+    AsciiDocContent, BookPickerModal, BookSelection, CitationPickerModal, CitationSelection, Modal,
+    ModalSize, WikilinksList,
 };
 use crate::hooks::{calculate_multi_hash, use_stale_guard, use_unsaved_changes};
 use crate::stores::content::draft_store;
@@ -28,7 +30,7 @@ use dioxus::events::{KeyboardData, MouseData};
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct WikiLocalDraft {
     title: String,
     identifier: String,
@@ -39,10 +41,88 @@ struct WikiLocalDraft {
     saved_at: u64,
 }
 
+impl WikiLocalDraft {
+    fn fingerprint(&self) -> u64 {
+        let topics_joined = self.topics.join(",");
+        calculate_multi_hash(&[
+            &self.title,
+            &self.identifier,
+            &self.summary,
+            &self.content,
+            &topics_joined,
+            &self.format,
+        ])
+    }
+}
+
 impl Draft for WikiLocalDraft {
     fn saved_at(&self) -> u64 {
         self.saved_at
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct WikiCloudDraft {
+    identifier: String,
+    title: String,
+    summary: String,
+    content: String,
+    topics: Vec<String>,
+    format: ContentFormat,
+    updated_at: u64,
+}
+
+fn parse_wiki_cloud_draft(d_tag: &str, json: &str, updated_at: u64) -> Option<WikiCloudDraft> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let content = value
+        .get("content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let created_at = value
+        .get("created_at")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(updated_at);
+    let mut identifier = String::new();
+    let mut title = String::new();
+    let mut summary = String::new();
+    let mut topics = Vec::new();
+    let mut mime: Option<String> = None;
+
+    if let Some(tags) = value.get("tags").and_then(|v| v.as_array()) {
+        for tag in tags {
+            if let Some(arr) = tag.as_array()
+                && arr.len() >= 2
+            {
+                let key = arr[0].as_str().unwrap_or("");
+                let val = arr[1].as_str().unwrap_or("");
+                match key {
+                    "d" => identifier = val.to_string(),
+                    "title" => title = val.to_string(),
+                    "summary" => summary = val.to_string(),
+                    "m" => mime = Some(val.to_string()),
+                    "t" if !val.trim().is_empty() => topics.push(val.to_string()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    if identifier.is_empty() {
+        identifier = d_tag.to_string();
+    }
+    let format = match mime.as_deref() {
+        Some(m) if m.contains("asciidoc") => ContentFormat::AsciiDoc,
+        _ => ContentFormat::Djot,
+    };
+    Some(WikiCloudDraft {
+        identifier,
+        title,
+        summary,
+        content,
+        topics,
+        format,
+        updated_at: updated_at.max(created_at),
+    })
 }
 
 const WIKI_DRAFT_STORE: LocalDraftStore<WikiLocalDraft> = LocalDraftStore::new("wiki_draft");
@@ -98,6 +178,14 @@ pub fn WikiNew(
     let mut draft_badge = use_signal(|| None::<ComposerDraftBadge>);
     let mut error = use_signal(|| None::<String>);
     let mut hydrated = use_signal(|| false);
+    let mut pending_local_draft = use_signal(|| None::<WikiLocalDraft>);
+    let mut remote_baseline_hash = use_signal(|| None::<u64>);
+
+    let mut cloud_drafts = use_signal(Vec::<WikiCloudDraft>::new);
+    let loading_cloud_drafts = use_signal(|| false);
+    let mut show_cloud_drafts = use_signal(|| false);
+    let mut active_cloud_draft_id = use_signal(|| None::<String>);
+    let cloud_drafts_guard = use_stale_guard();
 
     let mut show_citation_picker = use_signal(|| false);
     let mut show_book_picker = use_signal(|| false);
@@ -105,6 +193,47 @@ pub fn WikiNew(
     let selection_sync_guard = use_stale_guard();
     let mut inline_trigger_prefix = use_signal(String::new);
     let hydrate_guard = use_stale_guard();
+
+    // Load NIP-37 cloud drafts (`kind 31234`, `k = "30818"`) once signer & user relays are ready.
+    let refresh_cloud_drafts = move || {
+        if !*nostr_client::HAS_SIGNER.peek() {
+            return;
+        }
+        let mut loading_cloud_drafts = loading_cloud_drafts;
+        let mut cloud_drafts = cloud_drafts;
+        let token = cloud_drafts_guard.bump();
+        loading_cloud_drafts.set(true);
+        spawn(async move {
+            match draft_store::load_generic_drafts(KIND_WIKI_ARTICLE).await {
+                Ok(raw) => {
+                    if cloud_drafts_guard.is_stale(token) {
+                        return;
+                    }
+                    let mut parsed: Vec<WikiCloudDraft> = raw
+                        .into_iter()
+                        .filter_map(|(d_tag, json, ts)| parse_wiki_cloud_draft(&d_tag, &json, ts))
+                        .collect();
+                    parsed.sort_compact_by(|a, b| b.updated_at.cmp(&a.updated_at));
+                    cloud_drafts.set(parsed);
+                }
+                Err(e) => {
+                    log::warn!("Failed to load wiki NIP-37 drafts: {e}");
+                }
+            }
+            if !cloud_drafts_guard.is_stale(token) {
+                loading_cloud_drafts.set(false);
+            }
+        });
+    };
+
+    use_effect(move || {
+        let has_signer = *nostr_client::HAS_SIGNER.read();
+        let relays_ready = *crate::stores::relay::USER_RELAYS_APPLIED.read();
+        if !has_signer || !relays_ready {
+            return;
+        }
+        refresh_cloud_drafts();
+    });
 
     // Hydrate from `?edit=`, `?fork=`, `?topic=`, or crash-safe local draft.
     let edit_for_eff = edit.clone();
@@ -132,18 +261,22 @@ pub fn WikiNew(
                 return;
             }
             let token = hydrate_guard.bump();
+            let acc = acc_for_restore.clone();
+            let scope = scope_for_restore.clone();
             spawn(async move {
+                // Read any crash-saved local draft BEFORE hydration finishes so autosave
+                // can never clobber it with initial/remote state.
+                let saved_local = WIKI_DRAFT_STORE.read(&[&acc, &scope]);
                 match wiki_store::fetch_wiki_page_by_naddr(&addr).await {
                     Ok(Some(page)) => {
                         if hydrate_guard.is_stale(token) {
                             return;
                         }
-                        title.set(page.article.title.clone());
-                        identifier.set(page.article.identifier.clone());
-                        auto_identifier.set(false);
-                        summary.set(page.article.summary.clone().unwrap_or_default());
-                        content.set(page.event.content.clone());
-                        topics.set(page.article.topics.clone());
+                        let remote_title = page.article.title.clone();
+                        let remote_id = page.article.identifier.clone();
+                        let remote_summary = page.article.summary.clone().unwrap_or_default();
+                        let remote_content = page.event.content.clone();
+                        let remote_topics = page.article.topics.clone();
                         // Auto-select existing document format so editing/forking never mixes syntax!
                         let existing_fmt = detect_content_format_for_event(
                             &page.event.content,
@@ -151,10 +284,29 @@ pub fn WikiNew(
                             page.article.mime_type.as_ref().map(|m| m.standard.as_str()),
                             Some(page.event.created_at.as_secs()),
                         );
-                        selected_format.set(match existing_fmt {
+                        let remote_fmt = match existing_fmt {
                             ContentFormat::AsciiDoc => ContentFormat::AsciiDoc,
                             ContentFormat::Djot | ContentFormat::Markdown => ContentFormat::Djot,
-                        });
+                        };
+                        let remote_fp = WikiLocalDraft {
+                            title: remote_title.clone(),
+                            identifier: remote_id.clone(),
+                            summary: remote_summary.clone(),
+                            content: remote_content.clone(),
+                            topics: remote_topics.clone(),
+                            format: format_to_key(remote_fmt).to_string(),
+                            saved_at: 0,
+                        }
+                        .fingerprint();
+                        remote_baseline_hash.set(Some(remote_fp));
+
+                        auto_identifier.set(false);
+                        title.set(remote_title);
+                        identifier.set(remote_id);
+                        summary.set(remote_summary);
+                        content.set(remote_content);
+                        topics.set(remote_topics);
+                        selected_format.set(remote_fmt);
                         if as_fork {
                             fork_source.set(Some((
                                 page.a_tag.clone(),
@@ -170,17 +322,29 @@ pub fn WikiNew(
                                 fref.relay_hint.clone(),
                             )));
                         }
+                        if let Some(saved) = saved_local
+                            && (!saved.title.trim().is_empty() || !saved.content.trim().is_empty())
+                            && saved.fingerprint() != remote_fp
+                        {
+                            pending_local_draft.set(Some(saved));
+                        }
                         hydrated.set(true);
                     }
                     Ok(None) => {
                         if !hydrate_guard.is_stale(token) {
                             error.set(Some("Could not load source wiki page from relays.".to_string()));
+                            if let Some(saved) = saved_local {
+                                pending_local_draft.set(Some(saved));
+                            }
                             hydrated.set(true);
                         }
                     }
                     Err(e) => {
                         if !hydrate_guard.is_stale(token) {
                             error.set(Some(format!("Failed to load wiki page: {e}")));
+                            if let Some(saved) = saved_local {
+                                pending_local_draft.set(Some(saved));
+                            }
                             hydrated.set(true);
                         }
                     }
@@ -204,18 +368,18 @@ pub fn WikiNew(
                 })
                 .collect::<Vec<_>>()
                 .join(" ");
+            auto_identifier.set(false);
             title.set(pretty);
             identifier.set(norm);
-            auto_identifier.set(false);
         }
 
         if let Some(saved) = WIKI_DRAFT_STORE.read(&[&acc_for_restore, &scope_for_restore]) {
+            if !saved.identifier.is_empty() {
+                auto_identifier.set(false);
+                identifier.set(saved.identifier);
+            }
             if !saved.title.is_empty() {
                 title.set(saved.title);
-            }
-            if !saved.identifier.is_empty() {
-                identifier.set(saved.identifier);
-                auto_identifier.set(false);
             }
             summary.set(saved.summary);
             content.set(saved.content);
@@ -226,35 +390,40 @@ pub fn WikiNew(
         hydrated.set(true);
     });
 
-    // Crash-safe local autosave.
+    // Crash-safe local autosave (strictly gated on completed hydration and no pending restore prompt).
     let acc_for_save = account_key.clone();
     let scope_for_save = draft_scope.clone();
     use_effect(move || {
+        let is_hydrated = *hydrated.read();
+        let has_pending_prompt = pending_local_draft.read().is_some();
         let t = title.read().clone();
         let id = identifier.read().clone();
         let s = summary.read().clone();
         let c = content.read().clone();
         let tps = topics.read().clone();
         let fmt = *selected_format.read();
-        if !*hydrated.peek() {
+        let baseline = *remote_baseline_hash.read();
+        if !is_hydrated || has_pending_prompt {
             return;
         }
         if t.trim().is_empty() && c.trim().is_empty() {
             WIKI_DRAFT_STORE.clear(&[&acc_for_save, &scope_for_save]);
             return;
         }
-        WIKI_DRAFT_STORE.save(
-            &[&acc_for_save, &scope_for_save],
-            &WikiLocalDraft {
-                title: t,
-                identifier: id,
-                summary: s,
-                content: c,
-                topics: tps,
-                format: format_to_key(fmt).to_string(),
-                saved_at: crate::platform::timestamp::now_secs(),
-            },
-        );
+        let snapshot = WikiLocalDraft {
+            title: t,
+            identifier: id,
+            summary: s,
+            content: c,
+            topics: tps,
+            format: format_to_key(fmt).to_string(),
+            saved_at: crate::platform::timestamp::now_secs(),
+        };
+        // Avoid overwriting or creating an autosave when an `?edit=`/`?fork=` page is still unmodified.
+        if baseline.is_some_and(|h| h == snapshot.fingerprint()) {
+            return;
+        }
+        WIKI_DRAFT_STORE.save(&[&acc_for_save, &scope_for_save], &snapshot);
     });
 
     let content_hash = use_memo(move || {
@@ -404,28 +573,43 @@ pub fn WikiNew(
         draft_badge.set(Some(ComposerDraftBadge::Saving));
         spawn(async move {
             let pubkey = auth_store::get_pubkey().unwrap_or_default();
+            let now = crate::platform::timestamp::now_secs();
             let mut tags = vec![
                 vec!["d".to_string(), id.clone()],
-                vec!["title".to_string(), t],
+                vec!["title".to_string(), t.clone()],
                 vec!["m".to_string(), fmt.mime_type().to_string()],
             ];
             if !s.is_empty() {
-                tags.push(vec!["summary".to_string(), s]);
+                tags.push(vec!["summary".to_string(), s.clone()]);
             }
-            for topic in tps {
-                tags.push(vec!["t".to_string(), topic]);
+            for topic in &tps {
+                tags.push(vec!["t".to_string(), topic.clone()]);
             }
             let payload = serde_json::json!({
                 "kind": KIND_WIKI_ARTICLE,
                 "pubkey": pubkey,
-                "created_at": crate::platform::timestamp::now_secs(),
-                "content": c,
+                "created_at": now,
+                "content": &c,
                 "tags": tags,
             });
             match draft_store::save_generic_draft(KIND_WIKI_ARTICLE, &id, &payload.to_string())
                 .await
             {
                 Ok(_) => {
+                    active_cloud_draft_id.set(Some(id.clone()));
+                    let saved_entry = WikiCloudDraft {
+                        identifier: id.clone(),
+                        title: t,
+                        summary: s,
+                        content: c,
+                        topics: tps,
+                        format: fmt,
+                        updated_at: now,
+                    };
+                    let mut list = cloud_drafts.write();
+                    list.retain(|d| d.identifier != id);
+                    list.insert(0, saved_entry);
+                    drop(list);
                     draft_badge.set(Some(ComposerDraftBadge::Saved("NIP-37 synced".to_string())));
                 }
                 Err(e) => {
@@ -490,6 +674,10 @@ pub fn WikiNew(
             {
                 Ok(published) => {
                     WIKI_DRAFT_STORE.clear(&[&acc, &scope]);
+                    let cloud_id_opt = active_cloud_draft_id.peek().clone();
+                    if let Some(cloud_id) = cloud_id_opt {
+                        let _ = draft_store::delete_generic_draft(KIND_WIKI_ARTICLE, &cloud_id).await;
+                    }
                     unsaved.mark_saved(*content_hash.peek());
                     saving.set(false);
                     nav.push(crate::route_paths::wiki_detail(&(published.npub), &(published.identifier)));
@@ -560,6 +748,25 @@ pub fn WikiNew(
             error: error.read().clone(),
             on_dismiss_error: move |_| error.set(None),
             header_actions: Some(rsx! {
+                if *nostr_client::HAS_SIGNER.read() {
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium bg-muted/70 text-foreground hover:bg-accent transition cursor-pointer",
+                        title: "Load or manage encrypted NIP-37 cloud drafts",
+                        onclick: move |_| show_cloud_drafts.set(true),
+                        CloudIcon { class: "w-3.5 h-3.5".to_string() }
+                        span { class: "hidden sm:inline",
+                            {
+                                let count = cloud_drafts.read().len();
+                                if count > 0 {
+                                    format!("Drafts ({count})")
+                                } else {
+                                    "Drafts".to_string()
+                                }
+                            }
+                        }
+                    }
+                }
                 button {
                     r#type: "button",
                     disabled: *saving_draft.read() || (title.read().trim().is_empty() && content.read().trim().is_empty()),
@@ -578,6 +785,54 @@ pub fn WikiNew(
                     on_change: move |v: String| show_preview.set(v == "preview"),
                 }
             }),
+
+            if let Some(saved_draft) = pending_local_draft.read().clone() {
+                {
+                    let acc_discard = account_key.clone();
+                    let scope_discard = draft_scope.clone();
+                    let draft_to_apply = saved_draft.clone();
+                    rsx! {
+                        div { class: "rounded-2xl bg-amber-500/10 border border-amber-500/30 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-sm",
+                            div { class: "space-y-0.5 min-w-0",
+                                p { class: "font-semibold text-foreground", "Unsaved local autosave found" }
+                                p { class: "text-xs text-muted-foreground",
+                                    "You have newer unsaved edits stored locally for this page."
+                                }
+                            }
+                            div { class: "flex items-center gap-2 shrink-0",
+                                button {
+                                    r#type: "button",
+                                    class: "px-3 py-1.5 rounded-lg text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 transition cursor-pointer",
+                                    onclick: move |_| {
+                                        if !draft_to_apply.identifier.is_empty() {
+                                            auto_identifier.set(false);
+                                            identifier.set(draft_to_apply.identifier.clone());
+                                        }
+                                        title.set(draft_to_apply.title.clone());
+                                        summary.set(draft_to_apply.summary.clone());
+                                        content.set(draft_to_apply.content.clone());
+                                        topics.set(draft_to_apply.topics.clone());
+                                        selected_format.set(format_from_key(&draft_to_apply.format));
+                                        pending_local_draft.set(None);
+                                        draft_badge.set(Some(ComposerDraftBadge::Saved("Local draft restored".to_string())));
+                                    },
+                                    "Restore Draft"
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "px-3 py-1.5 rounded-lg text-xs font-medium border border-border hover:bg-accent transition cursor-pointer",
+                                    onclick: move |_| {
+                                        WIKI_DRAFT_STORE.clear(&[&acc_discard, &scope_discard]);
+                                        pending_local_draft.set(None);
+                                        draft_badge.set(None);
+                                    },
+                                    "Discard"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             if is_forking && fork_source.read().is_some() {
                 div { class: "rounded-2xl bg-primary/8 border border-primary/20 px-4 py-3 flex items-center gap-2.5 text-sm text-foreground",
@@ -749,6 +1004,116 @@ pub fn WikiNew(
                 BookPickerModal {
                     show: show_book_picker,
                     on_select: handle_book_selected,
+                }
+            }
+
+            if *show_cloud_drafts.read() {
+                Modal {
+                    open: show_cloud_drafts,
+                    title: Some("Wiki Cloud Drafts (NIP-37)".to_string()),
+                    size: Some(ModalSize::Lg),
+                    on_close: move |_| show_cloud_drafts.set(false),
+                    div { class: "space-y-4 p-4",
+                        div { class: "flex items-center justify-between gap-2",
+                            p { class: "text-xs text-muted-foreground",
+                                "Encrypted drafts stored on your private relays (kind 31234 · target 30818)."
+                            }
+                            button {
+                                r#type: "button",
+                                disabled: *loading_cloud_drafts.read(),
+                                class: "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border border-border hover:bg-accent disabled:opacity-50 transition cursor-pointer shrink-0",
+                                onclick: move |_| refresh_cloud_drafts(),
+                                if *loading_cloud_drafts.read() {
+                                    SpinnerIcon { class: "w-3.5 h-3.5 animate-spin".to_string() }
+                                } else {
+                                    RefreshIcon { class: "w-3.5 h-3.5".to_string() }
+                                }
+                                "Refresh"
+                            }
+                        }
+
+                        if *loading_cloud_drafts.read() && cloud_drafts.read().is_empty() {
+                            div { class: "py-10 flex items-center justify-center gap-2 text-sm text-muted-foreground",
+                                SpinnerIcon { class: "w-4 h-4 animate-spin".to_string() }
+                                "Loading cloud drafts…"
+                            }
+                        } else if cloud_drafts.read().is_empty() {
+                            div { class: "py-10 text-center text-sm text-muted-foreground border border-dashed border-border rounded-xl",
+                                "No saved wiki cloud drafts found."
+                            }
+                        } else {
+                            div { class: "space-y-2 max-h-80 overflow-y-auto scrollbar-styled",
+                                for draft in cloud_drafts.read().clone() {
+                                    {
+                                        let draft_load = draft.clone();
+                                        let del_id = draft.identifier.clone();
+                                        let display_title = if draft.title.trim().is_empty() {
+                                            "Untitled Wiki Draft".to_string()
+                                        } else {
+                                            draft.title.clone()
+                                        };
+                                        let snippet: String = draft.content.chars().take(120).collect();
+                                        rsx! {
+                                            div {
+                                                key: "{draft.identifier}",
+                                                class: "rounded-xl border border-border bg-card p-3 flex items-start justify-between gap-3",
+                                                div { class: "min-w-0 flex-1 space-y-1",
+                                                    div { class: "flex items-center gap-2",
+                                                        span { class: "text-sm font-semibold text-foreground truncate", "{display_title}" }
+                                                        span { class: "text-[11px] font-mono text-muted-foreground truncate", "{draft.identifier}" }
+                                                    }
+                                                    if !snippet.trim().is_empty() {
+                                                        p { class: "text-xs text-muted-foreground line-clamp-2", "{snippet}" }
+                                                    }
+                                                }
+                                                div { class: "flex items-center gap-1.5 shrink-0",
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "px-2.5 py-1 rounded-lg text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 transition cursor-pointer",
+                                                        onclick: move |_| {
+                                                            pending_local_draft.set(None);
+                                                            auto_identifier.set(false);
+                                                            title.set(draft_load.title.clone());
+                                                            identifier.set(draft_load.identifier.clone());
+                                                            summary.set(draft_load.summary.clone());
+                                                            content.set(draft_load.content.clone());
+                                                            topics.set(draft_load.topics.clone());
+                                                            selected_format.set(draft_load.format);
+                                                            active_cloud_draft_id.set(Some(draft_load.identifier.clone()));
+                                                            draft_badge.set(Some(ComposerDraftBadge::Saved("Cloud draft loaded".to_string())));
+                                                            show_cloud_drafts.set(false);
+                                                        },
+                                                        "Load"
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        title: "Delete cloud draft",
+                                                        aria_label: "Delete cloud draft",
+                                                        class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
+                                                        onclick: move |_| {
+                                                            let id_to_delete = del_id.clone();
+                                                            spawn(async move {
+                                                                match draft_store::delete_generic_draft(KIND_WIKI_ARTICLE, &id_to_delete).await {
+                                                                    Ok(()) => {
+                                                                        cloud_drafts.write().retain(|d| d.identifier != id_to_delete);
+                                                                        if active_cloud_draft_id.peek().as_deref() == Some(id_to_delete.as_str()) {
+                                                                            active_cloud_draft_id.set(None);
+                                                                        }
+                                                                    }
+                                                                    Err(e) => error.set(Some(format!("Failed to delete cloud draft: {e}"))),
+                                                                }
+                                                            });
+                                                        },
+                                                        TrashIcon { class: "w-3.5 h-3.5".to_string() }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

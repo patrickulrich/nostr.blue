@@ -35,6 +35,7 @@ use nostr::filter::Filter;
 use nostr::key::PublicKey;
 use nostr::nips::nip01::{Coordinate, Nip01Tag};
 use nostr::nips::nip19::FromBech32;
+use nostrblue_protocol::close_friends::{CLOSE_FRIENDS_D_TAG, KIND_FOLLOW_SET};
 use nostrblue_protocol::hidden_words::{
     normalize_muted_word, parse_mute_set_event, parse_subscribed_mute_set_coords,
     CompiledHiddenWordIndex, HiddenWordMatch, MuteSetRecord, KIND_MUTE_SET,
@@ -42,7 +43,8 @@ use nostrblue_protocol::hidden_words::{
 };
 use nostrblue_protocol::list_kinds::{
     count_raw_item_tags, is_addressable_list_kind, is_singleton_list_kind, list_category_for_kind,
-    list_kind_spec, ListCategory, CONTROL_CENTER_LIST_KINDS, KIND_STEALTH_PRIVATE_LIST,
+    list_kind_spec, ListCategory, CONTROL_CENTER_LIST_KINDS, KIND_PINNED_NOTES,
+    KIND_PRIVATE_OUTBOX, KIND_STEALTH_PRIVATE_LIST, NAMED_PEOPLE,
 };
 use nostrblue_protocol::private_lists::{
     extract_stealth_uuid, is_stealth_list_d_tag, parse_stealth_payload, serialize_stealth_payload,
@@ -103,9 +105,47 @@ pub struct ParsedList {
     pub raw_event: Event,
 }
 
+/// Whether `(kind, d_tag)` is the reserved encrypted Close Friends list
+/// (`kind:30000`, `d="close-friends"`), which must never be edited, made public,
+/// or deleted through generic NIP-51 Lists UI.
+pub fn is_reserved_close_friends_list(kind: u16, d_tag: &str) -> bool {
+    kind == KIND_FOLLOW_SET && d_tag == CLOSE_FRIENDS_D_TAG
+}
+
+/// Whether `kind` is strictly private-only (items MUST remain encrypted in `.content`;
+/// adding or moving items to public tags is forbidden).
+pub fn is_private_only_list_kind(kind: u16) -> bool {
+    matches!(kind, KIND_PRIVATE_OUTBOX | KIND_SUBSCRIBED_MUTE_SETS)
+}
+
+/// Whether `kind` is strictly public-only (items MUST remain public tags;
+/// encrypting items privately in `.content` is forbidden).
+pub fn is_public_only_list_kind(kind: u16) -> bool {
+    kind == KIND_PINNED_NOTES
+        || kind == KIND_MUTE_SET
+        || list_kind_spec(kind).is_some_and(|spec| !spec.supports_private_items)
+}
+
 impl ParsedList {
     pub fn category(&self) -> ListCategory {
         list_category_for_kind(self.logical_kind)
+    }
+
+    pub fn is_close_friends(&self) -> bool {
+        !self.is_stealth && is_reserved_close_friends_list(self.kind, &self.d_tag)
+    }
+
+    pub fn is_private_only(&self) -> bool {
+        self.is_stealth || self.is_close_friends() || is_private_only_list_kind(self.kind)
+    }
+
+    pub fn is_public_only(&self) -> bool {
+        !self.is_stealth && is_public_only_list_kind(self.kind)
+    }
+
+    /// Whether items may be toggled between Public and Encrypted Private storage.
+    pub fn allows_privacy_toggle(&self) -> bool {
+        !self.is_private_only() && !self.is_public_only()
     }
 
     pub fn total_item_count(&self) -> usize {
@@ -372,6 +412,12 @@ pub async fn delete_list_event(event: &Event) -> Result<(), String> {
         .and_then(|t| t.content())
         .map(str::to_string)
         .unwrap_or_default();
+    if is_reserved_close_friends_list(kind_u16, &d_tag) {
+        return Err(
+            "Close Friends is managed exclusively from the Close Friends manager and cannot be deleted here."
+                .to_string(),
+        );
+    }
     if is_addressable_list_kind(kind_u16) && !d_tag.is_empty() {
         let coord = Coordinate::new(event.kind, event.pubkey).identifier(&d_tag);
         tags.push(Tag::from(Nip01Tag::Coordinate {
@@ -609,6 +655,10 @@ pub async fn fetch_all_user_lists() -> Result<Vec<ParsedList>, String> {
         if kind_u16 == KIND_STEALTH_PRIVATE_LIST && !is_stealth_list_d_tag(&d_tag) {
             continue;
         }
+        // Keep the encrypted Close Friends follow set isolated from generic NIP-51 Lists UI.
+        if is_reserved_close_friends_list(kind_u16, &d_tag) {
+            continue;
+        }
         newest
             .entry((kind_u16, d_tag))
             .and_modify(|cur| {
@@ -787,13 +837,25 @@ pub async fn create_list_hybrid(
     }
 
     // Standard public or interoperable private NIP-51 list
+    if is_private_only_list_kind(logical_kind) && privacy == ListPrivacyMode::Public {
+        return Err(
+            "This list kind is private-only; items must be encrypted (NIP-44).".to_string(),
+        );
+    }
+    if is_public_only_list_kind(logical_kind) && privacy == ListPrivacyMode::InteroperablePrivate {
+        return Err("This list kind is public-only; private items are not allowed.".to_string());
+    }
     let d_tag = if is_singleton_list_kind(logical_kind) {
         String::new()
     } else if privacy == ListPrivacyMode::InteroperablePrivate {
         uuid
     } else {
         let slug = crate::utils::slugify(&title);
-        if slug.is_empty() { uuid } else { slug }
+        if slug.is_empty() || (logical_kind == NAMED_PEOPLE && slug == CLOSE_FRIENDS_D_TAG) {
+            uuid
+        } else {
+            slug
+        }
     };
     let key = list_store_key(logical_kind, &d_tag);
     let lock = lock_for_list(&key);
@@ -905,6 +967,12 @@ where
     if !current.pubkey.eq_ignore_ascii_case(&pubkey_hex) {
         return Err("Cannot modify a list owned by another account.".to_string());
     }
+    if current.is_close_friends() {
+        return Err(
+            "Close Friends is encrypted and must be edited via the Close Friends manager."
+                .to_string(),
+        );
+    }
     if current.read_only {
         return Err(
             "This list is locked or from a newer schema version and cannot be modified."
@@ -925,6 +993,23 @@ where
     let mut public_tags = current.public_tags.clone();
     let mut private_tags = current.private_tags.clone();
     mutate(&mut public_tags, &mut private_tags);
+
+    if current.is_private_only()
+        && public_tags
+            .iter()
+            .any(|tag| !current.public_tags.contains(tag))
+    {
+        return Err("This list kind is private-only; public items are not allowed.".to_string());
+    }
+    if current.is_public_only()
+        && private_tags
+            .iter()
+            .any(|tag| !current.private_tags.contains(tag))
+    {
+        return Err(
+            "This list kind is public-only; encrypted private items are not allowed.".to_string(),
+        );
+    }
 
     if current.is_stealth {
         let cached_payload = STEALTH_PAYLOAD_CACHE
@@ -1011,7 +1096,13 @@ where
             tag_objs.push(t);
         }
     }
-    let keep_private_mode = current.has_private_items() || !private_tags.is_empty();
+    let keep_private_mode = if current.is_private_only() {
+        true
+    } else if current.is_public_only() {
+        !private_tags.is_empty()
+    } else {
+        current.has_private_items() || !private_tags.is_empty()
+    };
     let content = if keep_private_mode {
         let priv_objs: Vec<Tag> = private_tags
             .iter()
@@ -1484,4 +1575,31 @@ pub async fn scan_quiet_follows(quiet_days: u64) -> Result<Vec<QuietFollowCandid
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct _BackupMarker {
     saved_at: u64,
+}
+
+#[cfg(test)]
+mod privacy_invariant_tests {
+    use super::*;
+
+    #[test]
+    fn reserved_close_friends_and_kind_privacy_invariants() {
+        assert!(is_reserved_close_friends_list(NAMED_PEOPLE, CLOSE_FRIENDS_D_TAG));
+        assert!(!is_reserved_close_friends_list(NAMED_PEOPLE, "work-team"));
+        assert!(!is_reserved_close_friends_list(30003, CLOSE_FRIENDS_D_TAG));
+
+        // Private-only NIP-51 kinds (10013 private relays, 10026 subscribed mute sets)
+        assert!(is_private_only_list_kind(KIND_PRIVATE_OUTBOX));
+        assert!(is_private_only_list_kind(KIND_SUBSCRIBED_MUTE_SETS));
+        assert!(!is_public_only_list_kind(KIND_PRIVATE_OUTBOX));
+        assert!(!is_public_only_list_kind(KIND_SUBSCRIBED_MUTE_SETS));
+
+        // Public-only NIP-51 kinds (10001 pinned notes, 30029 mute sets)
+        assert!(is_public_only_list_kind(KIND_PINNED_NOTES));
+        assert!(is_public_only_list_kind(KIND_MUTE_SET));
+        assert!(!is_private_only_list_kind(KIND_PINNED_NOTES));
+
+        // Mixed-privacy kinds allow both public and private items
+        assert!(!is_private_only_list_kind(NAMED_PEOPLE));
+        assert!(!is_public_only_list_kind(NAMED_PEOPLE));
+    }
 }

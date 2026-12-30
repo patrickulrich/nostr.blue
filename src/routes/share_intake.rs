@@ -84,12 +84,25 @@ pub fn ShareIntake(
     let mut saved_nostr_bookmark = use_signal(|| false);
     let mut show_login_modal = use_signal(|| false);
     let mut preview_urls = use_signal(HashMap::<String, String>::new);
+    // Keep staged share files intact while the inline sign-in modal on `/share`
+    // is open (including Read-Only -> signed-in upgrades).
+    let preserve_share_guard = use_hook(|| {
+        std::rc::Rc::new(std::cell::RefCell::new(
+            None::<auth_store::PreserveStagedShareGuard>,
+        ))
+    });
+    let guard_for_drop = preserve_share_guard.clone();
+    let guard_for_auth_effect = preserve_share_guard.clone();
+    let guard_for_open = preserve_share_guard.clone();
+    let guard_for_close = preserve_share_guard;
 
     let hydrate_guard = use_stale_guard();
     let preview_guard = use_stale_guard();
 
-    // Revoke any ObjectURL thumbnails when leaving `/share`.
+    // Revoke any ObjectURL thumbnails and release the share-preservation guard
+    // when leaving `/share`.
     use_drop(move || {
+        *guard_for_drop.borrow_mut() = None;
         for url in preview_urls.peek().values() {
             crate::platform::download::revoke_object_url(Some(url));
         }
@@ -99,6 +112,7 @@ pub fn ShareIntake(
     use_effect(move || {
         if auth_store::AUTH_STATE.read().is_authenticated && *show_login_modal.peek() {
             show_login_modal.set(false);
+            *guard_for_auth_effect.borrow_mut() = None;
         }
     });
 
@@ -929,7 +943,13 @@ pub fn ShareIntake(
                                     button {
                                         r#type: "button",
                                         class: "px-4 py-2 rounded-full bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold transition cursor-pointer shrink-0",
-                                        onclick: move |_| show_login_modal.set(true),
+                                        onclick: move |_| {
+                                            let mut slot = guard_for_open.borrow_mut();
+                                            if slot.is_none() {
+                                                *slot = Some(auth_store::PreserveStagedShareGuard::acquire());
+                                            }
+                                            show_login_modal.set(true);
+                                        },
                                         "Sign In"
                                     }
                                 }
@@ -1132,7 +1152,10 @@ pub fn ShareIntake(
 
             if *show_login_modal.read() {
                 LoginModal {
-                    on_close: move |_| show_login_modal.set(false),
+                    on_close: move |_| {
+                        show_login_modal.set(false);
+                        *guard_for_close.borrow_mut() = None;
+                    },
                 }
             }
         }

@@ -713,7 +713,19 @@ pub fn code_repo_commit(naddr: &str, sha: &str) -> RoutePath {
 }
 
 pub fn code_repo_path(naddr: &str, kind: &str, git_ref: &str, path: &[String]) -> RoutePath {
-    let mut url = format!("/code/repo/{}/{}/{}", enc(naddr), kind, enc(git_ref));
+    // Normalize `git_ref` so callers passing either a logical ref (`feature/my-branch`)
+    // or a pre-encoded segment (`feature%2Fmy-branch`) always produce a single-encoded
+    // route segment (`feature%2Fmy-branch`), never double- or triple-encoding `%2F`.
+    let decoded_ref = urlencoding::decode(git_ref)
+        .map(|s| s.into_owned())
+        .unwrap_or_else(|_| git_ref.to_string());
+    let trimmed_ref = decoded_ref.trim();
+    let canonical_ref = if trimmed_ref.is_empty() {
+        "HEAD"
+    } else {
+        trimmed_ref
+    };
+    let mut url = format!("/code/repo/{}/{}/{}", enc(naddr), kind, enc(canonical_ref));
     for seg in path {
         url.push('/');
         url.push_str(&enc(seg));
@@ -1116,5 +1128,41 @@ pub fn get_nostr_blue_quran_faith_url(surah: u32, ayah: Option<u32>) -> String {
     match ayah {
         Some(a) => format!("https://nostr.blue/faith/quran/{surah}?ayah={a}"),
         None => format!("https://nostr.blue/faith/quran/{surah}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_repo_path_encodes_slashed_git_ref_exactly_once() {
+        let logical = "feature/sub/branch";
+        let path = vec!["src".to_string(), "main.rs".to_string()];
+
+        let route = code_repo_path("naddr1example", "tree", logical, &path);
+        assert_eq!(
+            route.as_str(),
+            "/code/repo/naddr1example/tree/feature%2Fsub%2Fbranch/src/main.rs"
+        );
+        assert!(!route.as_str().contains("%252F"));
+
+        // Extracting the single route segment and decoding once (matching Dioxus router)
+        // recovers the exact logical branch name, and re-emitting stays single-encoded.
+        let segment = route
+            .as_str()
+            .split('/')
+            .nth(5)
+            .expect("git_ref segment present");
+        let decoded = urlencoding::decode(segment).expect("valid utf-8");
+        assert_eq!(decoded, logical);
+
+        // Even if an upstream caller passes a pre-encoded segment, `code_repo_path`
+        // must not double-encode `%2F` into `%252F`.
+        let from_encoded = code_repo_path("naddr1example", "tree", segment, &path);
+        assert_eq!(from_encoded, route);
+
+        let empty_ref = code_repo_path("naddr1example", "tree", "  ", &[]);
+        assert_eq!(empty_ref.as_str(), "/code/repo/naddr1example/tree/HEAD");
     }
 }

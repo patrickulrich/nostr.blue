@@ -1267,10 +1267,11 @@ async fn fetch_text_via_proxy(url: &str, resource_type: &str) -> Result<String, 
         .await
         .map_err(|e| format!("Failed to read {}: {}", resource_type, e))
 }
-/// Fetch podcast chapters through the proxy to avoid CORS issues
+/// Fetch podcast chapters through the proxy to avoid CORS issues.
 ///
-/// This proxies the request through our worker to bypass browser CORS restrictions
-/// when fetching chapters from external podcast hosts.
+/// Deserializes Podcasting 2.0 JSON Chapters via [`crate::utils::podcast::ChaptersFile`]
+/// (including structured `{ name, geo, osm }` chapter `location` objects as well as
+/// legacy string locations).
 pub async fn fetch_chapters_proxied(
     chapters_url: &str,
 ) -> Result<crate::utils::podcast::ChaptersFile, String> {

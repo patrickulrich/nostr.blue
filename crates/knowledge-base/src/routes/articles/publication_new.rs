@@ -5,17 +5,19 @@
 //! - Live `AsciiDocContent` preview (with citations, `book::` links, and wikilinks).
 //! - Crash-safe `LocalDraftStore` autosave + optional NIP-37 encrypted cloud draft sync (`kind 31234`).
 //! - `NostrPublishOptionsBar` (`LONGFORM`), `ComposerTagChips`, `CitationPickerModal` & `BookPickerModal` buttons per section, section Up/Down reordering, `?edit=<naddr>` hydration, and collapsible Advanced Metadata card (`authors`+roles, `auto-update`, `version`, `i` IDs, `s` source URL, `published_on`, `published_by`, `collection`, derivative source).
+use nostrblue_protocol::CompactSortExt;
 use crate::components::composer::{
     ComposerCard, ComposerDraftBadge, ComposerField, ComposerSegmentedControl, ComposerShell,
     ComposerTagChips, ComposerWidth, NostrOptionsCaps, NostrOptionsState, NostrPublishOptionsBar,
     SegmentedOption,
 };
 use crate::components::icons::{
-    BookOpenIcon, BookmarkIcon, ChevronDownIcon, ChevronUpIcon, FileTextIcon,
+    BookOpenIcon, BookmarkIcon, ChevronDownIcon, ChevronUpIcon, CloudIcon, FileTextIcon,
+    RefreshIcon, SpinnerIcon, TrashIcon,
 };
 use crate::components::{
     AsciiDocContent, BookPickerModal, BookSelection, CitationPickerModal, CitationSelection,
-    MediaUploader,
+    MediaUploader, Modal, ModalSize,
 };
 use crate::hooks::{calculate_multi_hash, use_stale_guard, use_unsaved_changes};
 use crate::stores::content::draft_store;
@@ -43,7 +45,7 @@ struct SectionDraft {
     is_preserved_only: bool,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct PublicationLocalDraft {
     title: String,
     identifier: String,
@@ -63,6 +65,224 @@ struct PublicationLocalDraft {
     topics: Vec<String>,
     sections: Vec<SectionDraft>,
     saved_at: u64,
+}
+
+impl PublicationLocalDraft {
+    fn fingerprint(&self) -> u64 {
+        let topics_joined = self.topics.join(",");
+        let secs_joined = self
+            .sections
+            .iter()
+            .map(|sec| format!("{}\0{}\0{}", sec.title, sec.identifier, sec.content))
+            .collect::<Vec<_>>()
+            .join("\x1e");
+        calculate_multi_hash(&[
+            &self.title,
+            &self.identifier,
+            &self.summary,
+            &self.author_name,
+            &self.cover_image,
+            &self.pub_type,
+            &self.auto_update,
+            &self.version,
+            &self.source_url,
+            &self.published_on,
+            &self.published_by,
+            &self.collection,
+            &self.external_ids_csv,
+            &self.derivative_author,
+            &self.derivative_source,
+            &topics_joined,
+            &secs_joined,
+        ])
+    }
+
+    /// Serialize as a valid NIP-37 unsigned `kind 30040` Nostr event JSON payload
+    /// (`{ kind, pubkey, created_at, content, tags }`) with NKBIP-01 tags and
+    /// in-progress draft sections encoded inside `content`.
+    fn to_unsigned_event_json(&self, pubkey: &str, created_at: u64) -> Result<String, String> {
+        let mut tags: Vec<Vec<String>> = vec![
+            vec!["d".to_string(), self.identifier.clone()],
+            vec!["title".to_string(), self.title.clone()],
+            vec!["type".to_string(), self.pub_type.clone()],
+            vec!["auto-update".to_string(), self.auto_update.clone()],
+        ];
+        if !self.summary.trim().is_empty() {
+            tags.push(vec!["summary".to_string(), self.summary.clone()]);
+        }
+        if !self.cover_image.trim().is_empty() {
+            tags.push(vec!["image".to_string(), self.cover_image.clone()]);
+        }
+        for entry in self
+            .author_name
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let (Some(open), Some(close)) = (entry.rfind('('), entry.rfind(')'))
+                && open < close
+            {
+                let name = entry[..open].trim().to_string();
+                let role = entry[open + 1..close].trim().to_string();
+                if role.is_empty() {
+                    tags.push(vec!["author".to_string(), name]);
+                } else {
+                    tags.push(vec!["author".to_string(), name, role]);
+                }
+            } else {
+                tags.push(vec!["author".to_string(), entry.to_string()]);
+            }
+        }
+        if !self.version.trim().is_empty() {
+            tags.push(vec!["version".to_string(), self.version.clone()]);
+        }
+        if !self.source_url.trim().is_empty() {
+            tags.push(vec!["s".to_string(), self.source_url.clone()]);
+        }
+        if !self.published_on.trim().is_empty() {
+            tags.push(vec!["published_on".to_string(), self.published_on.clone()]);
+        }
+        if !self.published_by.trim().is_empty() {
+            tags.push(vec!["published_by".to_string(), self.published_by.clone()]);
+        }
+        if !self.collection.trim().is_empty() {
+            tags.push(vec!["C".to_string(), self.collection.clone()]);
+        }
+        for ext_id in self
+            .external_ids_csv
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            tags.push(vec!["i".to_string(), ext_id.to_string()]);
+        }
+        if !self.derivative_author.trim().is_empty() {
+            tags.push(vec!["p".to_string(), self.derivative_author.trim().to_string()]);
+        }
+        if !self.derivative_source.trim().is_empty() {
+            let trimmed = self.derivative_source.trim();
+            let key = if trimmed.contains(':') { "A" } else { "E" };
+            tags.push(vec![key.to_string(), trimmed.to_string()]);
+        }
+        for topic in &self.topics {
+            if !topic.trim().is_empty() {
+                tags.push(vec!["t".to_string(), topic.clone()]);
+            }
+        }
+        for sec in &self.sections {
+            if let Some(ref sref) = sec.preserved_ref {
+                let mut a_tag = vec!["a".to_string(), sref.address.clone()];
+                let relay = sref.relay_hint.as_deref().unwrap_or("");
+                if let Some(ref eid) = sref.event_id {
+                    a_tag.push(relay.to_string());
+                    a_tag.push(eid.clone());
+                } else if !relay.is_empty() {
+                    a_tag.push(relay.to_string());
+                }
+                tags.push(a_tag);
+            }
+        }
+        let sections_content = if self.sections.is_empty() {
+            String::new()
+        } else {
+            serde_json::to_string(&serde_json::json!({ "sections": self.sections }))
+                .map_err(|e| format!("Failed to serialize draft sections: {e}"))?
+        };
+        let unsigned_event = serde_json::json!({
+            "kind": KIND_INDEX,
+            "pubkey": pubkey,
+            "created_at": created_at,
+            "content": sections_content,
+            "tags": tags,
+        });
+        serde_json::to_string(&unsigned_event)
+            .map_err(|e| format!("Failed to serialize publication draft event: {e}"))
+    }
+
+    /// Parse a decrypted NIP-37 publication draft payload, supporting standard
+    /// unsigned `kind 30040` Nostr event JSON as well as legacy internal-struct
+    /// JSON so existing cloud drafts remain restorable.
+    fn from_draft_payload(d_tag: &str, json: &str, updated_at: u64) -> Result<Self, String> {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(json)
+            && value.get("kind").and_then(|v| v.as_u64()) == Some(u64::from(KIND_INDEX))
+            && let Some(raw_tags) = value.get("tags").and_then(|v| v.as_array())
+        {
+            let created_at = value
+                .get("created_at")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(updated_at);
+            let mut draft = PublicationLocalDraft {
+                pub_type: PublicationType::Book.as_str().to_string(),
+                auto_update: AutoUpdate::No.as_str().to_string(),
+                saved_at: updated_at.max(created_at),
+                ..Default::default()
+            };
+            let mut authors: Vec<String> = Vec::new();
+            let mut ext_ids: Vec<String> = Vec::new();
+            for tag_val in raw_tags {
+                let Some(arr) = tag_val.as_array() else {
+                    continue;
+                };
+                if arr.len() < 2 {
+                    continue;
+                }
+                let key = arr[0].as_str().unwrap_or("");
+                let val = arr[1].as_str().unwrap_or("");
+                match key {
+                    "d" => draft.identifier = val.to_string(),
+                    "title" => draft.title = val.to_string(),
+                    "type" => draft.pub_type = val.to_string(),
+                    "auto-update" => draft.auto_update = val.to_string(),
+                    "summary" => draft.summary = val.to_string(),
+                    "image" => draft.cover_image = val.to_string(),
+                    "author" => {
+                        let role = arr.get(2).and_then(|v| v.as_str()).unwrap_or("").trim();
+                        if role.is_empty() {
+                            authors.push(val.to_string());
+                        } else {
+                            authors.push(format!("{val} ({role})"));
+                        }
+                    }
+                    "version" => draft.version = val.to_string(),
+                    "s" => draft.source_url = val.to_string(),
+                    "published_on" => draft.published_on = val.to_string(),
+                    "published_by" => draft.published_by = val.to_string(),
+                    "C" => draft.collection = val.to_string(),
+                    "i" if !val.trim().is_empty() => ext_ids.push(val.to_string()),
+                    "p" => draft.derivative_author = val.to_string(),
+                    "A" | "E" => draft.derivative_source = val.to_string(),
+                    "t" if !val.trim().is_empty() => draft.topics.push(val.to_string()),
+                    _ => {}
+                }
+            }
+            draft.author_name = authors.join(", ");
+            draft.external_ids_csv = ext_ids.join(", ");
+            if draft.identifier.is_empty() {
+                draft.identifier = d_tag.to_string();
+            }
+            if let Some(content_str) = value.get("content").and_then(|v| v.as_str())
+                && !content_str.trim().is_empty()
+                && let Ok(content_val) = serde_json::from_str::<serde_json::Value>(content_str)
+                && let Some(secs_val) = content_val.get("sections")
+                && let Ok(parsed_sections) =
+                    serde_json::from_value::<Vec<SectionDraft>>(secs_val.clone())
+            {
+                draft.sections = parsed_sections;
+            }
+            return Ok(draft);
+        }
+
+        // Legacy fallback: previously encrypted raw `PublicationLocalDraft` struct JSON.
+        let mut legacy = serde_json::from_str::<PublicationLocalDraft>(json)
+            .map_err(|e| format!("Failed to parse publication draft: {e}"))?;
+        if legacy.identifier.is_empty() {
+            legacy.identifier = d_tag.to_string();
+        }
+        if legacy.saved_at == 0 {
+            legacy.saved_at = updated_at;
+        }
+        Ok(legacy)
+    }
 }
 
 impl Draft for PublicationLocalDraft {
@@ -111,6 +331,13 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
     let mut draft_badge = use_signal(|| None::<ComposerDraftBadge>);
     let mut error = use_signal(|| None::<String>);
     let mut hydrated = use_signal(|| false);
+    let mut pending_local_draft = use_signal(|| None::<PublicationLocalDraft>);
+    let mut remote_baseline_hash = use_signal(|| None::<u64>);
+    let mut cloud_drafts = use_signal(Vec::<PublicationLocalDraft>::new);
+    let loading_cloud_drafts = use_signal(|| false);
+    let mut show_cloud_drafts = use_signal(|| false);
+    let mut active_cloud_draft_id = use_signal(|| None::<String>);
+    let cloud_drafts_guard = use_stale_guard();
     let nostr_options = use_signal(NostrOptionsState::default);
 
     // Picker modal state scoped to the active section index.
@@ -118,6 +345,49 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
     let mut show_citation_picker = use_signal(|| false);
     let mut show_book_picker = use_signal(|| false);
     let hydrate_guard = use_stale_guard();
+
+    // Load NIP-37 publication cloud drafts (`kind 31234`, `k = "30040"`) once signer & user relays are ready.
+    let refresh_cloud_drafts = move || {
+        if !*nostr_client::HAS_SIGNER.peek() {
+            return;
+        }
+        let mut loading_cloud_drafts = loading_cloud_drafts;
+        let mut cloud_drafts = cloud_drafts;
+        let token = cloud_drafts_guard.bump();
+        loading_cloud_drafts.set(true);
+        spawn(async move {
+            match draft_store::load_generic_drafts(KIND_INDEX).await {
+                Ok(raw) => {
+                    if cloud_drafts_guard.is_stale(token) {
+                        return;
+                    }
+                    let mut parsed: Vec<PublicationLocalDraft> = raw
+                        .into_iter()
+                        .filter_map(|(d_tag, json, ts)| {
+                            PublicationLocalDraft::from_draft_payload(&d_tag, &json, ts).ok()
+                        })
+                        .collect();
+                    parsed.sort_compact_by(|a, b| b.saved_at.cmp(&a.saved_at));
+                    cloud_drafts.set(parsed);
+                }
+                Err(e) => {
+                    log::warn!("Failed to load publication NIP-37 drafts: {e}");
+                }
+            }
+            if !cloud_drafts_guard.is_stale(token) {
+                loading_cloud_drafts.set(false);
+            }
+        });
+    };
+
+    use_effect(move || {
+        let has_signer = *nostr_client::HAS_SIGNER.read();
+        let relays_ready = *crate::stores::relay::USER_RELAYS_APPLIED.read();
+        if !has_signer || !relays_ready {
+            return;
+        }
+        refresh_cloud_drafts();
+    });
 
     // Hydrate from `?edit=<naddr>` or local draft store.
     let edit_for_effect = edit.clone();
@@ -135,17 +405,18 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
                     return;
                 }
                 let token = hydrate_guard.bump();
+                let acc = acc_for_load.clone();
+                let scope = scope_for_load.clone();
                 spawn(async move {
+                    // Read any crash-saved local draft BEFORE hydration completes so autosave
+                    // can never overwrite it with initial/remote state.
+                    let saved_local = PUB_DRAFT_STORE.read(&[&acc, &scope]);
                     match publication_store::fetch_publication_tree(&naddr_str).await {
                         Ok(tree) => {
                             if hydrate_guard.is_stale(token) {
                                 return;
                             }
                             let root = &tree.root;
-                            title.set(root.title.clone());
-                            identifier.set(root.d_tag.clone());
-                            auto_identifier.set(false);
-                            summary.set(root.summary.clone().unwrap_or_default());
                             let authors_str = root
                                 .authors
                                 .iter()
@@ -155,20 +426,6 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
                                 })
                                 .collect::<Vec<_>>()
                                 .join(", ");
-                            author_name.set(authors_str);
-                            cover_image.set(root.cover_image.clone().unwrap_or_default());
-                            pub_type.set(root.pub_type);
-                            auto_update.set(root.auto_update);
-                            version.set(root.version.clone().unwrap_or_default());
-                            source_url.set(root.source_url.clone().unwrap_or_default());
-                            published_on.set(root.published_on_str.clone().unwrap_or_default());
-                            published_by.set(root.published_by.clone().unwrap_or_default());
-                            collection.set(root.collection.clone().unwrap_or_default());
-                            external_ids_text.set(root.external_ids.join(", "));
-                            derivative_author.set(root.original_author.clone().unwrap_or_default());
-                            derivative_source.set(root.original_event.clone().unwrap_or_default());
-                            topics.set(root.topics.clone());
-
                             let mut drafts = Vec::new();
                             for sref in &root.section_addresses {
                                 if let Some(sec) = tree.sections.get(&sref.address)
@@ -198,12 +455,62 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
                                     });
                                 }
                             }
+                            let remote_snapshot = PublicationLocalDraft {
+                                title: root.title.clone(),
+                                identifier: root.d_tag.clone(),
+                                summary: root.summary.clone().unwrap_or_default(),
+                                author_name: authors_str.clone(),
+                                cover_image: root.cover_image.clone().unwrap_or_default(),
+                                pub_type: root.pub_type.as_str().to_string(),
+                                auto_update: root.auto_update.as_str().to_string(),
+                                version: root.version.clone().unwrap_or_default(),
+                                source_url: root.source_url.clone().unwrap_or_default(),
+                                published_on: root.published_on_str.clone().unwrap_or_default(),
+                                published_by: root.published_by.clone().unwrap_or_default(),
+                                collection: root.collection.clone().unwrap_or_default(),
+                                external_ids_csv: root.external_ids.join(", "),
+                                derivative_author: root.original_author.clone().unwrap_or_default(),
+                                derivative_source: root.original_event.clone().unwrap_or_default(),
+                                topics: root.topics.clone(),
+                                sections: drafts.clone(),
+                                saved_at: 0,
+                            };
+                            let remote_fp = remote_snapshot.fingerprint();
+                            remote_baseline_hash.set(Some(remote_fp));
+
+                            auto_identifier.set(false);
+                            title.set(remote_snapshot.title);
+                            identifier.set(remote_snapshot.identifier);
+                            summary.set(remote_snapshot.summary);
+                            author_name.set(remote_snapshot.author_name);
+                            cover_image.set(remote_snapshot.cover_image);
+                            pub_type.set(root.pub_type);
+                            auto_update.set(root.auto_update);
+                            version.set(remote_snapshot.version);
+                            source_url.set(remote_snapshot.source_url);
+                            published_on.set(remote_snapshot.published_on);
+                            published_by.set(remote_snapshot.published_by);
+                            collection.set(remote_snapshot.collection);
+                            external_ids_text.set(remote_snapshot.external_ids_csv);
+                            derivative_author.set(remote_snapshot.derivative_author);
+                            derivative_source.set(remote_snapshot.derivative_source);
+                            topics.set(remote_snapshot.topics);
                             sections.set(drafts);
+
+                            if let Some(saved) = saved_local
+                                && (!saved.title.trim().is_empty() || !saved.sections.is_empty())
+                                && saved.fingerprint() != remote_fp
+                            {
+                                pending_local_draft.set(Some(saved));
+                            }
                             hydrated.set(true);
                         }
                         Err(e) => {
                             if !hydrate_guard.is_stale(token) {
                                 error.set(Some(format!("Could not load publication for editing: {e}")));
+                                if let Some(saved) = saved_local {
+                                    pending_local_draft.set(Some(saved));
+                                }
                                 hydrated.set(true);
                             }
                         }
@@ -213,11 +520,11 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
             }
 
             if let Some(saved) = PUB_DRAFT_STORE.read(&[&acc_for_load, &scope_for_load]) {
-                title.set(saved.title);
                 if !saved.identifier.is_empty() {
-                    identifier.set(saved.identifier);
                     auto_identifier.set(false);
+                    identifier.set(saved.identifier);
                 }
+                title.set(saved.title);
                 summary.set(saved.summary);
                 author_name.set(saved.author_name);
                 cover_image.set(saved.cover_image);
@@ -239,10 +546,12 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
         },
     ));
 
-    // Crash-safe local autosave.
+    // Crash-safe local autosave (strictly gated on completed hydration and no pending restore prompt).
     let acc_for_save = account_key.clone();
     let scope_for_save = draft_scope.clone();
     use_effect(move || {
+        let is_hydrated = *hydrated.read();
+        let has_pending_prompt = pending_local_draft.read().is_some();
         let t = title.read().clone();
         let id = identifier.read().clone();
         let s = summary.read().clone();
@@ -260,36 +569,38 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
         let ds = derivative_source.read().clone();
         let tps = topics.read().clone();
         let secs = sections.read().clone();
-        if !*hydrated.peek() {
+        let baseline = *remote_baseline_hash.read();
+        if !is_hydrated || has_pending_prompt {
             return;
         }
         if t.trim().is_empty() && secs.is_empty() {
             PUB_DRAFT_STORE.clear(&[&acc_for_save, &scope_for_save]);
             return;
         }
-        PUB_DRAFT_STORE.save(
-            &[&acc_for_save, &scope_for_save],
-            &PublicationLocalDraft {
-                title: t,
-                identifier: id,
-                summary: s,
-                author_name: a,
-                cover_image: c,
-                pub_type: pt.as_str().to_string(),
-                auto_update: au.as_str().to_string(),
-                version: ver,
-                source_url: src,
-                published_on: pon,
-                published_by: pby,
-                collection: col,
-                external_ids_csv: ext,
-                derivative_author: da,
-                derivative_source: ds,
-                topics: tps,
-                sections: secs,
-                saved_at: crate::platform::timestamp::now_secs(),
-            },
-        );
+        let snapshot = PublicationLocalDraft {
+            title: t,
+            identifier: id,
+            summary: s,
+            author_name: a,
+            cover_image: c,
+            pub_type: pt.as_str().to_string(),
+            auto_update: au.as_str().to_string(),
+            version: ver,
+            source_url: src,
+            published_on: pon,
+            published_by: pby,
+            collection: col,
+            external_ids_csv: ext,
+            derivative_author: da,
+            derivative_source: ds,
+            topics: tps,
+            sections: secs,
+            saved_at: crate::platform::timestamp::now_secs(),
+        };
+        if baseline.is_some_and(|h| h == snapshot.fingerprint()) {
+            return;
+        }
+        PUB_DRAFT_STORE.save(&[&acc_for_save, &scope_for_save], &snapshot);
     });
 
     let content_hash = use_memo(move || {
@@ -357,9 +668,15 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
         saving_cloud_draft.set(true);
         draft_badge.set(Some(ComposerDraftBadge::Saving));
         spawn(async move {
-            match serde_json::to_string(&snapshot) {
+            let pubkey = auth_store::get_pubkey().unwrap_or_default();
+            match snapshot.to_unsigned_event_json(&pubkey, snapshot.saved_at) {
                 Ok(json) => match draft_store::save_generic_draft(KIND_INDEX, &d_id, &json).await {
                     Ok(_) => {
+                        active_cloud_draft_id.set(Some(d_id.clone()));
+                        let mut list = cloud_drafts.write();
+                        list.retain(|d| d.identifier != d_id);
+                        list.insert(0, snapshot);
+                        drop(list);
                         draft_badge.set(Some(ComposerDraftBadge::Saved("Cloud draft".to_string())));
                     }
                     Err(e) => {
@@ -443,10 +760,19 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
                 } else {
                     section.identifier.trim().to_string()
                 };
-                match publication_store::publish_publication_section(
+                let mut sec_book = crate::utils::nkbip08::BookReference::new(&title_val)
+                    .with_section(&sec_d);
+                if !collection_val.trim().is_empty() {
+                    sec_book = sec_book.with_collection(&collection_val);
+                }
+                if !version_val.trim().is_empty() {
+                    sec_book = sec_book.with_version(&version_val);
+                }
+                match publication_store::publish_publication_section_with_metadata(
                     &sec_title,
                     &section.content,
                     Some(&sec_d),
+                    Some(&sec_book),
                     Some(&pub_opts),
                 )
                 .await
@@ -521,6 +847,10 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
             {
                 Ok(naddr) => {
                     PUB_DRAFT_STORE.clear(&[&acc_c, &scope_c]);
+                    let cloud_id_opt = active_cloud_draft_id.peek().clone();
+                    if let Some(cloud_id) = cloud_id_opt {
+                        let _ = draft_store::delete_generic_draft(KIND_INDEX, &cloud_id).await;
+                    }
                     unsaved.mark_saved(*content_hash.peek());
                     nav.push(crate::route_paths::publication_detail(&naddr));
                 }
@@ -587,6 +917,21 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
                     if has_signer {
                         button {
                             r#type: "button",
+                            title: "Load or manage encrypted NIP-37 publication drafts",
+                            class: "hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium border border-border hover:bg-accent transition cursor-pointer",
+                            onclick: move |_| show_cloud_drafts.set(true),
+                            CloudIcon { class: "w-3.5 h-3.5".to_string() }
+                            {
+                                let count = cloud_drafts.read().len();
+                                if count > 0 {
+                                    format!("Drafts ({count})")
+                                } else {
+                                    "Drafts".to_string()
+                                }
+                            }
+                        }
+                        button {
+                            r#type: "button",
                             disabled: *saving_cloud_draft.read(),
                             title: "Save encrypted NIP-37 cloud draft",
                             class: "hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium border border-border hover:bg-accent transition cursor-pointer disabled:opacity-50",
@@ -610,6 +955,65 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
                     }
                 }
             }),
+
+            if let Some(saved_draft) = pending_local_draft.read().clone() {
+                {
+                    let acc_discard = account_key.clone();
+                    let scope_discard = draft_scope.clone();
+                    let draft_to_apply = saved_draft.clone();
+                    rsx! {
+                        div { class: "rounded-2xl bg-amber-500/10 border border-amber-500/30 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-sm",
+                            div { class: "space-y-0.5 min-w-0",
+                                p { class: "font-semibold text-foreground", "Unsaved local autosave found" }
+                                p { class: "text-xs text-muted-foreground",
+                                    "You have newer unsaved publication edits stored locally for this work."
+                                }
+                            }
+                            div { class: "flex items-center gap-2 shrink-0",
+                                button {
+                                    r#type: "button",
+                                    class: "px-3 py-1.5 rounded-lg text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 transition cursor-pointer",
+                                    onclick: move |_| {
+                                        if !draft_to_apply.identifier.is_empty() {
+                                            auto_identifier.set(false);
+                                            identifier.set(draft_to_apply.identifier.clone());
+                                        }
+                                        title.set(draft_to_apply.title.clone());
+                                        summary.set(draft_to_apply.summary.clone());
+                                        author_name.set(draft_to_apply.author_name.clone());
+                                        cover_image.set(draft_to_apply.cover_image.clone());
+                                        pub_type.set(PublicationType::from_str(&draft_to_apply.pub_type));
+                                        auto_update.set(AutoUpdate::from_str(&draft_to_apply.auto_update));
+                                        version.set(draft_to_apply.version.clone());
+                                        source_url.set(draft_to_apply.source_url.clone());
+                                        published_on.set(draft_to_apply.published_on.clone());
+                                        published_by.set(draft_to_apply.published_by.clone());
+                                        collection.set(draft_to_apply.collection.clone());
+                                        external_ids_text.set(draft_to_apply.external_ids_csv.clone());
+                                        derivative_author.set(draft_to_apply.derivative_author.clone());
+                                        derivative_source.set(draft_to_apply.derivative_source.clone());
+                                        topics.set(draft_to_apply.topics.clone());
+                                        sections.set(draft_to_apply.sections.clone());
+                                        pending_local_draft.set(None);
+                                        draft_badge.set(Some(ComposerDraftBadge::Saved("Local draft restored".to_string())));
+                                    },
+                                    "Restore Draft"
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "px-3 py-1.5 rounded-lg text-xs font-medium border border-border hover:bg-accent transition cursor-pointer",
+                                    onclick: move |_| {
+                                        PUB_DRAFT_STORE.clear(&[&acc_discard, &scope_discard]);
+                                        pending_local_draft.set(None);
+                                        draft_badge.set(None);
+                                    },
+                                    "Discard"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             if *show_preview.read() {
                 ComposerCard {
@@ -940,6 +1344,127 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
                 show: show_book_picker,
                 on_select: handle_book_select,
             }
+
+            if *show_cloud_drafts.read() {
+                Modal {
+                    open: show_cloud_drafts,
+                    title: Some("Publication Cloud Drafts (NIP-37)".to_string()),
+                    size: Some(ModalSize::Lg),
+                    on_close: move |_| show_cloud_drafts.set(false),
+                    div { class: "space-y-4 p-4",
+                        div { class: "flex items-center justify-between gap-2",
+                            p { class: "text-xs text-muted-foreground",
+                                "Encrypted drafts stored on your private relays (kind 31234 · target 30040)."
+                            }
+                            button {
+                                r#type: "button",
+                                disabled: *loading_cloud_drafts.read(),
+                                class: "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border border-border hover:bg-accent disabled:opacity-50 transition cursor-pointer shrink-0",
+                                onclick: move |_| refresh_cloud_drafts(),
+                                if *loading_cloud_drafts.read() {
+                                    SpinnerIcon { class: "w-3.5 h-3.5 animate-spin".to_string() }
+                                } else {
+                                    RefreshIcon { class: "w-3.5 h-3.5".to_string() }
+                                }
+                                "Refresh"
+                            }
+                        }
+
+                        if *loading_cloud_drafts.read() && cloud_drafts.read().is_empty() {
+                            div { class: "py-10 flex items-center justify-center gap-2 text-sm text-muted-foreground",
+                                SpinnerIcon { class: "w-4 h-4 animate-spin".to_string() }
+                                "Loading cloud drafts…"
+                            }
+                        } else if cloud_drafts.read().is_empty() {
+                            div { class: "py-10 text-center text-sm text-muted-foreground border border-dashed border-border rounded-xl",
+                                "No saved publication cloud drafts found."
+                            }
+                        } else {
+                            div { class: "space-y-2 max-h-80 overflow-y-auto scrollbar-styled",
+                                for draft in cloud_drafts.read().clone() {
+                                    {
+                                        let draft_load = draft.clone();
+                                        let del_id = draft.identifier.clone();
+                                        let display_title = if draft.title.trim().is_empty() {
+                                            "Untitled Publication Draft".to_string()
+                                        } else {
+                                            draft.title.clone()
+                                        };
+                                        let sec_count = draft.sections.len();
+                                        rsx! {
+                                            div {
+                                                key: "{draft.identifier}",
+                                                class: "rounded-xl border border-border bg-card p-3 flex items-start justify-between gap-3",
+                                                div { class: "min-w-0 flex-1 space-y-1",
+                                                    div { class: "flex items-center gap-2",
+                                                        span { class: "text-sm font-semibold text-foreground truncate", "{display_title}" }
+                                                        span { class: "text-[11px] font-mono text-muted-foreground truncate", "{draft.identifier}" }
+                                                    }
+                                                    p { class: "text-xs text-muted-foreground",
+                                                        "{sec_count} section(s) · {draft.pub_type}"
+                                                    }
+                                                }
+                                                div { class: "flex items-center gap-1.5 shrink-0",
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "px-2.5 py-1 rounded-lg text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 transition cursor-pointer",
+                                                        onclick: move |_| {
+                                                            pending_local_draft.set(None);
+                                                            auto_identifier.set(false);
+                                                            title.set(draft_load.title.clone());
+                                                            identifier.set(draft_load.identifier.clone());
+                                                            summary.set(draft_load.summary.clone());
+                                                            author_name.set(draft_load.author_name.clone());
+                                                            cover_image.set(draft_load.cover_image.clone());
+                                                            pub_type.set(PublicationType::from_str(&draft_load.pub_type));
+                                                            auto_update.set(AutoUpdate::from_str(&draft_load.auto_update));
+                                                            version.set(draft_load.version.clone());
+                                                            source_url.set(draft_load.source_url.clone());
+                                                            published_on.set(draft_load.published_on.clone());
+                                                            published_by.set(draft_load.published_by.clone());
+                                                            collection.set(draft_load.collection.clone());
+                                                            external_ids_text.set(draft_load.external_ids_csv.clone());
+                                                            derivative_author.set(draft_load.derivative_author.clone());
+                                                            derivative_source.set(draft_load.derivative_source.clone());
+                                                            topics.set(draft_load.topics.clone());
+                                                            sections.set(draft_load.sections.clone());
+                                                            active_cloud_draft_id.set(Some(draft_load.identifier.clone()));
+                                                            draft_badge.set(Some(ComposerDraftBadge::Saved("Cloud draft loaded".to_string())));
+                                                            show_cloud_drafts.set(false);
+                                                        },
+                                                        "Load"
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        title: "Delete cloud draft",
+                                                        aria_label: "Delete cloud draft",
+                                                        class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
+                                                        onclick: move |_| {
+                                                            let id_to_delete = del_id.clone();
+                                                            spawn(async move {
+                                                                match draft_store::delete_generic_draft(KIND_INDEX, &id_to_delete).await {
+                                                                    Ok(()) => {
+                                                                        cloud_drafts.write().retain(|d| d.identifier != id_to_delete);
+                                                                        if active_cloud_draft_id.peek().as_deref() == Some(id_to_delete.as_str()) {
+                                                                            active_cloud_draft_id.set(None);
+                                                                        }
+                                                                    }
+                                                                    Err(e) => error.set(Some(format!("Failed to delete cloud draft: {e}"))),
+                                                                }
+                                                            });
+                                                        },
+                                                        TrashIcon { class: "w-3.5 h-3.5".to_string() }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1091,5 +1616,73 @@ fn SectionEditor(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publication_nip37_unsigned_event_roundtrip_and_legacy_fallback() {
+        let draft = PublicationLocalDraft {
+            title: "Decentralized Knowledge".to_string(),
+            identifier: "decentralized-knowledge".to_string(),
+            summary: "A short monograph.".to_string(),
+            author_name: "Alice (author), Bob (editor)".to_string(),
+            cover_image: "https://example.com/cover.png".to_string(),
+            pub_type: "book".to_string(),
+            auto_update: "ask".to_string(),
+            version: "2.0".to_string(),
+            source_url: "https://example.com/source".to_string(),
+            published_on: "2026-01-01".to_string(),
+            published_by: "Open Press".to_string(),
+            collection: "monographs".to_string(),
+            external_ids_csv: "isbn:9780000000001".to_string(),
+            derivative_author: String::new(),
+            derivative_source: String::new(),
+            topics: vec!["nostr".to_string(), "knowledge".to_string()],
+            sections: vec![SectionDraft {
+                title: "Chapter 1".to_string(),
+                identifier: "ch-1".to_string(),
+                content: "== Chapter 1\n\nBody text.".to_string(),
+                preserved_ref: None,
+                is_preserved_only: false,
+            }],
+            saved_at: 1_750_000_000,
+        };
+
+        let json = draft
+            .to_unsigned_event_json("0000000000000000000000000000000000000000000000000000000000000001", 1_750_000_000)
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(val["kind"], KIND_INDEX);
+        assert_eq!(val["created_at"], 1_750_000_000);
+        assert!(val["tags"].is_array());
+
+        let restored = PublicationLocalDraft::from_draft_payload(
+            "decentralized-knowledge",
+            &json,
+            1_750_000_000,
+        )
+        .unwrap();
+        assert_eq!(restored.title, draft.title);
+        assert_eq!(restored.identifier, draft.identifier);
+        assert_eq!(restored.author_name, draft.author_name);
+        assert_eq!(restored.collection, draft.collection);
+        assert_eq!(restored.version, draft.version);
+        assert_eq!(restored.topics, draft.topics);
+        assert_eq!(restored.sections, draft.sections);
+
+        // Legacy raw struct JSON still parses cleanly via fallback.
+        let legacy_json = serde_json::to_string(&draft).unwrap();
+        let legacy = PublicationLocalDraft::from_draft_payload(
+            "decentralized-knowledge",
+            &legacy_json,
+            1_750_000_000,
+        )
+        .unwrap();
+        assert_eq!(legacy.title, draft.title);
+        assert_eq!(legacy.sections, draft.sections);
     }
 }

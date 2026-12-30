@@ -19,7 +19,7 @@ pub struct ChessLobbyState {
 pub struct ActiveGame {
     pub game_id: EventId,
     pub start_event_id: EventId,
-    pub white_pubkey: PublicKey,
+    pub white_pubkey: Option<PublicKey>,
     pub black_pubkey: Option<PublicKey>,
     pub viewer_role: ViewerRole,
     pub move_count: usize,
@@ -39,12 +39,12 @@ impl ChessLobbyState {
         let challenge = self.challenges.remove(idx);
         let (white_pk, black_pk, viewer_role) = match challenge.challenger_color {
             rschess::Color::White => (
-                challenge.challenger_pubkey,
+                Some(challenge.challenger_pubkey),
                 Some(*my_pubkey),
                 ViewerRole::BlackPlayer,
             ),
             rschess::Color::Black => (
-                *my_pubkey,
+                Some(*my_pubkey),
                 Some(challenge.challenger_pubkey),
                 ViewerRole::WhitePlayer,
             ),
@@ -59,7 +59,9 @@ impl ChessLobbyState {
                 viewer_role,
                 move_count: 0,
                 last_move_san: None,
-                is_my_turn: challenge.challenger_color == rschess::Color::White,
+                // White moves first at ply 0, so it is the accepter's turn iff
+                // the challenger chose Black (making the accepter White).
+                is_my_turn: challenge.challenger_color == rschess::Color::Black,
                 last_move_at: crate::platform::timestamp::now_secs(),
             });
         }

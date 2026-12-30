@@ -209,13 +209,62 @@ async fn fetch_private_relays_opt() -> Result<Option<Vec<String>>, String> {
     Ok(Some(relays))
 }
 
+/// Namespace a NIP-37 (`kind 31234`) `d`-tag by `target_kind` so drafts for
+/// different target event kinds (e.g. article `30023`, wiki `30818`,
+/// publication `30040`, custom NIP `30817`, scheduled note `1`) sharing the
+/// same slug never collide and overwrite each other on relays.
+pub fn namespaced_draft_d_tag(target_kind: u16, identifier: &str) -> String {
+    let prefix = format!("{target_kind}:");
+    if identifier.starts_with(&prefix) {
+        identifier.to_string()
+    } else {
+        format!("{prefix}{identifier}")
+    }
+}
+
+/// Strip the `{target_kind}:` namespace prefix (if present) from a `d`-tag to
+/// recover the logical draft identifier for callers.
+pub fn strip_draft_d_tag_namespace(target_kind: u16, d_tag: &str) -> &str {
+    let prefix = format!("{target_kind}:");
+    d_tag.strip_prefix(&prefix).unwrap_or(d_tag)
+}
+
+/// Resolve personal non-broadcast WRITE relays as an in-memory fallback when
+/// the user has not explicitly configured a `kind 10013` private relay list.
+/// Never publishes or mutates `kind 10013`.
+async fn resolve_personal_write_relays() -> Vec<String> {
+    let broadcast: std::collections::HashSet<String> =
+        crate::stores::relay::nip65::BROADCAST_RELAYS
+            .peek()
+            .iter()
+            .map(|u| u.trim().trim_end_matches('/').to_ascii_lowercase())
+            .collect();
+    if let Some(client) = nostr_client::get_client() {
+        let write_relays = client
+            .relays()
+            .with_capabilities(nostr_sdk::relay::RelayCapabilities::WRITE)
+            .await;
+        let filtered: Vec<String> = write_relays
+            .keys()
+            .map(|u| u.as_str().trim().trim_end_matches('/').to_string())
+            .filter(|u| !broadcast.contains(&u.to_ascii_lowercase()))
+            .collect();
+        if !filtered.is_empty() {
+            return filtered;
+        }
+    }
+    Vec::new()
+}
+
 pub async fn get_private_relays() -> Result<Vec<String>, String> {
-    Ok(fetch_private_relays_opt()
-        .await?
-        .unwrap_or_else(default_private_relays))
+    match fetch_private_relays_opt().await? {
+        Some(relays) if !relays.is_empty() => Ok(relays),
+        _ => Ok(resolve_personal_write_relays().await),
+    }
 }
 /// Set and publish the private relay list (kind 10013) through the shared
 /// NIP-51 publisher: NIP-44-encrypted content and a NIP-31 `alt` tag.
+/// Call ONLY upon explicit user confirmation (e.g. from Settings → Relays).
 pub async fn set_private_relays(relays: Vec<String>) -> Result<String, String> {
     let client = nostr_client::get_client().ok_or("Client not initialized")?;
     let event_id =
@@ -223,14 +272,24 @@ pub async fn set_private_relays(relays: Vec<String>) -> Result<String, String> {
     cache_private_relays(relays);
     Ok(event_id)
 }
-/// Ensure user has private relays configured, publishing defaults only when no kind 10013 exists.
+/// Resolve private relays for NIP-37 draft storage without silently publishing
+/// public relays into the user's private `kind 10013` relay list.
+///
+/// Uses configured `kind 10013` Private Outbox relays when present; otherwise
+/// falls back in-memory to personal non-broadcast WRITE relays without creating
+/// or modifying `kind 10013`.
 pub async fn ensure_private_relays() -> Result<Vec<String>, String> {
     match fetch_private_relays_opt().await? {
         Some(relays) if !relays.is_empty() => Ok(relays),
         _ => {
-            let defaults = default_private_relays();
-            set_private_relays(defaults.clone()).await?;
-            Ok(defaults)
+            let personal = resolve_personal_write_relays().await;
+            if personal.is_empty() {
+                return Err(
+                    "No private relays (kind 10013) or personal write relays configured. Configure Private Outbox relays in Settings → Relays to sync cloud drafts."
+                        .to_string(),
+                );
+            }
+            Ok(personal)
         }
     }
 }
@@ -241,24 +300,49 @@ pub fn default_private_relays() -> Vec<String> {
         .map(|s| s.to_string())
         .collect()
 }
-/// Fold replaceable NIP-37 kind-31234 events by `(author, d-tag)` keeping the
-/// newest version (tie-breaking on lowest `event.id` per NIP-01), and only
+/// Fold replaceable NIP-37 kind-31234 events by `(author, logical_d_tag)` keeping
+/// the newest version (tie-breaking on lowest `event.id` per NIP-01), and only
 /// AFTER folding drop empty-content tombstones.
+///
+/// When `target_kind` is `Some(k)`:
+/// - Events carrying a mismatched `k` tag are ignored (defends against relays
+///   that do not filter on `#k`).
+/// - Both namespaced (`"{k}:{slug}"`) and legacy un-namespaced (`"{slug}"`)
+///   `d`-tags fold under the logical `{slug}` so newer namespaced updates and
+///   tombstones cleanly supersede legacy drafts without overwriting other kinds.
 ///
 /// Skipping empty-content events before folding would resurrect deleted drafts
 /// whenever a slower relay still serves an older non-empty version alongside
 /// a newer tombstone.
-fn fold_latest_drafts(events: Vec<nostr::event::Event>) -> Vec<(String, nostr::event::Event)> {
+fn fold_latest_drafts_for_kind(
+    events: Vec<nostr::event::Event>,
+    target_kind: Option<u16>,
+) -> Vec<(String, nostr::event::Event)> {
     use std::collections::HashMap;
+    let target_kind_str = target_kind.map(|k| k.to_string());
     let mut latest: HashMap<(nostr::key::PublicKey, String), nostr::event::Event> = HashMap::new();
     for event in events {
-        let d_tag = event
+        if let Some(ref expected_k) = target_kind_str {
+            let event_k = event
+                .tags
+                .iter()
+                .find(|t| t.kind() == "k")
+                .and_then(|t| t.content());
+            if event_k != Some(expected_k.as_str()) {
+                continue;
+            }
+        }
+        let raw_d_tag = event
             .tags
             .iter()
             .find(|t| t.kind() == "d")
             .and_then(|t| t.content().map(|s| s.to_string()))
             .unwrap_or_default();
-        let key = (event.pubkey, d_tag);
+        let logical_d_tag = match target_kind {
+            Some(k) => strip_draft_d_tag_namespace(k, &raw_d_tag).to_string(),
+            None => raw_d_tag,
+        };
+        let key = (event.pubkey, logical_d_tag);
         let replace = match latest.get(&key) {
             None => true,
             Some(existing) => match event.created_at.cmp(&existing.created_at) {
@@ -278,7 +362,15 @@ fn fold_latest_drafts(events: Vec<nostr::event::Event>) -> Vec<(String, nostr::e
         .collect()
 }
 
+#[cfg(test)]
+fn fold_latest_drafts(events: Vec<nostr::event::Event>) -> Vec<(String, nostr::event::Event)> {
+    fold_latest_drafts_for_kind(events, None)
+}
+
 /// Save a generic NIP-37 draft wrap (Kind 31234) for any target event kind.
+///
+/// The `d`-tag is automatically namespaced as `"{target_kind}:{identifier}"`
+/// so drafts for different target kinds sharing the same slug never collide.
 pub async fn save_generic_draft(
     target_kind: u16,
     identifier: &str,
@@ -299,8 +391,9 @@ pub async fn save_generic_draft(
     let expiration = Timestamp::from(
         current_timestamp().saturating_add(DEFAULT_DRAFT_EXPIRATION_DAYS * 24 * 60 * 60),
     );
+    let namespaced_id = namespaced_draft_d_tag(target_kind, identifier);
     let tags = vec![
-        Tag::identifier(identifier),
+        Tag::identifier(&namespaced_id),
         Tag::custom("k", vec![target_kind.to_string()]),
         Tag::expiration(expiration),
     ];
@@ -317,7 +410,12 @@ pub async fn save_generic_draft(
         std::collections::HashMap::new(),
     )
     .await?;
-    log::info!("Draft (kind {}) saved and queued: {}", target_kind, event_id);
+    log::info!(
+        "Draft (kind {}, d={}) saved and queued: {}",
+        target_kind,
+        namespaced_id,
+        event_id
+    );
     Ok(event_id)
 }
 
@@ -341,9 +439,7 @@ pub async fn load_generic_drafts(target_kind: u16) -> Result<Vec<(String, String
         .ok_or("No signer available")?
         .as_nostr_signer();
     let pubkey = nostr_client::get_cached_pubkey()?;
-    let private_relays = get_private_relays()
-        .await
-        .unwrap_or_else(|_| default_private_relays());
+    let private_relays = get_private_relays().await.unwrap_or_default();
     let eph = crate::stores::relay::coverage::connect_ephemeral_relays_guarded(
         &client,
         &private_relays,
@@ -380,7 +476,7 @@ pub async fn load_generic_drafts(target_kind: u16) -> Result<Vec<(String, String
     .map_err(|e| format!("Failed to fetch drafts: {}", e))?;
     eph.cleanup().await;
     let mut results = Vec::new();
-    for (identifier, event) in fold_latest_drafts(events) {
+    for (identifier, event) in fold_latest_drafts_for_kind(events, Some(target_kind)) {
         match signer.nip44_decrypt(&event.pubkey, &event.content).await {
             Ok(decrypted) => results.push((identifier, decrypted, event.created_at.as_secs())),
             Err(e) => {
@@ -415,14 +511,13 @@ pub async fn load_drafts() -> Result<Vec<LoadedDraft>, String> {
 /// Delete a generic NIP-37 draft by publishing a newer empty-content tombstone with
 /// the matching target `k` tag and NIP-40 expiration.
 pub async fn delete_generic_draft(target_kind: u16, identifier: &str) -> Result<(), String> {
-    let private_relays = get_private_relays()
-        .await
-        .unwrap_or_else(|_| default_private_relays());
+    let private_relays = ensure_private_relays().await?;
     let expiration = Timestamp::from(
         current_timestamp().saturating_add(DEFAULT_DRAFT_EXPIRATION_DAYS * 24 * 60 * 60),
     );
+    let namespaced_id = namespaced_draft_d_tag(target_kind, identifier);
     let tags = vec![
-        Tag::identifier(identifier),
+        Tag::identifier(&namespaced_id),
         Tag::custom("k", vec![target_kind.to_string()]),
         Tag::expiration(expiration),
     ];
@@ -438,7 +533,7 @@ pub async fn delete_generic_draft(target_kind: u16, identifier: &str) -> Result<
         std::collections::HashMap::new(),
     )
     .await?;
-    log::info!("Draft (kind {}) deleted: {}", target_kind, identifier);
+    log::info!("Draft (kind {}) deleted: {}", target_kind, namespaced_id);
     Ok(())
 }
 
@@ -524,5 +619,67 @@ mod tests {
         assert_eq!(folded.len(), 1);
         assert_eq!(folded[0].0, "slug-2");
         assert_eq!(folded[0].1.id, surviving.id);
+    }
+
+    #[test]
+    fn test_namespaced_draft_d_tag_prevents_cross_kind_collisions() {
+        let article_d = namespaced_draft_d_tag(30023, "bitcoin");
+        let wiki_d = namespaced_draft_d_tag(30818, "bitcoin");
+        let pub_d = namespaced_draft_d_tag(30040, "bitcoin");
+        let nip_d = namespaced_draft_d_tag(30817, "bitcoin");
+        let sched_d = namespaced_draft_d_tag(1, "scheduled-abc");
+
+        assert_eq!(article_d, "30023:bitcoin");
+        assert_eq!(wiki_d, "30818:bitcoin");
+        assert_eq!(pub_d, "30040:bitcoin");
+        assert_eq!(nip_d, "30817:bitcoin");
+        assert_eq!(sched_d, "1:scheduled-abc");
+        // Idempotent when already namespaced.
+        assert_eq!(namespaced_draft_d_tag(30818, &wiki_d), "30818:bitcoin");
+        assert_eq!(strip_draft_d_tag_namespace(30818, &wiki_d), "bitcoin");
+        assert_eq!(strip_draft_d_tag_namespace(30818, "bitcoin"), "bitcoin");
+    }
+
+    #[test]
+    fn test_fold_latest_drafts_for_kind_isolates_kinds_and_tombstones_legacy() {
+        use nostr::event::FinalizeEvent;
+        use nostr::key::Keys;
+
+        let keys = Keys::generate();
+        let article_ev = EventBuilder::new(Kind::from(KIND_DRAFT), "article-cipher")
+            .tags(vec![
+                Tag::identifier(namespaced_draft_d_tag(30023, "bitcoin")),
+                Tag::custom("k", vec!["30023".to_string()]),
+            ])
+            .custom_created_at(Timestamp::from(100))
+            .finalize(&keys)
+            .unwrap();
+        let wiki_legacy = EventBuilder::new(Kind::from(KIND_DRAFT), "wiki-legacy-cipher")
+            .tags(vec![
+                Tag::identifier("bitcoin"),
+                Tag::custom("k", vec!["30818".to_string()]),
+            ])
+            .custom_created_at(Timestamp::from(110))
+            .finalize(&keys)
+            .unwrap();
+        let wiki_tombstone = EventBuilder::new(Kind::from(KIND_DRAFT), "")
+            .tags(vec![
+                Tag::identifier(namespaced_draft_d_tag(30818, "bitcoin")),
+                Tag::custom("k", vec!["30818".to_string()]),
+            ])
+            .custom_created_at(Timestamp::from(150))
+            .finalize(&keys)
+            .unwrap();
+
+        let all = vec![article_ev.clone(), wiki_legacy, wiki_tombstone];
+        // Article draft survives unaffected by the wiki tombstone for the same slug.
+        let articles = fold_latest_drafts_for_kind(all.clone(), Some(30023));
+        assert_eq!(articles.len(), 1);
+        assert_eq!(articles[0].0, "bitcoin");
+        assert_eq!(articles[0].1.id, article_ev.id);
+
+        // Newer namespaced wiki tombstone suppresses the older legacy un-namespaced wiki draft.
+        let wikis = fold_latest_drafts_for_kind(all, Some(30818));
+        assert!(wikis.is_empty());
     }
 }

@@ -98,7 +98,10 @@ pub fn iframe_url_for_site(site_key: &str, path: &str) -> String {
     }
     #[cfg(feature = "mobile_platform")]
     {
-        format!("https://nsite.localhost/{site_key}{clean_path}")
+        // WRY Android rewrites `https://nsite.<host>.localhost/<path>` to
+        // `nsite://<host>.localhost/<path>`, giving each site its own dedicated
+        // per-site origin instead of sharing `https://nsite.localhost/`.
+        format!("https://nsite.{site_key}.localhost{clean_path}")
     }
     #[cfg(feature = "web")]
     {

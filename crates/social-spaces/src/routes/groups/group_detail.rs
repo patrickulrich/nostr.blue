@@ -1279,7 +1279,11 @@ pub fn GroupWorkspace(
                                                 let found = msgs_snap.iter().find(|m| m.id.eq_ignore_ascii_case(id));
                                                 let preview = found
                                                     .map(|m| m.content.chars().take(180).collect::<String>())
-                                                    .unwrap_or_else(|| format!("Event {}…", &id[..id.len().min(12)]));
+                                                    .unwrap_or_else(|| {
+                                                        let short_id: String =
+                                                            id.chars().take(12).collect();
+                                                        format!("Event {short_id}…")
+                                                    });
                                                 ("Pinned Message".to_string(), preview, Some(id.clone()))
                                             }
                                             GroupPin::Address { coordinate, .. } => {

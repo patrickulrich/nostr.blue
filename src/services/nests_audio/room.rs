@@ -18,6 +18,16 @@ pub async fn join_room(
     my_pubkey: &str,
     publish: bool,
 ) -> Result<(), String> {
+    if !nostrblue_protocol::validation::is_public_media_url(auth_url) {
+        return Err(
+            "Nest auth service URL must be a public https:// endpoint.".to_string(),
+        );
+    }
+    if !nostrblue_protocol::validation::is_public_media_url(relay_url) {
+        return Err(
+            "Nest MoQ relay URL must be a public https:// endpoint.".to_string(),
+        );
+    }
     if crate::platform::http::is_full_proxy_active() {
         return Err(
             "Nests live audio uses direct UDP/WebTransport which bypasses your SOCKS5/Tor proxy and would expose your IP address. Disable the proxy to join audio rooms."
@@ -59,6 +69,16 @@ pub async fn join_room_with_retry(
     publish: bool,
     max_retries: u32,
 ) -> Result<(), String> {
+    if !nostrblue_protocol::validation::is_public_media_url(auth_url) {
+        return Err(
+            "Nest auth service URL must be a public https:// endpoint.".to_string(),
+        );
+    }
+    if !nostrblue_protocol::validation::is_public_media_url(relay_url) {
+        return Err(
+            "Nest MoQ relay URL must be a public https:// endpoint.".to_string(),
+        );
+    }
     let mut last_error = String::new();
     for attempt in 0..max_retries {
         if attempt > 0 {

@@ -510,6 +510,57 @@ pub async fn fetch_and_verify_blob(
     account_partition: &str,
     max_cache_bytes: u64,
 ) -> Result<Vec<u8>, String> {
+    fetch_and_verify_blob_inner(
+        manifest,
+        sha256,
+        file_path,
+        fallback_servers,
+        account_partition,
+        max_cache_bytes,
+        None,
+    )
+    .await
+}
+
+/// Time-bounded variant of [`fetch_and_verify_blob`] for WRY custom-protocol
+/// requests, ensuring sequential server fallback + lazy kind-10063 lookup stay
+/// strictly inside `total_budget` (below Android WRY's 10s `MAIN_PIPE_TIMEOUT`).
+#[cfg(any(feature = "desktop", feature = "mobile_platform"))]
+pub async fn fetch_and_verify_blob_bounded(
+    manifest: &NsiteManifest,
+    sha256: &str,
+    file_path: &str,
+    fallback_servers: &[String],
+    account_partition: &str,
+    max_cache_bytes: u64,
+    total_budget: std::time::Duration,
+) -> Result<Vec<u8>, String> {
+    fetch_and_verify_blob_inner(
+        manifest,
+        sha256,
+        file_path,
+        fallback_servers,
+        account_partition,
+        max_cache_bytes,
+        Some(total_budget),
+    )
+    .await
+}
+
+async fn fetch_and_verify_blob_inner(
+    manifest: &NsiteManifest,
+    sha256: &str,
+    file_path: &str,
+    fallback_servers: &[String],
+    account_partition: &str,
+    max_cache_bytes: u64,
+    total_budget: Option<std::time::Duration>,
+) -> Result<Vec<u8>, String> {
+    let started = universal_time::Instant::now();
+    let remaining_budget = || -> Option<std::time::Duration> {
+        total_budget.map(|budget| budget.saturating_sub(started.elapsed()))
+    };
+
     let sha = sha256.trim().to_ascii_lowercase();
     if !is_valid_sha256_hex(&sha) {
         return Err("Invalid blob SHA-256".to_string());
@@ -576,8 +627,23 @@ pub async fn fetch_and_verify_blob(
     }
 
     let http = crate::platform::http::http_client_cloned()?;
-    for url in candidates {
-        if let Ok(bytes) = fetch_single_verified(&http, &url, &sha).await {
+    let candidate_count = candidates.len();
+    for (idx, url) in candidates.into_iter().enumerate() {
+        let attempt_timeout = match remaining_budget() {
+            Some(rem) if rem.is_zero() => {
+                return Err("Timed out fetching nsite blob".to_string());
+            }
+            Some(rem) => {
+                let cap = if idx + 1 < candidate_count {
+                    rem.min(std::time::Duration::from_secs(3))
+                } else {
+                    rem
+                };
+                Some(cap)
+            }
+            None => None,
+        };
+        if let Ok(bytes) = fetch_single_verified(&http, &url, &sha, attempt_timeout).await {
             let _ = put_verified_blob_async(
                 account_partition,
                 &manifest.site_key(),
@@ -592,7 +658,28 @@ pub async fn fetch_and_verify_blob(
 
     // 3. Lazy author kind 10063 Blossom server lookup
     if let Ok(pk) = PublicKey::from_hex(&manifest.pubkey) {
+        if remaining_budget().is_some_and(|rem| rem < std::time::Duration::from_millis(750)) {
+            return Err("Timed out fetching nsite blob".to_string());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let author_servers = match remaining_budget() {
+            Some(rem) => {
+                let lookup_cap = rem.min(std::time::Duration::from_secs(2));
+                match tokio::time::timeout(
+                    lookup_cap,
+                    crate::stores::media::blossom_uri::fetch_author_servers(&pk),
+                )
+                .await
+                {
+                    Ok(servers) => servers,
+                    Err(_) => return Err("Timed out looking up author Blossom servers".to_string()),
+                }
+            }
+            None => crate::stores::media::blossom_uri::fetch_author_servers(&pk).await,
+        };
+        #[cfg(target_arch = "wasm32")]
         let author_servers = crate::stores::media::blossom_uri::fetch_author_servers(&pk).await;
+
         for srv in author_servers {
             let base = srv.as_str().trim_end_matches('/');
             if crate::platform::http::validate_outbound_url(base, true).is_err() {
@@ -606,7 +693,14 @@ pub async fn fetch_and_verify_blob(
                 if !seen.insert(url.clone()) {
                     continue;
                 }
-                if let Ok(bytes) = fetch_single_verified(&http, &url, &sha).await {
+                let attempt_timeout = match remaining_budget() {
+                    Some(rem) if rem.is_zero() => {
+                        return Err("Timed out fetching nsite blob".to_string());
+                    }
+                    Some(rem) => Some(rem.min(std::time::Duration::from_secs(3))),
+                    None => None,
+                };
+                if let Ok(bytes) = fetch_single_verified(&http, &url, &sha, attempt_timeout).await {
                     let _ = put_verified_blob_async(
                         account_partition,
                         &manifest.site_key(),
@@ -631,13 +725,24 @@ async fn fetch_single_verified(
     http: &reqwest::Client,
     url: &str,
     expected_sha256: &str,
+    custom_timeout: Option<std::time::Duration>,
 ) -> Result<Vec<u8>, String> {
     let allowed = crate::stores::media::blossom_uri::is_allowed_local_cache_url(url)
         || crate::platform::http::validate_outbound_url(url, true).is_ok();
     if !allowed {
         return Err("Blocked private or non-HTTPS Blossom URL".to_string());
     }
-    let resp = crate::platform::http::send_with_timeout(http.get(url), "fetch nsite blob").await?;
+    let resp = match custom_timeout {
+        Some(timeout) => {
+            crate::platform::http::send_with_custom_timeout(
+                http.get(url),
+                timeout,
+                "fetch nsite blob",
+            )
+            .await?
+        }
+        None => crate::platform::http::send_with_timeout(http.get(url), "fetch nsite blob").await?,
+    };
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status().as_u16()));
     }

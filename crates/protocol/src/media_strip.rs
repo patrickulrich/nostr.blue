@@ -172,11 +172,13 @@ pub fn strip_png_metadata(data: &[u8]) -> Option<Vec<u8>> {
     out.extend_from_slice(&PNG_SIG);
     let mut pos = 8usize;
 
-    while pos + 12 <= data.len() {
+    while let Some(header_end) = pos.checked_add(12)
+        && header_end <= data.len()
+    {
         let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         let chunk_type = &data[pos + 4..pos + 8];
-        let total = 12usize.checked_add(len)?;
-        if pos + total > data.len() {
+        let chunk_end = header_end.checked_add(len)?;
+        if chunk_end > data.len() {
             return None;
         }
         let should_strip = matches!(
@@ -184,9 +186,9 @@ pub fn strip_png_metadata(data: &[u8]) -> Option<Vec<u8>> {
             b"eXIf" | b"tEXt" | b"zTXt" | b"iTXt" | b"tIME"
         );
         if !should_strip {
-            out.extend_from_slice(&data[pos..pos + total]);
+            out.extend_from_slice(&data[pos..chunk_end]);
         }
-        pos += total;
+        pos = chunk_end;
         if chunk_type == b"IEND" {
             return Some(out);
         }
@@ -210,7 +212,7 @@ pub fn strip_webp_metadata(data: &[u8]) -> Option<Vec<u8>> {
 
     let mut body = Vec::with_capacity(riff_end - 12);
     let mut pos = 12usize;
-    while pos + 8 <= riff_end {
+    while riff_end.saturating_sub(pos) >= 8 {
         let fourcc = &data[pos..pos + 4];
         let chunk_len = u32::from_le_bytes([
             data[pos + 4],
@@ -277,17 +279,18 @@ fn zero_mp4_fullbox_timestamps(payload: &mut [u8]) {
 }
 
 fn scrub_mp4_range(buf: &mut [u8], start: usize, end: usize, depth: usize) {
-    if depth > 6 || start + 8 > end {
+    let end = end.min(buf.len());
+    if depth > 6 || end.saturating_sub(start) < 8 {
         return;
     }
     let mut pos = start;
-    while pos + 8 <= end {
+    while end.saturating_sub(pos) >= 8 {
         let size32 = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as u64;
         let box_type = [buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]];
         let (box_size, header_len) = if size32 == 0 {
             ((end - pos) as u64, 8usize)
         } else if size32 == 1 {
-            if pos + 16 > end {
+            if end.saturating_sub(pos) < 16 {
                 break;
             }
             let size64 = u64::from_be_bytes([
@@ -305,25 +308,31 @@ fn scrub_mp4_range(buf: &mut [u8], start: usize, end: usize, depth: usize) {
             (size32, 8usize)
         };
 
-        if box_size < header_len as u64 {
-            break;
-        }
-        let Some(box_end) = pos.checked_add(box_size as usize) else {
+        let Ok(box_size_usize) = usize::try_from(box_size) else {
             break;
         };
-        if box_end > end {
+        if box_size_usize < header_len {
+            break;
+        }
+        let Some(payload_start) = pos.checked_add(header_len) else {
+            break;
+        };
+        let Some(box_end) = pos.checked_add(box_size_usize) else {
+            break;
+        };
+        if box_end > end || box_end <= pos || payload_start > box_end {
             break;
         }
 
         if matches!(&box_type, b"udta" | b"meta" | b"uuid") {
             buf[pos + 4..pos + 8].copy_from_slice(b"free");
-            for b in &mut buf[pos + header_len..box_end] {
+            for b in &mut buf[payload_start..box_end] {
                 *b = 0;
             }
         } else if matches!(&box_type, b"mvhd" | b"tkhd" | b"mdhd") {
-            zero_mp4_fullbox_timestamps(&mut buf[pos + header_len..box_end]);
+            zero_mp4_fullbox_timestamps(&mut buf[payload_start..box_end]);
         } else if matches!(&box_type, b"moov" | b"trak" | b"mdia" | b"edts") {
-            scrub_mp4_range(buf, pos + header_len, box_end, depth + 1);
+            scrub_mp4_range(buf, payload_start, box_end, depth + 1);
         }
 
         pos = box_end;
@@ -933,5 +942,53 @@ mod tests {
             validate_and_sniff_avatar_image(&gif, "image/gif").unwrap(),
             (16, 32, "image/gif")
         );
+    }
+
+    #[test]
+    fn png_stripper_rejects_overflowing_chunk_lengths_without_panicking() {
+        const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+        for bad_len in [0xFFFF_FFF0u32, 0xFFFF_FFF8u32, u32::MAX] {
+            let mut png = PNG_SIG.to_vec();
+            png.extend_from_slice(&bad_len.to_be_bytes());
+            png.extend_from_slice(b"IHDR");
+            png.extend_from_slice(&[0u8; 16]);
+            assert!(
+                strip_png_metadata(&png).is_none(),
+                "overflowing PNG chunk length {bad_len:#x} must fail closed"
+            );
+            assert_eq!(strip_media_metadata(&png, "image/png"), png);
+        }
+    }
+
+    #[test]
+    fn mp4_stripper_handles_malformed_64bit_and_zero_sizes_without_loop_or_panic() {
+        // 64-bit box sizes that truncate to 0 or < header_len on 32-bit wasm32, plus invalid sizes.
+        for bad_size64 in [0u64, 8u64, 15u64, 1u64 << 32, (1u64 << 32) + 4, u64::MAX] {
+            for fourcc in [b"mdat", b"udta", b"moov"] {
+                let mut mp4 = Vec::new();
+                mp4.extend_from_slice(&1u32.to_be_bytes()); // size32 == 1 -> 64-bit size follows
+                mp4.extend_from_slice(fourcc);
+                mp4.extend_from_slice(&bad_size64.to_be_bytes());
+                mp4.extend_from_slice(b"TRAILER!");
+                let stripped = strip_mp4_metadata(&mp4);
+                assert_eq!(stripped.len(), mp4.len());
+            }
+        }
+
+        // size32 == 0 (extends to EOF) on a metadata box scrubs payload and terminates.
+        let mut eof_udta = Vec::new();
+        eof_udta.extend_from_slice(&0u32.to_be_bytes());
+        eof_udta.extend_from_slice(b"udta");
+        eof_udta.extend_from_slice(b"SECRET99");
+        let stripped = strip_mp4_metadata(&eof_udta);
+        assert_eq!(&stripped[4..8], b"free");
+        assert_eq!(&stripped[8..], &[0u8; 8]);
+
+        // size32 < 8 (invalid header) exits cleanly without looping.
+        let mut tiny = Vec::new();
+        tiny.extend_from_slice(&4u32.to_be_bytes());
+        tiny.extend_from_slice(b"mdat");
+        tiny.extend_from_slice(b"ABCD");
+        assert_eq!(strip_mp4_metadata(&tiny), tiny);
     }
 }

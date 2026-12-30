@@ -98,9 +98,99 @@ pub struct AddressStats {
     /// Total transaction count
     pub tx_count: u64,
 }
+/// Validate a Bitcoin transaction ID (exact 64-character ASCII hex string).
+pub fn is_valid_txid(txid: &str) -> bool {
+    txid.len() == 64 && txid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Validate a Bitcoin address (Bech32/Bech32m `bc1`/`tb1`/`bcrt1` or Base58Check
+/// `1`/`3`/`m`/`n`/`2`), strictly rejecting `/`, `\`, `..`, `?`, `#`, and `%`.
+pub fn is_valid_bitcoin_address(address: &str) -> bool {
+    let len = address.len();
+    if !(25..=90).contains(&len) || !address.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    let lower = address.to_ascii_lowercase();
+    if lower.starts_with("bc1") || lower.starts_with("tb1") || lower.starts_with("bcrt1") {
+        let all_lower = address.bytes().all(|b| !b.is_ascii_uppercase());
+        let all_upper = address.bytes().all(|b| !b.is_ascii_lowercase());
+        if !(all_lower || all_upper) {
+            return false;
+        }
+        let data_part = lower
+            .strip_prefix("bcrt1")
+            .or_else(|| lower.strip_prefix("bc1"))
+            .or_else(|| lower.strip_prefix("tb1"))
+            .unwrap_or("");
+        return data_part.len() >= 6
+            && data_part
+                .bytes()
+                .all(|b| b"qpzry9x8gf2tvdw0s3jn54khce6mua7l".contains(&b));
+    }
+    if (25..=35).contains(&len)
+        && matches!(address.as_bytes()[0], b'1' | b'3' | b'm' | b'n' | b'2')
+    {
+        return address
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l'));
+    }
+    false
+}
+
+/// Build a safe Mempool web explorer URL (`{base}/{kind}/{value}`) after
+/// strictly validating both the endpoint URL and the resource identifier.
+pub fn build_mempool_web_url(endpoint: &str, kind: &str, value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    let normalized = match kind {
+        "tx" => {
+            if !is_valid_txid(trimmed) {
+                return None;
+            }
+            trimmed.to_ascii_lowercase()
+        }
+        "address" => {
+            if !is_valid_bitcoin_address(trimmed) {
+                return None;
+            }
+            trimmed.to_string()
+        }
+        "block" => {
+            if !(is_valid_block_hash(trimmed)
+                || (!trimmed.is_empty()
+                    && trimmed.len() <= 10
+                    && trimmed.bytes().all(|b| b.is_ascii_digit())))
+            {
+                return None;
+            }
+            trimmed.to_ascii_lowercase()
+        }
+        _ => return None,
+    };
+    let base = endpoint
+        .trim()
+        .trim_end_matches('/')
+        .trim_end_matches("/api")
+        .trim_end_matches('/');
+    let parsed = url::Url::parse(base).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return None;
+    }
+    let full = format!("{}/{}/{}", base, kind, normalized);
+    nostrblue_protocol::validation::is_valid_http_url(&full).then_some(full)
+}
+
 /// Fetch transaction details
 pub async fn get_transaction(endpoint: &str, txid: &str) -> Result<BitcoinTransaction, String> {
-    let url = format!("{}/tx/{}", endpoint.trim_end_matches('/'), txid);
+    let trimmed = txid.trim();
+    if !is_valid_txid(trimmed) {
+        return Err("Invalid Bitcoin transaction ID".to_string());
+    }
+    let url = format!(
+        "{}/tx/{}",
+        endpoint.trim_end_matches('/'),
+        trimmed.to_ascii_lowercase()
+    );
+    validate_mempool_url(&url)?;
     let response = http_client()
         .map_err(|e| format!("HTTP client init failed: {}", e))?
         .get(&url)
@@ -117,7 +207,12 @@ pub async fn get_transaction(endpoint: &str, txid: &str) -> Result<BitcoinTransa
 }
 /// Fetch address information
 pub async fn get_address(endpoint: &str, address: &str) -> Result<BitcoinAddress, String> {
-    let url = format!("{}/address/{}", endpoint.trim_end_matches('/'), address);
+    let trimmed = address.trim();
+    if !is_valid_bitcoin_address(trimmed) {
+        return Err("Invalid Bitcoin address".to_string());
+    }
+    let url = format!("{}/address/{}", endpoint.trim_end_matches('/'), trimmed);
+    validate_mempool_url(&url)?;
     let response = http_client()
         .map_err(|e| format!("HTTP client init failed: {}", e))?
         .get(&url)
@@ -205,4 +300,46 @@ pub async fn get_block_header_hex(endpoint: &str, block_hash: &str) -> Result<St
 /// Truncate a txid or address for display
 pub fn truncate_bitcoin_id(id: &str) -> String {
     nostrblue_protocol::format::truncate_mid(id, 8, 8, "...")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mempool_validators_accept_valid_ids_and_reject_traversal() {
+        let valid_tx = "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b";
+        assert!(is_valid_txid(valid_tx));
+        assert!(is_valid_txid(&valid_tx.to_uppercase()));
+        assert!(!is_valid_txid("../../v1/fees/recommended"));
+        assert!(!is_valid_txid(&format!("{valid_tx}?evil=1")));
+        assert!(!is_valid_txid("short"));
+
+        assert!(is_valid_bitcoin_address("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"));
+        assert!(is_valid_bitcoin_address(
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+        ));
+        assert!(!is_valid_bitcoin_address("bc1q../evil"));
+        assert!(!is_valid_bitcoin_address("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa/txs"));
+        assert!(!is_valid_bitcoin_address("bc1qMixEdCaSe01234567890123456789012345"));
+        assert!(!is_valid_bitcoin_address("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa?x=1"));
+        assert!(!is_valid_bitcoin_address("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa%2f.."));
+
+        assert_eq!(
+            build_mempool_web_url(DEFAULT_ENDPOINT, "tx", valid_tx).as_deref(),
+            Some("https://mempool.space/tx/4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b")
+        );
+        assert_eq!(
+            build_mempool_web_url(DEFAULT_ENDPOINT, "tx", "../../admin"),
+            None
+        );
+        assert_eq!(
+            build_mempool_web_url(DEFAULT_ENDPOINT, "address", "../v1/fees"),
+            None
+        );
+        assert_eq!(
+            build_mempool_web_url("javascript:alert(1)", "tx", valid_tx),
+            None
+        );
+    }
 }

@@ -114,7 +114,10 @@ pub fn Lists() -> Element {
         });
     });
 
-    let all_lists = snapshot_user_lists();
+    let all_lists: Vec<ParsedList> = snapshot_user_lists()
+        .into_iter()
+        .filter(|l| !l.is_close_friends())
+        .collect();
     let cur_tab = *active_tab.read();
     let q_lower = search_query.read().trim().to_lowercase();
 
@@ -615,7 +618,8 @@ fn ControlCenterListCard(list: ParsedList, on_delete: EventHandler<ParsedList>) 
     let kind_label = list_kind_spec(list.logical_kind)
         .map(|s| s.short_name)
         .unwrap_or("List");
-    let is_people_feed = list.logical_kind == NAMED_PEOPLE && !list.is_stealth;
+    let is_people_feed =
+        list.logical_kind == NAMED_PEOPLE && !list.is_stealth && !list.is_close_friends();
     let d_tag_for_feed = list.d_tag.clone();
     let list_for_delete = list.clone();
 
@@ -705,7 +709,7 @@ fn ControlCenterListCard(list: ParsedList, on_delete: EventHandler<ParsedList>) 
                         "Open Feed"
                     }
                 }
-                if !list.is_singleton() && *HAS_SIGNER.read() {
+                if !list.is_singleton() && !list.is_close_friends() && *HAS_SIGNER.read() {
                     button {
                         r#type: "button",
                         class: "p-2 rounded-xl text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
