@@ -577,6 +577,7 @@ pub struct MdkAccountSession {
     active_existing_session_id: Option<SessionId>,
     pending_pairing_device_group_id: Option<GroupId>,
     pairing_peer_ciphersuite: Option<Ciphersuite>,
+    pairing_peer_slot: Option<(SessionId, String)>,
     in_flight_sibling_welcome_carriers: HashSet<Vec<u8>>,
     last_known_now_secs: u64,
 }
@@ -646,6 +647,7 @@ impl MdkAccountSession {
         fresh.active_existing_session_id = self.active_existing_session_id.take();
         fresh.pending_pairing_device_group_id = self.pending_pairing_device_group_id.take();
         fresh.pairing_peer_ciphersuite = self.pairing_peer_ciphersuite.take();
+        fresh.pairing_peer_slot = self.pairing_peer_slot.take();
         fresh.in_flight_sibling_welcome_carriers =
             std::mem::take(&mut self.in_flight_sibling_welcome_carriers);
         for (wid, entry) in self.pending_ratchet_tree_welcomes.drain() {
@@ -726,6 +728,7 @@ impl MdkAccountSession {
             active_existing_session_id: None,
             pending_pairing_device_group_id: None,
             pairing_peer_ciphersuite: None,
+            pairing_peer_slot: None,
             in_flight_sibling_welcome_carriers: HashSet::new(),
             last_known_now_secs: now_secs,
         };
@@ -6729,6 +6732,13 @@ impl MdkAccountSession {
                 Ok((Some(status), None, None, Vec::new()))
             }
             ExistingDeviceEvent::Linked(link) => {
+                let own_slot_hex = hex::encode(self.primary_kp_slot);
+                let peer_slot_hex = self
+                    .pairing_peer_slot
+                    .take()
+                    .filter(|(sid, _)| *sid == link.session_id)
+                    .map(|(_, slot)| slot)
+                    .filter(|slot| !slot.eq_ignore_ascii_case(&own_slot_hex));
                 let status = MarmotPairingStatus {
                     session_id_hex: hex::encode(link.session_id.as_bytes()),
                     role: "existing_device".to_string(),
@@ -6738,7 +6748,7 @@ impl MdkAccountSession {
                         link.key_package_event_id.as_bytes(),
                     )),
                     peer_key_package_ref_hex: Some(hex::encode(link.key_package_ref.as_slice())),
-                    peer_slot_hex: Some(hex::encode(link.existing_device_slot.as_bytes())),
+                    peer_slot_hex,
                     device_group_id_hex: Some(hex::encode(link.device_group_id.as_slice())),
                     competing_requests: false,
                     ready_to_link_group: true,
@@ -6748,6 +6758,13 @@ impl MdkAccountSession {
             ExistingDeviceEvent::Ended {
                 session_id, cancel, ..
             } => {
+                if self
+                    .pairing_peer_slot
+                    .as_ref()
+                    .is_some_and(|(sid, _)| *sid == session_id)
+                {
+                    self.pairing_peer_slot = None;
+                }
                 let (out_kind, out_content) = match cancel.map(PairingMessage::Cancel) {
                     Some(m) => (Some(m.kind()), Some(m.to_content())),
                     None => (None, None),
@@ -6802,8 +6819,15 @@ impl MdkAccountSession {
             }
             let suite = Ciphersuite::try_from(meta.ciphersuite)
                 .map_err(|_| format!("unsupported KeyPackage ciphersuite 0x{:04x}", meta.ciphersuite))?;
+            let parsed_peer_slot = parse_hex_32("peer_slot_hex", &slot_id)?;
+            if parsed_peer_slot == self.primary_kp_slot {
+                return Err(
+                    "cannot pair a device with its own primary slot (peer_slot matches primary_kp_slot)"
+                        .to_string(),
+                );
+            }
             self.pairing_peer_ciphersuite = Some(suite);
-            (ev.id.to_hex(), meta.key_package_ref_hex, Some(slot_id))
+            (ev.id.to_hex(), meta.key_package_ref_hex, Some(slot_id.to_ascii_lowercase()))
         } else {
             self.pairing_peer_ciphersuite = None;
             (
@@ -6829,6 +6853,9 @@ impl MdkAccountSession {
         let answer = existing
             .answer(&session_id, &published, now_secs)
             .map_err(|e| format!("pairing answer failed: {e}"))?;
+        self.pairing_peer_slot = peer_slot_hex
+            .as_ref()
+            .map(|slot| (session_id, slot.clone()));
         let msg = PairingMessage::Answer(answer);
         Ok((
             Some(MarmotPairingStatus {
@@ -6970,6 +6997,7 @@ impl MdkAccountSession {
     pub fn pairing_cancel(&mut self) -> Result<PairingStepOutcome, String> {
         let partition_ops = self.withdraw_pending_device_group_expectation();
         self.pairing_peer_ciphersuite = None;
+        self.pairing_peer_slot = None;
         if let Some(mut new_dev) = self.pairing_new.take() {
             let cancel = new_dev.cancel().map(PairingMessage::Cancel);
             let (k, c) = match cancel {
@@ -7024,6 +7052,12 @@ impl MdkAccountSession {
             peer_slot_hex.trim().to_ascii_lowercase()
         };
         let peer_slot: DeviceSlotId = parse_hex_32("peer_slot_hex", &slot_hex)?;
+        if peer_slot == self.primary_kp_slot {
+            return Err(
+                "cannot link device to its own primary slot (peer_slot matches primary_kp_slot)"
+                    .to_string(),
+            );
+        }
         let peer_kp_ref_bytes = hex::decode(&peer_meta.key_package_ref_hex)
             .map_err(|e| format!("invalid peer key_package_ref_hex: {e}"))?;
         let mut peer_rename_id = [0u8; 16];
@@ -7629,5 +7663,148 @@ mod founding_and_media_policy_tests {
         assert!(select_group_encrypted_media_v2(true, false, true, true));
         assert!(select_group_encrypted_media_v2(false, true, false, false));
         assert!(select_group_encrypted_media_v2(false, false, false, false));
+    }
+
+    #[test]
+    fn existing_device_linked_reports_peer_slot_and_rejects_self_link() {
+        use nostr::event::FinalizeEvent;
+        use nostr::key::Keys;
+
+        let init_ready = |keys: &Keys, now: u64| -> MdkAccountSession {
+            let pk_hex = keys.public_key().to_hex();
+            let (mut session, init) =
+                MdkAccountSession::init(&pk_hex, &LoadedMarmotPartitions::default(), now)
+                    .expect("init session");
+            let signed: Vec<Event> = init
+                .needs_proofs
+                .into_iter()
+                .map(|u| nostr::event::SignEvent::sign_event(keys, u).expect("sign proof"))
+                .collect();
+            let res = session
+                .supply_signed_proofs(signed, init.proof_created_at)
+                .expect("supply proofs");
+            assert!(res.ready);
+            session
+        };
+
+        let now = 1_740_000_000u64;
+        let account_keys = Keys::generate();
+        let mut existing_dev = init_ready(&account_keys, now);
+        let mut new_dev = init_ready(&account_keys, now);
+
+        let existing_own_slot_hex = hex::encode(existing_dev.primary_kp_slot);
+        let (new_kps, _) = new_dev.generate_key_packages(None, now + 1).unwrap();
+        let new_primary = new_kps
+            .iter()
+            .find(|k| k.ciphersuite == CIPHERSUITE_CLASSICAL_0X0001)
+            .expect("new_dev primary KP");
+        let new_kp_event = new_primary
+            .clone()
+            .into_event_builder()
+            .unwrap()
+            .finalize(&account_keys)
+            .unwrap();
+        let new_kp_eid = new_kp_event.id.to_hex();
+        let new_kp_ref = new_primary.kp_ref_hex.clone();
+        let new_dev_slot_hex = new_primary.slot_id.to_ascii_lowercase();
+        assert_ne!(existing_own_slot_hex, new_dev_slot_hex);
+
+        // Also generate existing_dev's own KP event to verify self-pairing is rejected.
+        let (own_kps, _) = existing_dev.generate_key_packages(None, now + 1).unwrap();
+        let own_primary = own_kps
+            .iter()
+            .find(|k| k.ciphersuite == CIPHERSUITE_CLASSICAL_0X0001)
+            .expect("existing_dev primary KP");
+        let own_kp_event = own_primary
+            .clone()
+            .into_event_builder()
+            .unwrap()
+            .finalize(&account_keys)
+            .unwrap();
+
+        // 1. Run pairing handshake up to ExistingDeviceEvent::Linked.
+        let (_, req_k, req_c, _) = new_dev
+            .pairing_start_new_device(&new_kp_eid, &new_kp_ref, now + 2)
+            .expect("start new_dev");
+        let _ = existing_dev
+            .pairing_handle_message(req_k.unwrap(), &req_c.unwrap(), now + 2, now + 3)
+            .expect("existing receives request");
+
+        // Answering with own KeyPackage slot must be rejected.
+        let self_answer_err = existing_dev
+            .pairing_answer_existing_device(
+                &own_kp_event.id.to_hex(),
+                &own_primary.kp_ref_hex,
+                Some(own_kp_event),
+                now + 3,
+            )
+            .expect_err("cannot pair a device with its own primary slot");
+        assert!(
+            self_answer_err.contains("own primary slot"),
+            "unexpected error: {self_answer_err}"
+        );
+
+        // Answer with the genuine new_dev KeyPackage.
+        let (st_ans, ans_k, ans_c, _) = existing_dev
+            .pairing_answer_existing_device(
+                &new_kp_eid,
+                &new_kp_ref,
+                Some(new_kp_event.clone()),
+                now + 4,
+            )
+            .expect("existing answers");
+        assert_eq!(
+            st_ans.unwrap().peer_slot_hex.as_deref(),
+            Some(new_dev_slot_hex.as_str())
+        );
+
+        let (_, rev_k, rev_c, _) = new_dev
+            .pairing_handle_message(ans_k.unwrap(), &ans_c.unwrap(), now + 4, now + 5)
+            .expect("new_dev handles answer");
+        let _ = existing_dev
+            .pairing_handle_message(rev_k.unwrap(), &rev_c.unwrap(), now + 5, now + 6)
+            .expect("existing handles reveal");
+        let (st_c1, c1_k, c1_c, _) = existing_dev
+            .pairing_confirm_sas(None, now + 7)
+            .expect("existing confirms SAS");
+        let device_gid = st_c1.unwrap().device_group_id_hex.expect("device_gid");
+        let _ = new_dev
+            .pairing_handle_message(c1_k.unwrap(), &c1_c.unwrap(), now + 7, now + 8)
+            .expect("new_dev handles peer confirm");
+        let (_, c2_k, c2_c, _) = new_dev
+            .pairing_confirm_sas(None, now + 9)
+            .expect("new_dev confirms SAS");
+
+        // ExistingDeviceEvent::Linked MUST report the newly linked peer's slot,
+        // NOT existing_dev's own `existing_device_slot`!
+        let (st_linked, _, _, _) = existing_dev
+            .pairing_handle_message(c2_k.unwrap(), &c2_c.unwrap(), now + 9, now + 10)
+            .expect("existing reaches Linked");
+        let st_linked = st_linked.expect("linked status");
+        assert_eq!(st_linked.phase, "linked");
+        assert_eq!(
+            st_linked.peer_slot_hex.as_deref(),
+            Some(new_dev_slot_hex.as_str()),
+            "ExistingDeviceEvent::Linked must report peer slot, not own existing_device_slot"
+        );
+        assert_ne!(
+            st_linked.peer_slot_hex.as_deref(),
+            Some(existing_own_slot_hex.as_str())
+        );
+
+        // 2. Attempting to commit a link with peer_slot == self.primary_kp_slot MUST fail.
+        let self_commit_err = existing_dev
+            .pairing_link_device_commit(
+                &device_gid,
+                new_kp_event,
+                &existing_own_slot_hex,
+                vec!["wss://relay.example.com".into()],
+                now + 11,
+            )
+            .expect_err("pairing_link_device_commit must reject peer_slot == primary_kp_slot");
+        assert!(
+            self_commit_err.contains("own primary slot"),
+            "unexpected error: {self_commit_err}"
+        );
     }
 }

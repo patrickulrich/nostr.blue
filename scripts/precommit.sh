@@ -16,7 +16,7 @@ echo "=== [1/4] Assets, Dioxus checks, naming & Android variant source audit ===
 npm run build:assets
 dx check --platform web
 
-if git grep -niE "amethyst|mia ?luna|gc-alexandria" -- src crates AGENTS.md README.md public/docs docs/ui-design-system.md docs/guide 2>/dev/null | grep -vi 'mialuna\.story'; then
+if git grep -niE "amethyst|mia ?luna|gc-alexandria|runstr" -- src crates android AGENTS.md README.md public/docs docs/ui-design-system.md docs/guide 2>/dev/null | grep -vi 'mialuna\.story'; then
     echo "ERROR: Repository naming rule violation found above!" >&2
     exit 1
 fi
@@ -32,6 +32,7 @@ fi
 
 echo "=== [2/4] Cross-target clippy (-D warnings) ==="
 dx check --platform linux --no-default-features --features desktop
+RUSTFLAGS="-D warnings" cargo check --workspace --release --target wasm32-unknown-unknown
 cargo clippy --workspace --target wasm32-unknown-unknown -- -D warnings
 cargo clippy --features wasm_split --target wasm32-unknown-unknown -- -D warnings
 cargo clippy --no-default-features --features web --target wasm32-unknown-unknown -- -D warnings

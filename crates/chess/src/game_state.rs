@@ -246,7 +246,31 @@ impl GameState {
             .flatten()
     }
 
+    /// Current UTC Unix timestamp in seconds using `nostr::types::Timestamp`
+    /// (backed by `universal_time`, safe on both native and `wasm32`).
+    fn utc_now_secs() -> u64 {
+        nostr::types::Timestamp::now().as_secs()
+    }
+
+    /// Format a Unix timestamp (seconds) as a PGN UTC `Date` tag (`YYYY.MM.DD`),
+    /// falling back to PGN's standard unknown-date marker `"????.??.??"`.
+    fn pgn_utc_date(now_secs: u64) -> String {
+        i64::try_from(now_secs)
+            .ok()
+            .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+            .map(|dt| dt.format("%Y.%m.%d").to_string())
+            .unwrap_or_else(|| "????.??.??".to_string())
+    }
+
     pub fn to_pgn(&self, extra_tags: Vec<(String, String)>) -> Result<String, String> {
+        self.to_pgn_at(Self::utc_now_secs(), extra_tags)
+    }
+
+    pub fn to_pgn_at(
+        &self,
+        now_secs: u64,
+        extra_tags: Vec<(String, String)>,
+    ) -> Result<String, String> {
         let mut board = self
             .history
             .first()
@@ -261,15 +285,43 @@ impl GameState {
             .game_result()
             .map(|r| format!("{}", r))
             .unwrap_or_else(|| "*".to_string());
-        let today = chrono::Local::now().format("%Y.%m.%d").to_string();
+        let mut event_val = "Live Chess Game".to_string();
+        let mut site_val = "Nostr".to_string();
+        let mut date_val = Self::pgn_utc_date(now_secs);
+        let mut round_val = "?".to_string();
+        let mut white_val = "?".to_string();
+        let mut black_val = "?".to_string();
+        let mut result_val = result_tag;
+        let mut supplemental_tags = Vec::new();
+        for (k, v) in extra_tags {
+            if k.eq_ignore_ascii_case("Event") {
+                event_val = v;
+            } else if k.eq_ignore_ascii_case("Site") {
+                site_val = v;
+            } else if k.eq_ignore_ascii_case("Date") {
+                date_val = v;
+            } else if k.eq_ignore_ascii_case("Round") {
+                round_val = v;
+            } else if k.eq_ignore_ascii_case("White") {
+                white_val = v;
+            } else if k.eq_ignore_ascii_case("Black") {
+                black_val = v;
+            } else if k.eq_ignore_ascii_case("Result") {
+                result_val = v;
+            } else {
+                supplemental_tags.push((k, v));
+            }
+        }
         let mut all_tags = vec![
-            ("Event".to_string(), "Live Chess Game".to_string()),
-            ("Site".to_string(), "Nostr".to_string()),
-            ("Date".to_string(), today),
-            ("Round".to_string(), "?".to_string()),
+            ("Event".to_string(), event_val),
+            ("Site".to_string(), site_val),
+            ("Date".to_string(), date_val),
+            ("Round".to_string(), round_val),
+            ("White".to_string(), white_val),
+            ("Black".to_string(), black_val),
+            ("Result".to_string(), result_val),
         ];
-        all_tags.extend(extra_tags);
-        all_tags.push(("Result".to_string(), result_tag));
+        all_tags.extend(supplemental_tags);
         let pgn = rschess::pgn::Pgn::from_board(board, all_tags)
             .map_err(|e| format!("PGN generation error: {:?}", e))?;
         Ok(format!("{}", pgn))
@@ -642,6 +694,35 @@ Be7 1-0"#;
         assert!(GameState::from_pgn("").is_err());
         assert!(GameState::from_pgn("not a chess game at all").is_err());
         assert!(GameState::from_pgn("[FEN \"unterminated").is_err());
+    }
+
+    #[test]
+    fn to_pgn_formats_utc_date_without_local_clock() {
+        let mut gs = GameState::new_game();
+        gs.make_move_san("e4").unwrap();
+        gs.make_move_san("e5").unwrap();
+
+        // 2025-01-15 00:00:00 UTC
+        let pgn = gs.to_pgn_at(1_736_899_200, vec![]).expect("pgn");
+        assert!(pgn.contains("[Date \"2025.01.15\"]"), "got: {pgn}");
+
+        // Out-of-range timestamp falls back cleanly to PGN's unknown-date marker.
+        let pgn_unknown = gs.to_pgn_at(u64::MAX, vec![]).expect("pgn unknown date");
+        assert!(
+            pgn_unknown.contains("[Date \"????.??.??\"]"),
+            "got: {pgn_unknown}"
+        );
+
+        // Explicit Date tag in extra_tags is preserved without duplicating Date.
+        let pgn_custom = gs
+            .to_pgn_at(0, vec![("Date".to_string(), "2026.04.01".to_string())])
+            .expect("pgn custom date");
+        assert!(pgn_custom.contains("[Date \"2026.04.01\"]"), "got: {pgn_custom}");
+        assert!(!pgn_custom.contains("[Date \"1970.01.01\"]"), "got: {pgn_custom}");
+
+        // Default `to_pgn` succeeds using UTC timestamp helper.
+        let pgn_now = gs.to_pgn(vec![]).expect("to_pgn");
+        assert!(pgn_now.contains("[Date \""), "got: {pgn_now}");
     }
 }
 

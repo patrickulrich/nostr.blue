@@ -1411,10 +1411,10 @@ pub fn PersistentMusicPlayer() -> Element {
 
     #[cfg(all(not(feature = "web"), not(feature = "mobile_platform")))]
     {
-        let _time_poller = use_coroutine(move |_rx: UnboundedReceiver<()>| async move {
+        use_future(move || async move {
             loop {
                 crate::platform::timer::sleep_ms(250).await;
-                if !MUSIC_PLAYER.resolve().is_playing().cloned() || *is_seeking.read() {
+                if !*MUSIC_PLAYER.resolve().is_playing().peek() || *is_seeking.peek() {
                     continue;
                 }
                 let result = document::eval(
@@ -1505,18 +1505,18 @@ pub fn PersistentMusicPlayer() -> Element {
     });
 
     #[cfg(feature = "mobile_platform")]
-    let _native_snapshot_poller = use_coroutine(move |_rx: UnboundedReceiver<()>| async move {
+    use_future(move || async move {
         loop {
             crate::platform::timer::sleep_ms(1000).await;
-            if *is_seeking.read() {
+            if *is_seeking.peek() {
                 continue;
             }
             // The snapshot JNI must run OFF the main thread: dioxus tasks
-            // (coroutines) are polled on the main event-loop thread on
-            // mobile, and a synchronous JNI call there stalls event
-            // dispatch and wry's global android mutex — the UI freezes
-            // while audio keeps playing. Awaiting the handle inside the
-            // loop also keeps snapshots ordered.
+            // are polled on the main event-loop thread on mobile, and a
+            // synchronous JNI call there stalls event dispatch and wry's
+            // global android mutex — the UI freezes while audio keeps
+            // playing. Awaiting the handle inside the loop also keeps
+            // snapshots ordered.
             let snap = tokio::task::spawn_blocking(crate::platform::android_media::snapshot)
                 .await
                 .ok()
@@ -1528,11 +1528,15 @@ pub fn PersistentMusicPlayer() -> Element {
     });
 
     #[cfg(not(feature = "mobile_platform"))]
-    let _now_playing_poller = use_coroutine(move |_rx: UnboundedReceiver<()>| async move {
+    use_future(move || async move {
         let mut last_hls_error_seq: u64 = 0;
         loop {
             crate::platform::timer::sleep_ms(1500).await;
-            let live_now = is_live();
+            let live_now = MUSIC_PLAYER
+                .peek()
+                .current_track
+                .as_ref()
+                .is_some_and(|t| t.is_live_stream);
             let result = document::eval(
                 r#"
                 if (!window.hlsManager) return null;

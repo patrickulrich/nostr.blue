@@ -818,8 +818,14 @@ pub fn SettingsPrivacy() -> Element {
                                     LockIcon { class: "w-4 h-4 shrink-0".to_string() }
                                     "Proxy coverage active"
                                 }
-                                p { class: "leading-relaxed",
-                                    "Relay WebSockets, HTTP APIs, NWC, NIP-46, Cashu mints, Git clones, and inline WebView media (images, audio, video) are routed through your SOCKS5/Tor proxy via a local loopback SOCKS5h bridge (remote DNS). Localhost relays bypass the proxy automatically; in onion:// mode, only .onion hosts are proxied."
+                                {
+                                    #[cfg(feature = "cashu")]
+                                    const PROXY_COVERAGE_COPY: &str = "Relay WebSockets, HTTP APIs, NWC, NIP-46, Cashu mints, Git clones, and inline WebView media (images, audio, video) are routed through your SOCKS5/Tor proxy via a local loopback SOCKS5h bridge (remote DNS). Localhost relays bypass the proxy automatically; in onion:// mode, only .onion hosts are proxied.";
+                                    #[cfg(not(feature = "cashu"))]
+                                    const PROXY_COVERAGE_COPY: &str = "Relay WebSockets, HTTP APIs, NWC, NIP-46, Git clones, and inline WebView media (images, audio, video) are routed through your SOCKS5/Tor proxy via a local loopback SOCKS5h bridge (remote DNS). Localhost relays bypass the proxy automatically; in onion:// mode, only .onion hosts are proxied.";
+                                    rsx! {
+                                        p { class: "leading-relaxed", "{PROXY_COVERAGE_COPY}" }
+                                    }
                                 }
                                 if settings.link_preview_policy != settings_store::LinkPreviewPolicy::Never {
                                     button {

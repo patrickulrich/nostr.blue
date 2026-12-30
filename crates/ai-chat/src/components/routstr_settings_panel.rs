@@ -529,11 +529,13 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
             div { class: "flex items-start justify-between gap-4 flex-wrap",
                 div {
                     h3 { class: "text-lg font-semibold text-foreground", "Routstr" }
-                    p { class: "mt-1 text-sm text-muted-foreground",
-                        if cfg!(feature = "direct_digital_payments") {
-                            "Decentralized AI inference marketplace powered by Bitcoin. Supports custom nodes, Tor .onion endpoints, Lightning, and Cashu."
-                        } else {
-                            "Connect your existing Routstr API key (BYOK) and optional custom node endpoint."
+                    {
+                        #[cfg(feature = "direct_digital_payments")]
+                        const ROUTSTR_SUBTITLE: &str = "Decentralized AI inference marketplace powered by Bitcoin. Supports custom nodes, Tor .onion endpoints, Lightning, and Cashu.";
+                        #[cfg(not(feature = "direct_digital_payments"))]
+                        const ROUTSTR_SUBTITLE: &str = "Connect your existing Routstr API key (BYOK) and optional custom node endpoint.";
+                        rsx! {
+                            p { class: "mt-1 text-sm text-muted-foreground", "{ROUTSTR_SUBTITLE}" }
                         }
                     }
                 }
@@ -1132,75 +1134,81 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
             if active_key.is_none() {
                 div { class: "space-y-4",
                     div { class: "space-y-3",
-                        label { class: "text-sm font-medium text-foreground",
-                            if cfg!(feature = "direct_digital_payments") {
-                                "API Key or Cashu Token"
-                            } else {
-                                "Routstr API Key"
-                            }
-                        }
-                        input {
-                            r#type: "text",
-                            class: "w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary",
-                            placeholder: if cfg!(feature = "direct_digital_payments") { "sk-... or cashuA..." } else { "sk-..." },
-                            value: "{api_key_input}",
-                            oninput: move |e| {
-                                api_key_input.set(e.value());
-                                key_error.set(None);
-                            },
-                        }
-                        if let Some(err) = key_error.read().as_ref() {
-                            p { class: "text-xs text-destructive", "{err}" }
-                        }
-                        button {
-                            r#type: "button",
-                            class: "rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 disabled:opacity-60 cursor-pointer",
-                            disabled: *key_saving.read() || api_key_input.read().trim().is_empty(),
-                            onclick: move |_| {
-                                let input = api_key_input.read().trim().to_string();
-                                if input.is_empty() {
-                                    key_error.set(Some(if cfg!(feature = "direct_digital_payments") {
-                                        "Please enter an API key or Cashu token".to_string()
-                                    } else {
-                                        "Please enter an API key".to_string()
-                                    }));
-                                    return;
+                        {
+                            #[cfg(feature = "direct_digital_payments")]
+                            const KEY_INPUT_LABEL: &str = "API Key or Cashu Token";
+                            #[cfg(not(feature = "direct_digital_payments"))]
+                            const KEY_INPUT_LABEL: &str = "Routstr API Key";
+                            #[cfg(feature = "direct_digital_payments")]
+                            const KEY_INPUT_PLACEHOLDER: &str = "sk-... or cashuA...";
+                            #[cfg(not(feature = "direct_digital_payments"))]
+                            const KEY_INPUT_PLACEHOLDER: &str = "sk-...";
+                            #[cfg(feature = "direct_digital_payments")]
+                            const KEY_INPUT_EMPTY_ERR: &str = "Please enter an API key or Cashu token";
+                            #[cfg(not(feature = "direct_digital_payments"))]
+                            const KEY_INPUT_EMPTY_ERR: &str = "Please enter an API key";
+                            rsx! {
+                                label { class: "text-sm font-medium text-foreground", "{KEY_INPUT_LABEL}" }
+                                input {
+                                    r#type: "text",
+                                    class: "w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary",
+                                    placeholder: KEY_INPUT_PLACEHOLDER,
+                                    value: "{api_key_input}",
+                                    oninput: move |e| {
+                                        api_key_input.set(e.value());
+                                        key_error.set(None);
+                                    },
                                 }
-                                key_saving.set(true);
-                                key_error.set(None);
-                                let base_url = state.read().routstr_base_url.clone();
-                                spawn(async move {
-                                    #[cfg(feature = "direct_digital_payments")]
-                                    let final_key = if input.starts_with("cashu") {
-                                        match routstr::create_key_from_cashu_with_base(
-                                            base_url.as_deref(),
-                                            &input,
-                                        )
-                                        .await
-                                        {
-                                            Ok(key) => key,
-                                            Err(err) => {
-                                                key_error.set(Some(err));
-                                                key_saving.set(false);
-                                                return;
-                                            }
+                                if let Some(err) = key_error.read().as_ref() {
+                                    p { class: "text-xs text-destructive", "{err}" }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 disabled:opacity-60 cursor-pointer",
+                                    disabled: *key_saving.read() || api_key_input.read().trim().is_empty(),
+                                    onclick: move |_| {
+                                        let input = api_key_input.read().trim().to_string();
+                                        if input.is_empty() {
+                                            key_error.set(Some(KEY_INPUT_EMPTY_ERR.to_string()));
+                                            return;
                                         }
-                                    } else {
-                                        input
-                                    };
-                                    #[cfg(not(feature = "direct_digital_payments"))]
-                                    let final_key = {
-                                        let _ = base_url;
-                                        input
-                                    };
-                                    let mut next_state = state.read().clone();
-                                    next_state.routstr_api_key = Some(final_key);
-                                    save.call((next_state, None));
-                                    api_key_input.set(String::new());
-                                    key_saving.set(false);
-                                });
-                            },
-                            if *key_saving.read() { "Saving..." } else { "Save Key" }
+                                        key_saving.set(true);
+                                        key_error.set(None);
+                                        let base_url = state.read().routstr_base_url.clone();
+                                        spawn(async move {
+                                            #[cfg(feature = "direct_digital_payments")]
+                                            let final_key = if input.starts_with("cashu") {
+                                                match routstr::create_key_from_cashu_with_base(
+                                                    base_url.as_deref(),
+                                                    &input,
+                                                )
+                                                .await
+                                                {
+                                                    Ok(key) => key,
+                                                    Err(err) => {
+                                                        key_error.set(Some(err));
+                                                        key_saving.set(false);
+                                                        return;
+                                                    }
+                                                }
+                                            } else {
+                                                input
+                                            };
+                                            #[cfg(not(feature = "direct_digital_payments"))]
+                                            let final_key = {
+                                                let _ = base_url;
+                                                input
+                                            };
+                                            let mut next_state = state.read().clone();
+                                            next_state.routstr_api_key = Some(final_key);
+                                            save.call((next_state, None));
+                                            api_key_input.set(String::new());
+                                            key_saving.set(false);
+                                        });
+                                    },
+                                    if *key_saving.read() { "Saving..." } else { "Save Key" }
+                                }
+                            }
                         }
                     }
 

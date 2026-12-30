@@ -246,8 +246,9 @@ fn PodcastDetailContent(props: PodcastDetailContentProps) -> Element {
     } else {
         Vec::new()
     };
-    let coordinate_for_memo = coordinate.clone();
-    let is_subscribed = use_memo(move || podcast_subscription::is_subscribed(&coordinate_for_memo));
+    let is_subscribed = use_memo(use_reactive((&coordinate,), move |(coordinate_for_memo,)| {
+        podcast_subscription::is_subscribed(&coordinate_for_memo)
+    }));
     let mut subscribing = use_signal(|| false);
     let episode_count = props.episodes.len();
     rsx! {

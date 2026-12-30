@@ -416,11 +416,9 @@ struct BookCardProps {
 #[component]
 fn BookCard(props: BookCardProps) -> Element {
     let isbn = props.isbn.clone();
-    let isbn_for_fetch = isbn.clone();
-    let book_data = use_resource(move || {
-        let isbn = isbn_for_fetch.clone();
-        async move { openlibrary::get_book_by_isbn(&isbn).await }
-    });
+    let book_data = use_resource(use_reactive((&isbn,), move |(isbn,)| async move {
+        openlibrary::get_book_by_isbn(&isbn).await
+    }));
     let cover_url = openlibrary::get_cover_url(&isbn, CoverSize::Medium);
     let book_url = format!("https://openlibrary.org/isbn/{}", isbn);
     if props.compact {
@@ -842,16 +840,13 @@ struct PodcastEpisodeGuidCardProps {
 #[component]
 fn PodcastEpisodeGuidCard(props: PodcastEpisodeGuidCardProps) -> Element {
     let guid = props.guid.clone();
-    let guid_for_fetch = guid.clone();
-    let podcast_guid_for_fetch = props.podcast_guid.clone();
     log::debug!(
         "[PodcastEpisodeGuidCard] Rendering: {}",
         truncate_guid(&guid)
     );
-    let episode_data = use_resource(move || {
-        let guid = guid_for_fetch.clone();
-        let podcast_guid = podcast_guid_for_fetch.clone();
-        async move {
+    let episode_data = use_resource(use_reactive(
+        (&guid, &props.podcast_guid),
+        move |(guid, podcast_guid)| async move {
             log::debug!(
                 "[PodcastEpisodeGuidCard] Fetching episode: {}",
                 truncate_guid(&guid)
@@ -861,8 +856,8 @@ fn PodcastEpisodeGuidCard(props: PodcastEpisodeGuidCardProps) -> Element {
                 log::error!("[PodcastEpisodeGuidCard] Fetch failed: {}", e);
             }
             result
-        }
-    });
+        },
+    ));
     let display_episode = use_memo(move || {
         if let Some(Ok((ref episode, ref feed))) = *episode_data.read() {
             if let Some(feed) = feed {
@@ -1123,13 +1118,10 @@ struct PodcastGuidCardProps {
 #[component]
 fn PodcastGuidCard(props: PodcastGuidCardProps) -> Element {
     let guid = props.guid.clone();
-    let guid_for_fetch = guid.clone();
-    let episode_guid_for_recovery = props.episode_guid.clone();
     log::debug!("[PodcastGuidCard] Rendering: {}", truncate_guid(&guid));
-    let podcast_data = use_resource(move || {
-        let guid = guid_for_fetch.clone();
-        let episode_guid = episode_guid_for_recovery.clone();
-        async move {
+    let podcast_data = use_resource(use_reactive(
+        (&guid, &props.episode_guid),
+        move |(guid, episode_guid)| async move {
             log::debug!(
                 "[PodcastGuidCard] Fetching podcast: {}",
                 truncate_guid(&guid)
@@ -1156,8 +1148,8 @@ fn PodcastGuidCard(props: PodcastGuidCardProps) -> Element {
                 log::error!("[PodcastGuidCard] Fetch failed: {}", e);
             }
             result
-        }
-    });
+        },
+    ));
     if podcast_data.read().is_none() {
         return rsx! {
             div { class: "flex items-center gap-2 p-2 rounded-lg border border-border bg-card animate-pulse",

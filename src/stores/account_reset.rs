@@ -3182,6 +3182,9 @@ mod tests {
         let _sub_assembler = crate::stores::sub_assembler::SUB_ASSEMBLER_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _lnurl = crate::services::payments::lnurl::LNURL_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // GlobalSignal and `Store` access need a Dioxus runtime and a current
         // scope. The dom must outlive the guard: it owns the runtime.
         let vdom = VirtualDom::new(|| rsx! { div {} });
@@ -3240,6 +3243,9 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _sub_assembler = crate::stores::sub_assembler::SUB_ASSEMBLER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _lnurl = crate::services::payments::lnurl::LNURL_CACHE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 

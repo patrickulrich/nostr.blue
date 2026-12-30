@@ -26,10 +26,11 @@ use crate::stores::{auth_store, nostr_client, relay};
 /// relay routing, Blossom servers, DM/auth/payment payloads, nsite manifests,
 /// or encrypted app prefs — never auto-approved!
 const HIGH_RISK_KINDS: &[u16] = &[
-    0, 3, 4, 5, 13, 14, 62, 443, 444, 445, 1059, 7374, 7375, 7376, 10000, 10001, 10002, 10003,
-    10004, 10005, 10006, 10007, 10009, 10013, 10019, 10022, 10026, 10050, 10051, 10063, 15128,
-    15129, 17375, 22242, 23194, 24133, 24242, 27235, 30000, 30001, 30002, 30003, 30078, 30443,
-    34128, 35128, 35129,
+    0, 3, 4, 5, 13, 14, 62, 443, 444, 445, 1059, 7374, 7375, 7376, 9321, 9322, 9323, 10000, 10001,
+    10002, 10003, 10004, 10005, 10006, 10007, 10009, 10013, 10019, 10022, 10026, 10050, 10051,
+    10063, 10086, 10087, 10088, 10089, 13194, 15128, 15129, 17375, 21001, 21002, 21003, 22242,
+    23194, 24133, 24242, 27235, 30000, 30001, 30002, 30003, 30078, 30443, 34128, 35128, 35129,
+    38383,
 ];
 
 static NEXT_CONSENT_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -655,17 +656,21 @@ async fn dispatch_rpc(
                 ..Default::default()
             };
             let rails = crate::services::payments::coordinator::evaluate_available_rails(&target);
+            #[cfg(all(feature = "spark", feature = "cashu"))]
+            const NO_RAIL_READY_ERR: &str = "No instant wallet rail ready — configure Spark, Cashu, NWC, or WebLN in /settings/payments";
+            #[cfg(all(feature = "spark", not(feature = "cashu")))]
+            const NO_RAIL_READY_ERR: &str = "No instant wallet rail ready — configure Spark, NWC, or WebLN in /settings/payments";
+            #[cfg(all(not(feature = "spark"), feature = "cashu"))]
+            const NO_RAIL_READY_ERR: &str = "No instant wallet rail ready — configure Cashu, NWC, or WebLN in /settings/payments";
+            #[cfg(all(not(feature = "spark"), not(feature = "cashu")))]
+            const NO_RAIL_READY_ERR: &str = "No instant wallet rail ready — configure a wallet connection (NWC or WebLN) in /settings/payments";
             let ready = rails
                 .iter()
                 .find(|r| {
                     r.readiness.is_ready()
                         && r.rail_id != nostrblue_protocol::wallet_keys::rail_ids::EXTERNAL_QR
                 })
-                .ok_or(if cfg!(feature = "spark") {
-                    "No instant wallet rail ready — configure Spark, Cashu, NWC, or WebLN in /settings/payments"
-                } else {
-                    "No instant wallet rail ready — configure Cashu, NWC, or WebLN in /settings/payments"
-                })?;
+                .ok_or(NO_RAIL_READY_ERR)?;
             match crate::services::payments::coordinator::pay_via_rail(
                 &ready.rail_id,
                 &target,
@@ -808,5 +813,30 @@ mod tests {
         respond_to_consent("req-6", ConsentDecision::AllowForSite);
         assert_eq!(rx6.try_recv().unwrap(), Some(ConsentDecision::AllowForSite));
         assert_eq!(active_request_id(), None);
+    }
+
+    #[test]
+    fn high_risk_kinds_sorted_and_blocks_financial_clink_mostro_private_lists() {
+        for pair in HIGH_RISK_KINDS.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "HIGH_RISK_KINDS must be strictly sorted and deduplicated: {} >= {}",
+                pair[0],
+                pair[1]
+            );
+        }
+        let required = [
+            9321u16, 9322, 9323, 10086, 10087, 10088, 10089, 13194, 21001, 21002, 21003, 38383,
+        ];
+        for kind in required {
+            assert!(
+                HIGH_RISK_KINDS.contains(&kind),
+                "HIGH_RISK_KINDS missing kind {kind}"
+            );
+            assert!(
+                !is_already_granted("site-test", "signEvent", Some(kind)),
+                "High-risk kind {kind} must never auto-approve"
+            );
+        }
     }
 }

@@ -61,7 +61,6 @@ web = [
     "dep:nostr-sqlite",
     "dep:sqlite-wasm-rs",
     "dep:sqlite-wasm-vfs",
-    "dep:nostr-gossip-sqlite",
     "dep:nostr-browser-signer",
     "dep:nostr-memory",
     "dep:serde-wasm-bindgen",
@@ -77,7 +76,6 @@ native = [
     "dep:nostr-ndb",
     "dep:nostrdb",
     "dep:nostr-gossip-sqlite",
-    "nostr-gossip-sqlite/bundled",
     "dep:rusqlite",
     "tokio/rt-multi-thread",
     "tokio/fs",
@@ -121,7 +119,6 @@ nostr-database = { version = "0.45.2", default-features = false }
 nostr-blossom = { workspace = true }
 nostr-connect = "0.45.4"
 nostr-gossip-memory = "0.45.1"
-nostr-gossip-sqlite = { version = "0.45.1", default-features = false, optional = true }
 nwc = "0.45.3"
 nostr-ndb = { version = "0.45.2", optional = true }
 nostrdb = { version = "0.9.0", optional = true }
@@ -215,9 +212,11 @@ rusqlite = { workspace = true, optional = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 nostr-memory = { version = "0.45.2", optional = true }
+nostr-gossip-sqlite = { version = "0.45.1", default-features = false, features = ["bundled"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 nostr-sqlite = { version = "0.45.3", default-features = false, optional = true }
+nostr-gossip-sqlite = { version = "0.45.1", default-features = false }
 nostr-browser-signer = { version = "0.45.1", optional = true }
 sqlite-wasm-rs = { version = "0.5", optional = true }
 sqlite-wasm-vfs = { version = "0.2", optional = true }

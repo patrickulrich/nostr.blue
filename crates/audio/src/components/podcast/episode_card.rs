@@ -72,8 +72,7 @@ pub struct PodcastEpisodeCardProps {
 #[component]
 pub fn PodcastEpisodeCard(props: PodcastEpisodeCardProps) -> Element {
     let episode = &props.episode;
-    let episode_id_for_memo = episode.id.clone();
-    let is_playing = use_memo(move || {
+    let is_playing = use_memo(use_reactive((&episode.id,), move |(episode_id_for_memo,)| {
         let store = music_player::MUSIC_PLAYER.resolve();
         let current = store.current_track().cloned();
         if let Some(ref cur) = current {
@@ -81,7 +80,7 @@ pub fn PodcastEpisodeCard(props: PodcastEpisodeCardProps) -> Element {
         } else {
             false
         }
-    });
+    }));
     let playlist = props.playlist.clone();
     let handle_play = {
         let episode = episode.clone();

@@ -474,9 +474,9 @@ impl CashuEngineHost {
                 token_str,
                 signing_keys_hex,
                 preimages,
-                verify_dleq: _,
+                verify_dleq,
             } => {
-                self.handle_receive_token(&token_str, &signing_keys_hex, &preimages)
+                self.handle_receive_token(&token_str, &signing_keys_hex, &preimages, verify_dleq)
                     .await
             }
             CashuWorkerRequest::ReceiveProofs {
@@ -1666,6 +1666,7 @@ impl CashuEngineHost {
         token_str: &str,
         signing_keys_hex: &[String],
         preimages: &[String],
+        verify_dleq: bool,
     ) -> Result<CashuWorkerResponse, CashuEngineError> {
         let token_to_parse = auto_pad_token_base64(token_str);
         let token = Token::from_str(&token_to_parse).map_err(|e| {
@@ -1692,6 +1693,12 @@ impl CashuEngineHost {
             .map(|u| u.to_string())
             .unwrap_or_else(|| "sat".to_string());
         let wallet = self.get_or_create_wallet(&mint_url, &unit).await?;
+        if verify_dleq {
+            wallet
+                .verify_token_dleq(&token)
+                .await
+                .map_err(|e| cdk_err_to_engine("Token DLEQ verification failed", e))?;
+        }
         let parsed_keys = parse_signing_keys(signing_keys_hex);
         if let Ok(keysets) = wallet_keyset_infos(&wallet).await
             && let Ok(mut proofs) = token.proofs(&keysets)
@@ -4771,6 +4778,159 @@ mod tests {
             dir.join(format!("wallet_{}_abcd5678.redb", &pk_b[..16])).exists(),
             "account B must open its own redb file instead of reusing account A"
         );
+
+        host.close_sync();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn receive_token_enforces_verify_dleq_when_requested() {
+        let dir = std::env::temp_dir().join(format!(
+            "nostrblue-host-p3-24-dleq-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let dir_str = dir.to_string_lossy().into_owned();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mint_url_str = format!("http://127.0.0.1:{closed_port}");
+        let mint_url: MintUrl = mint_url_str.parse().unwrap();
+
+        let mut host = CashuEngineHost::new();
+        let init = host
+            .dispatch(CashuWorkerRequest::Init {
+                seed_hex: "22".repeat(64),
+                account_pubkey_hex: Some("cc".repeat(32)),
+                seed_tag: Some("dleq0001".into()),
+                initial_mints: Vec::new(),
+                proxy_url: None,
+                data_dir: Some(dir_str),
+                legacy_claimed_on_host: false,
+                legacy_per_account_claimed_on_host: false,
+            })
+            .await;
+        assert!(matches!(init, CashuWorkerOutcome::Ok { .. }), "{init:?}");
+
+        // Seed a valid keyset + keys into the localstore so `verify_token_dleq` runs offline.
+        let mint_sk = CdkSecretKey::generate();
+        let mut key_map = std::collections::BTreeMap::new();
+        key_map.insert(Amount::from(1), mint_sk.public_key());
+        let keys = cdk::nuts::Keys::new(key_map);
+        let ks_id = Id::v1_from_keys(&keys);
+        let keyset = cdk::nuts::KeySet {
+            id: ks_id,
+            unit: CurrencyUnit::Sat,
+            active: Some(true),
+            keys,
+            input_fee_ppk: 0,
+            final_expiry: None,
+        };
+        let ks_info = KeySetInfo {
+            id: ks_id,
+            unit: CurrencyUnit::Sat,
+            active: true,
+            input_fee_ppk: 0,
+            final_expiry: None,
+        };
+        let db = host.require_localstore().expect("localstore").erased();
+        db.add_mint(mint_url.clone(), Some(MintInfo::default()))
+            .await
+            .expect("add mint");
+        db.add_mint_keysets(mint_url.clone(), vec![ks_info])
+            .await
+            .expect("add keysets");
+        db.add_keys(keyset).await.expect("add keys");
+
+        // 1. Token missing DLEQ MUST fail DLEQ verification when `verify_dleq: true`.
+        let proof_no_dleq = Proof::new(
+            Amount::from(1),
+            ks_id,
+            Secret::generate(),
+            CdkSecretKey::generate().public_key(),
+        );
+        let token_no_dleq = Token::new(
+            mint_url.clone(),
+            vec![proof_no_dleq],
+            None,
+            CurrencyUnit::Sat,
+        );
+        let out_missing = host
+            .dispatch(CashuWorkerRequest::ReceiveToken {
+                token_str: token_no_dleq.to_string(),
+                signing_keys_hex: Vec::new(),
+                preimages: Vec::new(),
+                verify_dleq: true,
+            })
+            .await;
+        match out_missing {
+            CashuWorkerOutcome::Err { error } => {
+                assert!(
+                    error.message.contains("Token DLEQ verification failed"),
+                    "expected DLEQ verification error, got: {}",
+                    error.message
+                );
+            }
+            other => panic!("expected Err for missing DLEQ with verify_dleq=true, got {other:?}"),
+        }
+
+        // 2. Token with a forged/invalid DLEQ MUST also fail when `verify_dleq: true`.
+        let mut proof_bad_dleq = Proof::new(
+            Amount::from(1),
+            ks_id,
+            Secret::generate(),
+            CdkSecretKey::generate().public_key(),
+        );
+        proof_bad_dleq.dleq = Some(ProofDleq {
+            e: CdkSecretKey::generate(),
+            s: CdkSecretKey::generate(),
+            r: CdkSecretKey::generate(),
+        });
+        let token_bad_dleq = Token::new(
+            mint_url,
+            vec![proof_bad_dleq],
+            None,
+            CurrencyUnit::Sat,
+        );
+        let out_bad = host
+            .dispatch(CashuWorkerRequest::ReceiveToken {
+                token_str: token_bad_dleq.to_string(),
+                signing_keys_hex: Vec::new(),
+                preimages: Vec::new(),
+                verify_dleq: true,
+            })
+            .await;
+        match out_bad {
+            CashuWorkerOutcome::Err { error } => {
+                assert!(
+                    error.message.contains("Token DLEQ verification failed"),
+                    "expected DLEQ verification error for forged DLEQ, got: {}",
+                    error.message
+                );
+            }
+            other => panic!("expected Err for forged DLEQ with verify_dleq=true, got {other:?}"),
+        }
+
+        // 3. With `verify_dleq: false`, the missing-DLEQ token bypasses DLEQ check and proceeds
+        //    to mint redemption (failing on the closed localhost port instead of DLEQ).
+        let out_skip = host
+            .dispatch(CashuWorkerRequest::ReceiveToken {
+                token_str: token_no_dleq.to_string(),
+                signing_keys_hex: Vec::new(),
+                preimages: Vec::new(),
+                verify_dleq: false,
+            })
+            .await;
+        match out_skip {
+            CashuWorkerOutcome::Err { error } => {
+                assert!(
+                    !error.message.contains("Token DLEQ verification failed"),
+                    "verify_dleq=false must not fail with DLEQ error, got: {}",
+                    error.message
+                );
+            }
+            other => panic!("expected mint network Err on closed port, got {other:?}"),
+        }
 
         host.close_sync();
         let _ = std::fs::remove_dir_all(&dir);

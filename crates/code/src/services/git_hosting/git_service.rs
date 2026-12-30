@@ -145,18 +145,43 @@ const NATIVE_GIT_MAX_OBJECTS: usize = 50_000;
     not(feature = "web"),
     any(feature = "desktop", feature = "mobile_platform")
 ))]
+const MAX_CLONE_LOCK_ENTRIES: usize = 128;
+
+#[cfg(all(
+    not(feature = "web"),
+    any(feature = "desktop", feature = "mobile_platform")
+))]
+fn acquire_or_insert_repo_lock(
+    map: &mut std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>,
+    dir: &str,
+    max_entries: usize,
+) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    use std::sync::Arc;
+    if let Some(existing) = map.get(dir).and_then(std::sync::Weak::upgrade) {
+        return existing;
+    }
+    if map.len() >= max_entries {
+        map.retain(|_, weak| weak.strong_count() > 0);
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    map.insert(dir.to_string(), Arc::downgrade(&lock));
+    lock
+}
+
+#[cfg(all(
+    not(feature = "web"),
+    any(feature = "desktop", feature = "mobile_platform")
+))]
 fn native_repo_lock(dir: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
     use std::collections::HashMap;
-    use std::sync::{Arc, Mutex, OnceLock};
-    static CLONE_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    use std::sync::{Mutex, OnceLock, Weak};
+    static CLONE_LOCKS: OnceLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
         OnceLock::new();
     let mut map = CLONE_LOCKS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    map.entry(dir.to_string())
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone()
+    acquire_or_insert_repo_lock(&mut map, dir, MAX_CLONE_LOCK_ENTRIES)
 }
 
 /// Build hardened `git2::FetchOptions` shared by both `ensure_cloned` and
@@ -1093,6 +1118,9 @@ pub fn git_service() -> &'static GitService {
     GIT_SERVICE.get_or_init(GitService::new)
 }
 
+/// Hard byte cap on GitHub compare diff responses (8 MiB).
+const MAX_GITHUB_DIFF_BYTES: usize = 8 * 1024 * 1024;
+
 /// Compare two refs using GitHub API
 ///
 /// Returns the diff content as a string. Only works for GitHub-hosted repositories.
@@ -1108,18 +1136,18 @@ pub async fn compare_refs_github(
         "https://api.github.com/repos/{}/{}/compare/{}...{}",
         owner, repo_name, encoded_base, encoded_head
     );
-    let resp = http_client()
+    let req = http_client()
         .map_err(|e| format!("HTTP client init failed: {}", e))?
         .get(&url)
         .header("Accept", "application/vnd.github.v3.diff")
-        .header("User-Agent", "nostr-blue")
-        .send()
+        .header("User-Agent", "nostr-blue");
+    let resp = crate::platform::http::send_with_timeout(req, "GitHub compare diff")
         .await
         .map_err(|e| format!("Request failed: {}", e))?;
     if !resp.status().is_success() {
         return Err(format!("GitHub API returned status {}", resp.status()));
     }
-    resp.text()
+    crate::platform::http::read_response_text_bounded(resp, MAX_GITHUB_DIFF_BYTES)
         .await
         .map_err(|e| format!("Failed to read response: {}", e))
 }
@@ -1133,4 +1161,37 @@ pub(crate) fn extract_github_info(repo: &Repository) -> Option<(String, String)>
         }
     }
     None
+}
+
+#[cfg(all(
+    test,
+    not(feature = "web"),
+    any(feature = "desktop", feature = "mobile_platform")
+))]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Weak};
+
+    #[test]
+    fn clone_locks_reuse_live_mutex_and_prune_idle_entries() {
+        let mut map: HashMap<String, Weak<tokio::sync::Mutex<()>>> = HashMap::new();
+        let active = acquire_or_insert_repo_lock(&mut map, "repo-active", 2);
+        let active_again = acquire_or_insert_repo_lock(&mut map, "repo-active", 2);
+        assert!(Arc::ptr_eq(&active, &active_again));
+        drop(active_again);
+
+        // Acquire and immediately drop an idle repo lock.
+        let _ = acquire_or_insert_repo_lock(&mut map, "repo-idle", 2);
+        assert_eq!(map.len(), 2);
+
+        // Inserting a third entry at cap prunes the idle lock while preserving the live one.
+        let third = acquire_or_insert_repo_lock(&mut map, "repo-third", 2);
+        assert_eq!(map.len(), 2);
+        assert!(map.contains_key("repo-active"));
+        assert!(!map.contains_key("repo-idle"));
+        assert!(map.contains_key("repo-third"));
+        drop(active);
+        drop(third);
+    }
 }

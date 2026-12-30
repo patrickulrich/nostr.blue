@@ -1376,6 +1376,7 @@ fn trade_status_from_dispute_status(
         "initiated" | "in-progress" => TradeStatus::Dispute,
         "settled" | "released" => TradeStatus::Settled,
         "seller-refunded" => TradeStatus::CanceledByAdmin,
+        "cooperatively-canceled" => TradeStatus::CooperativelyCanceled,
         _ => existing.unwrap_or(TradeStatus::Dispute),
     }
 }
@@ -3573,6 +3574,14 @@ mod tests {
         assert_eq!(
             trade_status_from_dispute_status("seller-refunded", None),
             TradeStatus::CanceledByAdmin
+        );
+        assert_eq!(
+            trade_status_from_dispute_status("cooperatively-canceled", None),
+            TradeStatus::CooperativelyCanceled
+        );
+        assert_eq!(
+            trade_status_from_dispute_status("  Cooperatively-Canceled ", Some(TradeStatus::Dispute)),
+            TradeStatus::CooperativelyCanceled
         );
     }
 

@@ -74,10 +74,9 @@ pub fn VoiceMessageCard(
     let event_clone = event.clone();
     let event_arc = Arc::new(event.clone());
     let author_metadata = use_author_metadata(author_pubkey.clone());
-    let waveform_samples = use_memo({
-        let ev = event.clone();
-        move || parse_imeta_waveform(&ev)
-    });
+    let waveform_samples = use_memo(use_reactive((&event,), move |(ev,)| {
+        parse_imeta_waveform(&ev)
+    }));
     let parent_id = parent_reply_event_id(&event);
 
     #[allow(unused_mut)]

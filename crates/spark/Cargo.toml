@@ -18,6 +18,7 @@ sdk = [
     "dep:breez-sdk-spark",
     "dep:chacha20poly1305",
     "dep:getrandom",
+    "dep:getrandom_04",
     "dep:hex",
     "dep:log",
     "dep:rand",
@@ -55,7 +56,11 @@ uuid = { version = "1.0", features = ["v4"], optional = true }
 zeroize = { version = "1.8", features = ["derive"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+# Transitive `breez-sdk-spark` / `uuid` dependencies pull in `getrandom 0.4`,
+# which requires `wasm_js` on `wasm32-unknown-unknown` when `sdk` is active
+# (inside `crates/spark-wasm`). Kept optional so main Web WASM (`default = []`)
+# does not pull in an unused `getrandom 0.4` dependency.
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"], optional = true }
 
 [dev-dependencies]
 # Enable breez-sdk-spark's official `storage_tests` conformance suite for native unit tests.

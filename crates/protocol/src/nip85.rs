@@ -64,7 +64,7 @@ pub struct UserAssertion {
 }
 
 /// Parsed kind `30383` Event Trusted Assertion.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct EventAssertion {
     pub target_event_id: String,
     pub provider_pubkey: String,
@@ -75,14 +75,16 @@ pub struct EventAssertion {
     pub reaction_cnt: Option<u64>,
     pub zap_cnt: Option<u64>,
     pub zap_amount: Option<u64>,
-    pub attestation_score: Option<u8>,
-    pub confidence: Option<u8>,
+    /// Normalized `0.0..=1.0` decimal attestation score if provided.
+    pub attestation_score: Option<f64>,
+    /// Normalized `0.0..=1.0` decimal model confidence if provided.
+    pub confidence: Option<f64>,
     pub target_kind: Option<u16>,
     pub created_at: u64,
 }
 
 /// Parsed kind `30384` Address Trusted Assertion (`d` = `kind:pubkey:d`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AddressAssertion {
     pub target_address: String,
     pub provider_pubkey: String,
@@ -93,8 +95,10 @@ pub struct AddressAssertion {
     pub reaction_cnt: Option<u64>,
     pub zap_cnt: Option<u64>,
     pub zap_amount: Option<u64>,
-    pub attestation_score: Option<u8>,
-    pub confidence: Option<u8>,
+    /// Normalized `0.0..=1.0` decimal attestation score if provided.
+    pub attestation_score: Option<f64>,
+    /// Normalized `0.0..=1.0` decimal model confidence if provided.
+    pub confidence: Option<f64>,
     pub target_kind: Option<u16>,
     pub created_at: u64,
 }
@@ -316,6 +320,17 @@ pub fn parse_user_assertion(event: &Event) -> Option<UserAssertion> {
     (!out.target_pubkey.is_empty()).then_some(out)
 }
 
+/// Parse a finite NIP-85 decimal unit-interval score in `0.0..=1.0`, rejecting
+/// `NaN`, infinities, and out-of-range values.
+#[cfg(test)]
+fn parse_unit_interval_score(raw: &str) -> Option<f64> {
+    let val = raw.parse::<f64>().ok()?;
+    if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+        return None;
+    }
+    Some(if val == 0.0 { 0.0 } else { val })
+}
+
 /// Parse a kind `30383` Event Trusted Assertion event.
 #[cfg(test)]
 pub fn parse_event_assertion(event: &Event) -> Option<EventAssertion> {
@@ -347,9 +362,9 @@ pub fn parse_event_assertion(event: &Event) -> Option<EventAssertion> {
             "zap_cnt" => out.zap_cnt = v.parse::<u64>().ok(),
             "zap_amount" => out.zap_amount = v.parse::<u64>().ok(),
             "attestation_score" => {
-                out.attestation_score = v.parse::<u64>().ok().map(|r| r.min(100) as u8);
+                out.attestation_score = parse_unit_interval_score(v);
             }
-            "confidence" => out.confidence = v.parse::<u64>().ok().map(|r| r.min(100) as u8),
+            "confidence" => out.confidence = parse_unit_interval_score(v),
             "k" => out.target_kind = v.parse::<u16>().ok(),
             _ => {}
         }
@@ -388,9 +403,9 @@ pub fn parse_address_assertion(event: &Event) -> Option<AddressAssertion> {
             "zap_cnt" => out.zap_cnt = v.parse::<u64>().ok(),
             "zap_amount" => out.zap_amount = v.parse::<u64>().ok(),
             "attestation_score" => {
-                out.attestation_score = v.parse::<u64>().ok().map(|r| r.min(100) as u8);
+                out.attestation_score = parse_unit_interval_score(v);
             }
-            "confidence" => out.confidence = v.parse::<u64>().ok().map(|r| r.min(100) as u8),
+            "confidence" => out.confidence = parse_unit_interval_score(v),
             "k" => out.target_kind = v.parse::<u16>().ok(),
             _ => {}
         }
@@ -488,16 +503,91 @@ mod tests {
         let ev = EventBuilder::new(Kind::Custom(KIND_ADDRESS_ASSERTION), "")
             .tags(vec![
                 Tag::identifier(&addr),
-                Tag::custom("attestation_score", vec!["92"]),
-                Tag::custom("confidence", vec!["80"]),
+                Tag::custom("attestation_score", vec!["0.95"]),
+                Tag::custom("confidence", vec!["0.88"]),
                 Tag::custom("k", vec!["30402"]),
             ])
             .finalize(&provider)
             .unwrap();
         let parsed = parse_address_assertion(&ev).expect("valid 30384");
         assert_eq!(parsed.target_address, addr);
-        assert_eq!(parsed.attestation_score, Some(92));
-        assert_eq!(parsed.confidence, Some(80));
+        assert_eq!(parsed.attestation_score, Some(0.95));
+        assert_eq!(parsed.confidence, Some(0.88));
         assert_eq!(parsed.target_kind, Some(30402));
+    }
+
+    #[test]
+    fn parses_event_assertion_decimal_scores_and_rejects_invalid_values() {
+        let provider = Keys::generate();
+        let target_eid = "c".repeat(64);
+        let valid_ev = EventBuilder::new(Kind::Custom(KIND_EVENT_ASSERTION), "")
+            .tags(vec![
+                Tag::identifier(&target_eid),
+                Tag::custom("rank", vec!["87"]),
+                Tag::custom("attestation_score", vec!["0.91"]),
+                Tag::custom("confidence", vec!["0.82"]),
+                Tag::custom("k", vec!["1"]),
+            ])
+            .finalize(&provider)
+            .unwrap();
+        let parsed = parse_event_assertion(&valid_ev).expect("valid 30383");
+        assert_eq!(parsed.rank, Some(87));
+        assert_eq!(parsed.attestation_score, Some(0.91));
+        assert_eq!(parsed.confidence, Some(0.82));
+        assert_eq!(parsed.target_kind, Some(1));
+
+        // Boundary values 0.0 and 1.0 are accepted.
+        let bounds_ev = EventBuilder::new(Kind::Custom(KIND_EVENT_ASSERTION), "")
+            .tags(vec![
+                Tag::identifier(&target_eid),
+                Tag::custom("attestation_score", vec!["0"]),
+                Tag::custom("confidence", vec!["1.0"]),
+            ])
+            .finalize(&provider)
+            .unwrap();
+        let parsed_bounds = parse_event_assertion(&bounds_ev).expect("valid boundary 30383");
+        assert_eq!(parsed_bounds.attestation_score, Some(0.0));
+        assert_eq!(parsed_bounds.confidence, Some(1.0));
+
+        // NaN, infinities, negative values, and > 1.0 values must be rejected.
+        for bad in ["NaN", "inf", "-inf", "Infinity", "-0.01", "1.01", "92", "abc"] {
+            let bad_ev = EventBuilder::new(Kind::Custom(KIND_EVENT_ASSERTION), "")
+                .tags(vec![
+                    Tag::identifier(&target_eid),
+                    Tag::custom("attestation_score", vec![bad]),
+                    Tag::custom("confidence", vec![bad]),
+                ])
+                .finalize(&provider)
+                .unwrap();
+            let parsed_bad = parse_event_assertion(&bad_ev).expect("event still parses");
+            assert_eq!(
+                parsed_bad.attestation_score, None,
+                "attestation_score must reject {bad}"
+            );
+            assert_eq!(
+                parsed_bad.confidence, None,
+                "confidence must reject {bad}"
+            );
+
+            let addr = format!("30023:{}:claim-1", Keys::generate().public_key().to_hex());
+            let bad_addr_ev = EventBuilder::new(Kind::Custom(KIND_ADDRESS_ASSERTION), "")
+                .tags(vec![
+                    Tag::identifier(&addr),
+                    Tag::custom("attestation_score", vec![bad]),
+                    Tag::custom("confidence", vec![bad]),
+                ])
+                .finalize(&provider)
+                .unwrap();
+            let parsed_bad_addr =
+                parse_address_assertion(&bad_addr_ev).expect("address event still parses");
+            assert_eq!(
+                parsed_bad_addr.attestation_score, None,
+                "address attestation_score must reject {bad}"
+            );
+            assert_eq!(
+                parsed_bad_addr.confidence, None,
+                "address confidence must reject {bad}"
+            );
+        }
     }
 }

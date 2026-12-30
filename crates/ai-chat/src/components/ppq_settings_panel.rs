@@ -69,8 +69,12 @@ pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> 
         save,
     } = sync;
     let mut is_saving = is_saving;
+    #[cfg(feature = "direct_digital_payments")]
     let mut save_error = save_error;
+    #[cfg(feature = "direct_digital_payments")]
     let mut account_action_loading = use_signal(|| false);
+    #[cfg(not(feature = "direct_digital_payments"))]
+    let account_action_loading = use_signal(|| false);
     let mut balance = use_signal(|| None::<PpqBalance>);
     let balance_loading = use_signal(|| false);
     let balance_error = use_signal(|| None::<String>);
@@ -332,11 +336,13 @@ pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> 
         div { class: "rounded-xl border border-border bg-card p-6 space-y-6",
             div {
                 h3 { class: "text-base font-semibold text-foreground", "Built-In PPQ Account" }
-                p { class: "mt-1 text-sm text-muted-foreground",
-                    if cfg!(feature = "direct_digital_payments") {
-                        "PPQ is the default built-in AI provider. Create or manage the local PPQ account used for chat, funding, auto-topup, and managed API keys."
-                    } else {
-                        "Connect an existing PPQ account by importing your Credit ID and managing your API keys."
+                {
+                    #[cfg(feature = "direct_digital_payments")]
+                    const PPQ_HEADER_COPY: &str = "PPQ is the default built-in AI provider. Create or manage the local PPQ account used for chat, funding, auto-topup, and managed API keys.";
+                    #[cfg(not(feature = "direct_digital_payments"))]
+                    const PPQ_HEADER_COPY: &str = "Connect an existing PPQ account by importing your Credit ID and managing your API keys.";
+                    rsx! {
+                        p { class: "mt-1 text-sm text-muted-foreground", "{PPQ_HEADER_COPY}" }
                     }
                 }
             }
@@ -455,34 +461,47 @@ pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> 
                 div { class: "space-y-4",
                     div { class: "rounded-xl border border-dashed border-border bg-background p-5 text-sm text-muted-foreground space-y-3",
                         p { "No PPQ account is configured on this device yet." }
-                        p { "Create one here to use the built-in default provider, import an existing PPQ Credit ID below, or skip PPQ and keep using your own custom OpenAI-compatible provider below." }
-                        button {
-                            class: "rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 disabled:opacity-60",
-                            disabled: *account_action_loading.read() || *is_saving.read() || !provider_state_ready,
-                            onclick: move |_| {
-                                if *account_action_loading.read() {
-                                    return;
-                                }
-                                account_action_loading.set(true);
-                                save_error.set(None);
-                                spawn(async move {
-                                    match ppq::create_account().await {
-                                        Ok(created_account) => {
-                                            let mut next_state = state.read().clone();
-                                            next_state.ppq_account = Some(PpqAccountState {
-                                                credit_id: created_account.credit_id,
-                                                api_key: created_account.api_key,
-                                                managed_api_key: None,
-                                                active_api_key_id: None,
+                        {
+                            #[cfg(feature = "direct_digital_payments")]
+                            {
+                                rsx! {
+                                    p { "Create one here to use the built-in default provider, import an existing PPQ Credit ID below, or skip PPQ and keep using your own custom OpenAI-compatible provider below." }
+                                    button {
+                                        class: "rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 disabled:opacity-60",
+                                        disabled: *account_action_loading.read() || *is_saving.read() || !provider_state_ready,
+                                        onclick: move |_| {
+                                            if *account_action_loading.read() {
+                                                return;
+                                            }
+                                            account_action_loading.set(true);
+                                            save_error.set(None);
+                                            spawn(async move {
+                                                match ppq::create_account().await {
+                                                    Ok(created_account) => {
+                                                        let mut next_state = state.read().clone();
+                                                        next_state.ppq_account = Some(PpqAccountState {
+                                                            credit_id: created_account.credit_id,
+                                                            api_key: created_account.api_key,
+                                                            managed_api_key: None,
+                                                            active_api_key_id: None,
+                                                        });
+                                                        save.call((next_state, None));
+                                                    }
+                                                    Err(err) => save_error.set(Some(err)),
+                                                }
+                                                account_action_loading.set(false);
                                             });
-                                            save.call((next_state, None));
-                                        }
-                                        Err(err) => save_error.set(Some(err)),
+                                        },
+                                        if *account_action_loading.read() { "Creating PPQ Account..." } else { "Create PPQ Account" }
                                     }
-                                    account_action_loading.set(false);
-                                });
-                            },
-                            if *account_action_loading.read() { "Creating PPQ Account..." } else { "Create PPQ Account" }
+                                }
+                            }
+                            #[cfg(not(feature = "direct_digital_payments"))]
+                            {
+                                rsx! {
+                                    p { "Import an existing PPQ Credit ID below to connect your account, or configure your own custom OpenAI-compatible provider below." }
+                                }
+                            }
                         }
                     }
                     PpqImportForm {

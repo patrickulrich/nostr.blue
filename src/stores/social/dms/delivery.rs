@@ -192,6 +192,11 @@ pub(super) async fn deliver_nip17_rumor(
     subject: Option<String>,
     expiration_secs: Option<u64>,
 ) -> Result<PublishResult, String> {
+    if rumor.pubkey != delivery.sender_pk {
+        return Err(
+            "Cannot deliver DM rumor authored by a different pubkey than active signer".to_string(),
+        );
+    }
     let rumor_id = rumor.id;
     let mut unique_relays: Vec<String> = Vec::new();
     for (_, urls) in &delivery.recipient_targets {

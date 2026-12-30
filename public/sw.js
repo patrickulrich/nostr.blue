@@ -796,25 +796,59 @@ self.addEventListener('message', (event) => {
   }
 });
 
+// Normalize a same-origin URL or path to a canonical `pathname + search + hash`
+// string (collapsing non-root trailing slashes) for client comparison.
+function normalizeNotificationPath(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl, self.location.href);
+    if (parsed.origin !== self.location.origin) return null;
+    const pathname =
+      parsed.pathname.length > 1
+        ? parsed.pathname.replace(/\/+$/, '') || '/'
+        : parsed.pathname;
+    return pathname + parsed.search + parsed.hash;
+  } catch (_) {
+    return null;
+  }
+}
+
 // Push event handler — fires when the push server delivers a notification.
 // The Mostro push server sends an empty payload (silent wake); the app is
 // expected to fetch new events itself. We show a generic notification so
 // the user knows to open the app, and postMessage any controlled clients
 // to trigger a background backfill.
 self.addEventListener('push', (event) => {
-  let payload = {
+  const payload = {
     title: 'nostr.blue',
     body: 'New notification',
     tag: 'nostr-general',
-    data: { url: '/notifications' },
+    data: { url: DEFAULT_NOTIFICATION_PATH },
   };
   try {
     if (event.data) {
       const json = event.data.json();
-      if (json && (json.title || json.body)) payload = json;
+      if (json && typeof json === 'object') {
+        if (typeof json.title === 'string' && json.title.trim()) {
+          payload.title = json.title;
+        }
+        if (typeof json.body === 'string' && json.body.trim()) {
+          payload.body = json.body;
+        }
+        if (typeof json.tag === 'string' && json.tag.trim()) {
+          payload.tag = json.tag;
+        }
+        if (json.data && typeof json.data === 'object') {
+          payload.data = json.data;
+        }
+      }
     }
   } catch (e) {
-    try { payload.body = event.data.text(); } catch {}
+    try {
+      const text = event.data.text();
+      if (typeof text === 'string' && text.trim()) {
+        payload.body = text;
+      }
+    } catch {}
   }
 
   // Wake any open tabs to trigger backfill and show the notification inside
@@ -827,14 +861,17 @@ self.addEventListener('push', (event) => {
       }
     });
 
-  const showNotice = self.registration.showNotification(payload.title, {
-    body: payload.body,
-    icon: '/icons/icon-192.png',
-    badge: '/icons/icon-192.png',
-    tag: payload.tag || 'nostr-general',
-    data: payload.data || { url: DEFAULT_NOTIFICATION_PATH },
-    requireInteraction: false,
-  });
+  const showNotice = self.registration.showNotification(
+    payload.title || 'nostr.blue',
+    {
+      body: payload.body || 'New notification',
+      icon: '/icons/icon-192.png',
+      badge: '/icons/icon-192.png',
+      tag: payload.tag || 'nostr-general',
+      data: payload.data || { url: DEFAULT_NOTIFICATION_PATH },
+      requireInteraction: false,
+    }
+  );
 
   event.waitUntil(Promise.all([wakeClients, showNotice]));
 });
@@ -846,27 +883,31 @@ self.addEventListener('notificationclick', (event) => {
   const targetUrl = resolveNotificationUrl(
     event.notification.data && event.notification.data.url
   );
+  const normalizedTarget = normalizeNotificationPath(targetUrl);
   event.waitUntil(
     clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (clientList) => {
       let fallbackClient = null;
       for (const client of clientList) {
         // Origin comparison, not a substring match on the full client URL.
         if (!isSameOriginUrl(client.url) || !('focus' in client)) continue;
-        try {
-          const parsed = new URL(client.url);
-          if (parsed.pathname + parsed.search + parsed.hash === targetUrl) {
-            return client.focus();
-          }
-        } catch (_) {}
+        const clientPath = normalizeNotificationPath(client.url);
+        if (normalizedTarget && clientPath === normalizedTarget) {
+          return client.focus();
+        }
         if (!fallbackClient) fallbackClient = client;
       }
       if (fallbackClient) {
         await fallbackClient.focus();
-        try {
-          fallbackClient.postMessage({ type: 'notification-navigate', url: targetUrl });
-        } catch (_) {}
-        if (typeof fallbackClient.navigate === 'function') {
-          await fallbackClient.navigate(targetUrl).catch(() => {});
+        const fallbackPath = normalizeNotificationPath(fallbackClient.url);
+        if (targetUrl && normalizedTarget && fallbackPath !== normalizedTarget) {
+          try {
+            fallbackClient.postMessage({ type: 'notification-navigate', url: targetUrl });
+          } catch (_) {}
+          if (typeof fallbackClient.navigate === 'function') {
+            try {
+              await fallbackClient.navigate(targetUrl);
+            } catch (_) {}
+          }
         }
         return fallbackClient;
       }

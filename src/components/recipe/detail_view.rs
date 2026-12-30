@@ -60,10 +60,9 @@ pub fn RecipeDetailView(recipe: CachedRecipe) -> Element {
     let author_pubkey = recipe.event.pubkey.to_hex();
     let has_signer = *HAS_SIGNER.read();
 
-    let is_owner = use_memo({
-        let author_pk = author_pubkey.clone();
-        move || auth_store::get_pubkey().is_some_and(|pk| pk == author_pk)
-    });
+    let is_owner = use_memo(use_reactive((&author_pubkey,), move |(author_pk,)| {
+        auth_store::get_pubkey().is_some_and(|pk| pk == author_pk)
+    }));
 
     // Hydrate personal keepers once when signed in
     use_effect(use_reactive(&has_signer, move |signed_in| {

@@ -78,6 +78,7 @@ pub fn ScruplePayCheckoutModal(
     let mut sse_handle = use_signal(|| Option::<Rc<ScruplePaySseHandle>>::None);
     let mut recorded_l1_txid = use_signal(|| Option::<String>::None);
     let mut settled_emitted = use_signal(|| false);
+    let countdown_guard = crate::hooks::use_stale_guard();
 
     let store = SCRUPLE_WALLET.resolve();
     let feds = store.federations().read().clone();
@@ -203,14 +204,20 @@ pub fn ScruplePayCheckoutModal(
     }
 
     // Countdown tick while modal is open.
+    // Bump the stale guard on every `open` transition (including close) so rapid
+    // open -> close -> open toggles within 1s retire the prior loop instead of
+    // stacking duplicate countdown timers.
     use_effect(move || {
-        if !*open.read() {
+        let is_open = *open.read();
+        let stamp = countdown_guard.bump();
+        if !is_open {
             return;
         }
+        now_secs.set(crate::platform::timestamp::now_secs());
         spawn(async move {
             loop {
                 crate::platform::timer::sleep_ms(1000).await;
-                if !*open.peek() {
+                if countdown_guard.is_stale(stamp) || !*open.peek() {
                     break;
                 }
                 now_secs.set(crate::platform::timestamp::now_secs());

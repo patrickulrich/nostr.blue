@@ -50,8 +50,7 @@ pub struct TrackCardState {
 /// The state the track cards share (see [`TrackCardState`]). `playlist` is
 /// what plays after the track, for a list that is a queue.
 fn use_track_card(track: &MusicTrack, playlist: Option<Arc<Vec<MusicTrack>>>) -> TrackCardState {
-    let track_id = track.id.clone();
-    let is_playing = use_memo(move || {
+    let is_playing = use_memo(use_reactive((&track.id,), move |(track_id,)| {
         let store = music_player::MUSIC_PLAYER.resolve();
         let current = store.current_track().cloned();
         if let Some(ref cur) = current {
@@ -59,7 +58,7 @@ fn use_track_card(track: &MusicTrack, playlist: Option<Arc<Vec<MusicTrack>>>) ->
         } else {
             false
         }
-    });
+    }));
 
     // A track that names its artist only by pubkey shows the name on the
     // artist's profile.
@@ -97,8 +96,9 @@ fn use_track_card(track: &MusicTrack, playlist: Option<Arc<Vec<MusicTrack>>>) ->
 
     // The library, and the playlist a Nostr track can be added to.
     let library_key = music_library::track_key(track);
-    let key_for_saved = library_key.clone();
-    let is_saved = use_memo(move || music_library::is_saved(&key_for_saved));
+    let is_saved = use_memo(use_reactive((&library_key,), move |(key_for_saved,)| {
+        music_library::is_saved(&key_for_saved)
+    }));
     let playlist_sheet_open = use_signal(|| false);
     let track_for_library = track.clone();
     let key_for_toggle = library_key.clone();

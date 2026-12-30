@@ -30,8 +30,8 @@ use crate::lifecycle::{
 use crate::route_paths;
 use crate::services::bible_api::{
     active_verse_for_time_with_numbers, format_selected_verses_reference, start_time_for_verse,
-    verse_to_plain_text, AudioTimingsSource,
-    AudioTimingsResponse, ChapterResponse,
+    verse_to_plain_text, AudioTimingsResponse, AudioTimingsSource, ChapterFootnote,
+    ChapterResponse,
 };
 use crate::stores::bible_store::{self, ChapterContent, VerseContent};
 use crate::stores::settings_store::{self, AppSettingsStoreExt, SETTINGS};
@@ -41,6 +41,40 @@ use dioxus::prelude::*;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
+
+/// Resolved inline marker and popup/footer label for a `ChapterFootnote`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FootnoteDisplay {
+    /// Inline superscript marker rendered inside verse/subtitle text.
+    /// `None` when USFM/Free Use Bible API `caller == "-"` suppresses inline markers.
+    inline_marker: Option<String>,
+    /// Human-readable label shown in the popup banner and chapter footer (1-based fallback).
+    label: String,
+    text: String,
+}
+
+fn footnote_fallback_label(note_id: u32) -> String {
+    note_id.saturating_add(1).to_string()
+}
+
+/// Map a `ChapterFootnote`'s `caller` and 0-based `note_id` to display markers
+/// per the Free Use Bible API / USFM specification:
+/// - `"-"` hides the inline marker (footer still shows 1-based `note_id + 1`)
+/// - `"+"` or absent/blank uses a 1-based automatic caller (`note_id + 1`, never `[0]`)
+/// - Any other explicit caller (e.g. `"a"`, `"*"`, `"†"`) is rendered verbatim.
+fn resolve_footnote_display(footnote: &ChapterFootnote) -> FootnoteDisplay {
+    let fallback = footnote_fallback_label(footnote.note_id);
+    let (inline_marker, label) = match footnote.caller.as_deref().map(str::trim) {
+        Some("-") => (None, fallback),
+        Some("+") | Some("") | None => (Some(fallback.clone()), fallback),
+        Some(custom) => (Some(custom.to_string()), custom.to_string()),
+    };
+    FootnoteDisplay {
+        inline_marker,
+        label,
+        text: footnote.text.clone(),
+    }
+}
 
 fn build_verse_text_map(content: &[ChapterContent]) -> HashMap<u32, String> {
     content
@@ -129,7 +163,7 @@ pub fn FaithBibleChapter(
     let mut show_toolbar = use_signal(|| false);
     let mut active_tab = use_signal(|| "bible");
     let mut chapter_data = use_signal(|| None::<Result<ChapterResponse, String>>);
-    let mut active_footnote = use_signal(|| None::<(u32, String)>);
+    let mut active_footnote = use_signal(|| None::<(String, String)>);
     let mut highlighted_jump_verse = use_signal(|| verse);
 
     // Modals & sheets
@@ -937,11 +971,11 @@ pub fn FaithBibleChapter(
                             let highlight_stats = bible_store::get_chapter_highlight_stats();
                             let is_rtl = data.translation.text_direction == "rtl";
                             let dir_class = if is_rtl { "text-right" } else { "" };
-                            let footnotes_map: HashMap<u32, String> = data
+                            let footnotes_map: HashMap<u32, FootnoteDisplay> = data
                                 .chapter
                                 .footnotes
                                 .iter()
-                                .map(|f| (f.note_id, f.text.clone()))
+                                .map(|f| (f.note_id, resolve_footnote_display(f)))
                                 .collect();
                             let verse_text_map_for_sheet =
                                 build_verse_text_map(&data.chapter.content);
@@ -960,11 +994,11 @@ pub fn FaithBibleChapter(
                                     }
 
                                     // Inline footnote popup banner
-                                    if let Some((fn_id, ref fn_text)) = *active_footnote.read() {
+                                    if let Some((ref fn_label, ref fn_text)) = *active_footnote.read() {
                                         div { class: "mb-4 p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 flex items-start justify-between gap-3 text-sm",
                                             div {
                                                 span { class: "font-semibold text-amber-800 dark:text-amber-300 mr-1.5",
-                                                    "Footnote [{fn_id}]:"
+                                                    "Footnote [{fn_label}]:"
                                                 }
                                                 span { class: "text-foreground", "{fn_text}" }
                                             }
@@ -1004,14 +1038,13 @@ pub fn FaithBibleChapter(
                                                     }
                                                 }
                                                 ChapterContent::HebrewSubtitle { content: subtitle_content } => {
+                                                    let fn_map = footnotes_map.clone();
                                                     rsx! {
                                                         div {
                                                             key: "sub-{idx}",
                                                             class: "italic text-muted-foreground my-2.5 text-base",
-                                                            for vc in subtitle_content.iter() {
-                                                                if let Some(text) = vc.as_text() {
-                                                                    "{text} "
-                                                                }
+                                                            for (vc_idx, vc) in subtitle_content.iter().enumerate() {
+                                                                {render_verse_content(vc, vc_idx, red_letter, &fn_map, active_footnote)}
                                                             }
                                                         }
                                                     }
@@ -1117,11 +1150,16 @@ pub fn FaithBibleChapter(
                                             }
                                             div { class: "space-y-1.5 text-xs sm:text-sm text-muted-foreground",
                                                 for footnote in data.chapter.footnotes.iter() {
-                                                    div { key: "fn-{footnote.note_id}",
-                                                        span { class: "text-amber-700 dark:text-amber-400 font-semibold mr-1",
-                                                            "[{footnote.note_id}]"
+                                                    {
+                                                        let display = resolve_footnote_display(footnote);
+                                                        rsx! {
+                                                            div { key: "fn-{footnote.note_id}",
+                                                                span { class: "text-amber-700 dark:text-amber-400 font-semibold mr-1",
+                                                                    "[{display.label}]"
+                                                                }
+                                                                "{footnote.text}"
+                                                            }
                                                         }
-                                                        "{footnote.text}"
                                                     }
                                                 }
                                             }
@@ -1628,8 +1666,8 @@ fn render_verse_content(
     vc: &VerseContent,
     vc_idx: usize,
     red_letter: bool,
-    footnotes_map: &HashMap<u32, String>,
-    mut active_footnote: Signal<Option<(u32, String)>>,
+    footnotes_map: &HashMap<u32, FootnoteDisplay>,
+    mut active_footnote: Signal<Option<(String, String)>>,
 ) -> Element {
     match vc {
         VerseContent::Plain(text) => rsx! { "{text} " },
@@ -1652,20 +1690,39 @@ fn render_verse_content(
         }
         VerseContent::FootnoteRef(fref) => {
             let note_id = fref.note_id;
-            let text = footnotes_map.get(&note_id).cloned();
-            rsx! {
-                button {
-                    key: "fnr-{vc_idx}",
-                    r#type: "button",
-                    class: "inline text-[11px] font-sans font-semibold text-amber-700 dark:text-amber-400 hover:underline align-super mx-0.5",
-                    title: "Read footnote {note_id}",
-                    onclick: move |e: MouseEvent| {
-                        e.stop_propagation();
-                        if let Some(ref t) = text {
-                            active_footnote.set(Some((note_id, t.clone())));
+            match footnotes_map.get(&note_id) {
+                Some(display) => {
+                    if let Some(ref marker) = display.inline_marker {
+                        let marker_text = marker.clone();
+                        let label = display.label.clone();
+                        let text = display.text.clone();
+                        rsx! {
+                            button {
+                                key: "fnr-{vc_idx}",
+                                r#type: "button",
+                                class: "inline text-[11px] font-sans font-semibold text-amber-700 dark:text-amber-400 hover:underline align-super mx-0.5",
+                                title: "Read footnote {label}",
+                                onclick: move |e: MouseEvent| {
+                                    e.stop_propagation();
+                                    active_footnote.set(Some((label.clone(), text.clone())));
+                                },
+                                "[{marker_text}]"
+                            }
                         }
-                    },
-                    "[{note_id}]"
+                    } else {
+                        rsx! {}
+                    }
+                }
+                None => {
+                    let fallback = footnote_fallback_label(note_id);
+                    rsx! {
+                        span {
+                            key: "fnr-{vc_idx}",
+                            class: "inline text-[11px] font-sans font-semibold text-amber-700/70 dark:text-amber-400/70 align-super mx-0.5",
+                            title: "Footnote {fallback}",
+                            "[{fallback}]"
+                        }
+                    }
                 }
             }
         }
@@ -1705,5 +1762,67 @@ mod tests {
             formatted,
             "Bible passage: John 3:16-17 (BSB)\n\n16 For God so loved the world\n17 For God did not send His Son"
         );
+    }
+}
+
+#[cfg(test)]
+mod footnote_tests {
+    use super::*;
+    use crate::services::bible_api::FootnoteReference;
+
+    fn sample_footnote(note_id: u32, caller: Option<&str>, text: &str) -> ChapterFootnote {
+        ChapterFootnote {
+            note_id,
+            text: text.to_string(),
+            reference: None,
+            caller: caller.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn resolve_footnote_display_handles_callers_and_one_based_fallback() {
+        // Explicit custom caller ("a", "†") is rendered verbatim.
+        let alpha = resolve_footnote_display(&sample_footnote(0, Some("a"), "Alpha note"));
+        assert_eq!(alpha.inline_marker.as_deref(), Some("a"));
+        assert_eq!(alpha.label, "a");
+
+        let dagger = resolve_footnote_display(&sample_footnote(2, Some("†"), "Dagger note"));
+        assert_eq!(dagger.inline_marker.as_deref(), Some("†"));
+        assert_eq!(dagger.label, "†");
+
+        // USFM/API automatic caller "+" uses 1-based numbering (never 0-based "[0]").
+        let auto_first = resolve_footnote_display(&sample_footnote(0, Some("+"), "First note"));
+        assert_eq!(auto_first.inline_marker.as_deref(), Some("1"));
+        assert_eq!(auto_first.label, "1");
+
+        // Absent or blank caller falls back to 1-based note_id + 1.
+        let missing_caller = resolve_footnote_display(&sample_footnote(0, None, "No caller"));
+        assert_eq!(missing_caller.inline_marker.as_deref(), Some("1"));
+        assert_eq!(missing_caller.label, "1");
+
+        let blank_caller = resolve_footnote_display(&sample_footnote(4, Some("   "), "Blank"));
+        assert_eq!(blank_caller.inline_marker.as_deref(), Some("5"));
+        assert_eq!(blank_caller.label, "5");
+
+        // USFM "-" caller suppresses the inline marker while preserving a 1-based footer label.
+        let suppressed = resolve_footnote_display(&sample_footnote(0, Some("-"), "Hidden inline"));
+        assert_eq!(suppressed.inline_marker, None);
+        assert_eq!(suppressed.label, "1");
+    }
+
+    #[test]
+    fn hebrew_subtitle_retains_footnote_reference_items() {
+        let subtitle = ChapterContent::HebrewSubtitle {
+            content: vec![
+                VerseContent::Plain("A Psalm of David".to_string()),
+                VerseContent::FootnoteRef(FootnoteReference { note_id: 0 }),
+            ],
+        };
+        let ChapterContent::HebrewSubtitle { content } = subtitle else {
+            unreachable!();
+        };
+        assert!(content
+            .iter()
+            .any(|vc| matches!(vc, VerseContent::FootnoteRef(r) if r.note_id == 0)));
     }
 }

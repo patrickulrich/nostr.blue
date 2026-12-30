@@ -56,7 +56,6 @@ pub fn ThreadedComment(
     let event_id_like = event_id.clone();
     let event_id_repost = event_id.clone();
     let event_id_bookmark = event_id.clone();
-    let event_id_memo = event_id.clone();
 
     let author_pubkey_str = author_pubkey.to_string();
     let author_pubkey_like = author_pubkey_str.clone();
@@ -65,7 +64,9 @@ pub fn ThreadedComment(
     let mut is_reposting = use_signal(|| false);
     let mut is_reposted = use_signal(|| false);
     let mut is_bookmarking = use_signal(|| false);
-    let is_bookmarked = use_memo(move || bookmarks::is_bookmarked(&event_id_memo));
+    let is_bookmarked = use_memo(use_reactive((&event_id,), move |(event_id_memo,)| {
+        bookmarks::is_bookmarked(&event_id_memo)
+    }));
 
     let has_signer = *HAS_SIGNER.read();
     let mut show_reply_modal = use_signal(|| false);

@@ -143,12 +143,85 @@ pub async fn collect_stream_events(
     Ok(events)
 }
 
+/// Build per-relay targeted stream filters from an outbox relay plan, merging
+/// duplicate relay URLs by unioning author sets (never overwriting) and scaling
+/// `limit` across multi-relay fan-outs.
+fn build_outbox_stream_targets(
+    filter: &Filter,
+    relay_authors: Vec<(nostr::types::url::RelayUrl, Vec<nostr::key::PublicKey>)>,
+) -> Vec<(nostr::types::url::RelayUrl, Vec<Filter>)> {
+    let mut merged: std::collections::BTreeMap<
+        nostr::types::url::RelayUrl,
+        std::collections::BTreeSet<nostr::key::PublicKey>,
+    > = std::collections::BTreeMap::new();
+    for (relay_url, assigned_authors) in relay_authors {
+        if assigned_authors.is_empty() {
+            continue;
+        }
+        merged.entry(relay_url).or_default().extend(assigned_authors);
+    }
+    let relay_count = merged.len();
+    let scaled_limit = filter
+        .limit
+        .map(|lim| scale_outbox_stream_limit(lim, relay_count));
+    merged
+        .into_iter()
+        .map(|(relay_url, authors)| {
+            let mut per_relay = filter.clone();
+            per_relay.authors = Some(authors);
+            if let Some(lim) = scaled_limit {
+                per_relay.limit = Some(lim);
+            }
+            (relay_url, vec![per_relay])
+        })
+        .collect()
+}
+
+/// Split a multi-author (or multi-`#p`) filter into single-pubkey filters before
+/// handing it to `nostr-sdk 0.45.8`'s gossip router, working around
+/// `GossipRelayResolver`'s `HashMap::extend` overwrite bug (`resolver.rs:147-148`,
+/// `219-220`) that drops colliding authors/recipients on shared relays.
+fn split_gossip_colliding_filter(filter: &Filter) -> Vec<Filter> {
+    if let Some(ref authors) = filter.authors
+        && authors.len() > 1
+    {
+        return authors
+            .iter()
+            .copied()
+            .map(|author| {
+                let mut single = filter.clone();
+                single.authors = Some(std::collections::BTreeSet::from([author]));
+                single
+            })
+            .collect();
+    }
+    let p_tag_key = SingleLetterTag::LOWERCASE_P;
+    if filter.authors.is_none()
+        && let Some(p_vals) = filter.generic_tags.get(&p_tag_key)
+        && p_vals.len() > 1
+    {
+        return p_vals
+            .iter()
+            .cloned()
+            .map(|p_val| {
+                let mut single = filter.clone();
+                single
+                    .generic_tags
+                    .insert(p_tag_key, std::collections::BTreeSet::from([p_val]));
+                single
+            })
+            .collect();
+    }
+    vec![filter.clone()]
+}
+
 /// Stream events with gossip routing, calling a callback for each batch
 ///
 /// This function is optimized for progressive UI updates. It:
 /// 1. Waits for user relay lists to be applied (like fetch_events_aggregated_outbox)
-/// 2. Streams events as they arrive
-/// 3. Calls the callback with batches of events for efficient UI updates
+/// 2. Plans explicit per-relay outbox targets for multi-author filters (avoiding
+///    `nostr-sdk 0.45.8`'s `GossipRelayResolver` `HashMap::extend` overwrite bug)
+/// 3. Streams deduplicated events in batches for efficient UI updates
 ///
 /// # Arguments
 /// * `filter` - The filter to use for the subscription
@@ -168,7 +241,8 @@ pub async fn stream_events_batched<F>(
 where
     F: FnMut(Vec<nostr::event::Event>),
 {
-    use futures::StreamExt;
+    use futures::stream::{FuturesUnordered, StreamExt};
+    use nostr_sdk::relay::RelayStatus as PoolRelayStatus;
     if batch_size == 0 {
         return Err("batch_size must be greater than 0".to_string());
     }
@@ -183,14 +257,216 @@ where
     let author_set: Option<std::collections::HashSet<_>> = filter_authors
         .as_ref()
         .map(|authors| authors.iter().collect());
+
+    let mut accepted_count = 0usize;
+    let mut filtered_count = 0usize;
+    let mut seen = std::collections::HashSet::new();
+    let mut batch = Vec::with_capacity(batch_size);
+
+    let is_multi_author = filter_authors.as_ref().is_some_and(|a| a.len() > 1);
+    let is_multi_p = filter.authors.is_none()
+        && filter
+            .generic_tags
+            .get(&SingleLetterTag::LOWERCASE_P)
+            .is_some_and(|vals| vals.len() > 1);
+
+    // Avoid passing multi-author / multi-`#p` filters directly through
+    // `nostr-sdk 0.45.8`'s `GossipRelayResolver` (`HashMap::extend` overwrites
+    // colliding relay author/p sets). Plan explicit per-relay targets first.
+    if is_multi_author || is_multi_p {
+        let mut targets: Vec<(nostr::types::url::RelayUrl, Vec<Filter>)> = Vec::new();
+        if let Some(ref authors) = filter_authors
+            && authors.len() > 1
+        {
+            let author_vec: Vec<nostr::key::PublicKey> = authors.iter().copied().collect();
+            let plan = crate::stores::relay::coverage::plan_and_connect_outbox_relays(
+                &client,
+                &author_vec,
+                false,
+            )
+            .await;
+            targets = build_outbox_stream_targets(&filter, plan.relay_authors);
+        }
+        if targets.is_empty() {
+            let read_relays = client
+                .relays()
+                .with_capabilities(RelayCapabilities::READ)
+                .await;
+            let connected_urls: Vec<nostr::types::url::RelayUrl> = read_relays
+                .iter()
+                .filter(|(_, r)| r.status() == PoolRelayStatus::Connected)
+                .filter_map(|(url, _)| nostr::types::url::RelayUrl::parse(url.as_str()).ok())
+                .collect();
+            let fallback_urls: Vec<nostr::types::url::RelayUrl> = if !connected_urls.is_empty() {
+                connected_urls
+            } else {
+                read_relays
+                    .keys()
+                    .filter_map(|url| nostr::types::url::RelayUrl::parse(url.as_str()).ok())
+                    .collect()
+            };
+            targets = fallback_urls
+                .into_iter()
+                .map(|u| (u, vec![filter.clone()]))
+                .collect();
+        }
+
+        if !targets.is_empty() {
+            let targeted_done = {
+                let mut deliver = |_url: &nostr::types::url::RelayUrl, event: nostr::event::Event| {
+                    if !seen.insert(event.id) {
+                        return;
+                    }
+                    batch.push(event);
+                    accepted_count += 1;
+                    if batch.len() >= batch_size {
+                        let items = std::mem::take(&mut batch);
+                        batch.reserve(batch_size);
+                        on_batch(items);
+                    }
+                };
+                stream_targeted_relays_quorum(
+                    &client,
+                    targets,
+                    timeout,
+                    author_set.as_ref(),
+                    &mut deliver,
+                )
+                .await
+            };
+            if targeted_done.is_some() {
+                if !batch.is_empty() {
+                    on_batch(batch);
+                }
+                log::info!(
+                    "Stream completed (targeted outbox): received {} unique events in batches",
+                    accepted_count
+                );
+                return Ok(accepted_count);
+            }
+        }
+
+        // Cold-boot fallback when no pool relays are available yet: split into
+        // single-pubkey filters so `GossipRelayResolver`'s `HashMap::extend`
+        // can never overwrite another author/recipient's relay assignment.
+        let split_filters = split_gossip_colliding_filter(&filter);
+        let started_at = universal_time::Instant::now();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<nostr::event::Event>();
+        let mut pending = split_filters.into_iter();
+        let mut active = FuturesUnordered::new();
+        const MAX_CONCURRENT_SPLIT_GOSSIP: usize = 8;
+
+        let spawn_next = |f: Filter,
+                          client: std::sync::Arc<Client>,
+                          tx: tokio::sync::mpsc::UnboundedSender<nostr::event::Event>,
+                          rem: Duration| async move {
+            if rem.is_zero() {
+                return;
+            }
+            if let Ok(mut stream) = client.stream_events(f).timeout(rem).await {
+                while let Some((_url, result)) = stream.next().await {
+                    if let Ok(event) = result
+                        && tx.send(event).is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        };
+
+        for _ in 0..MAX_CONCURRENT_SPLIT_GOSSIP {
+            let Some(next_filter) = pending.next() else {
+                break;
+            };
+            let rem = timeout.saturating_sub(started_at.elapsed());
+            active.push(spawn_next(next_filter, client.clone(), tx.clone(), rem));
+        }
+
+        let deadline = crate::platform::timer::sleep(timeout);
+        tokio::pin!(deadline);
+
+        loop {
+            if active.is_empty() {
+                break;
+            }
+            tokio::select! {
+                _ = &mut deadline => {
+                    break;
+                }
+                maybe_ev = rx.recv() => {
+                    if let Some(event) = maybe_ev {
+                        if let Some(ref authors) = author_set
+                            && !authors.contains(&event.pubkey)
+                        {
+                            filtered_count += 1;
+                            continue;
+                        }
+                        if !seen.insert(event.id) {
+                            continue;
+                        }
+                        batch.push(event);
+                        accepted_count += 1;
+                        if batch.len() >= batch_size {
+                            let items = std::mem::take(&mut batch);
+                            batch.reserve(batch_size);
+                            on_batch(items);
+                        }
+                    }
+                }
+                done = active.next() => {
+                    if done.is_some()
+                        && let Some(next_filter) = pending.next()
+                    {
+                        let rem = timeout.saturating_sub(started_at.elapsed());
+                        if !rem.is_zero() {
+                            active.push(spawn_next(next_filter, client.clone(), tx.clone(), rem));
+                        }
+                    }
+                }
+            }
+        }
+        drop(tx);
+        while let Ok(event) = rx.try_recv() {
+            if let Some(ref authors) = author_set
+                && !authors.contains(&event.pubkey)
+            {
+                filtered_count += 1;
+                continue;
+            }
+            if !seen.insert(event.id) {
+                continue;
+            }
+            batch.push(event);
+            accepted_count += 1;
+            if batch.len() >= batch_size {
+                let items = std::mem::take(&mut batch);
+                batch.reserve(batch_size);
+                on_batch(items);
+            }
+        }
+        if !batch.is_empty() {
+            on_batch(batch);
+        }
+        if filtered_count > 0 {
+            log::info!(
+                "Stream completed (split gossip fallback): {} accepted events ({} filtered out)",
+                accepted_count,
+                filtered_count
+            );
+        } else {
+            log::info!(
+                "Stream completed (split gossip fallback): received {} unique events in batches",
+                accepted_count
+            );
+        }
+        return Ok(accepted_count);
+    }
+
     let mut stream = client
         .stream_events(filter)
         .timeout(timeout)
         .await
         .map_err(|e| format!("Failed to create event stream: {}", e))?;
-    let mut accepted_count = 0;
-    let mut filtered_count = 0;
-    let mut batch = Vec::with_capacity(batch_size);
     // 0.45: items are `(RelayUrl, Result<Event, Error>)`; per-relay errors
     // are skipped without aborting the batch stream.
     while let Some((_url, result)) = stream.next().await {
@@ -198,10 +474,14 @@ where
             continue;
         };
         if let Some(ref authors) = author_set
-            && !authors.contains(&event.pubkey) {
-                filtered_count += 1;
-                continue;
-            }
+            && !authors.contains(&event.pubkey)
+        {
+            filtered_count += 1;
+            continue;
+        }
+        if !seen.insert(event.id) {
+            continue;
+        }
         batch.push(event);
         accepted_count += 1;
         if batch.len() >= batch_size {
@@ -785,7 +1065,9 @@ where
         target_urls.push(video_url);
     }
     if target_urls.is_empty() {
-        log::warn!("No connected relays for video stream; falling back to gossip stream");
+        log::warn!(
+            "No connected relays for video stream; delegating to outbox-safe stream_events_batched"
+        );
         return stream_events_batched(filter, timeout, batch_size, on_batch).await;
     }
     let filter_authors = filter.authors.clone();
@@ -837,7 +1119,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::scale_outbox_stream_limit;
+    use super::{
+        build_outbox_stream_targets, scale_outbox_stream_limit, split_gossip_colliding_filter,
+    };
+    use nostr_sdk::prelude::*;
 
     #[test]
     fn scale_outbox_stream_limit_bounds_multi_relay_fanout() {
@@ -849,5 +1134,91 @@ mod tests {
         assert_eq!(scale_outbox_stream_limit(25, 35), 8);
         assert_eq!(scale_outbox_stream_limit(5, 25), 5);
         assert_eq!(scale_outbox_stream_limit(0, 10), 0);
+    }
+
+    #[test]
+    fn build_outbox_stream_targets_unions_colliding_relays_without_overwriting() {
+        let pk1 = Keys::generate().public_key();
+        let pk2 = Keys::generate().public_key();
+        let pk3 = Keys::generate().public_key();
+        let relay_a = RelayUrl::parse("wss://relay-a.example.com").unwrap();
+        let relay_b = RelayUrl::parse("wss://relay-b.example.com").unwrap();
+
+        let filter = Filter::new()
+            .kind(Kind::TextNote)
+            .authors([pk1, pk2, pk3])
+            .limit(40);
+        let targets = build_outbox_stream_targets(
+            &filter,
+            vec![
+                (relay_a.clone(), vec![pk1]),
+                (relay_a.clone(), vec![pk2]),
+                (relay_b.clone(), vec![pk2, pk3]),
+            ],
+        );
+        assert_eq!(targets.len(), 2);
+
+        let by_relay: std::collections::HashMap<RelayUrl, Vec<Filter>> =
+            targets.into_iter().collect();
+        let a_authors = by_relay[&relay_a][0]
+            .authors
+            .as_ref()
+            .expect("relay A authors");
+        assert!(a_authors.contains(&pk1));
+        assert!(a_authors.contains(&pk2));
+        assert_eq!(a_authors.len(), 2);
+
+        let b_authors = by_relay[&relay_b][0]
+            .authors
+            .as_ref()
+            .expect("relay B authors");
+        assert!(b_authors.contains(&pk2));
+        assert!(b_authors.contains(&pk3));
+        assert_eq!(b_authors.len(), 2);
+    }
+
+    #[test]
+    fn split_gossip_colliding_filter_splits_multi_author_and_multi_p_filters() {
+        let pk1 = Keys::generate().public_key();
+        let pk2 = Keys::generate().public_key();
+        let pk3 = Keys::generate().public_key();
+
+        let multi_author = Filter::new()
+            .kind(Kind::TextNote)
+            .authors([pk1, pk2, pk3])
+            .limit(20);
+        let split_authors = split_gossip_colliding_filter(&multi_author);
+        assert_eq!(split_authors.len(), 3);
+        let recovered: std::collections::BTreeSet<PublicKey> = split_authors
+            .iter()
+            .map(|f| {
+                let authors = f.authors.as_ref().expect("single author");
+                assert_eq!(authors.len(), 1);
+                assert_eq!(f.limit, Some(20));
+                *authors.iter().next().unwrap()
+            })
+            .collect();
+        assert_eq!(
+            recovered,
+            std::collections::BTreeSet::from([pk1, pk2, pk3])
+        );
+
+        let multi_p = Filter::new().kind(Kind::TextNote).pubkeys([pk1, pk2]);
+        let split_p = split_gossip_colliding_filter(&multi_p);
+        assert_eq!(split_p.len(), 2);
+        for f in &split_p {
+            assert_eq!(
+                f.generic_tags
+                    .get(&SingleLetterTag::LOWERCASE_P)
+                    .map(|s| s.len()),
+                Some(1)
+            );
+        }
+
+        // Single-author and authorless/p-less filters pass through unchanged.
+        let single_author = Filter::new().kind(Kind::TextNote).author(pk1);
+        assert_eq!(split_gossip_colliding_filter(&single_author).len(), 1);
+        let global = Filter::new().kind(Kind::TextNote).limit(10);
+        assert_eq!(split_gossip_colliding_filter(&global).len(), 1);
     }
 }

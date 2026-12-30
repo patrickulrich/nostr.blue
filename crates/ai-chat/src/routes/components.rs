@@ -607,6 +607,46 @@ pub(super) fn StreamingBubble(
     }
 }
 
+#[cfg(not(feature = "direct_digital_payments"))]
+#[component]
+pub(super) fn PpqSetupGate(
+    loading: Signal<bool>,
+    on_create_account: EventHandler<MouseEvent>,
+    on_import_account: EventHandler<PpqAccountState>,
+) -> Element {
+    let _ = (loading, on_create_account);
+    rsx! {
+        div { class: "flex-1 flex items-center justify-center p-6",
+            div { class: "max-w-md w-full rounded-2xl border border-border bg-card p-8 text-center shadow-sm",
+                div { class: "mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-primary/10 text-primary",
+                    SparklesIcon { class: "w-7 h-7".to_string() }
+                }
+                h2 { class: "text-2xl font-semibold", "Connect PPQ to Use AI Chat" }
+                p { class: "mt-2 text-sm text-muted-foreground",
+                    "Import an existing PPQ Credit ID below, or open AI settings to switch to your own provider."
+                }
+                div { class: "mt-5 space-y-4",
+                    PpqImportForm {
+                        replace_mode: false,
+                        on_imported: move |account: PpqAccountState| {
+                            on_import_account.call(account);
+                        },
+                    }
+                    button {
+                        r#type: "button",
+                        class: "rounded-lg border border-border px-4 py-2 text-sm transition hover:bg-accent cursor-pointer",
+                        onclick: move |_| {
+                            navigator().push(crate::route_paths::settings_ai());
+                        },
+                        "Use Custom Provider"
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "direct_digital_payments")]
 #[component]
 pub(super) fn PpqSetupGate(
     loading: Signal<bool>,

@@ -1,7 +1,7 @@
 //! Redesigned `/blossom` Media Library & Server Manager.
 //!
 //! - Unified `52px` frosted header (`has_custom_mobile_header`, `max-w-6xl`)
-//! - Fine-grained `Store<HashMap<String, ()>>` multi-select + `use_set_compare` active card highlight
+//! - Fine-grained `Store<EntityMap<String, ()>>` multi-select + `use_set_compare` active card highlight
 //! - Dioxus 0.7 `ondrop` (`evt.files()`) page-wide drag-and-drop upload
 //! - Replication & `Sunset` expiry health banner with 1-click "Sync All Gaps" / "Mirror Expiring"
 //! - Grid + Table views, Zoom density (`S`/`M`/`L`), Search, 9 `MediaFilter` chips, 5 `BlossomSort` modes
@@ -9,10 +9,11 @@
 //! - Floating `BlossomSyncQueue` progress pill
 
 use nostrblue_protocol::CompactSortExt;
-use std::collections::HashMap;
+use std::collections::HashSet;
 
 use dioxus::html::HasFileData;
 use dioxus::prelude::*;
+use dioxus_signals::SetCompare;
 use dioxus_stores::{use_store, Store};
 
 use super::blob_card::BlobCard;
@@ -28,6 +29,7 @@ use crate::components::icons::{
 use crate::components::PublishQueueIndicator;
 use crate::hooks::{use_stale_guard, PickedFile};
 use crate::routes::sidebar::MobileMenuAvatarTrigger;
+use crate::stores::entity_store::{EntityMap, EntityStoreExt};
 use crate::stores::media::blossom_store::{
     self, BlossomSort, BlossomSyncJobStatus, BlossomSyncQueueStoreStoreExt, BlossomViewMode,
     BlossomZoomDensity, LocalCacheStatus, MediaFilter, MediaItem, BLOSSOM_PREFS,
@@ -40,9 +42,135 @@ use crate::stores::{
 };
 use crate::utils::media::mime_type_from_filename;
 
-#[derive(Clone, Debug, Default, Store)]
-struct BlossomSelection {
-    selected: HashMap<String, ()>,
+/// Maximum selectable items tracked in the per-key Blossom selection store.
+const MAX_BLOSSOM_SELECTION_ENTRIES: usize = 65_536;
+
+#[component]
+fn SelectableBlobCard(
+    item: MediaItem,
+    selection: Store<EntityMap<String, ()>>,
+    active_compare: SetCompare<Option<String>>,
+    is_unused: bool,
+    total_servers: usize,
+    on_toggle_select: EventHandler<String>,
+    on_inspect: EventHandler<MediaItem>,
+) -> Element {
+    let is_selected = selection.get_tracked(item.sha256.as_str()).is_some();
+    rsx! {
+        BlobCard {
+            item,
+            active_compare,
+            is_selected,
+            is_unused,
+            total_servers,
+            on_toggle_select,
+            on_inspect,
+        }
+    }
+}
+
+#[component]
+#[allow(clippy::too_many_arguments)]
+fn BlossomTableHost(
+    items: Vec<MediaItem>,
+    selection: Store<EntityMap<String, ()>>,
+    selection_rev: Signal<u64>,
+    referenced_hashes: HashSet<String>,
+    active_sha: Option<String>,
+    total_servers: usize,
+    on_toggle_select: EventHandler<String>,
+    on_inspect: EventHandler<MediaItem>,
+) -> Element {
+    let _rev = *selection_rev.read();
+    let selected_keys = selection.snapshot_entries();
+    rsx! {
+        BlobTable {
+            items,
+            selected_keys,
+            referenced_hashes,
+            active_sha,
+            total_servers,
+            on_toggle_select,
+            on_inspect,
+        }
+    }
+}
+
+#[component]
+#[allow(clippy::too_many_arguments)]
+fn BlossomBulkActionBar(
+    selection: Store<EntityMap<String, ()>>,
+    selected_count: Signal<usize>,
+    selection_rev: Signal<u64>,
+    confirm_bulk_delete: Signal<bool>,
+    bulk_deleting: Signal<bool>,
+    on_mirror_selected: EventHandler<()>,
+    on_bulk_delete: EventHandler<()>,
+    on_clear_selection: EventHandler<()>,
+) -> Element {
+    let mut confirm_bulk_delete = confirm_bulk_delete;
+    let count = *selected_count.read();
+    if count == 0 {
+        return rsx! {};
+    }
+    let _rev = *selection_rev.read();
+    let confirming = *confirm_bulk_delete.read();
+    let selected_has_refs = if confirming {
+        let refs = REFERENCED_BLOBS.read();
+        selection
+            .snapshot_entries()
+            .keys()
+            .any(|sha| refs.contains(&sha.to_ascii_lowercase()))
+    } else {
+        false
+    };
+    rsx! {
+        div {
+            class: "fixed left-1/2 -translate-x-1/2 z-40 max-w-[95vw] rounded-2xl border border-border bg-card/95 backdrop-blur-md shadow-xl px-4 py-2.5 flex flex-wrap items-center gap-2.5",
+            style: "bottom: calc(var(--mobile-nav-bottom-offset, 0px) + var(--persistent-player-offset, 0px) + 1rem);",
+            span { class: "text-xs font-semibold text-foreground",
+                "{count} selected"
+            }
+            div { class: "h-4 w-px bg-border" }
+            button {
+                r#type: "button",
+                class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold transition cursor-pointer",
+                onclick: move |_| on_mirror_selected.call(()),
+                LayersIcon { class: "w-3.5 h-3.5".to_string() }
+                "Mirror Selected"
+            }
+            if confirming {
+                span { class: "text-[11px] text-amber-600 dark:text-amber-400 font-medium",
+                    if selected_has_refs {
+                        "Includes referenced blobs! Confirm?"
+                    } else {
+                        "Delete from all servers?"
+                    }
+                }
+                button {
+                    r#type: "button",
+                    disabled: *bulk_deleting.read(),
+                    class: "px-3 py-1.5 rounded-xl bg-destructive text-destructive-foreground text-xs font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer",
+                    onclick: move |_| on_bulk_delete.call(()),
+                    if *bulk_deleting.read() { "Deleting…" } else { "Yes, Delete" }
+                }
+            } else {
+                button {
+                    r#type: "button",
+                    class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-destructive/12 text-destructive hover:bg-destructive/20 text-xs font-semibold transition cursor-pointer",
+                    onclick: move |_| confirm_bulk_delete.set(true),
+                    TrashIcon { class: "w-3.5 h-3.5".to_string() }
+                    "Delete"
+                }
+            }
+            button {
+                r#type: "button",
+                class: "px-2.5 py-1.5 rounded-xl text-xs text-muted-foreground hover:text-foreground transition cursor-pointer",
+                onclick: move |_| on_clear_selection.call(()),
+                "Cancel"
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,8 +189,11 @@ pub fn BlossomPage() -> Element {
     let mut sort_mode = use_signal(|| BlossomSort::Newest);
     let mut search_query = use_signal(String::new);
 
-    // Fine-grained multi-select store (`HashMap<String, ()>`).
-    let selection = use_store(BlossomSelection::default);
+    // O(1) per-key multi-select store (`EntityMap<String, ()>`) so toggling one card
+    // never clones the whole selection map or re-renders unrelated cards.
+    let selection = use_store(|| EntityMap::<String, ()>::new(MAX_BLOSSOM_SELECTION_ENTRIES));
+    let mut selected_count = use_signal(|| 0usize);
+    let mut selection_rev = use_signal(|| 0u64);
 
     // O(1) active inspected blob highlight via `use_set_compare`.
     let mut inspected_item = use_signal(|| None::<MediaItem>);
@@ -206,12 +337,6 @@ pub fn BlossomPage() -> Element {
         }
     }
 
-    let selected_map = selection.selected().read().clone();
-    let selected_count = selected_map.len();
-    let selected_has_refs = selected_map
-        .keys()
-        .any(|sha| referenced_hashes.contains(&sha.to_ascii_lowercase()));
-
     let handle_refresh = move |_| {
         let req = stale.bump();
         spawn(async move {
@@ -226,32 +351,38 @@ pub fn BlossomPage() -> Element {
     };
 
     let handle_toggle_select = move |sha: String| {
-        let mut sel_store = selection.selected();
-        let mut map = sel_store.write();
-        if let std::collections::hash_map::Entry::Occupied(entry) = map.entry(sha.clone()) {
-            entry.remove();
-        } else {
-            map.insert(sha, ());
+        if selection.remove_entry(&sha).is_some() {
+            selected_count.with_mut(|c| *c = c.saturating_sub(1));
+        } else if selection.insert_entry(sha, ()) {
+            selected_count.with_mut(|c| *c = c.saturating_add(1));
         }
+        selection_rev.with_mut(|r| *r = r.wrapping_add(1));
         confirm_bulk_delete.set(false);
     };
 
     let visible_shas: Vec<String> = filtered_items.iter().map(|i| i.sha256.clone()).collect();
     let handle_select_visible = move |_| {
-        let mut sel_store = selection.selected();
-        let mut map = sel_store.write();
+        let mut added = 0usize;
         for sha in &visible_shas {
-            map.insert(sha.clone(), ());
+            if selection.insert_entry(sha.clone(), ()) {
+                added += 1;
+            }
+        }
+        if added > 0 {
+            selected_count.with_mut(|c| *c = c.saturating_add(added));
+            selection_rev.with_mut(|r| *r = r.wrapping_add(1));
         }
     };
 
-    let handle_clear_selection = move |_| {
-        selection.selected().write().clear();
+    let handle_clear_selection = move |()| {
+        selection.clear_entries();
+        selected_count.set(0);
+        selection_rev.with_mut(|r| *r = r.wrapping_add(1));
         confirm_bulk_delete.set(false);
     };
 
-    let handle_mirror_selected = move |_| {
-        let selected: Vec<String> = selection.selected().peek().keys().cloned().collect();
+    let handle_mirror_selected = move |()| {
+        let selected: HashSet<String> = selection.snapshot_entries().into_keys().collect();
         let all_items = MEDIA_ITEMS.peek().clone();
         let srvs = blossom_store::get_servers();
         for item in all_items
@@ -273,14 +404,16 @@ pub fn BlossomPage() -> Element {
                 }
             }
         }
-        selection.selected().write().clear();
+        selection.clear_entries();
+        selected_count.set(0);
+        selection_rev.with_mut(|r| *r = r.wrapping_add(1));
     };
 
-    let handle_bulk_delete = move |_| {
+    let handle_bulk_delete = move |()| {
         if *bulk_deleting.peek() {
             return;
         }
-        let hashes: Vec<String> = selection.selected().peek().keys().cloned().collect();
+        let hashes: Vec<String> = selection.snapshot_entries().into_keys().collect();
         if hashes.is_empty() {
             return;
         }
@@ -288,7 +421,9 @@ pub fn BlossomPage() -> Element {
         spawn(async move {
             match blossom_store::delete_files(&hashes).await {
                 Ok(_) => {
-                    selection.selected().write().clear();
+                    selection.clear_entries();
+                    selected_count.set(0);
+                    selection_rev.with_mut(|r| *r = r.wrapping_add(1));
                     confirm_bulk_delete.set(false);
                 }
                 Err(e) => {
@@ -744,9 +879,10 @@ pub fn BlossomPage() -> Element {
                             }
                         }
                     } else if prefs.view_mode == BlossomViewMode::Table {
-                        BlobTable {
+                        BlossomTableHost {
                             items: filtered_items.clone(),
-                            selected_keys: selected_map.clone(),
+                            selection,
+                            selection_rev,
                             referenced_hashes: referenced_hashes.clone(),
                             active_sha: inspected_item.read().as_ref().map(|i| i.sha256.clone()),
                             total_servers,
@@ -757,14 +893,13 @@ pub fn BlossomPage() -> Element {
                         div { class: "grid {grid_cols_cls}",
                             for item in filtered_items.iter() {
                                 {
-                                    let is_selected = selected_map.contains_key(&item.sha256);
                                     let is_unused = !referenced_hashes.contains(&item.sha256.to_ascii_lowercase());
                                     rsx! {
-                                        BlobCard {
+                                        SelectableBlobCard {
                                             key: "{item.sha256}",
                                             item: item.clone(),
+                                            selection,
                                             active_compare,
-                                            is_selected,
                                             is_unused,
                                             total_servers,
                                             on_toggle_select: handle_toggle_select,
@@ -778,53 +913,17 @@ pub fn BlossomPage() -> Element {
                 }
             }
 
-            // Mobile-safe sticky Bulk Action Bar
-            if selected_count > 0 {
-                div {
-                    class: "fixed left-1/2 -translate-x-1/2 z-40 max-w-[95vw] rounded-2xl border border-border bg-card/95 backdrop-blur-md shadow-xl px-4 py-2.5 flex flex-wrap items-center gap-2.5",
-                    style: "bottom: calc(var(--mobile-nav-bottom-offset, 0px) + var(--persistent-player-offset, 0px) + 1rem);",
-                    span { class: "text-xs font-semibold text-foreground",
-                        "{selected_count} selected"
-                    }
-                    div { class: "h-4 w-px bg-border" }
-                    button {
-                        r#type: "button",
-                        class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold transition cursor-pointer",
-                        onclick: handle_mirror_selected,
-                        LayersIcon { class: "w-3.5 h-3.5".to_string() }
-                        "Mirror Selected"
-                    }
-                    if *confirm_bulk_delete.read() {
-                        span { class: "text-[11px] text-amber-600 dark:text-amber-400 font-medium",
-                            if selected_has_refs {
-                                "Includes referenced blobs! Confirm?"
-                            } else {
-                                "Delete from all servers?"
-                            }
-                        }
-                        button {
-                            r#type: "button",
-                            disabled: *bulk_deleting.read(),
-                            class: "px-3 py-1.5 rounded-xl bg-destructive text-destructive-foreground text-xs font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer",
-                            onclick: handle_bulk_delete,
-                            if *bulk_deleting.read() { "Deleting…" } else { "Yes, Delete" }
-                        }
-                    } else {
-                        button {
-                            r#type: "button",
-                            class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-destructive/12 text-destructive hover:bg-destructive/20 text-xs font-semibold transition cursor-pointer",
-                            onclick: move |_| confirm_bulk_delete.set(true),
-                            TrashIcon { class: "w-3.5 h-3.5".to_string() }
-                            "Delete"
-                        }
-                    }
-                    button {
-                        r#type: "button",
-                        class: "px-2.5 py-1.5 rounded-xl text-xs text-muted-foreground hover:text-foreground transition cursor-pointer",
-                        onclick: handle_clear_selection,
-                        "Cancel"
-                    }
-                }
+            // Mobile-safe sticky Bulk Action Bar (isolated so toggling selection
+            // never forces BlossomPage or unrelated BlobCards to re-render)
+            BlossomBulkActionBar {
+                selection,
+                selected_count,
+                selection_rev,
+                confirm_bulk_delete,
+                bulk_deleting,
+                on_mirror_selected: handle_mirror_selected,
+                on_bulk_delete: handle_bulk_delete,
+                on_clear_selection: handle_clear_selection,
             }
 
             // Floating BlossomSyncQueue Progress Pill
@@ -873,7 +972,10 @@ pub fn BlossomPage() -> Element {
                     item,
                     on_close: move |_| inspected_item.set(None),
                     on_deleted: move |sha: String| {
-                        selection.selected().write().remove(&sha);
+                        if selection.remove_entry(&sha).is_some() {
+                            selected_count.with_mut(|c| *c = c.saturating_sub(1));
+                            selection_rev.with_mut(|r| *r = r.wrapping_add(1));
+                        }
                         inspected_item.set(None);
                     },
                 }

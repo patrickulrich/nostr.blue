@@ -294,8 +294,12 @@ fn should_schedule_mostro_slot() -> bool {
 /// preventing non-Mostro sessions from spuriously settling `MOSTRO_SLOT` to
 /// `Failed` on exit.
 pub fn mark_load_scheduled() {
+    mark_load_scheduled_with(should_schedule_mostro_slot());
+}
+
+fn mark_load_scheduled_with(schedule_mostro: bool) {
     *MAIN_SLOT.load_state.write() = Nip78LoadState::Loading;
-    if should_schedule_mostro_slot() {
+    if schedule_mostro {
         *MOSTRO_SLOT.load_state.write() = Nip78LoadState::Loading;
     }
 }
@@ -376,7 +380,7 @@ mod tests {
             assert!(matches!(*MOSTRO_SLOT.load_state.peek(), Nip78LoadState::Pending));
             let session_gen = crate::stores::auth_store::session_generation();
             mark_post_login_started(session_gen);
-            mark_load_scheduled();
+            mark_load_scheduled_with(false);
             assert!(MAIN_SLOT.load_state.peek().is_loading());
             // Without Mostro activated/local state, MOSTRO_SLOT is not spuriously
             // marked Loading/Failed.

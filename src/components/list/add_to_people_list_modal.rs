@@ -74,23 +74,19 @@ pub fn AddToPeopleListModal(props: AddToPeopleListModalProps) -> Element {
             }
         });
     }));
-    let person_pubkey_for_display = props.person_pubkey.clone();
-    let person_name = use_memo(move || {
+    let person_name = use_memo(use_reactive((&props.person_pubkey,), move |(pk,)| {
         person_metadata
             .read()
             .as_ref()
             .and_then(crate::stores::profiles::display_name_or_name)
             .unwrap_or_else(|| {
-                if person_pubkey_for_display.chars().count() >= 12 {
-                    person_pubkey_for_display
-                        .chars()
-                        .take(12)
-                        .collect::<String>()
+                if pk.chars().count() >= 12 {
+                    pk.chars().take(12).collect::<String>()
                 } else {
-                    person_pubkey_for_display.clone()
+                    pk.clone()
                 }
             })
-    });
+    }));
     let on_close = props.on_close;
     let on_added = props.on_added;
     let person_pk = props.person_pubkey.clone();

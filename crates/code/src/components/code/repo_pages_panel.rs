@@ -14,7 +14,26 @@ use crate::utils::nips::nip5a::{
     KNOWN_GATEWAYS,
 };
 use dioxus::prelude::*;
+use nostrblue_protocol::nsite::is_valid_nsite_d_tag;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
+
+/// Validate a NIP-5A named-site `d`-tag against protocol DNS-label rules and
+/// reserved gateway identifiers. Returns `Some(error_message)` when invalid.
+fn validate_nsite_slug(d_tag: &str) -> Option<String> {
+    if !is_valid_nsite_d_tag(d_tag) {
+        Some(format!(
+            "'{}' is not a valid NIP-5A site identifier (1–13 lowercase letters, digits, or hyphens)",
+            d_tag
+        ))
+    } else if is_reserved_slug(d_tag) {
+        Some(format!(
+            "'{}' is a reserved site identifier — choose a different Site Name",
+            d_tag
+        ))
+    } else {
+        None
+    }
+}
 
 #[component]
 pub fn RepoPagesPanel(
@@ -30,7 +49,6 @@ pub fn RepoPagesPanel(
     let mut deleting = use_signal(|| false);
     let mut show_delete_confirm = use_signal(|| false);
     let mut slug_input = use_signal(String::new);
-    let mut slug_error = use_signal(|| None::<String>);
     let mut message = use_signal(|| None::<String>);
     let mut progress_text = use_signal(|| None::<String>);
     let mut gateway = use_signal(|| DEFAULT_GATEWAY.to_string());
@@ -38,6 +56,7 @@ pub fn RepoPagesPanel(
 
     let repo_display = repo.display_name().to_string();
     let default_dtag = slug_to_nsite_dtag(&repo_display);
+    let default_dtag_valid = validate_nsite_slug(&default_dtag).is_none();
     let pubkey = repo.pubkey.clone();
     let effective_dtag = {
         let input = slug_input.read();
@@ -47,15 +66,28 @@ pub fn RepoPagesPanel(
             slug_to_nsite_dtag(&input)
         }
     };
-    let site_url = build_nsite_url(&gateway.read(), &pubkey, Some(&effective_dtag));
+    let slug_error = validate_nsite_slug(&effective_dtag);
+    let site_url = slug_error
+        .is_none()
+        .then(|| build_nsite_url(&gateway.read(), &pubkey, Some(&effective_dtag)));
 
     let pk_for_effect = pubkey.clone();
     let dtag_for_effect = effective_dtag.clone();
-    use_effect(use_reactive!(|(pk_for_effect, dtag_for_effect)| {
+    let slug_valid_for_effect = slug_error.is_none();
+    use_effect(use_reactive!(|(
+        pk_for_effect,
+        dtag_for_effect,
+        slug_valid_for_effect
+    )| {
         if !*CLIENT_INITIALIZED.read() {
             return;
         }
         let stamp = fetch_guard.bump();
+        if !slug_valid_for_effect {
+            manifest.set(None);
+            loading.set(false);
+            return;
+        }
         let pk = pk_for_effect.clone();
         let dt = dtag_for_effect.clone();
         loading.set(true);
@@ -77,8 +109,13 @@ pub fn RepoPagesPanel(
         && has_signer
         && !*publishing.read()
         && !*deleting.read()
-        && slug_error.read().is_none()
+        && slug_error.is_none()
         && !effective_dtag.is_empty();
+    let input_placeholder = if default_dtag_valid {
+        default_dtag.clone()
+    } else {
+        "Choose a non-reserved site name".to_string()
+    };
 
     let naddr_publish = naddr.clone();
     let dtag_publish = effective_dtag.clone();
@@ -95,7 +132,7 @@ pub fn RepoPagesPanel(
                 }
             }
 
-            if let Some(err) = slug_error.read().as_ref() {
+            if let Some(ref err) = slug_error {
                 div { class: "text-sm px-3 py-2 rounded-xl bg-destructive/15 text-destructive",
                     "{err}"
                 }
@@ -135,21 +172,10 @@ pub fn RepoPagesPanel(
                     }
                     input {
                         class: "w-full bg-background border border-border rounded-xl px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary/50",
-                        placeholder: "{default_dtag}",
+                        placeholder: "{input_placeholder}",
                         value: "{slug_input}",
                         oninput: move |e| {
-                            let val = e.value();
-                            slug_input.set(val.clone());
-                            let candidate = if val.trim().is_empty() {
-                                default_dtag.clone()
-                            } else {
-                                slug_to_nsite_dtag(&val)
-                            };
-                            if is_reserved_slug(&candidate) {
-                                slug_error.set(Some(format!("'{}' is a reserved site identifier", candidate)));
-                            } else {
-                                slug_error.set(None);
-                            }
+                            slug_input.set(e.value());
                         },
                     }
                     p { class: "text-xs text-muted-foreground font-mono",
@@ -176,40 +202,46 @@ pub fn RepoPagesPanel(
                 label { class: "text-xs font-medium text-muted-foreground uppercase tracking-wide",
                     "Live URL"
                 }
-                div { class: "flex items-center gap-2 p-2 rounded-xl bg-muted/50 border border-border/60",
-                    if let Some(href) = crate::utils::validation::safe_external_href(&site_url) {
-                        a {
-                            href: "{href}",
-                            target: "_blank",
-                            rel: "noopener noreferrer",
-                            class: "text-sm text-primary hover:underline truncate flex-1 font-mono",
-                            "{site_url}"
-                        }
-                    } else {
-                        span { class: "text-sm text-muted-foreground truncate flex-1 font-mono", "{site_url}" }
-                    }
-                    button {
-                        r#type: "button",
-                        aria_label: "Copy site URL",
-                        title: "Copy URL",
-                        class: "p-1.5 hover:bg-accent rounded-lg transition text-muted-foreground hover:text-foreground cursor-pointer shrink-0",
-                        onclick: {
-                            let url = site_url.clone();
-                            move |_| {
-                                let url = url.clone();
-                                spawn(async move {
-                                    match crate::platform::clipboard::copy_to_clipboard(&url).await {
-                                        Ok(_) => {
-                                            toast.success("Copied Pages URL".to_string(), ToastOptions::new());
-                                        }
-                                        Err(e) => {
-                                            toast.error(format!("Copy failed: {}", e), ToastOptions::new());
-                                        }
-                                    }
-                                });
+                if let Some(ref resolved_url) = site_url {
+                    div { class: "flex items-center gap-2 p-2 rounded-xl bg-muted/50 border border-border/60",
+                        if let Some(href) = crate::utils::validation::safe_external_href(resolved_url) {
+                            a {
+                                href: "{href}",
+                                target: "_blank",
+                                rel: "noopener noreferrer",
+                                class: "text-sm text-primary hover:underline truncate flex-1 font-mono",
+                                "{resolved_url}"
                             }
-                        },
-                        CopyIcon { class: "w-4 h-4".to_string() }
+                        } else {
+                            span { class: "text-sm text-muted-foreground truncate flex-1 font-mono", "{resolved_url}" }
+                        }
+                        button {
+                            r#type: "button",
+                            aria_label: "Copy site URL",
+                            title: "Copy URL",
+                            class: "p-1.5 hover:bg-accent rounded-lg transition text-muted-foreground hover:text-foreground cursor-pointer shrink-0",
+                            onclick: {
+                                let url = resolved_url.clone();
+                                move |_| {
+                                    let url = url.clone();
+                                    spawn(async move {
+                                        match crate::platform::clipboard::copy_to_clipboard(&url).await {
+                                            Ok(_) => {
+                                                toast.success("Copied Pages URL".to_string(), ToastOptions::new());
+                                            }
+                                            Err(e) => {
+                                                toast.error(format!("Copy failed: {}", e), ToastOptions::new());
+                                            }
+                                        }
+                                    });
+                                }
+                            },
+                            CopyIcon { class: "w-4 h-4".to_string() }
+                        }
+                    }
+                } else {
+                    div { class: "p-2 rounded-xl bg-muted/30 border border-border/60 text-xs text-muted-foreground",
+                        "Choose a valid, non-reserved site name to preview the live URL."
                     }
                 }
             }
@@ -231,6 +263,9 @@ pub fn RepoPagesPanel(
                         onclick: move |_| {
                             let naddr = naddr_publish.clone();
                             let dtag = dtag_publish.clone();
+                            if validate_nsite_slug(&dtag).is_some() {
+                                return;
+                            }
                             let title = title_publish.clone();
                             let source = source_url.clone();
                             let pk_refresh = pk_after_publish.clone();
@@ -353,6 +388,33 @@ pub fn RepoPagesPanel(
                     }
                 },
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_nsite_slug_rejects_reserved_and_invalid_dtags() {
+        for reserved in ["www", "api", "pages", "nostr", "wallet", "api-v2"] {
+            assert!(
+                validate_nsite_slug(reserved).is_some(),
+                "expected reserved slug '{reserved}' to be rejected"
+            );
+        }
+        for invalid in ["", "UPPER", "-lead", "trail-", "has space", "too-long-identifier"] {
+            assert!(
+                validate_nsite_slug(invalid).is_some(),
+                "expected invalid NIP-5A d-tag '{invalid}' to be rejected"
+            );
+        }
+        for valid in ["my-app", "docs", "site123", "blog"] {
+            assert!(
+                validate_nsite_slug(valid).is_none(),
+                "expected valid slug '{valid}' to be accepted"
+            );
         }
     }
 }

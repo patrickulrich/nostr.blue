@@ -55,6 +55,11 @@ jobs:
       - name: Cargo check
         run: cargo check --workspace --target wasm32-unknown-unknown
 
+      - name: Cargo check (release WASM, -D warnings)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check --workspace --release --target wasm32-unknown-unknown
+
       - name: Clippy (lazy Scruple SDK WASM)
         run: cargo clippy --manifest-path crates/scruple-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
 
@@ -374,6 +379,7 @@ jobs:
           cargo clippy -p nostrblue-events-places --no-default-features --features desktop,places,weather,scripture,cashu,marketplace,nests,external_payment_uris --all-targets -- -D warnings
           cargo clippy -p nostrblue-cashu-engine --no-default-features --features native --all-targets -- -D warnings
           cargo clippy -p nostrblue-wallets-ui --no-default-features --features desktop,cashu,cashu_native,scruple,scruple_native,bch,bch_native,spark,spark_native,marketplace,mostro,external_payment_uris --all-targets -- -D warnings
+          cargo clippy -p nostrblue-marmot-ui --no-default-features --features desktop,external_payment_uris --all-targets -- -D warnings
           cargo clippy --no-default-features --features desktop --all-targets -- -D warnings
 
       - name: Clippy wasm
@@ -408,6 +414,7 @@ jobs:
           cargo test -p nostrblue-events-places --no-default-features --features desktop,places,weather,scripture,cashu,marketplace,nests,external_payment_uris
           cargo test -p nostrblue-cashu-engine --no-default-features --features native
           cargo test -p nostrblue-wallets-ui --no-default-features --features desktop,cashu,cashu_native,scruple,scruple_native,bch,bch_native,spark,spark_native,marketplace,mostro,external_payment_uris
+          cargo test -p nostrblue-marmot-ui --no-default-features --features desktop,external_payment_uris
           # After Phase 1A/1B vertical extraction, single-process desktop test
           # peak RSS dropped from ~15.1 GiB to ~7.35 GiB (measured). Build the
           # dep tree in parallel first, then cap root test-binary jobs at 2.

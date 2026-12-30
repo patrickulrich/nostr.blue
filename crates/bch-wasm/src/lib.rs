@@ -239,18 +239,20 @@ async fn dispatch_request(req: BchWorkerRequest) -> Result<BchWorkerResponse, St
             legacy_storage_key,
         } => {
             let cell = engine_cell();
+            // Hold the async `ENGINE` mutex across IndexedDB migration and
+            // `BchWalletEngine::load_or_create` so concurrent `Init`, `Sync`,
+            // `Shutdown`, and `PurgeAccountBlobs` requests serialize cleanly
+            // instead of racing on an uninitialized `None` slot or double-loading.
+            let mut guard = cell.lock().await;
+            if let Some(holder) = guard.as_ref()
+                && holder.owner_pubkey == owner_pubkey
+                && holder.seed_fingerprint == seed_fingerprint
             {
-                let mut guard = cell.lock().await;
-                if let Some(holder) = guard.as_ref()
-                    && holder.owner_pubkey == owner_pubkey
-                    && holder.seed_fingerprint == seed_fingerprint
-                {
-                    return Ok(BchWorkerResponse::Snapshot {
-                        snapshot: holder.engine.projected_snapshot(),
-                    });
-                }
-                *guard = None;
+                return Ok(BchWorkerResponse::Snapshot {
+                    snapshot: holder.engine.projected_snapshot(),
+                });
             }
+            *guard = None;
 
             let storage = Arc::new(WorkerIdbBchStorage);
             let clock = Arc::new(WorkerBchClock);
@@ -280,7 +282,6 @@ async fn dispatch_request(req: BchWorkerRequest) -> Result<BchWorkerResponse, St
             .map_err(|e| e.to_string())?;
 
             let snapshot = engine.projected_snapshot();
-            let mut guard = cell.lock().await;
             *guard = Some(WorkerBchHolder {
                 owner_pubkey,
                 seed_fingerprint,
@@ -760,13 +761,15 @@ async fn dispatch_request(req: BchWorkerRequest) -> Result<BchWorkerResponse, St
             Ok(BchWorkerResponse::Verification { verification })
         }
         BchWorkerRequest::PurgeAccountBlobs { base_prefix } => {
+            let cell = engine_cell();
+            let _guard = cell.lock().await;
             delete_prefix_blobs(&base_prefix).await?;
             Ok(BchWorkerResponse::Ok)
         }
         BchWorkerRequest::Shutdown => {
-            fulcrum_worker_ws::disconnect_fulcrum_ws().await;
             let cell = engine_cell();
             let mut guard = cell.lock().await;
+            fulcrum_worker_ws::disconnect_fulcrum_ws().await;
             *guard = None;
             Ok(BchWorkerResponse::Ok)
         }

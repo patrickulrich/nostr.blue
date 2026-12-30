@@ -1401,6 +1401,7 @@ pub mod mostro_storage_keys {
     pub const LEGACY_IDENTITY_EPOCH: &str = "mostro_identity_epoch";
     pub const LEGACY_INDEX_FLOOR_INDEX: &str = "mostro/index_floor_index";
     pub const LEGACY_PENDING_NEXT_TRADES: &str = "mostro_pending_next_trades_v1";
+    pub const LEGACY_PENDING_DEEPLINK: &str = "mostro_pending_deeplink";
 
     pub fn normalize_account(account_pubkey: Option<&str>) -> Option<String> {
         account_pubkey
@@ -1534,6 +1535,7 @@ pub mod mostro_storage_keys {
             LEGACY_KNOWN_DAEMONS,
             LEGACY_HAS_BLOCKERS,
             LEGACY_PENDING_NEXT_TRADES,
+            LEGACY_PENDING_DEEPLINK,
         ] {
             let _ = storage::delete(legacy);
         }
@@ -2683,5 +2685,28 @@ mod messaging_badge_tests {
 
         clear_pending_vertical_pref(KEY_WEATHER);
         clear_pending_vertical_pref(KEY_SHOPPER);
+    }
+
+    #[cfg(all(feature = "mostro", feature = "native"))]
+    #[test]
+    fn sweep_mostro_storage_clears_pending_deeplink() {
+        let _ = nostrblue_platform::storage::set(
+            mostro_storage_keys::LEGACY_PENDING_DEEPLINK,
+            &"mostro:order-123".to_string(),
+        );
+        assert_eq!(
+            nostrblue_platform::storage::get::<String>(mostro_storage_keys::LEGACY_PENDING_DEEPLINK)
+                .ok()
+                .as_deref(),
+            Some("mostro:order-123")
+        );
+
+        mostro_storage_keys::sweep_mostro_storage_for_account(Some(&"aa".repeat(32)));
+
+        assert!(
+            nostrblue_platform::storage::get::<String>(mostro_storage_keys::LEGACY_PENDING_DEEPLINK)
+                .is_err(),
+            "logout storage sweep must clear mostro_pending_deeplink"
+        );
     }
 }

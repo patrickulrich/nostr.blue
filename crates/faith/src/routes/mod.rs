@@ -35,7 +35,7 @@ use crate::hooks::use_stale_guard;
 use crate::route_paths;
 use crate::services::bible_api::{
     bible_book_display_name, parse_bible_reference, verse_to_plain_text, VerseCategoryDetail,
-    VerseOfTheDayPick,
+    VerseCategoryVerse, VerseOfTheDayPick,
 };
 use crate::services::quran_api::{parse_quran_reference, pick_daily_ayah, DailyAyahRef};
 use crate::stores::bible_store::{
@@ -1566,6 +1566,23 @@ fn JuzCard(juz: u32) -> Element {
 
 // ── BIBLE TOPICAL CATEGORIES PANEL (750+ PASSAGES) ─────────────────────────
 
+/// Whether a topical Bible passage is active in `current_year` according to
+/// the Free Use Bible API `addedIn` / `removedIn` year lifecycle fields.
+fn is_topic_verse_active(verse: &VerseCategoryVerse, current_year: i32) -> bool {
+    verse.added_in.is_none_or(|added| added <= current_year)
+        && verse.removed_in.is_none_or(|removed| current_year < removed)
+}
+
+fn filter_active_topic_verses(
+    verses: &[VerseCategoryVerse],
+    current_year: i32,
+) -> Vec<&VerseCategoryVerse> {
+    verses
+        .iter()
+        .filter(|v| is_topic_verse_active(v, current_year))
+        .collect()
+}
+
 #[component]
 fn BibleTopicsPanel(accent_pill: &'static str) -> Element {
     let mut selected_cat = use_signal(|| None::<String>);
@@ -1660,40 +1677,55 @@ fn BibleTopicsPanel(accent_pill: &'static str) -> Element {
                     }
                 }
             } else if let Some(Ok(detail)) = cat_detail.read().as_ref() {
-                div { class: "space-y-3",
-                    if !detail.description.is_empty() {
-                        p { class: "text-sm text-muted-foreground", "{detail.description}" }
-                    }
-                    div { class: "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3",
-                        for (idx, v) in detail.verses.iter().enumerate() {
-                            {
-                                let b_name = bible_book_display_name(&v.book);
-                                let ref_label = match v.end_verse {
-                                    Some(ev) if ev > v.verse => {
-                                        format!("{b_name} {}:{}-{ev}", v.chapter, v.verse)
-                                    }
-                                    _ => format!("{b_name} {}:{}", v.chapter, v.verse),
-                                };
-                                rsx! {
-                                    Link {
-                                        key: "{detail.id}-{idx}",
-                                        to: route_paths::faith_bible_chapter(
-                                            &current_trans,
-                                            &v.book,
-                                            v.chapter,
-                                            Some(v.verse),
-                                        ),
-                                        class: "p-3.5 rounded-xl bg-card border border-border hover:border-amber-500/50 hover:bg-accent/30 transition flex items-center justify-between gap-2",
-                                        div {
-                                            p { class: "font-semibold text-sm text-foreground",
-                                                "{ref_label}"
+                {
+                    let (current_year, _, _) =
+                        crate::services::bible_api::date_parts_from_unix_secs(
+                            crate::platform::timestamp::now_secs(),
+                        );
+                    let active_verses = filter_active_topic_verses(&detail.verses, current_year);
+                    rsx! {
+                        div { class: "space-y-3",
+                            if !detail.description.is_empty() {
+                                p { class: "text-sm text-muted-foreground", "{detail.description}" }
+                            }
+                            if active_verses.is_empty() {
+                                p { class: "text-sm text-muted-foreground",
+                                    "No active passages in this topic."
+                                }
+                            } else {
+                                div { class: "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3",
+                                    for (idx, v) in active_verses.into_iter().enumerate() {
+                                        {
+                                            let b_name = bible_book_display_name(&v.book);
+                                            let ref_label = match v.end_verse {
+                                                Some(ev) if ev > v.verse => {
+                                                    format!("{b_name} {}:{}-{ev}", v.chapter, v.verse)
+                                                }
+                                                _ => format!("{b_name} {}:{}", v.chapter, v.verse),
+                                            };
+                                            rsx! {
+                                                Link {
+                                                    key: "{detail.id}-{idx}",
+                                                    to: route_paths::faith_bible_chapter(
+                                                        &current_trans,
+                                                        &v.book,
+                                                        v.chapter,
+                                                        Some(v.verse),
+                                                    ),
+                                                    class: "p-3.5 rounded-xl bg-card border border-border hover:border-amber-500/50 hover:bg-accent/30 transition flex items-center justify-between gap-2",
+                                                    div {
+                                                        p { class: "font-semibold text-sm text-foreground",
+                                                            "{ref_label}"
+                                                        }
+                                                        p { class: "text-xs text-muted-foreground mt-0.5",
+                                                            "Read in {current_trans}"
+                                                        }
+                                                    }
+                                                    span { class: "text-xs font-semibold text-amber-700 dark:text-amber-400 shrink-0",
+                                                        "Open →"
+                                                    }
+                                                }
                                             }
-                                            p { class: "text-xs text-muted-foreground mt-0.5",
-                                                "Read in {current_trans}"
-                                            }
-                                        }
-                                        span { class: "text-xs font-semibold text-amber-700 dark:text-amber-400 shrink-0",
-                                            "Open →"
                                         }
                                     }
                                 }
@@ -1724,5 +1756,32 @@ mod tests {
             quran_chip_label(&accented),
             format!("{}...", "é".repeat(17))
         );
+    }
+
+    #[test]
+    fn filter_active_topic_verses_respects_removed_in_and_added_in() {
+        let mk = |book: &str, verse: u32, added_in: Option<i32>, removed_in: Option<i32>| {
+            VerseCategoryVerse {
+                book: book.to_string(),
+                chapter: 1,
+                verse,
+                end_verse: None,
+                added_in,
+                removed_in,
+            }
+        };
+        let verses = vec![
+            mk("PSA", 1, None, None),             // always active
+            mk("PSA", 2, Some(2024), None),       // active since 2024
+            mk("PSA", 3, Some(2024), Some(2025)), // removed in 2025
+            mk("PSA", 4, Some(2024), Some(2026)), // removed in 2026 (inactive in 2026)
+            mk("PSA", 5, Some(2024), Some(2027)), // still active in 2026
+            mk("PSA", 6, Some(2027), None),       // not yet added in 2026
+        ];
+        let active_2026: Vec<u32> = filter_active_topic_verses(&verses, 2026)
+            .into_iter()
+            .map(|v| v.verse)
+            .collect();
+        assert_eq!(active_2026, vec![1, 2, 5]);
     }
 }

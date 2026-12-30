@@ -17,8 +17,11 @@ use std::collections::{HashMap, HashSet};
 
 /// The coordinate a verified zap is credited to is the one its zap
 /// request names — never a tag on the receipt, which anyone may write.
+use crate::services::payments::lnurl::LNURL_CACHE_TEST_LOCK as PROVIDER_CACHE_TEST_LOCK;
+
 #[test]
 fn a_verified_zap_credits_the_coordinate_its_request_names() {
+    let _guard = PROVIDER_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::utils::nips::nip57_verify::fixtures::*;
     use lightning_invoice::Currency;
     use nostr::event::FinalizeEvent;
@@ -82,6 +85,7 @@ fn a_verified_zap_credits_the_coordinate_its_request_names() {
 /// author and rejects one bound to a different author with `TargetMismatch`.
 #[test]
 fn t1_verified_zap_to_binds_event_and_author() {
+    let _guard = PROVIDER_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::utils::nips::nip57_verify::fixtures::*;
     use lightning_invoice::Currency;
 
@@ -162,6 +166,7 @@ fn t2_pending_receipts_reverify_after_provider_key_resolves() {
         assert_eq!(initial.rejected, 0);
 
         // Now resolve provider key and reverify in memory.
+        let _guard = PROVIDER_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         seed_provider_key(&poll_author.public_key(), Some(provider.public_key()));
         let reverified = initial.pending_receipts.reverify(&poll_event, &initial);
         assert_eq!(reverified.pending, 0);
@@ -177,6 +182,7 @@ fn t2_pending_receipts_reverify_after_provider_key_resolves() {
 /// `poll_option` and increments `rejected` for missing or non-u32 `poll_option`.
 #[test]
 fn t3_classify_zap_poll_receipts_option_tag_validation() {
+    let _guard = PROVIDER_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::utils::nips::nip57_verify::fixtures::*;
     use lightning_invoice::Currency;
 
@@ -718,6 +724,7 @@ fn unverified_zap_receipt_does_not_increment_zap_count() {
 /// recipient on the note MUST be accepted.
 #[test]
 fn attacker_recipient_zap_for_victim_note_is_rejected_and_split_recipient_accepted() {
+    let _guard = PROVIDER_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::utils::nips::nip57_verify::fixtures::*;
     use lightning_invoice::Currency;
     use nostr::event::{EventBuilder, FinalizeEvent, Tag};
@@ -827,6 +834,7 @@ fn attacker_recipient_zap_for_victim_note_is_rejected_and_split_recipient_accept
 
 #[test]
 fn zap_poll_votes_tally_across_public_anonymous_and_private_visibilities() {
+    let _guard = PROVIDER_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::utils::nips::dip03;
     use crate::utils::nips::nip57_verify::fixtures::*;
     use crate::utils::nips::zap_poll::{build_zap_poll_event, ZapPoll, ZapPollBuildParams};

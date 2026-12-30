@@ -141,12 +141,66 @@ pub static LOCALE_OVERRIDE: GlobalSignal<Option<Locale>> = Signal::global(|| Non
 /// causing reactive `tr(...)` readers to re-render with translated strings.
 pub static LOCALE_CATALOG_VERSION: GlobalSignal<u64> = Signal::global(|| 0);
 
+/// Bounded exponential backoff for failed lazy locale catalog loads so a
+/// missing or unreachable catalog asset never triggers a network retry storm
+/// on every `tr()` render.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LocaleLoadBackoff {
+    consecutive_failures: u32,
+    next_retry_at_ms: u64,
+}
+
+const LOCALE_BACKOFF_INITIAL_MS: u64 = 2_000;
+const LOCALE_BACKOFF_MAX_MS: u64 = 5 * 60 * 1_000;
+
 static LOCALE_ASSET_URLS: LazyLock<Mutex<HashMap<Locale, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static LOADED_CATALOGS: LazyLock<RwLock<HashMap<Locale, HashMap<String, String>>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 static LOADING_LOCALES: LazyLock<Mutex<HashSet<Locale>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
+static FAILED_LOCALE_LOADS: LazyLock<Mutex<HashMap<Locale, LocaleLoadBackoff>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn locale_retry_delay_ms(consecutive_failures: u32) -> u64 {
+    if consecutive_failures == 0 {
+        return 0;
+    }
+    let shift = consecutive_failures.saturating_sub(1).min(16);
+    LOCALE_BACKOFF_INITIAL_MS
+        .saturating_mul(1u64 << shift)
+        .min(LOCALE_BACKOFF_MAX_MS)
+}
+
+fn should_defer_locale_load(state: Option<LocaleLoadBackoff>, now_ms: u64) -> bool {
+    state.is_some_and(|s| now_ms < s.next_retry_at_ms)
+}
+
+fn next_locale_load_backoff(prev: Option<LocaleLoadBackoff>, now_ms: u64) -> LocaleLoadBackoff {
+    let consecutive_failures = prev
+        .map(|s| s.consecutive_failures.saturating_add(1))
+        .unwrap_or(1);
+    let delay = locale_retry_delay_ms(consecutive_failures);
+    LocaleLoadBackoff {
+        consecutive_failures,
+        next_retry_at_ms: now_ms.saturating_add(delay),
+    }
+}
+
+fn record_locale_load_failure(locale: Locale, now_ms: u64) {
+    let mut failed = FAILED_LOCALE_LOADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev = failed.get(&locale).copied();
+    failed.insert(locale, next_locale_load_backoff(prev, now_ms));
+}
+
+fn clear_locale_load_failure(locale: Locale) {
+    FAILED_LOCALE_LOADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&locale);
+}
 
 /// Register the hashed Dioxus `asset!()` URL for a non-English locale JSON catalog.
 pub fn register_locale_asset_url(locale: Locale, url: String) {
@@ -157,6 +211,7 @@ pub fn register_locale_asset_url(locale: Locale, url: String) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(locale, url);
+    clear_locale_load_failure(locale);
 }
 
 fn locale_asset_url(locale: Locale) -> String {
@@ -169,7 +224,8 @@ fn locale_asset_url(locale: Locale) -> String {
 }
 
 /// Lazily fetch and cache the JSON catalog for a non-English locale.
-/// Safe to call repeatedly; concurrent loads for the same locale are deduplicated.
+/// Safe to call repeatedly; concurrent loads are deduplicated and failed loads
+/// back off exponentially so repeated `tr()` renders never spam fetches.
 pub fn ensure_locale_loaded(locale: Locale) {
     if locale == Locale::En {
         return;
@@ -181,6 +237,15 @@ pub fn ensure_locale_loaded(locale: Locale) {
     {
         return;
     }
+    let now_ms = crate::platform::timestamp::now_millis();
+    {
+        let failed = FAILED_LOCALE_LOADS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if should_defer_locale_load(failed.get(&locale).copied(), now_ms) {
+            return;
+        }
+    }
     {
         let mut inflight = LOADING_LOCALES.lock().unwrap_or_else(|e| e.into_inner());
         if !inflight.insert(locale) {
@@ -189,16 +254,27 @@ pub fn ensure_locale_loaded(locale: Locale) {
     }
     let url = locale_asset_url(locale);
     crate::platform::spawn::spawn_forever_catch_unwind("i18n_load_locale", async move {
-        struct Guard(Locale);
+        struct Guard {
+            locale: Locale,
+            succeeded: bool,
+        }
         impl Drop for Guard {
             fn drop(&mut self) {
+                // Record backoff BEFORE releasing `LOADING_LOCALES` so no render
+                // thread can observe an unguarded window between failure and backoff.
+                if !self.succeeded {
+                    record_locale_load_failure(self.locale, crate::platform::timestamp::now_millis());
+                }
                 LOADING_LOCALES
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .remove(&self.0);
+                    .remove(&self.locale);
             }
         }
-        let _guard = Guard(locale);
+        let mut guard = Guard {
+            locale,
+            succeeded: false,
+        };
         match crate::platform::dom::read_bundled_text_asset(&url).await {
             Ok(json) => match serde_json::from_str::<HashMap<String, String>>(&json) {
                 Ok(parsed) => {
@@ -206,6 +282,8 @@ pub fn ensure_locale_loaded(locale: Locale) {
                         .write()
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(locale, parsed);
+                    clear_locale_load_failure(locale);
+                    guard.succeeded = true;
                     if dioxus::core::Runtime::try_current().is_some() {
                         *LOCALE_CATALOG_VERSION.write() += 1;
                     }
@@ -303,12 +381,14 @@ pub fn apply_locale_from_settings(raw: Option<&str>) {
     if raw.eq_ignore_ascii_case(AUTO_LOCALE_VALUE) {
         let _ = storage::set_string(LOCALE_STORAGE_KEY, AUTO_LOCALE_VALUE);
         let resolved = detect_system_locale();
+        clear_locale_load_failure(resolved);
         *LOCALE_OVERRIDE.write() = None;
         *ACTIVE_LOCALE.write() = resolved;
         ensure_locale_loaded(resolved);
         apply_document_direction(resolved);
     } else if let Some(locale) = Locale::parse_code(raw) {
         let _ = storage::set_string(LOCALE_STORAGE_KEY, locale.code());
+        clear_locale_load_failure(locale);
         *LOCALE_OVERRIDE.write() = Some(locale);
         *ACTIVE_LOCALE.write() = locale;
         ensure_locale_loaded(locale);
@@ -328,6 +408,7 @@ pub fn set_locale_preference(choice: Option<Locale>) {
         log::warn!("Failed to persist locale preference to storage: {}", e);
     }
     let resolved = choice.unwrap_or_else(detect_system_locale);
+    clear_locale_load_failure(resolved);
     *LOCALE_OVERRIDE.write() = choice;
     *ACTIVE_LOCALE.write() = resolved;
     ensure_locale_loaded(resolved);
@@ -1019,6 +1100,60 @@ mod tests {
                     locale, expected_placeholders, actual_placeholders
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_locale_load_backoff_progression_cap_and_reset() {
+        assert_eq!(locale_retry_delay_ms(0), 0);
+        assert_eq!(locale_retry_delay_ms(1), 2_000);
+        assert_eq!(locale_retry_delay_ms(2), 4_000);
+        assert_eq!(locale_retry_delay_ms(3), 8_000);
+        assert_eq!(locale_retry_delay_ms(4), 16_000);
+        assert_eq!(locale_retry_delay_ms(5), 32_000);
+        assert_eq!(locale_retry_delay_ms(10), LOCALE_BACKOFF_MAX_MS);
+        assert_eq!(locale_retry_delay_ms(u32::MAX), LOCALE_BACKOFF_MAX_MS);
+
+        assert!(!should_defer_locale_load(None, 1_000));
+
+        let first = next_locale_load_backoff(None, 10_000);
+        assert_eq!(first.consecutive_failures, 1);
+        assert_eq!(first.next_retry_at_ms, 12_000);
+        assert!(should_defer_locale_load(Some(first), 10_000));
+        assert!(should_defer_locale_load(Some(first), 11_999));
+        assert!(!should_defer_locale_load(Some(first), 12_000));
+
+        let second = next_locale_load_backoff(Some(first), 12_000);
+        assert_eq!(second.consecutive_failures, 2);
+        assert_eq!(second.next_retry_at_ms, 16_000);
+        assert!(should_defer_locale_load(Some(second), 15_999));
+        assert!(!should_defer_locale_load(Some(second), 16_000));
+
+        // Saturating arithmetic protects against timestamp / failure overflow.
+        let saturated = next_locale_load_backoff(
+            Some(LocaleLoadBackoff {
+                consecutive_failures: u32::MAX,
+                next_retry_at_ms: u64::MAX,
+            }),
+            u64::MAX - 10,
+        );
+        assert_eq!(saturated.consecutive_failures, u32::MAX);
+        assert_eq!(saturated.next_retry_at_ms, u64::MAX);
+
+        // Stateful failure table records cooldown and clears cleanly on reset.
+        record_locale_load_failure(Locale::Ja, 50_000);
+        {
+            let failed = FAILED_LOCALE_LOADS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(should_defer_locale_load(failed.get(&Locale::Ja).copied(), 50_500));
+        }
+        clear_locale_load_failure(Locale::Ja);
+        {
+            let failed = FAILED_LOCALE_LOADS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(!should_defer_locale_load(failed.get(&Locale::Ja).copied(), 50_500));
         }
     }
 }

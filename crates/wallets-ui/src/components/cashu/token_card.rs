@@ -69,16 +69,14 @@ fn parse_token(token: &str) -> Option<ParsedTokenInfo> {
 /// - Wallet button (opens in external wallet)
 /// - Copy button (copies token to clipboard)
 #[component]
-pub fn CashuTokenCard(token: String) -> Element {
+pub fn CashuTokenCard(token: ReadSignal<String>) -> Element {
     let mut claim_state = use_signal(|| ClaimState::Idle);
     let mut confirm_untrusted_mint = use_signal(|| false);
     let mut copied = use_signal(|| false);
     let toast = consume_toast();
     let has_signer = use_memo(move || *HAS_SIGNER.read());
-    let token_for_memo = token.clone();
-    let parsed = use_memo(move || parse_token(&token_for_memo));
+    let parsed = use_memo(move || parse_token(&token.read()));
     let mut execute_claim = {
-        let token = token.clone();
         let unit_for_claim = parsed
             .read()
             .as_ref()
@@ -93,7 +91,7 @@ pub fn CashuTokenCard(token: String) -> Element {
                 return;
             }
             confirm_untrusted_mint.set(false);
-            let token = token.clone();
+            let token = token.peek().clone();
             let unit = unit_for_claim.clone();
             claim_state.set(ClaimState::Claiming);
             let session_gen = crate::stores::auth_store::session_generation();
@@ -161,12 +159,11 @@ pub fn CashuTokenCard(token: String) -> Element {
     };
     #[cfg(feature = "external_payment_uris")]
     let handle_wallet = {
-        let wallet_token = token.clone();
         let toast_api = toast;
         move |e: MouseEvent| {
             e.stop_propagation();
             // Standard Cashu URI scheme is `cashu:<token>` (not `cashu://`).
-            let url = format!("cashu:{}", wallet_token);
+            let url = format!("cashu:{}", token.peek());
             spawn_forever_catch_unwind("cashu_token_card_open_wallet", async move {
                 if let Err(err) = crate::platform::payto::open_payment_uri(&url).await {
                     log::warn!("Failed to open external Cashu wallet URI: {}", err);
@@ -179,11 +176,10 @@ pub fn CashuTokenCard(token: String) -> Element {
         }
     };
     let handle_copy = {
-        let token = token.clone();
         let toast_api = toast;
         move |e: MouseEvent| {
             e.stop_propagation();
-            let token = token.clone();
+            let token = token.peek().clone();
             spawn_forever_catch_unwind("cashu_token_card_copy", async move {
                 match copy_to_clipboard(&token).await {
                     Ok(_) => {

@@ -18,9 +18,12 @@ use dioxus::prelude::*;
 use nostrblue_ui::toast::consume_toast;
 
 fn duration_seconds(h: &str, m: &str, s: &str) -> u64 {
-    h.parse::<u64>().unwrap_or(0) * 3600
-        + m.parse::<u64>().unwrap_or(0) * 60
-        + s.parse::<u64>().unwrap_or(0)
+    h.trim()
+        .parse::<u64>()
+        .unwrap_or(0)
+        .saturating_mul(3600)
+        .saturating_add(m.trim().parse::<u64>().unwrap_or(0).saturating_mul(60))
+        .saturating_add(s.trim().parse::<u64>().unwrap_or(0))
 }
 
 #[component]
@@ -477,5 +480,22 @@ pub fn WorkoutNew() -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::duration_seconds;
+
+    #[test]
+    fn duration_seconds_computes_and_saturates_without_overflow() {
+        assert_eq!(duration_seconds("1", "30", "45"), 5445);
+        assert_eq!(duration_seconds(" 0 ", " 45 ", " 10 "), 2710);
+        assert_eq!(duration_seconds("", "invalid", "5"), 5);
+        assert_eq!(duration_seconds(&u64::MAX.to_string(), "1", "1"), u64::MAX);
+        assert_eq!(
+            duration_seconds("5124095576030431", "999999999999999999", "99"),
+            u64::MAX
+        );
     }
 }

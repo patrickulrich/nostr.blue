@@ -14,7 +14,7 @@
 //!   `POST /api/notify`.
 
 use dioxus::prelude::ReadableExt;
-use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use universal_time::Instant;
@@ -24,10 +24,37 @@ use crate::platform::storage;
 const LEGACY_PUSH_TOKEN_KEY: &str = "mostro_push_token";
 const LEGACY_PUSH_REGISTERED_TRADE_KEYS: &str = "mostro_push_registered_keys";
 const NOTIFY_DEBOUNCE: Duration = Duration::from_secs(10);
+const MAX_LAST_NOTIFY_ENTRIES: usize = 512;
 
-fn last_notify() -> &'static Mutex<HashMap<String, Instant>> {
-    static LAST: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
-    LAST.get_or_init(|| Mutex::new(HashMap::new()))
+fn last_notify() -> &'static Mutex<lru::LruCache<String, Instant>> {
+    static LAST: OnceLock<Mutex<lru::LruCache<String, Instant>>> = OnceLock::new();
+    LAST.get_or_init(|| {
+        Mutex::new(lru::LruCache::new(
+            NonZeroUsize::new(MAX_LAST_NOTIFY_ENTRIES)
+                .expect("MAX_LAST_NOTIFY_ENTRIES > 0"),
+        ))
+    })
+}
+
+fn record_notify_if_allowed(
+    cache: &mut lru::LruCache<String, Instant>,
+    pubkey: &str,
+    now: Instant,
+) -> bool {
+    if !notify_allowed(cache.peek(pubkey).copied(), now) {
+        return false;
+    }
+    if cache.len() >= cache.cap().get() {
+        while let Some((_, ts)) = cache.peek_lru() {
+            if notify_allowed(Some(*ts), now) {
+                cache.pop_lru();
+            } else {
+                break;
+            }
+        }
+    }
+    cache.put(pubkey.to_string(), now);
+    true
 }
 
 /// Pure, unit-testable debounce check.
@@ -74,10 +101,9 @@ pub async fn notify_peer(peer_pubkey_hex: &str) {
     {
         let mut last = last_notify().lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        if !notify_allowed(last.get(&pubkey).copied(), now) {
+        if !record_notify_if_allowed(&mut last, &pubkey, now) {
             return;
         }
-        last.insert(pubkey.clone(), now);
     }
 
     let url = format!("{server_url}/api/notify");
@@ -135,5 +161,38 @@ mod tests {
         assert!(!notify_allowed(Some(t0), t0 + Duration::from_secs(5)));
         assert!(notify_allowed(Some(t0), t0 + Duration::from_secs(10)));
         assert!(notify_allowed(Some(t0), t0 + Duration::from_secs(11)));
+    }
+
+    #[test]
+    fn test_record_notify_bounds_capacity_and_prunes_expired() {
+        let mut cache = lru::LruCache::new(NonZeroUsize::new(2).unwrap());
+        let t0 = Instant::now();
+        assert!(record_notify_if_allowed(&mut cache, "pk1", t0));
+        assert!(!record_notify_if_allowed(
+            &mut cache,
+            "pk1",
+            t0 + Duration::from_secs(3)
+        ));
+        assert!(record_notify_if_allowed(
+            &mut cache,
+            "pk2",
+            t0 + Duration::from_secs(1)
+        ));
+        // Inserting a third key within the debounce window evicts oldest (pk1) and stays capped.
+        assert!(record_notify_if_allowed(
+            &mut cache,
+            "pk3",
+            t0 + Duration::from_secs(2)
+        ));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.peek("pk1").is_none());
+        assert!(cache.peek("pk2").is_some());
+        assert!(cache.peek("pk3").is_some());
+
+        // After the debounce window expires, expired LRU entries are pruned on next insert.
+        let t_later = t0 + Duration::from_secs(20);
+        assert!(record_notify_if_allowed(&mut cache, "pk4", t_later));
+        assert_eq!(cache.len(), 1);
+        assert!(cache.peek("pk4").is_some());
     }
 }

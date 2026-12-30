@@ -250,11 +250,20 @@ pub async fn gift_wrap_with_seal(
     use nostr::nips::nip44;
     // Exactly what the receiver will parse: the JSON, with its event id.
     rumor.ensure_id();
+    // NIP-59 requires `seal.pubkey == rumor.pubkey`. Reusing `rumor.pubkey`
+    // avoids K+1 redundant `signer.get_public_key()` round-trips on NIP-46,
+    // NIP-55, and NIP-07 signers when fanning out NIP-17 DMs.
+    let sender_pubkey = rumor.pubkey;
     let seal_content = signer.nip44_encrypt(&receiver, &rumor.as_json()).await?;
     let seal_unsigned = EventBuilder::new(Kind::Seal, seal_content)
         .custom_created_at(tweaked_timestamp())
-        .finalize_unsigned(signer.get_public_key().await?);
+        .finalize_unsigned(sender_pubkey);
     let seal = signer.sign_event(seal_unsigned).await?;
+    if seal.pubkey != sender_pubkey {
+        return Err(
+            "NIP-59 seal pubkey mismatch: active signer pubkey != rumor pubkey".to_string(),
+        );
+    }
 
     let one_time = Keys::generate();
     let wrap_content = nip44::encrypt(
@@ -634,5 +643,81 @@ mod tests {
             .await
             .expect_err("rumor with tampered id must be rejected");
         assert!(err.contains("rumor id verification failed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn gift_wrap_reuses_rumor_pubkey_without_calling_get_public_key() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingSigner {
+            inner: Keys,
+            get_pubkey_calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl BlueSigner for CountingSigner {
+            async fn get_public_key(&self) -> Result<PublicKey, String> {
+                self.get_pubkey_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.inner.public_key())
+            }
+            async fn sign_event(&self, unsigned: UnsignedEvent) -> Result<Event, String> {
+                self.inner.sign_event(unsigned).await
+            }
+            async fn nip44_encrypt(
+                &self,
+                key: &PublicKey,
+                plaintext: &str,
+            ) -> Result<String, String> {
+                self.inner.nip44_encrypt(key, plaintext).await
+            }
+            async fn nip44_decrypt(
+                &self,
+                key: &PublicKey,
+                payload: &str,
+            ) -> Result<String, String> {
+                self.inner.nip44_decrypt(key, payload).await
+            }
+            async fn nip04_decrypt(
+                &self,
+                key: &PublicKey,
+                payload: &str,
+            ) -> Result<String, String> {
+                self.inner.nip04_decrypt(key, payload).await
+            }
+        }
+
+        let sender = CountingSigner {
+            inner: Keys::generate(),
+            get_pubkey_calls: AtomicUsize::new(0),
+        };
+        let r1 = Keys::generate();
+        let r2 = Keys::generate();
+        let rumor = EventBuilder::new(Kind::PrivateDirectMessage, "group hello")
+            .tag(Tag::public_key(r1.public_key()))
+            .tag(Tag::public_key(r2.public_key()))
+            .finalize_unsigned(sender.inner.public_key());
+
+        let (wrap1, seal1) = gift_wrap_with_seal(&sender, r1.public_key(), rumor.clone())
+            .await
+            .expect("recipient 1 wrap");
+        let wrap2 = gift_wrap(&sender, r2.public_key(), rumor.clone())
+            .await
+            .expect("recipient 2 wrap");
+        let self_wrap = gift_wrap(&sender, sender.inner.public_key(), rumor)
+            .await
+            .expect("self wrap");
+
+        assert_eq!(
+            sender.get_pubkey_calls.load(Ordering::SeqCst),
+            0,
+            "gift_wrap_with_seal must reuse rumor.pubkey instead of calling get_public_key()"
+        );
+        assert_eq!(seal1.pubkey, sender.inner.public_key());
+        assert_eq!(unwrap_gift_wrap(&r1, &wrap1).await.unwrap().rumor.content, "group hello");
+        assert_eq!(unwrap_gift_wrap(&r2, &wrap2).await.unwrap().rumor.content, "group hello");
+        assert_eq!(
+            unwrap_gift_wrap(&sender.inner, &self_wrap).await.unwrap().rumor.content,
+            "group hello"
+        );
     }
 }

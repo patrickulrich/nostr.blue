@@ -112,6 +112,7 @@ pub fn MarmotChatWorkspace(
     // Auxiliary overlays
     let mut show_poll_modal = use_signal(|| false);
     let mut show_mod_sheet = use_signal(|| false);
+    let mut busy_mod_report: Signal<Option<String>> = use_signal(|| None);
     let mut thread_root_id: Signal<Option<String>> = use_signal(|| None);
     let mut inspector_target: Signal<Option<(DecryptedMarmotMessage, bool)>> = use_signal(|| None);
     let mut edit_history_target: Signal<Option<DecryptedMarmotMessage>> = use_signal(|| None);
@@ -1002,6 +1003,8 @@ pub fn MarmotChatWorkspace(
                                         let rep_id_dismiss = rep.report_event_id.clone();
                                         let rep_id_remove = rep.report_event_id.clone();
                                         let target_id_remove = rep.target_event_id.clone();
+                                        let is_rep_busy = busy_mod_report.read().as_deref()
+                                            == Some(rep.report_event_id.as_str());
                                         rsx! {
                                             div {
                                                 key: "mod-rep-{rep.report_event_id}",
@@ -1015,12 +1018,21 @@ pub fn MarmotChatWorkspace(
                                                 div { class: "flex items-center gap-2 pt-1",
                                                     button {
                                                         r#type: "button",
-                                                        class: "flex-1 py-1.5 rounded-lg bg-destructive text-destructive-foreground text-xs font-semibold cursor-pointer",
+                                                        disabled: is_rep_busy,
+                                                        class: "flex-1 py-1.5 rounded-lg bg-destructive text-destructive-foreground text-xs font-semibold cursor-pointer disabled:opacity-50",
                                                         onclick: move |_| {
+                                                            if busy_mod_report.peek().as_deref()
+                                                                == Some(rep_id_remove.as_str())
+                                                            {
+                                                                return;
+                                                            }
                                                             let gid = gid_remove.clone();
                                                             let tid = target_id_remove.clone();
                                                             let rid = rep_id_remove.clone();
+                                                            let rid_done = rid.clone();
+                                                            let mut busy_sig = busy_mod_report;
                                                             let toast = toast;
+                                                            busy_mod_report.set(Some(rid.clone()));
                                                             spawn_forever_catch_unwind("marmot_mod_remove_message", async move {
                                                                 if let Some(port) = marmot_ui_port() {
                                                                     match port
@@ -1060,6 +1072,16 @@ pub fn MarmotChatWorkspace(
                                                                             );
                                                                         }
                                                                     }
+                                                                } else {
+                                                                    toast.error(
+                                                                        "Marmot port unavailable".to_string(),
+                                                                        ToastOptions::new(),
+                                                                    );
+                                                                }
+                                                                if let Ok(mut guard) = busy_sig.try_write()
+                                                                    && guard.as_deref() == Some(rid_done.as_str())
+                                                                {
+                                                                    *guard = None;
                                                                 }
                                                             });
                                                         },
@@ -1067,11 +1089,20 @@ pub fn MarmotChatWorkspace(
                                                     }
                                                     button {
                                                         r#type: "button",
-                                                        class: "px-3 py-1.5 rounded-lg border border-border bg-background hover:bg-accent text-xs font-medium text-foreground cursor-pointer",
+                                                        disabled: is_rep_busy,
+                                                        class: "px-3 py-1.5 rounded-lg border border-border bg-background hover:bg-accent text-xs font-medium text-foreground cursor-pointer disabled:opacity-50",
                                                         onclick: move |_| {
+                                                            if busy_mod_report.peek().as_deref()
+                                                                == Some(rep_id_dismiss.as_str())
+                                                            {
+                                                                return;
+                                                            }
                                                             let gid = gid_dismiss.clone();
                                                             let rid = rep_id_dismiss.clone();
+                                                            let rid_done = rid.clone();
+                                                            let mut busy_sig = busy_mod_report;
                                                             let toast = toast;
+                                                            busy_mod_report.set(Some(rid.clone()));
                                                             spawn_forever_catch_unwind("marmot_mod_dismiss_report", async move {
                                                                 if let Some(port) = marmot_ui_port() {
                                                                     match port
@@ -1086,6 +1117,16 @@ pub fn MarmotChatWorkspace(
                                                                         Ok(_) => toast.info("Report dismissed".to_string(), ToastOptions::new()),
                                                                         Err(e) => toast.error(format!("Dismiss failed: {e}"), ToastOptions::new()),
                                                                     }
+                                                                } else {
+                                                                    toast.error(
+                                                                        "Marmot port unavailable".to_string(),
+                                                                        ToastOptions::new(),
+                                                                    );
+                                                                }
+                                                                if let Ok(mut guard) = busy_sig.try_write()
+                                                                    && guard.as_deref() == Some(rid_done.as_str())
+                                                                {
+                                                                    *guard = None;
                                                                 }
                                                             });
                                                         },

@@ -915,6 +915,8 @@ pub enum CashuWorkerRequest {
         token_str: String,
         signing_keys_hex: Vec<String>,
         preimages: Vec<String>,
+        /// When `true`, enforce `Wallet::verify_token_dleq` on all token proofs before redeeming.
+        #[serde(default)]
         verify_dleq: bool,
     },
     ReceiveProofs {

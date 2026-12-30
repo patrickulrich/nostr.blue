@@ -60,8 +60,7 @@ fn FavoriteHeart(station: RadioStation) -> Element {
 pub fn RadioCard(props: RadioCardProps) -> Element {
     let station = props.station.clone();
     let station_id = station.coordinate.clone();
-    let station_id_for_memo = station_id.clone();
-    let is_playing = use_memo(move || {
+    let is_playing = use_memo(use_reactive((&station_id,), move |(station_id_for_memo,)| {
         let store = MUSIC_PLAYER.resolve();
         let current = store.current_track().cloned();
         if let Some(ref cur) = current {
@@ -69,7 +68,7 @@ pub fn RadioCard(props: RadioCardProps) -> Element {
         } else {
             false
         }
-    });
+    }));
     let queue_for_play = props.queue.clone();
     let handle_play = {
         let station = station.clone();

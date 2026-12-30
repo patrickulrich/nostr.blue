@@ -287,7 +287,9 @@ pub fn parse_profile_badges(event: &Event) -> Result<Vec<ProfileBadgeEntry>, Str
         let tag_slice = tag.as_slice();
         if tag_slice.first().map(|s| s.as_str()) == Some("a")
             && let Some(coordinate) = tag_slice.get(1)
-                && i + 1 < tags.len() {
+            && !coordinate.trim().starts_with("30008:")
+            && i + 1 < tags.len()
+        {
                     let next_tag = &tags[i + 1];
                     let next_slice = next_tag.as_slice();
                     if next_slice.first().map(|s| s.as_str()) == Some("e")
@@ -938,7 +940,7 @@ impl ProfileBadgesDelta {
     fn into_mutation(self) -> ListMutation {
         let mut mutation = ListMutation::add_all(self.add);
         if self.replace_existing_pairs {
-            mutation = mutation.and_remove_where(|tag| matches!(tag.kind(), "a" | "e"));
+            mutation = mutation.and_remove_where(is_profile_badge_pair_tag);
         } else if let Some(coordinate) = self.remove_coordinate {
             let award_ids: HashSet<String> = self.remove_awards.into_iter().collect();
             let removes_definition = move |tag: &Tag| {
@@ -1019,13 +1021,29 @@ pub async fn reject_badge(definition_coordinate: &str) -> Result<String, String>
     publish_profile_badges_delta(ProfileBadgesDelta::reject(&base, definition_coordinate)).await
 }
 
+/// True for NIP-58 `kind:10008` tags that belong to `(a 30009, e)` badge pairs
+/// and should be replaced during reorder or deprecated-`30008` migration.
+///
+/// Preserves `kind:30008` Badge Set `a` tags (and any other non-`30009` `a` tags)
+/// so reordering or migrating profile badges never wipes Badge Set references.
+fn is_profile_badge_pair_tag(tag: &Tag) -> bool {
+    match tag.kind() {
+        "e" => true,
+        "a" => tag
+            .content()
+            .is_some_and(|c| c.trim().starts_with("30009:")),
+        _ => false,
+    }
+}
+
 /// Build the `ListMutation` that reorders a user's `kind 10008` Profile Badges
-/// `(a, e)` pairs into `ordered_entries` while preserving all non-badge tags.
+/// `(a, e)` pairs into `ordered_entries` while preserving all non-badge tags
+/// and `kind:30008` Badge Set `a` tags.
 pub(crate) fn reorder_profile_badges_mutation(
     ordered_entries: &[ProfileBadgeEntry],
 ) -> ListMutation {
     let pairs = badge_pairs(ordered_entries);
-    ListMutation::add_all(pairs).and_remove_where(|tag| matches!(tag.kind(), "a" | "e"))
+    ListMutation::add_all(pairs).and_remove_where(is_profile_badge_pair_tag)
 }
 
 /// Merge a UI-supplied display order with existing remote Profile Badges pairs so
@@ -1383,6 +1401,74 @@ mod tests {
         let next_event = signed(&keys, KIND_PROFILE_BADGES, next_tags, 21);
         let parsed = parse_profile_badges(&next_event).unwrap();
         assert_eq!(parsed, reordered);
+    }
+
+    #[test]
+    fn reorder_and_migration_preserve_kind_30008_badge_set_a_tags() {
+        let keys = Keys::generate();
+        let pk = keys.public_key().to_hex();
+        let badge_set_a = Tag::parse([
+            "a",
+            &format!("30008:{pk}:favorites"),
+            "wss://relay.example",
+        ])
+        .unwrap();
+        let badge_set_a2 = Tag::parse(["a", &format!("30008:{pk}:work")]).unwrap();
+        let alpha = ("30009:a:alpha", "11");
+        let beta = ("30009:a:beta", "22");
+        let gamma = ("30009:a:gamma", "33");
+
+        // 1. Reordering kind:10008 preserves kind:30008 Badge Set `a` tags (with relay hints).
+        let mut tags = vec![badge_set_a.clone()];
+        tags.extend(badge_pairs(&entries(&[alpha, beta])));
+        tags.push(badge_set_a2.clone());
+        let existing_10008 = signed(&keys, KIND_PROFILE_BADGES, tags, 20);
+
+        let reordered = entries(&[beta, alpha]);
+        let mutation = reorder_profile_badges_mutation(&reordered);
+        let (next_tags, _, changed) = crate::stores::replaceable_publish::apply_mutation(
+            Some(&existing_10008),
+            &mutation,
+            None,
+        );
+        assert!(changed);
+        assert!(
+            next_tags.contains(&badge_set_a),
+            "reorder must preserve 30008 Badge Set `a` tag with relay hint"
+        );
+        assert!(
+            next_tags.contains(&badge_set_a2),
+            "reorder must preserve 30008 Badge Set `a` tag"
+        );
+        let next_event = signed(&keys, KIND_PROFILE_BADGES, next_tags, 21);
+        assert_eq!(parse_profile_badges(&next_event).unwrap(), reordered);
+
+        // 2. Migrating from newer deprecated kind:30008 over older kind:10008 preserves
+        //    existing kind:30008 Badge Set `a` tags on the kind:10008 base event.
+        let deprecated = profile_badges(&keys, KIND_PROFILE_BADGES_DEPRECATED, &[alpha], 30);
+        let base = ProfileBadgesBase::from_events(&[existing_10008.clone(), deprecated]);
+        assert!(base.migrating_from_deprecated);
+        let migrate_mutation = ProfileBadgesDelta::accept(&base, gamma.0, gamma.1).into_mutation();
+        let (migrated_tags, _, migrated_changed) =
+            crate::stores::replaceable_publish::apply_mutation(
+                Some(&existing_10008),
+                &migrate_mutation,
+                None,
+            );
+        assert!(migrated_changed);
+        assert!(
+            migrated_tags.contains(&badge_set_a),
+            "migration must preserve 30008 Badge Set `a` tag with relay hint"
+        );
+        assert!(
+            migrated_tags.contains(&badge_set_a2),
+            "migration must preserve 30008 Badge Set `a` tag"
+        );
+        let migrated_event = signed(&keys, KIND_PROFILE_BADGES, migrated_tags, 31);
+        assert_eq!(
+            parse_profile_badges(&migrated_event).unwrap(),
+            entries(&[alpha, gamma])
+        );
     }
 
     #[test]

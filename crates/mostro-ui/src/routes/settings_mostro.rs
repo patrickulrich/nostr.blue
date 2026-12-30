@@ -577,9 +577,9 @@ pub fn SettingsMostro() -> Element {
             if *import_confirm_modal.read() {
                 ConfirmModal {
                     title: "Replace Mostro Mnemonic?".to_string(),
-                    message: if total_active_trade_count > 0 || unclaimed_bond_count > 0 {
+                    message: if total_active_trade_count > 0 || total_unclaimed_bond_count > 0 {
                         format!(
-                            "You have {total_active_trade_count} active trade(s) and {unclaimed_bond_count} unclaimed bond payout(s) under your current keys. Replacing your mnemonic will disconnect you from those trades unless you have backed up your current phrase. Continue?"
+                            "You have {total_active_trade_count} active trade(s) and {total_unclaimed_bond_count} unclaimed bond payout(s) under your current keys. Replacing your mnemonic will disconnect you from those trades unless you have backed up your current phrase. Continue?"
                         )
                     } else {
                         "Importing a mnemonic replaces your current Mostro trading identity and resets your local trade index. Make sure you have backed up your current recovery phrase first.".to_string()

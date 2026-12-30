@@ -37,9 +37,10 @@ pub static PINNED_COMMUNITIES: dioxus_stores::GlobalStore<PinnedCommunitiesStore
 
 /// Initialize pinned communities by fetching from relays for the current user
 pub async fn init_pinned_communities() -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
     let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
     let client = nostr_client::NOSTR_CLIENT
-        .read()
+        .peek()
         .as_ref()
         .ok_or("Client not initialized")?
         .clone();
@@ -50,6 +51,9 @@ pub async fn init_pinned_communities() -> Result<(), String> {
         .kind(Kind::Communities)
         .limit(1);
     nostr_client::ensure_relays_ready(&client).await;
+    if !auth_store::session_current(session_gen) {
+        return Ok(());
+    }
     match crate::stores::nostr_client::fetch_with_client(
         &client,
         crate::stores::nostr_client::FetchTarget::Auto(vec![filter]),
@@ -58,6 +62,9 @@ pub async fn init_pinned_communities() -> Result<(), String> {
     .await
     {
         Ok(events) => {
+            if !auth_store::session_current(session_gen) {
+                return Ok(());
+            }
             // A replaceable event: when relays disagree, the newest version wins.
             let pinned = events
                 .into_iter()
@@ -69,6 +76,9 @@ pub async fn init_pinned_communities() -> Result<(), String> {
             Ok(())
         }
         Err(e) => {
+            if !auth_store::session_current(session_gen) {
+                return Ok(());
+            }
             log::error!("Failed to fetch pinned communities: {}", e);
             Err(format!("Failed to fetch pinned communities: {}", e))
         }

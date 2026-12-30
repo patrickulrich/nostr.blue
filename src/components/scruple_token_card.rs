@@ -74,9 +74,8 @@ fn short_fed(fed: &str) -> String {
 }
 
 #[component]
-pub fn ScrupleTokenCard(token: String) -> Element {
-    let token_for_memo = token.clone();
-    let decoded = use_memo(move || decode_cached_token(&token_for_memo));
+pub fn ScrupleTokenCard(token: ReadSignal<String>) -> Element {
+    let decoded = use_memo(move || decode_cached_token(&token.read()));
 
     #[cfg(feature = "scruple")]
     let mut claim_status = use_signal(|| ClaimStatus::Idle);
@@ -182,7 +181,11 @@ pub fn ScrupleTokenCard(token: String) -> Element {
                 {
                     #[cfg(feature = "scruple")]
                     {
-                        if let Ok(full_tok) = nostrblue_protocol::scruple_types::decode_token_offline(&token)
+                        let decoded_full = {
+                            let raw = token.read();
+                            nostrblue_protocol::scruple_types::decode_token_offline(&raw)
+                        };
+                        if let Ok(full_tok) = decoded_full
                             && let Some(nostrblue_protocol::scruple_types::DecodedLock::Htlc {
                                 htlc_digest_hex,
                                 receiver_pk_hex,
@@ -197,8 +200,6 @@ pub fn ScrupleTokenCard(token: String) -> Element {
                             let can_refund = owned.iter().any(|p| p.eq_ignore_ascii_case(refund_pk_hex));
                             let now_s = crate::platform::timestamp::now_secs();
                             let expired = *locktime > 0 && now_s >= *locktime;
-                            let tok_claim = token.clone();
-                            let tok_refund = token.clone();
                             let digest_short = short_fed(htlc_digest_hex);
                             let exp_mins = locktime.saturating_sub(now_s).div_ceil(60);
                             rsx! {
@@ -229,7 +230,7 @@ pub fn ScrupleTokenCard(token: String) -> Element {
                                                 class: "px-2.5 py-1 rounded bg-teal-600 hover:bg-teal-700 text-white font-semibold cursor-pointer shrink-0",
                                                 onclick: move |e: MouseEvent| {
                                                     e.stop_propagation();
-                                                    let raw = tok_claim.clone();
+                                                    let raw = token.peek().clone();
                                                     let pre = htlc_preimage_input.peek().clone();
                                                     claim_status.set(ClaimStatus::Claiming);
                                                     spawn(async move {
@@ -250,7 +251,7 @@ pub fn ScrupleTokenCard(token: String) -> Element {
                                             class: "px-2.5 py-1 rounded border border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200 font-semibold cursor-pointer",
                                             onclick: move |e: MouseEvent| {
                                                 e.stop_propagation();
-                                                let raw = tok_refund.clone();
+                                                let raw = token.peek().clone();
                                                 claim_status.set(ClaimStatus::Claiming);
                                                 spawn(async move {
                                                     match crate::stores::scruple::refund_htlc_token(&raw).await {
@@ -279,7 +280,6 @@ pub fn ScrupleTokenCard(token: String) -> Element {
                 {
                     #[cfg(feature = "scruple")]
                     {
-                        let tok = token.clone();
                         let gw_url_opt = (!parsed.gateway_url.trim().is_empty())
                             .then(|| parsed.gateway_url.trim().to_string());
                         let terms_ok = crate::stores::scruple::check_terms_accepted();
@@ -315,7 +315,7 @@ pub fn ScrupleTokenCard(token: String) -> Element {
                                                 class: "px-3 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 transition cursor-pointer",
                                                 onclick: move |e: MouseEvent| {
                                                     e.stop_propagation();
-                                                    let raw = tok.clone();
+                                                    let raw = token.peek().clone();
                                                     claim_status.set(ClaimStatus::Claiming);
                                                     spawn(async move {
                                                         if !crate::stores::scruple::is_wallet_ready()
@@ -349,7 +349,7 @@ pub fn ScrupleTokenCard(token: String) -> Element {
                                                 class: "px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold transition cursor-pointer",
                                                 onclick: move |e: MouseEvent| {
                                                     e.stop_propagation();
-                                                    let raw = tok.clone();
+                                                    let raw = token.peek().clone();
                                                     let gw = gw_url.clone();
                                                     claim_status.set(ClaimStatus::Claiming);
                                                     spawn(async move {
@@ -405,7 +405,7 @@ pub fn ScrupleTokenCard(token: String) -> Element {
                     }
                 }
                 CopyButton {
-                    value: token.clone(),
+                    value: token.read().clone(),
                     label: Some("Copy Token".to_string()),
                     class: Some("px-2.5 py-1.5 rounded-lg border border-border bg-background hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer inline-flex items-center gap-1".to_string()),
                     copied_class: Some("px-2.5 py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-xs font-medium text-emerald-700 dark:text-emerald-300 transition inline-flex items-center gap-1".to_string()),

@@ -1522,6 +1522,21 @@ async fn send_public_blob_get(
         .map_err(|e| format!("download failed: {e}"))
 }
 
+/// Matches MIP-04 & Mostro encrypted attachment ceiling (25 MiB plaintext + 12B nonce + 16B AEAD tag).
+const MAX_CHECKED_BLOB_BYTES: usize = 25 * 1024 * 1024 + 28;
+
+/// Enforce the checked blob download ceiling (`MAX_CHECKED_BLOB_BYTES`) across
+/// both unauthenticated fetches and HTTP 402 paid fallback downloads.
+fn enforce_checked_blob_size_cap(bytes: Vec<u8>, max_bytes: usize) -> Result<Vec<u8>, String> {
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "Downloaded blob exceeds the {max_bytes}-byte limit ({} bytes)",
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
+}
+
 /// Download a public Blossom blob WITHOUT ever attaching a BUD-11
 /// `Authorization: Nostr` header or triggering HTTP 402 payment/signer flows.
 ///
@@ -1538,8 +1553,7 @@ pub async fn download_public_blob_unauthenticated(
         return Err("Refusing to download from a non-public URL".to_string());
     }
     let client = crate::platform::http::http_client().map_err(|e| format!("http client: {e}"))?;
-    // Matches MIP-04 & Mostro encrypted attachment ceiling (25 MiB plaintext + 12B nonce + 16B AEAD tag).
-    let max_bytes: usize = 25 * 1024 * 1024 + 28;
+    let max_bytes: usize = MAX_CHECKED_BLOB_BYTES;
 
     // Try Local Blossom Cache (`http://127.0.0.1:24242`) first when available.
     if let Some(expected) = expected_sha256
@@ -1580,8 +1594,7 @@ pub async fn download_blob_checked(
         return Err("Refusing to download from a non-public URL".to_string());
     }
     let client = crate::platform::http::http_client().map_err(|e| format!("http client: {e}"))?;
-    // Matches MIP-04 & Mostro encrypted attachment ceiling (25 MiB plaintext + 12B nonce + 16B AEAD tag).
-    let max_bytes: usize = 25 * 1024 * 1024 + 28;
+    let max_bytes: usize = MAX_CHECKED_BLOB_BYTES;
 
     // Try Local Blossom Cache (`http://127.0.0.1:24242`) first when available.
     if let Some(expected) = expected_sha256
@@ -1602,7 +1615,7 @@ pub async fn download_blob_checked(
         && let Ok(parsed) = Url::parse(url)
     {
         let origin = blossom_payment::canonical_origin(&parsed);
-        return download_blob_with_payment(&origin, expected).await;
+        return download_blob_with_payment_bounded(&origin, expected, max_bytes).await;
     }
     if !resp.status().is_success() {
         return Err(format!("download HTTP {}", resp.status()));
@@ -1625,6 +1638,14 @@ pub async fn download_blob_with_payment(
     server_url: &str,
     sha256_hex: &str,
 ) -> Result<Vec<u8>, String> {
+    download_blob_with_payment_bounded(server_url, sha256_hex, MAX_CHECKED_BLOB_BYTES).await
+}
+
+async fn download_blob_with_payment_bounded(
+    server_url: &str,
+    sha256_hex: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
     let validated = crate::utils::validation::validate_blossom_server_url(server_url)?;
     let url = Url::parse(&validated).map_err(|e| format!("Invalid server URL: {e}"))?;
     let sha: Sha256Hash = sha256_hex
@@ -1645,7 +1666,7 @@ pub async fn download_blob_with_payment(
         .await
         .map_err(|e| e.to_string())?
     {
-        BlossomTransferOutcome::Ok(bytes) => Ok(bytes),
+        BlossomTransferOutcome::Ok(bytes) => enforce_checked_blob_size_cap(bytes, max_bytes),
         BlossomTransferOutcome::PaymentRequired(requests) => {
             match payment_flow(&url, &sha, requests, PaymentOperation::Download).await? {
                 Some(proof) => match client
@@ -1654,7 +1675,7 @@ pub async fn download_blob_with_payment(
                 {
                     Ok(bytes) => {
                         clear_paid_operation(&url, &sha, PaymentOperation::Download);
-                        Ok(bytes)
+                        enforce_checked_blob_size_cap(bytes, max_bytes)
                     }
                     Err(e) => {
                         blossom_payment::reclaim_unspent_cashu_proof(&proof).await;
@@ -2233,4 +2254,33 @@ pub async fn import_from_external_server(
         let _ = super::inventory::list_files().await;
     }
     Ok(summary)
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+
+    #[test]
+    fn checked_blob_size_cap_aligns_402_fallback_to_25_mib_plus_28() {
+        assert_eq!(MAX_CHECKED_BLOB_BYTES, 25 * 1024 * 1024 + 28);
+        let ok = enforce_checked_blob_size_cap(vec![0u8; 64], 64).expect("at-cap blob passes");
+        assert_eq!(ok.len(), 64);
+        let err = enforce_checked_blob_size_cap(vec![0u8; 65], 64)
+            .expect_err("over-cap blob must be rejected");
+        assert!(err.contains("exceeds"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn canonical_origin_preserves_non_default_port_for_402_fallback() {
+        let with_port = Url::parse("https://blossom.example:8443/deadbeef.bin").unwrap();
+        assert_eq!(
+            blossom_payment::canonical_origin(&with_port),
+            "https://blossom.example:8443"
+        );
+        let default_port = Url::parse("https://blossom.example:443/deadbeef.bin").unwrap();
+        assert_eq!(
+            blossom_payment::canonical_origin(&default_port),
+            "https://blossom.example"
+        );
+    }
 }

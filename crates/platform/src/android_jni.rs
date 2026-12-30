@@ -36,11 +36,17 @@ pub const LOCAL_FRAME_CAPACITY: i32 = 16;
 /// goes through one of its `@JvmStatic` methods.
 pub const MAIN_ACTIVITY_CLASS: &str = "dev.dioxus.main.MainActivity";
 
+#[cfg(target_os = "android")]
 static JNI_VM: OnceLock<Result<jni::JavaVM, jni::errors::Error>> = OnceLock::new();
 static APP_CONTEXT_GLOBAL: OnceLock<GlobalRef> = OnceLock::new();
 
 /// The process's Java VM, resolved once from `ndk-context`.
 pub fn get_jvm() -> Option<&'static jni::JavaVM> {
+    #[cfg(not(target_os = "android"))]
+    {
+        None
+    }
+    #[cfg(target_os = "android")]
     JNI_VM
         .get_or_init(|| unsafe {
             let ctx = ndk_context::android_context();

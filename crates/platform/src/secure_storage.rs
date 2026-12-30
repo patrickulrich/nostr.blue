@@ -2223,7 +2223,7 @@ mod blob_backend {
 
 #[cfg(feature = "desktop")]
 mod backend {
-    use chacha20poly1305::aead::{Aead, KeyInit};
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
     use chacha20poly1305::{ChaCha20Poly1305, Nonce};
     use nostrblue_protocol::zeroize_string::ZeroizeString;
     use std::collections::BTreeMap;
@@ -2236,13 +2236,66 @@ mod backend {
     const FALLBACK_FILE: &str = "vault.secure";
     const KEYRING_MARKER_FILE: &str = "vault.keyring_active";
 
-    /// Binary AEAD envelope magic for encrypted headless desktop fallback files.
-    /// Layout: `NBDV1` (5) | `log_n` (1) | `r_le` (4) | `p_le` (4) | `salt` (16) | `nonce` (12) | `ciphertext+tag`.
-    const ENVELOPE_MAGIC: &[u8; 5] = b"NBDV1";
+    /// Binary AEAD envelope magics for encrypted headless desktop fallback files.
+    /// Layout: `NBDV2` (or legacy `NBDV1`) (5) | `log_n` (1) | `r_le` (4) | `p_le` (4) | `salt` (16) | `nonce` (12) | `ciphertext+tag`.
+    /// `NBDV2` binds the full 42-byte header as ChaCha20-Poly1305 AEAD AAD;
+    /// legacy `NBDV1` envelopes remain readable (empty AAD) and upgrade on next write.
+    const ENVELOPE_MAGIC_V1: &[u8; 5] = b"NBDV1";
+    const ENVELOPE_MAGIC_V2: &[u8; 5] = b"NBDV2";
     const ENVELOPE_HEADER_LEN: usize = 5 + 1 + 4 + 4 + 16 + 12;
     const SCRYPT_LOG_N: u8 = 15;
     const SCRYPT_R: u32 = 8;
     const SCRYPT_P: u32 = 1;
+    /// Strict upper bounds accepted from untrusted vault headers on disk so a
+    /// crafted file cannot trigger unbounded scrypt CPU/RAM allocation (DoS/OOM).
+    const SCRYPT_MAX_LOG_N: u8 = 20;
+    const SCRYPT_MAX_R: u32 = 32;
+    const SCRYPT_MAX_P: u32 = 16;
+    /// 256 MiB ceiling on scrypt scratch space (`128 * r * (2^log_n + p)`).
+    const SCRYPT_MAX_MEMORY_BYTES: u64 = 1 << 28;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum EnvelopeVersion {
+        V1,
+        V2,
+    }
+
+    fn has_encrypted_envelope_magic(bytes: &[u8]) -> bool {
+        bytes.starts_with(ENVELOPE_MAGIC_V2) || bytes.starts_with(ENVELOPE_MAGIC_V1)
+    }
+
+    fn parse_envelope_version(raw: &[u8]) -> Result<EnvelopeVersion, String> {
+        if raw.len() < ENVELOPE_HEADER_LEN + 16 {
+            return Err("Invalid encrypted desktop vault header".to_string());
+        }
+        if &raw[..5] == ENVELOPE_MAGIC_V2 {
+            Ok(EnvelopeVersion::V2)
+        } else if &raw[..5] == ENVELOPE_MAGIC_V1 {
+            Ok(EnvelopeVersion::V1)
+        } else {
+            Err("Invalid encrypted desktop vault header".to_string())
+        }
+    }
+
+    pub(super) fn validate_scrypt_params(log_n: u8, r: u32, p: u32) -> Result<(), String> {
+        if log_n == 0 || log_n > SCRYPT_MAX_LOG_N {
+            return Err(format!("Unsupported desktop vault KDF cost (log_n = {log_n})"));
+        }
+        if r == 0 || r > SCRYPT_MAX_R {
+            return Err(format!("Unsupported desktop vault KDF block size (r = {r})"));
+        }
+        if p == 0 || p > SCRYPT_MAX_P {
+            return Err(format!("Unsupported desktop vault KDF parallelism (p = {p})"));
+        }
+        let n = 1u64 << log_n;
+        let mem = 128u64
+            .saturating_mul(u64::from(r))
+            .saturating_mul(n.saturating_add(u64::from(p)));
+        if mem > SCRYPT_MAX_MEMORY_BYTES {
+            return Err("Desktop vault KDF cost exceeds supported memory budget".to_string());
+        }
+        Ok(())
+    }
 
     #[derive(Default)]
     pub(super) struct DesktopVaultRuntime {
@@ -2385,6 +2438,7 @@ mod backend {
         r: u32,
         p: u32,
     ) -> Result<Zeroizing<[u8; 32]>, String> {
+        validate_scrypt_params(log_n, r, p)?;
         let params = scrypt::Params::new(log_n, r, p)
             .map_err(|e| format!("invalid scrypt params: {e}"))?;
         let mut key = Zeroizing::new([0u8; 32]);
@@ -2401,17 +2455,26 @@ mod backend {
         let mut nonce_bytes = [0u8; 12];
         getrandom::getrandom(&mut nonce_bytes)
             .map_err(|e| format!("CSPRNG failure generating vault nonce: {e}"))?;
+        let mut header = [0u8; ENVELOPE_HEADER_LEN];
+        header[0..5].copy_from_slice(ENVELOPE_MAGIC_V2);
+        header[5] = SCRYPT_LOG_N;
+        header[6..10].copy_from_slice(&SCRYPT_R.to_le_bytes());
+        header[10..14].copy_from_slice(&SCRYPT_P.to_le_bytes());
+        header[14..30].copy_from_slice(salt);
+        header[30..42].copy_from_slice(&nonce_bytes);
+
         let cipher = ChaCha20Poly1305::new(key.into());
         let ciphertext = cipher
-            .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
+            .encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: plaintext,
+                    aad: &header,
+                },
+            )
             .map_err(|e| format!("vault encryption failed: {e}"))?;
         let mut out = Vec::with_capacity(ENVELOPE_HEADER_LEN + ciphertext.len());
-        out.extend_from_slice(ENVELOPE_MAGIC);
-        out.push(SCRYPT_LOG_N);
-        out.extend_from_slice(&SCRYPT_R.to_le_bytes());
-        out.extend_from_slice(&SCRYPT_P.to_le_bytes());
-        out.extend_from_slice(salt);
-        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&header);
         out.extend_from_slice(&ciphertext);
         Ok(out)
     }
@@ -2422,15 +2485,24 @@ mod backend {
         raw: &[u8],
         key: &[u8; 32],
     ) -> Result<ZeroizeString, String> {
-        if raw.len() < ENVELOPE_HEADER_LEN + 16 || &raw[..5] != ENVELOPE_MAGIC {
-            return Err("Invalid encrypted desktop vault header".to_string());
-        }
+        let version = parse_envelope_version(raw)?;
+        let header = &raw[..ENVELOPE_HEADER_LEN];
         let nonce = Nonce::from_slice(&raw[30..42]);
         let ciphertext = &raw[42..];
+        let aad: &[u8] = match version {
+            EnvelopeVersion::V2 => header,
+            EnvelopeVersion::V1 => &[],
+        };
         let cipher = ChaCha20Poly1305::new(key.into());
         let plain_bytes = Zeroizing::new(
             cipher
-                .decrypt(nonce, ciphertext)
+                .decrypt(
+                    nonce,
+                    Payload {
+                        msg: ciphertext,
+                        aad,
+                    },
+                )
                 .map_err(|_| "Desktop vault key mismatch".to_string())?,
         );
         let json = String::from_utf8(plain_bytes.to_vec())
@@ -2442,21 +2514,31 @@ mod backend {
         raw: &[u8],
         passphrase: &str,
     ) -> Result<DecryptedDesktopVault, String> {
-        if raw.len() < ENVELOPE_HEADER_LEN + 16 || &raw[..5] != ENVELOPE_MAGIC {
-            return Err("Invalid encrypted desktop vault header".to_string());
-        }
+        let version = parse_envelope_version(raw)?;
         let log_n = raw[5];
         let r = u32::from_le_bytes(raw[6..10].try_into().unwrap());
         let p = u32::from_le_bytes(raw[10..14].try_into().unwrap());
+        validate_scrypt_params(log_n, r, p)?;
         let mut salt = [0u8; 16];
         salt.copy_from_slice(&raw[14..30]);
+        let header = &raw[..ENVELOPE_HEADER_LEN];
         let nonce = Nonce::from_slice(&raw[30..42]);
         let ciphertext = &raw[42..];
+        let aad: &[u8] = match version {
+            EnvelopeVersion::V2 => header,
+            EnvelopeVersion::V1 => &[],
+        };
         let key = derive_key(passphrase, &salt, log_n, r, p)?;
         let cipher = ChaCha20Poly1305::new(key.as_ref().into());
         let plain_bytes = Zeroizing::new(
             cipher
-                .decrypt(nonce, ciphertext)
+                .decrypt(
+                    nonce,
+                    Payload {
+                        msg: ciphertext,
+                        aad,
+                    },
+                )
                 .map_err(|_| "Incorrect vault passphrase".to_string())?,
         );
         let json = String::from_utf8(plain_bytes.to_vec())
@@ -2511,7 +2593,7 @@ mod backend {
 
         match std::fs::read(&path) {
             Ok(bytes) => {
-                if bytes.starts_with(ENVELOPE_MAGIC) {
+                if has_encrypted_envelope_magic(&bytes) {
                     rt.locked = true;
                     rt.needs_migration = false;
                     return super::WebVaultInitStatus::LockedPassphrase;
@@ -2612,7 +2694,7 @@ mod backend {
         Ok(())
     }
 
-    /// Unlock an existing `NBDV1`-encrypted headless desktop fallback vault.
+    /// Unlock an existing `NBDV2`/`NBDV1`-encrypted headless desktop fallback vault.
     pub fn unlock_desktop_with_passphrase(passphrase: &str) -> Result<(), String> {
         let needs_migration = runtime()
             .lock()
@@ -2746,7 +2828,7 @@ mod backend {
         let path = fallback_path();
         match std::fs::read(&path) {
             Ok(bytes) => {
-                if bytes.starts_with(ENVELOPE_MAGIC) {
+                if has_encrypted_envelope_magic(&bytes) {
                     let active_key = {
                         let rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
                         if !rt.locked {
@@ -3155,7 +3237,7 @@ mod tests {
         let plaintext = r#"{"nwc_uri":"nostr+walletconnect://secret"}"#;
         let encrypted = backend::encrypt_envelope_with_key(plaintext.as_bytes(), &key, &salt)
             .expect("encrypt envelope");
-        assert!(encrypted.starts_with(b"NBDV1"));
+        assert!(encrypted.starts_with(b"NBDV2"));
         assert!(!encrypted
             .windows(b"walletconnect".len())
             .any(|w| w == b"walletconnect"));
@@ -3177,6 +3259,86 @@ mod tests {
         assert_eq!(&*decrypted_direct, plaintext);
         let wrong_key = [0x99u8; 32];
         assert!(backend::decrypt_envelope_with_key(&enc_def, &wrong_key).is_err());
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn desktop_fallback_nbdv2_authenticates_header_aad_and_reads_legacy_nbdv1() {
+        use chacha20poly1305::aead::{Aead, KeyInit};
+        use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+
+        let salt = [0x55u8; 16];
+        let key = backend::derive_key("vault-aad-passphrase", &salt, 15, 8, 1)
+            .expect("derive key");
+        let plaintext = r#"{"secret":"value"}"#;
+        let enc_v2 = backend::encrypt_envelope_with_key(plaintext.as_bytes(), &key, &salt)
+            .expect("encrypt v2");
+        assert!(enc_v2.starts_with(b"NBDV2"));
+
+        // Tampering with header metadata (log_n, r, p, salt, or magic downgrade to NBDV1)
+        // must fail AEAD verification under both key-based and passphrase-based decrypt.
+        for tamper_idx in [4usize, 5, 6, 10, 14] {
+            let mut tampered = enc_v2.clone();
+            tampered[tamper_idx] ^= 0x01;
+            assert!(
+                backend::decrypt_envelope_with_key(&tampered, &key).is_err(),
+                "tampered header byte {tamper_idx} must fail key decrypt"
+            );
+            assert!(
+                backend::decrypt_envelope(&tampered, "vault-aad-passphrase").is_err(),
+                "tampered header byte {tamper_idx} must fail passphrase decrypt"
+            );
+        }
+
+        // Legacy NBDV1 envelopes (encrypted without AAD) remain readable for migration.
+        let nonce_bytes = [0x11u8; 12];
+        let cipher = ChaCha20Poly1305::new(key.as_ref().into());
+        let legacy_ct = cipher
+            .encrypt(Nonce::from_slice(&nonce_bytes), plaintext.as_bytes())
+            .expect("encrypt legacy v1");
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(b"NBDV1");
+        legacy.push(15u8);
+        legacy.extend_from_slice(&8u32.to_le_bytes());
+        legacy.extend_from_slice(&1u32.to_le_bytes());
+        legacy.extend_from_slice(&salt);
+        legacy.extend_from_slice(&nonce_bytes);
+        legacy.extend_from_slice(&legacy_ct);
+
+        let dec_key = backend::decrypt_envelope_with_key(&legacy, &key)
+            .expect("legacy NBDV1 key decrypt");
+        assert_eq!(&*dec_key, plaintext);
+        let (dec_pw, _, dec_salt) = backend::decrypt_envelope(&legacy, "vault-aad-passphrase")
+            .expect("legacy NBDV1 passphrase decrypt");
+        assert_eq!(&*dec_pw, plaintext);
+        assert_eq!(dec_salt, salt);
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn desktop_fallback_rejects_excessive_scrypt_params_before_kdf() {
+        assert!(backend::validate_scrypt_params(15, 8, 1).is_ok());
+        assert!(backend::validate_scrypt_params(0, 8, 1).is_err());
+        assert!(backend::validate_scrypt_params(21, 8, 1).is_err());
+        assert!(backend::validate_scrypt_params(15, 0, 1).is_err());
+        assert!(backend::validate_scrypt_params(15, 33, 1).is_err());
+        assert!(backend::validate_scrypt_params(15, 8, 0).is_err());
+        assert!(backend::validate_scrypt_params(15, 8, 17).is_err());
+        // Within per-field caps, but 128 * 32 * 2^20 = 4 GiB > 256 MiB memory cap.
+        assert!(backend::validate_scrypt_params(20, 32, 1).is_err());
+
+        // Crafted NBDV2 envelope with huge log_n=30 fails immediately without running scrypt.
+        let mut crafted = Vec::new();
+        crafted.extend_from_slice(b"NBDV2");
+        crafted.push(30u8);
+        crafted.extend_from_slice(&8u32.to_le_bytes());
+        crafted.extend_from_slice(&1u32.to_le_bytes());
+        crafted.extend_from_slice(&[0u8; 16]);
+        crafted.extend_from_slice(&[0u8; 12]);
+        crafted.extend_from_slice(&[0u8; 32]);
+        let err = backend::decrypt_envelope(&crafted, "any-passphrase")
+            .expect_err("excessive log_n must be rejected before KDF");
+        assert!(err.contains("KDF"), "unexpected error: {err}");
     }
 
     #[cfg(feature = "desktop")]

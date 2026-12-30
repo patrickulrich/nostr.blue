@@ -2827,6 +2827,33 @@ class MainActivity : WryActivity() {
         }
 
         private val allowedDriveHosts = setOf("www.googleapis.com", "upload.googleapis.com")
+        private const val MAX_DRIVE_RESPONSE_BYTES = 1 * 1024 * 1024 // 1 MiB
+        private const val MAX_DRIVE_ERROR_BYTES = 64 * 1024 // 64 KiB
+
+        private fun readBoundedResponseString(
+            response: okhttp3.Response,
+            maxBytes: Int = MAX_DRIVE_RESPONSE_BYTES,
+        ): String {
+            val body = response.body ?: return ""
+            val contentLength = body.contentLength()
+            if (contentLength > maxBytes.toLong()) {
+                throw IOException("Drive response exceeds $maxBytes byte limit")
+            }
+            val input = body.byteStream()
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var total = 0L
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > maxBytes.toLong()) {
+                    throw IOException("Drive response exceeds $maxBytes byte limit")
+                }
+                out.write(buf, 0, n)
+            }
+            return String(out.toByteArray(), Charsets.UTF_8)
+        }
 
         private fun driveApiClient(): okhttp3.OkHttpClient {
             return driveHttpClient.newBuilder()
@@ -2876,7 +2903,7 @@ class MainActivity : WryActivity() {
                         if (!response.isSuccessful) {
                             return jsonError("Drive list failed: ${response.code}")
                         }
-                        val body = response.body?.string() ?: "{}"
+                        val body = readBoundedResponseString(response).ifEmpty { "{}" }
                         val json = org.json.JSONObject(body)
                         val files = json.optJSONArray("files") ?: org.json.JSONArray()
                         for (i in 0 until files.length()) {
@@ -2943,7 +2970,11 @@ class MainActivity : WryActivity() {
                     .build()
                 driveApiClient().newCall(request).execute().use { response ->
                     if (!response.isSuccessful) {
-                        val errorBody = response.body?.string() ?: ""
+                        val errorBody = try {
+                            readBoundedResponseString(response, MAX_DRIVE_ERROR_BYTES)
+                        } catch (_: Exception) {
+                            ""
+                        }
                         return jsonError("Upload failed: ${response.code} $errorBody")
                     }
                 }
@@ -2986,11 +3017,11 @@ class MainActivity : WryActivity() {
                     .header("Authorization", "Bearer $accessToken")
                     .get()
                     .build()
-                driveHttpClient.newCall(request).execute().use { response ->
+                driveApiClient().newCall(request).execute().use { response ->
                     if (!response.isSuccessful) {
                         return jsonError("Download failed: ${response.code}")
                     }
-                    val payload = response.body?.string() ?: ""
+                    val payload = readBoundedResponseString(response, MAX_DRIVE_RESPONSE_BYTES)
                     org.json.JSONObject().put("payload", payload).toString()
                 }
             } catch (e: Exception) {
@@ -3011,7 +3042,7 @@ class MainActivity : WryActivity() {
                     .header("Authorization", "Bearer $accessToken")
                     .delete()
                     .build()
-                driveHttpClient.newCall(request).execute().use { response ->
+                driveApiClient().newCall(request).execute().use { response ->
                     if (!response.isSuccessful) {
                         return jsonError("Delete failed: ${response.code}")
                     }

@@ -452,6 +452,9 @@ static LNURL_PUBKEY_IN_FLIGHT: std::sync::LazyLock<std::sync::Mutex<HashSet<Publ
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
 
 /// Clear cached LNURL provider pubkeys on logout/account switch.
+#[cfg(any(test, feature = "test-support"))]
+pub static LNURL_CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn clear_lnurl_pubkey_cache() {
     lock(&LNURL_PUBKEY_CACHE).clear();
     lock(&LNURL_PUBKEY_IN_FLIGHT).clear();

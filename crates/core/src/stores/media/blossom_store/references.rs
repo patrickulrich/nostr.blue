@@ -3,7 +3,8 @@
 //! `/home/patrick/blossom/implementations/hls-video-formatting.md`.
 
 use nostrblue_protocol::CompactSortExt;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::num::NonZeroUsize;
 use std::sync::{LazyLock, Mutex};
 
 use dioxus::prelude::*;
@@ -16,10 +17,31 @@ use crate::stores::{auth_store, nostr_client};
 /// events (powers the `"Unused"` filter and deletion warning badge).
 pub static REFERENCED_BLOBS: GlobalSignal<HashSet<String>> = Signal::global(HashSet::new);
 
+/// Maximum parsed `.m3u8` playlists cached in memory.
+const MAX_HLS_SEGMENTS_CACHE_ENTRIES: usize = 256;
+
 /// Content-addressed cache mapping HLS `.m3u8` playlist SHA-256 (lowercase hex)
 /// to its parsed relative segment/variant SHA-256 hashes.
-static HLS_SEGMENTS_CACHE: LazyLock<Mutex<HashMap<String, Vec<String>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static HLS_SEGMENTS_CACHE: LazyLock<Mutex<lru::LruCache<String, Vec<String>>>> =
+    LazyLock::new(|| {
+        Mutex::new(lru::LruCache::new(
+            NonZeroUsize::new(MAX_HLS_SEGMENTS_CACHE_ENTRIES)
+                .expect("MAX_HLS_SEGMENTS_CACHE_ENTRIES > 0"),
+        ))
+    });
+
+fn cache_hls_segments_into(
+    cache: &mut lru::LruCache<String, Vec<String>>,
+    playlist_sha256: &str,
+    bytes: &[u8],
+) -> Vec<String> {
+    let segments = std::str::from_utf8(bytes)
+        .map(parse_hls_playlist_hashes)
+        .unwrap_or_default();
+    let key = playlist_sha256.to_ascii_lowercase();
+    cache.put(key, segments.clone());
+    segments
+}
 
 /// Look up cached parsed HLS segment hashes for a content-addressed `.m3u8` blob.
 pub fn get_cached_hls_segments(playlist_sha256: &str) -> Option<Vec<String>> {
@@ -33,15 +55,10 @@ pub fn get_cached_hls_segments(playlist_sha256: &str) -> Option<Vec<String>> {
 
 /// Parse UTF-8 HLS `.m3u8` bytes into segment SHA-256 hashes and cache by playlist SHA-256.
 pub fn cache_hls_segments_from_bytes(playlist_sha256: &str, bytes: &[u8]) -> Vec<String> {
-    let segments = std::str::from_utf8(bytes)
-        .map(parse_hls_playlist_hashes)
-        .unwrap_or_default();
-    let key = playlist_sha256.to_ascii_lowercase();
-    HLS_SEGMENTS_CACHE
+    let mut cache = HLS_SEGMENTS_CACHE
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, segments.clone());
-    segments
+        .unwrap_or_else(|e| e.into_inner());
+    cache_hls_segments_into(&mut cache, playlist_sha256, bytes)
 }
 
 /// Clear cached parsed HLS segment lists (called at logout).
@@ -308,5 +325,19 @@ cd2a98d055eef5ec3aca73bd136a40340539138da73144d589d9de5a3a52149a.ts
             hashes[1],
             "cd2a98d055eef5ec3aca73bd136a40340539138da73144d589d9de5a3a52149a"
         );
+    }
+
+    #[test]
+    fn hls_segments_cache_enforces_lru_bound() {
+        let mut cache = lru::LruCache::new(NonZeroUsize::new(2).unwrap());
+        let playlist = b"#EXTM3U\nb82fcf4dbcec2d8fab7d94bdd48b070aa6e74d7240b1965a0b28c128d6858477.ts\n";
+        cache_hls_segments_into(&mut cache, "AAA", playlist);
+        cache_hls_segments_into(&mut cache, "BBB", playlist);
+        assert!(cache.get("aaa").is_some());
+        cache_hls_segments_into(&mut cache, "CCC", playlist);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get("aaa").is_some());
+        assert!(cache.get("bbb").is_none());
+        assert!(cache.get("ccc").is_some());
     }
 }

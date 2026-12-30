@@ -5,7 +5,7 @@ use futures::join;
 use std::time::Duration;
 use universal_time::Instant;
 use nostr::prelude::{EventId, Filter, Kind};
-use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::{Mutex, OnceLock};
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -42,16 +42,25 @@ impl Nip45SupportStatus {
     }
 }
 
+/// Maximum `(relay_url, kind)` entries tracked in the NIP-45 support cache.
+const MAX_NIP45_SUPPORT_ENTRIES: usize = 512;
+
 /// Cache for tracking which relays support NIP-45 COUNT
 ///
 /// - `Nip45SupportStatus { supported: true }`: Relay supports COUNT (permanent)
 /// - `Nip45SupportStatus { supported: false }`: Relay failed COUNT (TTL: 10 minutes)
 /// - Not present: Unknown, needs testing
-static NIP45_SUPPORT: OnceLock<Mutex<HashMap<Nip45CacheKey, Nip45SupportStatus>>> = OnceLock::new();
+static NIP45_SUPPORT: OnceLock<Mutex<lru::LruCache<Nip45CacheKey, Nip45SupportStatus>>> =
+    OnceLock::new();
 
-/// Get or initialize the NIP-45 support cache
-fn get_nip45_cache() -> &'static Mutex<HashMap<Nip45CacheKey, Nip45SupportStatus>> {
-    NIP45_SUPPORT.get_or_init(|| Mutex::new(HashMap::new()))
+/// Get or initialize the bounded NIP-45 support cache
+fn get_nip45_cache() -> &'static Mutex<lru::LruCache<Nip45CacheKey, Nip45SupportStatus>> {
+    NIP45_SUPPORT.get_or_init(|| {
+        Mutex::new(lru::LruCache::new(
+            NonZeroUsize::new(MAX_NIP45_SUPPORT_ENTRIES)
+                .expect("MAX_NIP45_SUPPORT_ENTRIES > 0"),
+        ))
+    })
 }
 
 /// Attempt to get COUNT from relays that support NIP-45
@@ -95,13 +104,16 @@ async fn try_count_from_relays(event_id: &EventId, kind: Kind, timeout: Duration
             kind: kind.as_u16(),
         };
         let should_try = {
-            let cache = get_nip45_cache().lock().unwrap_or_else(|poisoned| {
+            let mut cache = get_nip45_cache().lock().unwrap_or_else(|poisoned| {
                 log::warn!("NIP-45 cache mutex was poisoned, recovering");
                 poisoned.into_inner()
             });
             match cache.get(&cache_key) {
                 Some(status) if status.is_valid() => status.supported,
-                Some(_) => true,
+                Some(_) => {
+                    cache.pop(&cache_key);
+                    true
+                }
                 None => true,
             }
         };
@@ -136,12 +148,12 @@ async fn try_count_from_relays(event_id: &EventId, kind: Kind, timeout: Duration
     for (url, cache_key, res) in results {
         match res {
             Ok(count) => {
-                cache.insert(cache_key, Nip45SupportStatus::new(true));
+                cache.put(cache_key, Nip45SupportStatus::new(true));
                 log::debug!("COUNT from {}: {} events", url, count);
                 max_count = Some(max_count.map_or(count, |cur| cur.max(count)));
             }
             Err(e) => {
-                cache.insert(cache_key, Nip45SupportStatus::new(false));
+                cache.put(cache_key, Nip45SupportStatus::new(false));
                 log::debug!("COUNT failed on {}: {}", url, e);
             }
         }
@@ -236,5 +248,35 @@ pub async fn get_counts_with_count_fallback(
         }
     }
     counts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nip45_support_cache_enforces_lru_bound() {
+        let mut cache = lru::LruCache::new(NonZeroUsize::new(2).unwrap());
+        let k1 = Nip45CacheKey {
+            relay_url: "wss://r1.example".to_string(),
+            kind: 7,
+        };
+        let k2 = Nip45CacheKey {
+            relay_url: "wss://r2.example".to_string(),
+            kind: 7,
+        };
+        let k3 = Nip45CacheKey {
+            relay_url: "wss://r3.example".to_string(),
+            kind: 7,
+        };
+        cache.put(k1.clone(), Nip45SupportStatus::new(true));
+        cache.put(k2.clone(), Nip45SupportStatus::new(false));
+        assert!(cache.get(&k1).is_some_and(|s| s.supported && s.is_valid()));
+        cache.put(k3.clone(), Nip45SupportStatus::new(true));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(&k1).is_some());
+        assert!(cache.get(&k2).is_none());
+        assert!(cache.get(&k3).is_some());
+    }
 }
 

@@ -255,7 +255,16 @@ impl AiProviderConfig {
     pub fn authentication_label(&self) -> &'static str {
         match &self.auth {
             ProviderAuth::PpqManaged { .. } => "Managed API Key",
-            ProviderAuth::Routstr { .. } => "API Key or Cashu Token",
+            ProviderAuth::Routstr { .. } => {
+                #[cfg(feature = "direct_digital_payments")]
+                {
+                    "API Key or Cashu Token"
+                }
+                #[cfg(not(feature = "direct_digital_payments"))]
+                {
+                    "API Key"
+                }
+            }
             ProviderAuth::BearerToken(k) | ProviderAuth::XApiKey(k) => {
                 if k.trim().is_empty() {
                     "None (Local)"
@@ -1107,5 +1116,14 @@ mod tests {
             "claude-sonnet-4-20250514"
         );
         assert_eq!(fallback_model_for_provider(&ppq_provider(None)), "gpt-4o-mini");
+    }
+
+    #[test]
+    fn routstr_authentication_label_respects_direct_digital_payments_feature() {
+        let routstr = routstr_provider(None);
+        #[cfg(feature = "direct_digital_payments")]
+        assert_eq!(routstr.authentication_label(), "API Key or Cashu Token");
+        #[cfg(not(feature = "direct_digital_payments"))]
+        assert_eq!(routstr.authentication_label(), "API Key");
     }
 }

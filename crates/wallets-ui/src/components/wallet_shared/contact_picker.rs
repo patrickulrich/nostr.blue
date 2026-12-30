@@ -51,29 +51,32 @@ pub fn WalletContactPicker(
 ) -> Element {
     let mut query = use_signal(String::new);
 
-    let results = use_memo(move || {
-        let q = query.read().trim().to_string();
-        let mut items: Vec<WalletContactCandidate> = if q.is_empty() {
-            // Pull quick suggestions from cached profiles that advertise a payment route.
-            profiles::search_cached_profiles("@", 24)
-                .into_iter()
-                .map(WalletContactCandidate::from)
-                .collect()
-        } else {
-            profiles::search_cached_profiles(&q, 16)
-                .into_iter()
-                .map(WalletContactCandidate::from)
-                .collect()
-        };
+    let results = use_memo(use_reactive(
+        (&require_btc_route,),
+        move |(require_btc_route,)| {
+            let q = query.read().trim().to_string();
+            let mut items: Vec<WalletContactCandidate> = if q.is_empty() {
+                // Pull quick suggestions from cached profiles that advertise a payment route.
+                profiles::search_cached_profiles("@", 24)
+                    .into_iter()
+                    .map(WalletContactCandidate::from)
+                    .collect()
+            } else {
+                profiles::search_cached_profiles(&q, 16)
+                    .into_iter()
+                    .map(WalletContactCandidate::from)
+                    .collect()
+            };
 
-        if require_btc_route {
-            items.retain(|c| c.clink_offer.is_some() || c.lud16.is_some());
-        } else if q.is_empty() {
-            items.retain(|c| c.has_any_route());
-        }
-        items.truncate(8);
-        items
-    });
+            if require_btc_route {
+                items.retain(|c| c.clink_offer.is_some() || c.lud16.is_some());
+            } else if q.is_empty() {
+                items.retain(|c| c.has_any_route());
+            }
+            items.truncate(8);
+            items
+        },
+    ));
 
     let list = results.read().clone();
     let has_query = !query.read().trim().is_empty();

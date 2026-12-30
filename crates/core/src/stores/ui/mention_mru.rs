@@ -76,15 +76,48 @@ pub fn get_mru_results(limit: usize) -> Vec<crate::services::profile_search::Pro
     results
 }
 
+/// Maximum number of pubkeys retained in the session-scoped NIP-05 relay hints cache.
+const MAX_HINTS_CACHE_ENTRIES: usize = 512;
+
 /// Session-scoped mention relay hints learned from NIP-05 resolutions (the
 /// nostr.json `relays` map). Merged with the outbox coverage map when
 /// building nprofile mention hints.
-static HINTS_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>> =
+static HINTS_CACHE: std::sync::OnceLock<std::sync::Mutex<lru::LruCache<String, Vec<String>>>> =
     std::sync::OnceLock::new();
 
-fn get_hints_cache(
-) -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<String>>> {
-    HINTS_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+fn get_hints_cache() -> &'static std::sync::Mutex<lru::LruCache<String, Vec<String>>> {
+    HINTS_CACHE.get_or_init(|| {
+        std::sync::Mutex::new(lru::LruCache::new(
+            std::num::NonZeroUsize::new(MAX_HINTS_CACHE_ENTRIES)
+                .expect("MAX_HINTS_CACHE_ENTRIES > 0"),
+        ))
+    })
+}
+
+fn record_hints_into(
+    hints: &mut lru::LruCache<String, Vec<String>>,
+    pubkey_hex: &str,
+    relays: &[RelayUrl],
+) {
+    if let Some(entry) = hints.get_mut(pubkey_hex) {
+        for relay in relays {
+            let url = relay.to_string();
+            if !entry.contains(&url) {
+                entry.push(url);
+            }
+        }
+        entry.truncate(5);
+    } else {
+        let mut entry = Vec::new();
+        for relay in relays {
+            let url = relay.to_string();
+            if !entry.contains(&url) {
+                entry.push(url);
+            }
+        }
+        entry.truncate(5);
+        hints.put(pubkey_hex.to_string(), entry);
+    }
 }
 
 /// Record relay hints for a pubkey (e.g. from a resolved nostr.json document).
@@ -94,20 +127,13 @@ pub fn record_hints(pubkey_hex: &str, relays: &[RelayUrl]) {
     }
     let cache = get_hints_cache();
     let mut hints = cache.lock().unwrap_or_else(|e| e.into_inner());
-    let entry = hints.entry(pubkey_hex.to_string()).or_default();
-    for relay in relays {
-        let url = relay.to_string();
-        if !entry.contains(&url) {
-            entry.push(url);
-        }
-    }
-    entry.truncate(5);
+    record_hints_into(&mut hints, pubkey_hex, relays);
 }
 
 /// Retrieve recorded hints for a pubkey (may be empty).
 pub fn get_hints(pubkey_hex: &str) -> Vec<String> {
     let cache = get_hints_cache();
-    let hints = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let mut hints = cache.lock().unwrap_or_else(|e| e.into_inner());
     hints.get(pubkey_hex).cloned().unwrap_or_default()
 }
 
@@ -138,7 +164,7 @@ pub fn seed_memory_for_test(pubkey_hex: &str) {
     hints
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(pubkey_hex.to_string(), vec!["wss://relay.example".to_string()]);
+        .put(pubkey_hex.to_string(), vec!["wss://relay.example".to_string()]);
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -164,5 +190,25 @@ mod tests {
         let json = serde_json::to_string(&mru).unwrap();
         let back: MentionMru = serde_json::from_str(&json).unwrap();
         assert_eq!(back.pubkeys, vec!["aa".to_string(), "bb".to_string()]);
+    }
+
+    #[test]
+    fn hints_cache_is_bounded_by_lru_capacity() {
+        let cap = std::num::NonZeroUsize::new(2).unwrap();
+        let mut cache = lru::LruCache::new(cap);
+        let r1 = RelayUrl::parse("wss://relay1.example").unwrap();
+        let r2 = RelayUrl::parse("wss://relay2.example").unwrap();
+        let r3 = RelayUrl::parse("wss://relay3.example").unwrap();
+
+        record_hints_into(&mut cache, "pk1", std::slice::from_ref(&r1));
+        record_hints_into(&mut cache, "pk2", std::slice::from_ref(&r2));
+        // Promote pk1 to MRU so pk2 is evicted next.
+        assert_eq!(cache.get("pk1").map(Vec::len), Some(1));
+        record_hints_into(&mut cache, "pk3", std::slice::from_ref(&r3));
+
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get("pk1").is_some());
+        assert!(cache.get("pk2").is_none());
+        assert!(cache.get("pk3").is_some());
     }
 }

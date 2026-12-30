@@ -318,8 +318,8 @@ object HealthConnectBridge {
         obj.put("start", session.startTime.epochSecond)
         obj.put("end", session.endTime.epochSecond)
         lengthMeters(totals, DistanceRecord.DISTANCE_TOTAL)?.let { obj.put("distance", it) }
-        // Active calories match what RUNSTR publishes; total includes basal
-        // burn, so it over-reports the workout if used as the primary figure.
+        // NIP-101e workout calories report active energy burned; total includes
+        // basal burn, so it over-reports the workout if used as the primary figure.
         energyKcal(totals, ActiveCaloriesBurnedRecord.ACTIVE_CALORIES_TOTAL)
             ?.let { obj.put("activeCalories", it) }
         energyKcal(totals, TotalCaloriesBurnedRecord.ENERGY_TOTAL)
