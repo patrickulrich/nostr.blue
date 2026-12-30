@@ -2,7 +2,13 @@
 //! other clients. Optional location tags let a guide open without N extra REQs.
 use super::{ACTION, BUTTON, FIELD, Place};
 use crate::{
-    components::CopyButton,
+    components::{
+        icons::{
+            AlertTriangleIcon, ArrowLeftIcon, BitcoinIcon, BookOpenIcon, ChevronRightIcon,
+            LockIcon, MapPinIcon, RefreshIcon,
+        },
+        CopyButton, PublishQueueIndicator,
+    },
     platform::map::{MapHandle, MapPoint},
     routes::MapQuery,
     services::{places, places_directory},
@@ -12,6 +18,7 @@ use crate::{
     },
     utils::{
         event::{build_naddr, tag_value},
+        format::format_npub_short,
         nips::nip19::parse_naddr,
     },
 };
@@ -25,13 +32,25 @@ fn address(e: &NostrEvent) -> Option<String> {
 fn title(e: &NostrEvent) -> String {
     tag_value(e, "title").unwrap_or_else(|| "Place guide".into())
 }
+fn description(e: &NostrEvent) -> Option<String> {
+    tag_value(e, "description")
+        .or_else(|| tag_value(e, "summary"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+fn place_count(e: &NostrEvent) -> usize {
+    e.tags
+        .iter()
+        .filter(|t| matches!(t.as_slice().first().map(String::as_str), Some("i" | "a")))
+        .count()
+}
 async fn browse(mine: bool) -> Result<Vec<NostrEvent>, String> {
     let mut filter = Filter::new()
         .kinds([Kind::Custom(30003), Kind::Custom(30004)])
         .hashtag("place-guide")
         .limit(80);
     if mine {
-        let key = auth_store::get_pubkey().ok_or("Sign in to save places")?;
+        let key = auth_store::get_pubkey().ok_or("Sign in to view your saved guides")?;
         filter = filter.author(PublicKey::parse(&key).map_err(|e| e.to_string())?);
     }
     nostr_client::fetch(filter, nostr_client::FetchProfile::Ui)
@@ -41,25 +60,71 @@ async fn browse(mine: bool) -> Result<Vec<NostrEvent>, String> {
 #[component]
 pub fn GuideBrowser() -> Element {
     let mut tab = use_signal(|| "Community");
+    let has_signer = *nostr_client::HAS_SIGNER.read();
     rsx! {
-        div { class: "p-4 space-y-3 overflow-auto",
-            div { class: "flex gap-2 flex-wrap",
-                for label in ["Community", "My guides", "BTCMap saves"] {
-                    button {
-                        class: if tab() == label { ACTION } else { BUTTON },
-                        aria_pressed: tab() == label,
-                        onclick: move |_| tab.set(label),
-                        "{label}"
+        section { class: "max-w-6xl w-full mx-auto px-3 sm:px-5 py-5 space-y-5",
+            div { class: "flex flex-col sm:flex-row sm:items-center justify-between gap-3",
+                div { class: "flex items-start gap-3 min-w-0",
+                    div { class: "w-10 h-10 rounded-full nb-orb-surface flex items-center justify-center shrink-0 text-blue-500",
+                        BookOpenIcon { class: "w-5 h-5".to_string() }
+                    }
+                    div { class: "min-w-0",
+                        h2 { class: "text-lg font-bold tracking-tight text-foreground",
+                            "Place Guides"
+                        }
+                        p { class: "text-xs text-muted-foreground mt-0.5",
+                            "Curated NIP-51 place collections shared on Nostr, plus your optional BTCMap saves."
+                        }
+                    }
+                }
+                // Segmented view track (§8C)
+                div { class: "inline-flex items-center p-0.5 rounded-full bg-muted/70 border border-border/60 overflow-x-auto scrollbar-hide self-start sm:self-auto shrink-0",
+                    for label in ["Community", "My guides", "BTCMap saves"] {
+                        button {
+                            key: "guide-tab-{label}",
+                            r#type: "button",
+                            class: if tab() == label {
+                                "px-3 py-1.5 rounded-full text-xs font-semibold bg-background text-foreground shadow-2xs whitespace-nowrap transition cursor-pointer"
+                            } else {
+                                "px-3 py-1.5 rounded-full text-xs font-medium text-muted-foreground hover:text-foreground whitespace-nowrap transition cursor-pointer"
+                            },
+                            aria_pressed: tab() == label,
+                            onclick: move |_| tab.set(label),
+                            "{label}"
+                        }
                     }
                 }
             }
+
             if tab() == "BTCMap saves" {
-                if let Some(pk) = auth_store::get_pubkey() {
+                if has_signer && let Some(pk) = auth_store::get_pubkey() {
                     for _ in std::iter::once(()) {
                         SavedMerchants { key: "{pk}" }
                     }
                 } else {
-                    p { "Sign in to access saved Bitcoin merchants." }
+                    div { class: "text-center py-14 px-6 border border-dashed border-border/80 rounded-2xl bg-card/40 space-y-3",
+                        div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface flex items-center justify-center text-orange-500",
+                            LockIcon { class: "w-6 h-6".to_string() }
+                        }
+                        p { class: "text-sm font-semibold text-foreground",
+                            "Sign in to access saved Bitcoin merchants"
+                        }
+                        p { class: "text-xs text-muted-foreground max-w-md mx-auto",
+                            "Connect your Nostr account to sync optional BTCMap saves separately from public Nostr guides."
+                        }
+                    }
+                }
+            } else if tab() == "My guides" && !has_signer {
+                div { class: "text-center py-14 px-6 border border-dashed border-border/80 rounded-2xl bg-card/40 space-y-3",
+                    div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface flex items-center justify-center text-blue-500",
+                        LockIcon { class: "w-6 h-6".to_string() }
+                    }
+                    p { class: "text-sm font-semibold text-foreground",
+                        "Sign in to view your place guides"
+                    }
+                    p { class: "text-xs text-muted-foreground max-w-md mx-auto",
+                        "Open any place and tap Save to guide to build shareable collections of your favorite spots."
+                    }
                 }
             } else {
                 for _ in std::iter::once(()) {
@@ -74,12 +139,14 @@ pub fn GuideBrowser() -> Element {
 fn SavedMerchants() -> Element {
     let connected = use_signal(|| crate::services::btcmap_account::account().is_ok());
     rsx! {
-        p { class: "text-sm text-muted-foreground",
-            "BTCMap saves stay separate from public guides. Open a saved place to add it to a guide."
-        }
-        crate::components::places::contributions::Connect { connected }
-        if connected() {
-            SavedList {}
+        div { class: "space-y-4",
+            p { class: "text-xs text-muted-foreground",
+                "BTCMap saves stay separate from public Nostr guides. Open a saved merchant to add it to a guide or Trip Board."
+            }
+            crate::components::places::contributions::Connect { connected }
+            if connected() {
+                SavedList {}
+            }
         }
     }
 }
@@ -93,53 +160,96 @@ fn SavedList() -> Element {
     let nav = navigator();
     rsx! {
         match &*saved.read() {
-            None => rsx! { p { "Loading saved places…" } },
+            None => rsx! {
+                div { class: "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5 animate-pulse",
+                    for i in 0..6 {
+                        div {
+                            key: "saved-skel-{i}",
+                            class: "h-20 rounded-2xl border border-border/60 bg-card p-4 space-y-2",
+                            div { class: "h-4 w-2/3 bg-muted rounded" }
+                            div { class: "h-3 w-1/3 bg-muted rounded" }
+                        }
+                    }
+                }
+            },
             Some(Err(e)) => rsx! {
-                p { "{e}" }
-                button { class: BUTTON, onclick: move |_| saved.restart(), "Retry" }
+                div { class: "text-center py-12 px-6 border border-dashed border-border/80 rounded-2xl bg-card/40 space-y-3",
+                    div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface flex items-center justify-center text-amber-500",
+                        AlertTriangleIcon { class: "w-6 h-6".to_string() }
+                    }
+                    p { class: "text-sm font-semibold text-foreground", "Couldn't load BTCMap saves" }
+                    p { class: "text-xs text-muted-foreground max-w-md mx-auto", "{e}" }
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-gradient-to-r from-blue-500 to-blue-600 text-white shadow-xs shadow-blue-500/25 hover:from-blue-600 hover:to-blue-700 transition cursor-pointer",
+                        onclick: move |_| saved.restart(),
+                        RefreshIcon { class: "w-3.5 h-3.5".to_string() }
+                        "Retry"
+                    }
+                }
             },
             Some(Ok(rows)) => rsx! {
-                if rows.is_empty() {
-                    p { "No saved merchants yet. Open a Bitcoin place and choose Save on BTCMap." }
-                }
                 if !error().is_empty() {
-                    p { role: "status", class: "text-sm text-destructive", "{error}" }
+                    p { role: "status", class: "text-xs text-destructive rounded-xl border border-destructive/30 bg-destructive/10 px-3.5 py-2.5",
+                        "{error}"
+                    }
                 }
-                for row in rows {
-                    {
-                        let id = row.id;
-                        let name = row.name.clone().unwrap_or_else(|| format!("Merchant #{id}"));
-                        let point = row.lat.zip(row.lon).and_then(|(lat, lon)| Point::new(lat, lon));
-                        rsx! {
-                            div { key: "{id}", class: "flex items-center gap-3 p-3 border border-border rounded-xl",
-                                button {
-                                    class: "grow text-left font-medium hover:underline",
-                                    disabled: opening().is_some(),
-                                    onclick: move |_| async move {
-                                        opening.set(Some(id));
-                                        error.set(String::new());
-                                        // Saved rows have no OSM ID. Look up only the chosen merchant.
-                                        let result = async {
-                                            let lang = crate::stores::ui::i18n::ACTIVE_LOCALE.read().code();
-                                            let info = places_directory::client()?.details(id, lang).await?;
-                                            places_directory::from_details(&info)
-                                                .filter(|_| info.merchant.id == id)
-                                                .ok_or_else(|| "Merchant unavailable".to_string())
-                                        }.await;
-                                        opening.set(None);
-                                        match result {
-                                            Ok(place) => { nav.push(super::place_route(&place)); }
-                                            Err(e) => error.set(e),
+                if rows.is_empty() {
+                    div { class: "text-center py-12 px-6 border border-dashed border-border/80 rounded-2xl bg-card/40 space-y-3",
+                        div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface flex items-center justify-center text-orange-500",
+                            BitcoinIcon { class: "w-6 h-6".to_string() }
+                        }
+                        p { class: "text-sm font-semibold text-foreground", "No saved merchants yet" }
+                        p { class: "text-xs text-muted-foreground max-w-md mx-auto",
+                            "Open any Bitcoin-friendly place on the Nearby tab and choose Save on BTCMap."
+                        }
+                    }
+                } else {
+                    div { class: "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5",
+                        for row in rows {
+                            {
+                                let id = row.id;
+                                let name = row.name.clone().unwrap_or_else(|| format!("Merchant #{id}"));
+                                let point = row.lat.zip(row.lon).and_then(|(lat, lon)| Point::new(lat, lon));
+                                rsx! {
+                                    div {
+                                        key: "{id}",
+                                        class: "flex items-center gap-3 p-4 rounded-2xl border border-border/60 bg-card shadow-xs hover:border-blue-500/40 transition",
+                                        div { class: "w-9 h-9 rounded-xl bg-orange-500/12 text-orange-500 flex items-center justify-center shrink-0",
+                                            BitcoinIcon { class: "w-4 h-4".to_string() }
                                         }
-                                    },
-                                    "{name}"
-                                    if opening() == Some(id) { " …" }
-                                }
-                                if let Some(point) = point {
-                                    Link {
-                                        class: BUTTON,
-                                        to: crate::route_paths::maps_with_query(&(MapQuery::pin(point, name.clone()))),
-                                        "Map"
+                                        button {
+                                            r#type: "button",
+                                            class: "grow min-w-0 text-left font-semibold text-sm text-foreground hover:text-blue-600 dark:hover:text-blue-400 transition truncate cursor-pointer",
+                                            disabled: opening().is_some(),
+                                            onclick: move |_| async move {
+                                                opening.set(Some(id));
+                                                error.set(String::new());
+                                                // Saved rows have no OSM ID. Look up only the chosen merchant.
+                                                let result = async {
+                                                    let lang = crate::stores::ui::i18n::ACTIVE_LOCALE.read().code();
+                                                    let info = places_directory::client()?.details(id, lang).await?;
+                                                    places_directory::from_details(&info)
+                                                        .filter(|_| info.merchant.id == id)
+                                                        .ok_or_else(|| "Merchant unavailable".to_string())
+                                                }.await;
+                                                opening.set(None);
+                                                match result {
+                                                    Ok(place) => { nav.push(super::place_route(&place)); }
+                                                    Err(e) => error.set(e),
+                                                }
+                                            },
+                                            "{name}"
+                                            if opening() == Some(id) { "…" }
+                                        }
+                                        if let Some(point) = point {
+                                            Link {
+                                                class: "inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium bg-muted/80 hover:bg-accent text-foreground transition shrink-0",
+                                                to: crate::route_paths::maps_with_query(&(MapQuery::pin(point, name.clone()))),
+                                                MapPinIcon { class: "w-3 h-3 text-blue-500".to_string() }
+                                                "Map"
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -153,34 +263,96 @@ fn SavedList() -> Element {
 
 #[component]
 fn GuideList(mine: bool) -> Element {
-    let data = use_resource(move || browse(mine));
+    let mut data = use_resource(move || browse(mine));
     rsx! {
-        div { class: "space-y-3",
-            match &*data.read() {
-                None => rsx! {
-                    p { "Loading guides…" }
-                },
-                Some(Err(e)) => rsx! {
-                    p { "{e}" }
-                },
-                Some(Ok(list)) => rsx! {
-                    if list.is_empty() {
-                        p { "No guides here yet. Save a place from its detail page to create one." }
+        match &*data.read() {
+            None => rsx! {
+                div { class: "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 animate-pulse",
+                    for i in 0..6 {
+                        div {
+                            key: "guide-skel-{i}",
+                            class: "rounded-2xl border border-border/60 bg-card p-4 space-y-2.5",
+                            div { class: "flex items-center justify-between gap-2",
+                                div { class: "h-4 w-2/3 bg-muted rounded" }
+                                div { class: "h-5 w-16 bg-muted rounded-full" }
+                            }
+                            div { class: "h-3 w-full bg-muted rounded" }
+                            div { class: "h-3 w-1/3 bg-muted rounded" }
+                        }
                     }
-                    for e in list {
-                        if let Some(naddr) = address(e) {
-                            Link {
-                                class: "block rounded-xl border border-border p-4 hover:bg-accent",
-                                to: crate::route_paths::place_guide(&naddr),
-                                strong { "{title(e)}" }
-                                p { class: "text-xs text-muted-foreground",
-                                    "{crate::utils::truncate_pubkey(&e.pubkey.to_hex())}"
+                }
+            },
+            Some(Err(e)) => rsx! {
+                div { class: "text-center py-12 px-6 border border-dashed border-border/80 rounded-2xl bg-card/40 space-y-3",
+                    div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface flex items-center justify-center text-amber-500",
+                        AlertTriangleIcon { class: "w-6 h-6".to_string() }
+                    }
+                    p { class: "text-sm font-semibold text-foreground", "Couldn't load place guides" }
+                    p { class: "text-xs text-muted-foreground max-w-md mx-auto", "{e}" }
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-gradient-to-r from-blue-500 to-blue-600 text-white shadow-xs shadow-blue-500/25 hover:from-blue-600 hover:to-blue-700 transition cursor-pointer",
+                        onclick: move |_| data.restart(),
+                        RefreshIcon { class: "w-3.5 h-3.5".to_string() }
+                        "Retry"
+                    }
+                }
+            },
+            Some(Ok(list)) => rsx! {
+                if list.is_empty() {
+                    div { class: "text-center py-14 px-6 border border-dashed border-border/80 rounded-2xl bg-card/40 space-y-3",
+                        div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface flex items-center justify-center text-blue-500",
+                            BookOpenIcon { class: "w-6 h-6".to_string() }
+                        }
+                        p { class: "text-sm font-semibold text-foreground",
+                            if mine { "You haven't created a place guide yet" } else { "No place guides found on your relays yet" }
+                        }
+                        p { class: "text-xs text-muted-foreground max-w-md mx-auto",
+                            "Open any place from the Nearby tab and tap Save to guide to curate a shareable collection."
+                        }
+                    }
+                } else {
+                    div { class: "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4",
+                        for e in list {
+                            if let Some(naddr) = address(e) {
+                                {
+                                    let count = place_count(e);
+                                    let desc = description(e);
+                                    let author_npub = format_npub_short(&e.pubkey.to_hex());
+                                    rsx! {
+                                        Link {
+                                            key: "{e.id}",
+                                            class: "group flex flex-col gap-2.5 rounded-2xl border border-border/60 bg-card shadow-xs p-4 hover:border-blue-500/40 hover:shadow-md transition",
+                                            to: crate::route_paths::place_guide(&naddr),
+                                            div { class: "flex items-start justify-between gap-2",
+                                                div { class: "flex items-center gap-2.5 min-w-0",
+                                                    div { class: "w-8 h-8 rounded-xl bg-blue-500/12 text-blue-500 flex items-center justify-center shrink-0",
+                                                        BookOpenIcon { class: "w-4 h-4".to_string() }
+                                                    }
+                                                    strong { class: "text-sm font-semibold text-foreground group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors line-clamp-1",
+                                                        "{title(e)}"
+                                                    }
+                                                }
+                                                span { class: "px-2 py-0.5 rounded-full text-[11px] font-medium bg-muted text-muted-foreground whitespace-nowrap shrink-0 tabular-nums",
+                                                    "{count} "
+                                                    if count == 1 { "place" } else { "places" }
+                                                }
+                                            }
+                                            if let Some(ref text) = desc {
+                                                p { class: "text-xs text-muted-foreground line-clamp-2", "{text}" }
+                                            }
+                                            div { class: "flex items-center justify-between gap-2 pt-1 mt-auto text-[11px] text-muted-foreground",
+                                                span { class: "truncate font-mono", "{author_npub}" }
+                                                ChevronRightIcon { class: "w-3.5 h-3.5 shrink-0 opacity-60 group-hover:opacity-100 group-hover:translate-x-0.5 transition".to_string() }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                },
-            }
+                }
+            },
         }
     }
 }
@@ -461,15 +633,15 @@ pub fn GuideBody(naddr: String, event: Option<NostrEvent>) -> Element {
         }
     });
     rsx! {
-        div { class: "min-h-screen",
-            header { class: "sticky top-0 z-20 bg-background/85 backdrop-blur-md border-b border-border/70 pt-safe-top",
+        div { class: "min-h-dynamic-screen",
+            header { class: "sticky top-0 z-20 bg-background/85 backdrop-blur-md border-b border-border/70 pt-safe-top lg:pt-0",
                 div { class: "max-w-3xl mx-auto h-[52px] px-3 sm:px-5 flex items-center justify-between gap-2",
                     div { class: "flex items-center gap-2 min-w-0",
                         Link {
                             class: "p-1.5 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground transition shrink-0",
                             to: crate::route_paths::places_home(),
                             title: "Back to Places",
-                            crate::components::icons::ArrowLeftIcon { class: "w-4 h-4".to_string() }
+                            ArrowLeftIcon { class: "w-4 h-4".to_string() }
                         }
                         span { class: "text-sm sm:text-base font-bold text-foreground truncate",
                             match &*data.read() {
@@ -478,35 +650,68 @@ pub fn GuideBody(naddr: String, event: Option<NostrEvent>) -> Element {
                             }
                         }
                     }
-                    crate::components::PublishQueueIndicator {}
+                    div { class: "lg:hidden shrink-0",
+                        PublishQueueIndicator {}
+                    }
                 }
             }
-            div { class: "p-4 sm:p-5 max-w-3xl mx-auto space-y-3",
+            div { class: "p-4 sm:p-5 max-w-3xl mx-auto space-y-4",
                 match &*data.read() {
                     Some(Ok(guide)) => rsx! {
-                        h1 { class: "text-xl font-bold", "{guide.title}" }
+                        h1 { class: "text-xl font-bold tracking-tight text-foreground", "{guide.title}" }
                         div { class: "flex gap-2 items-center flex-wrap",
                             if !guide.pins.is_empty() {
-                                Link { class: ACTION, to: crate::route_paths::maps_with_query(&(query)), "Map all ({guide.pins.len()})" }
+                                Link {
+                                    class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-gradient-to-r from-blue-500 to-blue-600 text-white shadow-xs shadow-blue-500/25 hover:from-blue-600 hover:to-blue-700 transition",
+                                    to: crate::route_paths::maps_with_query(&(query)),
+                                    MapPinIcon { class: "w-3.5 h-3.5".to_string() }
+                                    "Map all ({guide.pins.len()})"
+                                }
                             }
                             CopyButton { value: format!("https://nostr.blue/places/list/{naddr}"), label: "Guide link" }
                         }
                         if guide.pins.is_empty() {
-                            p { "No places could be located for this guide." }
-                        }
-                        for pin in &guide.pins {
-                            Link {
-                                class: "block rounded-xl border border-border p-4 hover:bg-accent",
-                                to: route(&pin.id),
-                                "{pin.name}"
+                            div { class: "text-center py-12 px-6 border border-dashed border-border/80 rounded-2xl bg-card/40 space-y-2.5",
+                                div { class: "w-12 h-12 mx-auto rounded-full nb-orb-surface flex items-center justify-center text-blue-500",
+                                    MapPinIcon { class: "w-5 h-5".to_string() }
+                                }
+                                p { class: "text-sm font-semibold text-foreground", "No places could be located for this guide." }
+                            }
+                        } else {
+                            div { class: "space-y-2.5",
+                                for pin in &guide.pins {
+                                    Link {
+                                        key: "{pin.id}",
+                                        class: "group flex items-center justify-between gap-3 rounded-2xl border border-border/60 bg-card shadow-xs p-4 hover:border-blue-500/40 hover:shadow-sm transition",
+                                        to: route(&pin.id),
+                                        div { class: "flex items-center gap-2.5 min-w-0",
+                                            MapPinIcon { class: "w-4 h-4 text-blue-500 shrink-0".to_string() }
+                                            span { class: "text-sm font-medium text-foreground group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors truncate",
+                                                "{pin.name}"
+                                            }
+                                        }
+                                        ChevronRightIcon { class: "w-4 h-4 text-muted-foreground shrink-0 group-hover:translate-x-0.5 transition".to_string() }
+                                    }
+                                }
                             }
                         }
                     },
                     Some(Err(e)) => rsx! {
-                        p { "{e}" }
+                        div { class: "text-center py-12 px-6 border border-dashed border-border/80 rounded-2xl bg-card/40 space-y-2.5",
+                            div { class: "w-12 h-12 mx-auto rounded-full nb-orb-surface flex items-center justify-center text-amber-500",
+                                AlertTriangleIcon { class: "w-5 h-5".to_string() }
+                            }
+                            p { class: "text-sm font-semibold text-foreground", "Couldn't load guide" }
+                            p { class: "text-xs text-muted-foreground", "{e}" }
+                        }
                     },
                     None => rsx! {
-                        p { "Loading guide…" }
+                        div { class: "space-y-3 animate-pulse",
+                            div { class: "h-7 w-1/2 bg-muted rounded-lg" }
+                            for i in 0..4 {
+                                div { key: "gb-skel-{i}", class: "h-14 rounded-2xl bg-muted/70" }
+                            }
+                        }
                     },
                 }
             }
@@ -530,10 +735,11 @@ pub fn GuideLayer(naddr: String, handle: MapHandle) -> Element {
     use_drop(move || handle.remove_layer("guide"));
     rsx! {
         Link {
-            class: "{BUTTON} pointer-events-auto",
+            class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium bg-background/95 backdrop-blur-md border border-border shadow-md hover:bg-accent transition pointer-events-auto",
             to: crate::route_paths::place_guide(&naddr),
+            ArrowLeftIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
             match &*data.read() {
-                Some(Ok(t)) => rsx! { "← {t}" },
+                Some(Ok(t)) => rsx! { "{t}" },
                 Some(Err(e)) => rsx! { "{e}" },
                 None => rsx! { "Loading guide…" },
             }

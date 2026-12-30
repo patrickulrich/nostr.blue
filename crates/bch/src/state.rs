@@ -2005,6 +2005,16 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
         let sweep_amount = spec.total_sats.saturating_sub(fee);
         let dest_dust_floor = bch_dust_floor_for_script_len(dest_script.len());
         if sweep_amount < dest_dust_floor {
+            if spec.sweep_remainder.skipped_cashtokens_utxos > 0 {
+                return Err(BchError::CashTokensProtected(
+                    "Spendable BCH on this key is below the dust floor after fees, and CashTokens UTXOs were quarantined to prevent token burn".into(),
+                ));
+            }
+            if spec.sweep_remainder.skipped_immature_coinbase_utxos > 0 {
+                return Err(BchError::InvalidTx(format!(
+                    "Spendable BCH on this key is below the dust floor after fees, and immature coinbase UTXOs still require {MAINNET_COINBASE_MATURITY} confirmations"
+                )));
+            }
             return Err(BchError::DustOutput {
                 amount: sweep_amount,
                 dust_floor: dest_dust_floor,
@@ -2181,20 +2191,24 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
             });
         }
 
-        // Batch-fetch raw transactions for candidate economical non-token UTXOs (chunks of 25)
-        // instead of issuing up to 100 sequential RPCs.
+        // Batch-fetch raw transactions for candidate economical non-token UTXOs (chunks of 25),
+        // and on Fulcrum < 1.5 also for small UTXOs so CashTokens outputs are never misclassified
+        // as uneconomical/empty at higher fee rates.
         let mut txids_to_fetch: Vec<String> = Vec::new();
         let mut seen_txids: HashSet<String> = HashSet::new();
         let mut candidate_count = 0usize;
         for row in &rows {
-            if row.value_sats > per_input_fee && !row.has_token_data {
+            if row.has_token_data {
+                continue;
+            }
+            let economical = row.value_sats > per_input_fee;
+            if economical && candidate_count < MAX_CONSOLIDATION_INPUTS {
                 if seen_txids.insert(row.txid.clone()) {
                     txids_to_fetch.push(row.txid.clone());
                 }
                 candidate_count += 1;
-                if candidate_count >= MAX_CONSOLIDATION_INPUTS {
-                    break;
-                }
+            } else if !supports_v15_tokens && seen_txids.insert(row.txid.clone()) {
+                txids_to_fetch.push(row.txid.clone());
             }
         }
         let mut prefetched_raw: HashMap<String, BchResult<ParsedRawTx>> = HashMap::new();
@@ -2222,13 +2236,13 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
         let mut skipped_uneconomical = 0usize;
 
         for row in rows {
-            if row.value_sats <= per_input_fee {
-                skipped_uneconomical += 1;
-                continue;
-            }
             let mut has_tokens = row.has_token_data;
             let mut is_immature_coinbase = false;
-            if !has_tokens && signing_inputs.len() < MAX_CONSOLIDATION_INPUTS {
+            let economical = row.value_sats > per_input_fee;
+            let need_raw_check = !has_tokens
+                && (!supports_v15_tokens
+                    || (economical && signing_inputs.len() < MAX_CONSOLIDATION_INPUTS));
+            if need_raw_check {
                 if !prefetched_raw.contains_key(&row.txid) {
                     let fetched = client.get_raw_transaction(&row.txid).await;
                     prefetched_raw.insert(row.txid.clone(), fetched);
@@ -2259,6 +2273,10 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
             }
             if is_immature_coinbase {
                 skipped_immature_coinbase += 1;
+                continue;
+            }
+            if !economical {
+                skipped_uneconomical += 1;
                 continue;
             }
             total_clean_utxos += 1;
@@ -2386,17 +2404,20 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                 let mut window_txids: Vec<String> = Vec::new();
                 let mut window_seen: HashSet<String> = HashSet::new();
                 let mut window_candidates = 0usize;
-                if remaining_cap > 0 {
-                    'collect_window: for urows in &unspents {
+                if remaining_cap > 0 || !supports_v15_tokens {
+                    for urows in &unspents {
                         for row in urows {
-                            if row.value_sats > per_input_fee && !row.has_token_data {
+                            if row.has_token_data {
+                                continue;
+                            }
+                            let economical = row.value_sats > per_input_fee;
+                            if economical && window_candidates < remaining_cap {
                                 if window_seen.insert(row.txid.clone()) {
                                     window_txids.push(row.txid.clone());
                                 }
                                 window_candidates += 1;
-                                if window_candidates >= remaining_cap {
-                                    break 'collect_window;
-                                }
+                            } else if !supports_v15_tokens && window_seen.insert(row.txid.clone()) {
+                                window_txids.push(row.txid.clone());
                             }
                         }
                     }
@@ -2427,13 +2448,13 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                         used_in_window = true;
                     }
                     for row in urows {
-                        if row.value_sats <= per_input_fee {
-                            skipped_uneconomical += 1;
-                            continue;
-                        }
                         let mut has_tokens = row.has_token_data;
                         let mut is_immature_coinbase = false;
-                        if !has_tokens && signing_inputs.len() < MAX_CONSOLIDATION_INPUTS {
+                        let economical = row.value_sats > per_input_fee;
+                        let need_raw_check = !has_tokens
+                            && (!supports_v15_tokens
+                                || (economical && signing_inputs.len() < MAX_CONSOLIDATION_INPUTS));
+                        if need_raw_check {
                             if !prefetched_raw.contains_key(&row.txid) {
                                 let fetched = client.get_raw_transaction(&row.txid).await;
                                 prefetched_raw.insert(row.txid.clone(), fetched);
@@ -2467,6 +2488,10 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                         }
                         if is_immature_coinbase {
                             skipped_immature_coinbase += 1;
+                            continue;
+                        }
+                        if !economical {
+                            skipped_uneconomical += 1;
                             continue;
                         }
                         total_clean_utxos += 1;
@@ -4212,6 +4237,66 @@ mod tests {
         assert_eq!(rem_clean.skipped_immature_coinbase_utxos, 0);
         assert_eq!(rem_clean.skipped_uneconomical_utxos, 1);
         assert!(!rem_clean.has_unrecovered_funds());
+
+        // 4. Empty WIF (0 UTXOs) -> InsufficientFunds { available: 0, required: 546 }.
+        let mock_empty = MockFulcrum::new();
+        let empty_err = engine.sweep_wif(&mock_empty, &wif, Some(1)).await;
+        assert!(
+            matches!(
+                empty_err,
+                Err(BchError::InsufficientFunds {
+                    available: 0,
+                    required: BCH_DUST_FLOOR_SATS
+                })
+            ),
+            "empty WIF must return InsufficientFunds {{ available: 0, .. }}, got: {empty_err:?}"
+        );
+
+        // 5. High-fee CashTokens UTXO (`value_sats <= per_input_fee`) MUST still return
+        //    CashTokensProtected and NEVER InsufficientFunds!
+        let mock_small_token = MockFulcrum::new();
+        mock_small_token.unspents.lock().unwrap().insert(
+            decoded_wif.scripthash.clone(),
+            vec![json!({
+                "tx_hash": "d1".repeat(32),
+                "tx_pos": 0,
+                "value": 1_000,
+                "height": 879_900,
+                "token_data": { "category": "ee".repeat(32), "amount": "1" }
+            })],
+        );
+        // At 10 sat/byte, per_input_fee = 1,490 > 1,000 sats.
+        let tok_err = engine.sweep_wif(&mock_small_token, &wif, Some(10)).await;
+        assert!(
+            matches!(tok_err, Err(BchError::CashTokensProtected(_))),
+            "CashTokens UTXO below per_input_fee must still fail closed with CashTokensProtected, got: {tok_err:?}"
+        );
+
+        // 6. Sub-dust clean UTXO + CashTokens UTXO MUST return CashTokensProtected (never DustOutput).
+        let mock_dust_plus_token = MockFulcrum::new();
+        mock_dust_plus_token.unspents.lock().unwrap().insert(
+            decoded_wif.scripthash.clone(),
+            vec![
+                json!({
+                    "tx_hash": "d2".repeat(32),
+                    "tx_pos": 0,
+                    "value": 400,
+                    "height": 879_900
+                }),
+                json!({
+                    "tx_hash": "d3".repeat(32),
+                    "tx_pos": 0,
+                    "value": 1_000,
+                    "height": 879_900,
+                    "token_data": { "category": "ff".repeat(32), "amount": "7" }
+                }),
+            ],
+        );
+        let dust_tok_err = engine.sweep_wif(&mock_dust_plus_token, &wif, Some(1)).await;
+        assert!(
+            matches!(dust_tok_err, Err(BchError::CashTokensProtected(_))),
+            "sub-dust clean UTXO alongside CashTokens must fail closed with CashTokensProtected, got: {dust_tok_err:?}"
+        );
     }
 
     #[test]

@@ -300,7 +300,7 @@ pub fn PlaceEditorModal(
                     }
                 }
                 HoursBuilder { draft }
-                div { class: "flex gap-2 overflow-auto",
+                div { class: "flex gap-2 overflow-x-auto scrollbar-hide pb-0.5",
                     for (i, photo) in draft.read().photos.iter().enumerate() {
                         button {
                             title: "Remove photo",

@@ -4,7 +4,7 @@
 use dioxus::prelude::*;
 use nostrblue_protocol::bch_types::CURATED_FULCRUM_MAINNET_SERVERS;
 
-use super::{format_bch_unit, truncate_mid};
+use super::{format_legacy_sweep_outcome, truncate_mid};
 use crate::components::copy_button::CopyButton;
 use crate::components::icons::{BchIcon, KeyIcon, RefreshIcon, ShieldIcon};
 use crate::stores::bch::{self, BchWalletStoreStoreExt, BCH_WALLET};
@@ -447,7 +447,7 @@ pub fn BchSettingsTab() -> Element {
                                 onchange: move |evt| tombstone_on_sweep.set(evt.checked()),
                                 class: "rounded border-border text-emerald-600 focus:ring-emerald-500",
                             }
-                            "Tombstone old relay backup after sweep"
+                            "Tombstone old relay backup after sweep (or if 0 balance)"
                         }
                         button {
                             r#type: "button",
@@ -459,11 +459,9 @@ pub fn BchSettingsTab() -> Element {
                                 feedback.set(None);
                                 spawn(async move {
                                     match bch::sweep_legacy_nostr_tip_wallet(tomb).await {
-                                        Ok(res) => feedback.set(Some(Ok(format!(
-                                            "Swept {} from legacy tip wallet (tx {})!",
-                                            format_bch_unit(res.amount_sats, unit),
-                                            truncate_mid(&res.txid, 10, 8)
-                                        )))),
+                                        Ok(outcome) => feedback.set(Some(Ok(
+                                            format_legacy_sweep_outcome(&outcome, unit),
+                                        ))),
                                         Err(e) => feedback.set(Some(Err(e))),
                                     }
                                     busy.set(None);

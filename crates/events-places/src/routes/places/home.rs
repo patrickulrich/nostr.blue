@@ -1,9 +1,10 @@
 use nostrblue_protocol::CompactSortExt;
-use super::{ACTION, FIELD};
+use nostrblue_protocol::nip99_commerce::format_int_commas;
+use super::FIELD;
 use crate::components::icons::{
-    AwardIcon, BitcoinIcon, CalendarDaysIcon, ClockIcon, CompassIcon, ExternalLinkIcon, ListIcon,
-    LockIcon, MapPinIcon, PinIcon, PlusIcon, SearchIcon, ShuffleIcon, SparklesIcon, UsersIcon,
-    XIcon,
+    AlertTriangleIcon, AwardIcon, BitcoinIcon, BookOpenIcon, CalendarDaysIcon, ChevronRightIcon,
+    ClockIcon, CompassIcon, ExternalLinkIcon, ListIcon, LockIcon, MapPinIcon, PinIcon, PlusIcon,
+    RefreshIcon, SearchIcon, ShuffleIcon, SparklesIcon, StarFilledIcon, UsersIcon, XIcon,
 };
 use crate::components::places::amenity_filter::AmenityFilter;
 use crate::components::places::editor::PlaceEditorModal;
@@ -93,61 +94,61 @@ pub fn PlacesHome() -> Element {
         .unwrap_or_else(|| "Choose area".into());
 
     rsx! {
-        div { class: "flex flex-col h-[calc(100dvh-4rem)] md:h-dvh min-h-[28rem]",
-            // Unified 52px frosted sticky header
-            header { class: "sticky top-0 z-20 bg-background/85 backdrop-blur-md border-b border-border/70 pt-safe-top shrink-0",
-                div { class: "h-[52px] px-3 sm:px-5 flex items-center justify-between gap-2",
-                    div { class: "flex items-center gap-2 min-w-0",
-                        MobileMenuAvatarTrigger {}
-                        div { class: "flex items-center gap-1.5 min-w-0",
-                            MapPinIcon { class: "w-5 h-5 text-primary shrink-0".to_string() }
-                            h1 { class: "text-base sm:text-lg font-bold tracking-tight text-foreground truncate",
-                                "Places"
-                            }
+        div { class: "min-h-dynamic-screen flex flex-col",
+            // Unified 52px frosted sticky header + underline tab bar (§8A, §8C)
+            header { class: "sticky top-0 z-20 bg-background/85 backdrop-blur-md border-b border-border/70 pt-safe-top lg:pt-0 shrink-0",
+                div { class: "max-w-6xl mx-auto h-[52px] px-3 sm:px-5 flex items-center justify-between gap-2",
+                    div { class: "flex items-center gap-2.5 min-w-0",
+                        div { class: "lg:hidden shrink-0",
+                            MobileMenuAvatarTrigger {}
                         }
-                        // Desktop inline tabs
-                        nav { class: "hidden sm:flex items-center gap-1 ml-3",
-                            for title in ["Nearby", "Trip Boards", "Passport", "Guides", "Communities"] {
-                                button {
-                                    key: "dtab-{title}",
-                                    r#type: "button",
-                                    class: if tab() == title {
-                                        "px-3 py-1.5 rounded-full text-xs font-semibold bg-primary text-primary-foreground transition cursor-pointer whitespace-nowrap"
-                                    } else {
-                                        "px-3 py-1.5 rounded-full text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer whitespace-nowrap"
-                                    },
-                                    onclick: move |_| tab.set(title),
-                                    "{title}"
-                                }
-                            }
+                        div { class: "w-8 h-8 rounded-full nb-orb-surface flex items-center justify-center shrink-0 text-blue-500",
+                            MapPinIcon { class: "w-4 h-4".to_string() }
+                        }
+                        h1 { class: "text-base sm:text-lg font-bold tracking-tight text-foreground truncate",
+                            "Places"
                         }
                     }
 
                     div { class: "flex items-center gap-2 shrink-0",
                         button {
                             r#type: "button",
-                            class: "inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-xs font-medium bg-muted/80 hover:bg-accent text-foreground max-w-40 sm:max-w-52 transition cursor-pointer",
+                            class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium bg-muted/75 hover:bg-accent border border-border/60 text-foreground max-w-44 sm:max-w-56 transition cursor-pointer",
                             onclick: move |_| picker.set(true),
                             title: "Change search area",
-                            CompassIcon { class: "w-3.5 h-3.5 text-primary shrink-0".to_string() }
+                            CompassIcon { class: "w-3.5 h-3.5 text-blue-500 shrink-0".to_string() }
                             span { class: "truncate", "{area_label}" }
                         }
-                        PublishQueueIndicator {}
+                        div { class: "lg:hidden shrink-0",
+                            PublishQueueIndicator {}
+                        }
                     }
                 }
-                // Mobile horizontal tabs row
-                div { class: "flex sm:hidden items-center gap-1 px-3 pb-2 overflow-x-auto scrollbar-none",
-                    for title in ["Nearby", "Trip Boards", "Passport", "Guides", "Communities"] {
-                        button {
-                            key: "mtab-{title}",
-                            r#type: "button",
-                            class: if tab() == title {
-                                "px-3 py-1 rounded-full text-xs font-semibold bg-primary text-primary-foreground whitespace-nowrap cursor-pointer"
-                            } else {
-                                "px-3 py-1 rounded-full text-xs font-medium bg-muted/70 text-muted-foreground hover:text-foreground whitespace-nowrap cursor-pointer"
-                            },
-                            onclick: move |_| tab.set(title),
-                            "{title}"
+                // Major view underline tabs across all viewports (§8C, scrollbar-hide)
+                nav {
+                    aria_label: "Places sections",
+                    class: "border-t border-border/50",
+                    div { class: "max-w-6xl mx-auto px-3 sm:px-5 flex items-center gap-1 overflow-x-auto scrollbar-hide",
+                        for title in ["Nearby", "Trip Boards", "Passport", "Guides", "Communities"] {
+                            button {
+                                key: "ptab-{title}",
+                                r#type: "button",
+                                class: if tab() == title {
+                                    "inline-flex items-center gap-1.5 px-3 py-2.5 text-xs sm:text-sm font-semibold text-blue-600 dark:text-blue-400 border-b-2 border-blue-500 whitespace-nowrap transition cursor-pointer"
+                                } else {
+                                    "inline-flex items-center gap-1.5 px-3 py-2.5 text-xs sm:text-sm font-medium text-muted-foreground hover:text-foreground border-b-2 border-transparent whitespace-nowrap transition cursor-pointer"
+                                },
+                                aria_current: if tab() == title { "page" } else { "false" },
+                                onclick: move |_| tab.set(title),
+                                match title {
+                                    "Nearby" => rsx! { MapPinIcon { class: "w-3.5 h-3.5 shrink-0".to_string() } },
+                                    "Trip Boards" => rsx! { PinIcon { class: "w-3.5 h-3.5 shrink-0".to_string(), filled: tab() == title } },
+                                    "Passport" => rsx! { AwardIcon { class: "w-3.5 h-3.5 shrink-0".to_string() } },
+                                    "Guides" => rsx! { BookOpenIcon { class: "w-3.5 h-3.5 shrink-0".to_string() } },
+                                    _ => rsx! { BitcoinIcon { class: "w-3.5 h-3.5 shrink-0".to_string() } },
+                                }
+                                "{title}"
+                            }
                         }
                     }
                 }
@@ -172,22 +173,24 @@ pub fn PlacesHome() -> Element {
                     }
                 }
             } else {
-                div { class: "m-auto text-center p-6 max-w-md space-y-4",
-                    div { class: "w-14 h-14 mx-auto rounded-2xl bg-primary/10 text-primary flex items-center justify-center",
-                        MapPinIcon { class: "w-7 h-7".to_string() }
-                    }
-                    h2 { class: "font-bold text-xl text-foreground",
-                        "Explore local places & plan trips"
-                    }
-                    p { class: "text-sm text-muted-foreground",
-                        "Discover open cafes, Bitcoin-friendly merchants, community reviews, and collaborative Trip Boards anywhere."
-                    }
-                    button {
-                        r#type: "button",
-                        class: "inline-flex items-center gap-2 px-5 py-2.5 rounded-full text-sm font-semibold bg-primary text-primary-foreground hover:bg-primary/90 transition cursor-pointer",
-                        onclick: move |_| picker.set(true),
-                        CompassIcon { class: "w-4 h-4".to_string() }
-                        "Choose an area"
+                div { class: "flex-1 flex items-center justify-center p-6",
+                    div { class: "text-center max-w-md space-y-4",
+                        div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface text-blue-500 flex items-center justify-center",
+                            MapPinIcon { class: "w-7 h-7".to_string() }
+                        }
+                        h2 { class: "font-bold text-xl tracking-tight text-foreground",
+                            "Explore local places & plan trips"
+                        }
+                        p { class: "text-sm text-muted-foreground",
+                            "Discover open cafes, Bitcoin-friendly merchants, community reviews, and collaborative Trip Boards anywhere."
+                        }
+                        button {
+                            r#type: "button",
+                            class: "inline-flex items-center gap-2 px-5 py-2.5 rounded-full text-sm font-semibold bg-gradient-to-r from-blue-500 to-blue-600 text-white shadow-sm shadow-blue-500/30 hover:from-blue-600 hover:to-blue-700 transition cursor-pointer",
+                            onclick: move |_| picker.set(true),
+                            CompassIcon { class: "w-4 h-4".to_string() }
+                            "Choose an area"
+                        }
                     }
                 }
             }
@@ -569,8 +572,11 @@ fn Directory(start: Point, #[props(default)] city_hint: Option<String>) -> Eleme
     let has_upcoming_events = !btc_events_list.is_empty() || !nostr_events_list.is_empty();
     let results_snapshot = results.read().clone();
 
+    let has_active_filters =
+        !filters.read().is_empty() || category().is_some() || !keyword().is_empty();
+
     rsx! {
-        div { class: "flex flex-col min-h-0 grow",
+        div { class: "flex flex-col grow",
             // Full-width search, view mode (`List | Map`), and filter toolbar
             div { class: "border-b border-border/70 bg-background/80 backdrop-blur-sm shrink-0",
                 div { class: "max-w-6xl mx-auto px-3 sm:px-5 py-3 space-y-2.5",
@@ -583,7 +589,7 @@ fn Directory(start: Point, #[props(default)] city_hint: Option<String>) -> Eleme
                         div { class: "relative flex-1 min-w-[12rem]",
                             SearchIcon { class: "w-4 h-4 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none".to_string() }
                             input {
-                                class: "{FIELD} w-full pl-9",
+                                class: "{FIELD} w-full pl-9 focus:outline-none focus:ring-2 focus:ring-blue-500/35 focus:border-blue-500/50 transition",
                                 r#type: "search",
                                 aria_label: "Search places",
                                 placeholder: "Coffee, tacos, bike repair, Bitcoin merchants…",
@@ -596,15 +602,19 @@ fn Directory(start: Point, #[props(default)] city_hint: Option<String>) -> Eleme
                                 },
                             }
                         }
-                        button { class: ACTION, r#type: "submit", "Search" }
-                        // Full-width List | Map segmented switcher (all screen sizes — no cramped split screen!)
-                        div { class: "inline-flex items-center p-0.5 rounded-full bg-muted border border-border/60 shrink-0",
+                        button {
+                            class: "px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-gradient-to-r from-blue-500 to-blue-600 text-white shadow-xs shadow-blue-500/25 hover:from-blue-600 hover:to-blue-700 transition cursor-pointer shrink-0",
+                            r#type: "submit",
+                            "Search"
+                        }
+                        // Full-width List | Map segmented switcher (§8C)
+                        div { class: "inline-flex items-center p-0.5 rounded-full bg-muted/70 border border-border/60 shrink-0",
                             button {
                                 r#type: "button",
                                 class: if !show_map() {
-                                    "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-background text-foreground shadow-xs cursor-pointer"
+                                    "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-background text-foreground shadow-2xs transition cursor-pointer"
                                 } else {
-                                    "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium text-muted-foreground hover:text-foreground cursor-pointer"
+                                    "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium text-muted-foreground hover:text-foreground transition cursor-pointer"
                                 },
                                 onclick: move |_| show_map.set(false),
                                 ListIcon { class: "w-3.5 h-3.5".to_string() }
@@ -613,9 +623,9 @@ fn Directory(start: Point, #[props(default)] city_hint: Option<String>) -> Eleme
                             button {
                                 r#type: "button",
                                 class: if show_map() {
-                                    "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-background text-foreground shadow-xs cursor-pointer"
+                                    "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-background text-foreground shadow-2xs transition cursor-pointer"
                                 } else {
-                                    "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium text-muted-foreground hover:text-foreground cursor-pointer"
+                                    "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium text-muted-foreground hover:text-foreground transition cursor-pointer"
                                 },
                                 onclick: move |_| show_map.set(true),
                                 MapPinIcon { class: "w-3.5 h-3.5".to_string() }
@@ -629,18 +639,18 @@ fn Directory(start: Point, #[props(default)] city_hint: Option<String>) -> Eleme
                         on_change: move |c| category.set(c),
                     }
 
-                    // Open At… future hours offset + quick filters
-                    div { class: "flex items-center gap-1.5 overflow-x-auto pb-0.5 scrollbar-none",
-                        div { class: "inline-flex items-center gap-0.5 p-0.5 rounded-full bg-muted/80 shrink-0",
+                    // Open At… future hours offset + quick filters (scrollbar-hide)
+                    div { class: "flex items-center gap-1.5 overflow-x-auto pb-0.5 scrollbar-hide",
+                        div { class: "inline-flex items-center gap-0.5 p-0.5 rounded-full bg-muted/70 border border-border/60 shrink-0",
                             ClockIcon { class: "w-3.5 h-3.5 text-muted-foreground ml-1.5 mr-0.5".to_string() }
                             for (label, secs) in OPEN_OFFSET_PRESETS {
                                 button {
                                     key: "open-at-{label}",
                                     r#type: "button",
                                     class: if cur_offset == *secs {
-                                        "px-2 py-0.5 rounded-full text-[11px] font-semibold bg-background text-foreground shadow-xs cursor-pointer whitespace-nowrap"
+                                        "px-2 py-0.5 rounded-full text-[11px] font-semibold bg-background text-foreground shadow-2xs transition cursor-pointer whitespace-nowrap"
                                     } else {
-                                        "px-2 py-0.5 rounded-full text-[11px] font-medium text-muted-foreground hover:text-foreground cursor-pointer whitespace-nowrap"
+                                        "px-2 py-0.5 rounded-full text-[11px] font-medium text-muted-foreground hover:text-foreground transition cursor-pointer whitespace-nowrap"
                                     },
                                     onclick: move |_| {
                                         open_offset_secs.set(*secs);
@@ -667,9 +677,9 @@ fn Directory(start: Point, #[props(default)] city_hint: Option<String>) -> Eleme
                                 key: "flt-{f}",
                                 r#type: "button",
                                 class: if filters.read().contains(f) {
-                                    "px-2.5 py-1 rounded-full text-xs font-semibold bg-primary text-primary-foreground whitespace-nowrap cursor-pointer"
+                                    "px-2.5 py-1 rounded-full text-xs font-semibold bg-blue-500/12 text-blue-600 dark:text-blue-400 border border-blue-500/35 whitespace-nowrap transition cursor-pointer"
                                 } else {
-                                    "px-2.5 py-1 rounded-full text-xs font-medium bg-secondary hover:bg-accent text-foreground whitespace-nowrap cursor-pointer"
+                                    "px-2.5 py-1 rounded-full text-xs font-medium bg-card hover:bg-accent text-muted-foreground hover:text-foreground border border-border/70 whitespace-nowrap transition cursor-pointer"
                                 },
                                 aria_pressed: filters.read().contains(f),
                                 onclick: move |_| {
@@ -683,33 +693,48 @@ fn Directory(start: Point, #[props(default)] city_hint: Option<String>) -> Eleme
                         }
                     }
 
-                    // Results summary + Spin Nearby roulette + Sort + Add
+                    // Results summary + Spin Nearby roulette + Clear + Sort
                     div { class: "flex gap-2 items-center text-xs flex-wrap",
-                        span { class: "text-muted-foreground font-medium",
+                        span { class: "text-muted-foreground font-medium tabular-nums",
                             "{results_snapshot.len()} places · within {radius_km():.0} km"
                         }
                         if !results_snapshot.is_empty() {
                             button {
                                 r#type: "button",
-                                class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-primary/10 text-primary hover:bg-primary/15 font-semibold transition cursor-pointer",
+                                class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-blue-500/12 text-blue-600 dark:text-blue-400 hover:bg-blue-500/20 font-semibold transition cursor-pointer",
                                 title: "Pick a random matching place nearby",
                                 onclick: handle_spin_nearby,
                                 ShuffleIcon { class: "w-3.5 h-3.5".to_string() }
                                 "Spin Nearby"
                             }
                         }
+                        if has_active_filters {
+                            button {
+                                r#type: "button",
+                                class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-muted/80 hover:bg-accent text-muted-foreground hover:text-foreground font-medium transition cursor-pointer",
+                                onclick: move |_| {
+                                    filters.write().clear();
+                                    category.set(None);
+                                    input.set(String::new());
+                                    keyword.set(String::new());
+                                    open_offset_secs.set(0);
+                                },
+                                XIcon { class: "w-3 h-3".to_string() }
+                                "Clear filters"
+                            }
+                        }
                         if let Some(ref slug) = city_topic_slug {
                             Link {
                                 to: crate::route_paths::topic_feed(slug),
-                                class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-border hover:bg-accent text-muted-foreground hover:text-foreground font-medium transition",
+                                class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-border/70 hover:bg-accent text-muted-foreground hover:text-foreground font-medium transition",
                                 title: "Neighborhood discussion board",
-                                SparklesIcon { class: "w-3 h-3 text-primary".to_string() }
+                                SparklesIcon { class: "w-3 h-3 text-blue-500".to_string() }
                                 "#{slug}"
                             }
                         }
                         select {
                             aria_label: "Sort places",
-                            class: "rounded-lg bg-background border border-border px-2 py-1 text-xs ml-auto",
+                            class: "rounded-full bg-card border border-border/70 px-3 py-1 text-xs text-foreground ml-auto cursor-pointer focus:outline-none focus:ring-2 focus:ring-blue-500/35",
                             onchange: move |e| sort.set(e.value()),
                             for s in ["Nearest", "Top rated", "Most reviewed", "WoT best"] {
                                 option { value: s, "{s}" }
@@ -720,7 +745,7 @@ fn Directory(start: Point, #[props(default)] city_hint: Option<String>) -> Eleme
             }
 
             if show_map() {
-                // Dedicated full-width interactive map view (no cramped split screen!)
+                // Dedicated full-width interactive map view (viewport-sized, zero double scrollbars)
                 PlacesFullMapView {
                     center: center(),
                     rows: results_snapshot,
@@ -732,233 +757,256 @@ fn Directory(start: Point, #[props(default)] city_hint: Option<String>) -> Eleme
                     on_back_to_list: move |_| show_map.set(false),
                 }
             } else {
-                // Full-width spacious scrollable directory view
-                div { class: "flex-1 overflow-y-auto scrollbar-minimal",
-                    div { class: "max-w-6xl mx-auto px-3 sm:px-5 py-4 space-y-5",
-                        // Spin Nearby roulette spotlight
-                        if let Some(ref pick) = *spun_place.read() {
-                            div { class: "rounded-2xl border border-primary/40 bg-primary/5 p-4 space-y-2",
-                                div { class: "flex items-center justify-between gap-2",
-                                    span { class: "inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide text-primary",
-                                        SparklesIcon { class: "w-3.5 h-3.5".to_string() }
-                                        "Tonight's Pick"
+                // Full-width natural document-scrolling directory view
+                div { class: "max-w-6xl w-full mx-auto px-3 sm:px-5 py-4 space-y-5",
+                    // Spin Nearby roulette spotlight
+                    if let Some(ref pick) = *spun_place.read() {
+                        div { class: "rounded-2xl border border-blue-500/35 bg-blue-500/8 p-4 space-y-2",
+                            div { class: "flex items-center justify-between gap-2",
+                                span { class: "inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide text-blue-600 dark:text-blue-400",
+                                    SparklesIcon { class: "w-3.5 h-3.5".to_string() }
+                                    "Tonight's Pick"
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "p-1 rounded-full hover:bg-accent text-muted-foreground cursor-pointer",
+                                    onclick: move |_| spun_place.set(None),
+                                    XIcon { class: "w-3.5 h-3.5".to_string() }
+                                }
+                            }
+                            div { class: "flex items-center justify-between gap-3",
+                                div { class: "min-w-0",
+                                    p { class: "font-semibold text-base text-foreground truncate", "{pick.name}" }
+                                    if let Some(ref am) = pick.amenity {
+                                        p { class: "text-xs text-muted-foreground",
+                                            "{places::amenity_display_name(am)}"
+                                        }
                                     }
+                                }
+                                div { class: "flex items-center gap-1.5 shrink-0",
                                     button {
                                         r#type: "button",
-                                        class: "p-1 rounded-full hover:bg-accent text-muted-foreground cursor-pointer",
-                                        onclick: move |_| spun_place.set(None),
-                                        XIcon { class: "w-3.5 h-3.5".to_string() }
-                                    }
-                                }
-                                div { class: "flex items-center justify-between gap-3",
-                                    div { class: "min-w-0",
-                                        p { class: "font-semibold text-base text-foreground truncate", "{pick.name}" }
-                                        if let Some(ref am) = pick.amenity {
-                                            p { class: "text-xs text-muted-foreground",
-                                                "{places::amenity_display_name(am)}"
-                                            }
-                                        }
-                                    }
-                                    div { class: "flex items-center gap-1.5 shrink-0",
-                                        button {
-                                            r#type: "button",
-                                            class: "px-3 py-1.5 rounded-full text-xs font-medium border border-border hover:bg-accent cursor-pointer",
-                                            onclick: handle_spin_nearby,
-                                            "Again"
-                                        }
-                                        Link {
-                                            to: super::place_route(pick),
-                                            class: "px-3.5 py-1.5 rounded-full text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90",
-                                            "Open"
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Local Bitcoin Communities banner (BTCMap API)
-                        if let Some(Some(list)) = &*areas.read()
-                            && !list.is_empty()
-                        {
-                            div { class: "flex flex-wrap gap-2",
-                                for area in list.iter().take(3) {
-                                    if crate::utils::validation::is_valid_http_url(&area.website_url) {
-                                        a {
-                                            key: "area-{area.name}",
-                                            class: "inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-orange-500/10 border border-orange-500/20 text-xs font-medium text-foreground hover:bg-orange-500/15 transition",
-                                            href: area.website_url.clone(),
-                                            target: "_blank",
-                                            rel: "noopener noreferrer",
-                                            BitcoinIcon { class: "w-3.5 h-3.5 text-orange-500 shrink-0".to_string() }
-                                            span {
-                                                "{area.name} · {area.upcoming_events.len()} upcoming event"
-                                                if area.upcoming_events.len() != 1 { "s" }
-                                            }
-                                            ExternalLinkIcon { class: "w-3 h-3 text-muted-foreground shrink-0".to_string() }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Upcoming Bitcoin & Nostr Events near this area (BTCMap API + NIP-52 Nostr)
-                        if has_upcoming_events {
-                            section { class: "space-y-2.5",
-                                div { class: "flex items-center justify-between gap-2",
-                                    h2 { class: "text-sm font-bold text-foreground flex items-center gap-2",
-                                        CalendarDaysIcon { class: "w-4 h-4 text-orange-500".to_string() }
-                                        "Upcoming Local & Bitcoin Events"
+                                        class: "px-3 py-1.5 rounded-full text-xs font-medium border border-border bg-background hover:bg-accent cursor-pointer",
+                                        onclick: handle_spin_nearby,
+                                        "Again"
                                     }
                                     Link {
-                                        to: crate::route_paths::events(),
-                                        class: "text-xs font-medium text-primary hover:underline",
-                                        "All Events →"
-                                    }
-                                }
-                                div { class: "grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3",
-                                    // BTCMap API events
-                                    for (ev, dist_km) in btc_events_list.iter().take(6) {
-                                        div {
-                                            key: "btc-ev-{ev.id}",
-                                            class: "rounded-2xl border border-orange-500/25 bg-orange-500/5 p-3.5 flex flex-col justify-between gap-2",
-                                            div { class: "space-y-1",
-                                                div { class: "flex items-center justify-between gap-2",
-                                                    span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-orange-500/15 text-orange-600 dark:text-orange-400",
-                                                        BitcoinIcon { class: "w-3 h-3".to_string() }
-                                                        "BTCMap Event"
-                                                    }
-                                                    span { class: "text-[11px] text-muted-foreground tabular-nums",
-                                                        "{places::format_distance_km(*dist_km)}"
-                                                    }
-                                                }
-                                                p { class: "text-sm font-semibold text-foreground leading-snug break-words",
-                                                    "{ev.name}"
-                                                }
-                                                p { class: "text-xs text-muted-foreground",
-                                                    {ev.starts_at.format("%a, %b %e · %H:%M UTC").to_string()}
-                                                }
-                                            }
-                                            div { class: "flex flex-wrap items-center gap-3 pt-1 text-xs",
-                                                if crate::utils::validation::is_valid_http_url(&ev.website) {
-                                                    a {
-                                                        href: ev.website.clone(),
-                                                        target: "_blank",
-                                                        rel: "noopener noreferrer",
-                                                        class: "inline-flex items-center gap-1 font-semibold text-primary hover:underline",
-                                                        "Event Details"
-                                                        ExternalLinkIcon { class: "w-3 h-3".to_string() }
-                                                    }
-                                                }
-                                                if let Some(osm_id) = ev
-                                                    .place_osm_id
-                                                    .as_deref()
-                                                    .and_then(|s| s.parse::<nostrblue_protocol::places::OsmId>().ok())
-                                                {
-                                                    Link {
-                                                        to: super::osm_route(&osm_id),
-                                                        class: "font-medium text-muted-foreground hover:text-foreground hover:underline",
-                                                        "Venue →"
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    // Nostr NIP-52 nearby events
-                                    for ev in nostr_events_list.iter().take(6) {
-                                        {
-                                            let naddr = ev.naddr().to_string();
-                                            let date_label = chrono::DateTime::from_timestamp(
-                                                ev.start_timestamp() as i64,
-                                                0,
-                                            )
-                                            .map(|dt| dt.format("%a, %b %e · %H:%M UTC").to_string())
-                                            .unwrap_or_else(|| "Upcoming".to_string());
-                                            let loc_label = ev.locations().first().cloned();
-                                            rsx! {
-                                                Link {
-                                                    key: "nostr-ev-{ev.coordinate()}",
-                                                    to: crate::route_paths::calendar_event_detail(&naddr, Some("places")),
-                                                    class: "rounded-2xl border border-border/80 bg-card hover:border-primary/40 p-3.5 flex flex-col justify-between gap-2 transition",
-                                                    div { class: "space-y-1",
-                                                        span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-primary/10 text-primary w-fit",
-                                                            CalendarDaysIcon { class: "w-3 h-3".to_string() }
-                                                            "Nostr Event"
-                                                        }
-                                                        p { class: "text-sm font-semibold text-foreground leading-snug break-words",
-                                                            "{ev.title()}"
-                                                        }
-                                                        p { class: "text-xs text-muted-foreground", "{date_label}" }
-                                                        if let Some(loc) = loc_label {
-                                                            p { class: "text-[11px] text-muted-foreground line-clamp-1", "{loc}" }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
+                                        to: super::place_route(pick),
+                                        class: "px-3.5 py-1.5 rounded-full text-xs font-semibold bg-gradient-to-r from-blue-500 to-blue-600 text-white hover:from-blue-600 hover:to-blue-700 transition",
+                                        "Open"
                                     }
                                 }
                             }
                         }
+                    }
 
-                        if searching {
-                            div { class: "grid grid-cols-1 lg:grid-cols-2 gap-3.5 animate-pulse",
-                                for i in 0..6 {
+                    // Local Bitcoin Communities banner (BTCMap API)
+                    if let Some(Some(list)) = &*areas.read()
+                        && !list.is_empty()
+                    {
+                        div { class: "flex flex-wrap gap-2",
+                            for area in list.iter().take(3) {
+                                if crate::utils::validation::is_valid_http_url(&area.website_url) {
+                                    a {
+                                        key: "area-{area.name}",
+                                        class: "inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-orange-500/10 border border-orange-500/20 text-xs font-medium text-foreground hover:bg-orange-500/15 transition",
+                                        href: area.website_url.clone(),
+                                        target: "_blank",
+                                        rel: "noopener noreferrer",
+                                        BitcoinIcon { class: "w-3.5 h-3.5 text-orange-500 shrink-0".to_string() }
+                                        span {
+                                            "{area.name} · {area.upcoming_events.len()} upcoming event"
+                                            if area.upcoming_events.len() != 1 { "s" }
+                                        }
+                                        ExternalLinkIcon { class: "w-3 h-3 text-muted-foreground shrink-0".to_string() }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Upcoming Bitcoin & Nostr Events near this area (BTCMap API + NIP-52 Nostr)
+                    if has_upcoming_events {
+                        section { class: "space-y-2.5",
+                            div { class: "flex items-center justify-between gap-2",
+                                h2 { class: "text-sm font-bold text-foreground flex items-center gap-2",
+                                    CalendarDaysIcon { class: "w-4 h-4 text-orange-500".to_string() }
+                                    "Upcoming Local & Bitcoin Events"
+                                }
+                                Link {
+                                    to: crate::route_paths::events(),
+                                    class: "inline-flex items-center gap-0.5 text-xs font-semibold text-blue-600 dark:text-blue-400 hover:underline",
+                                    "All Events"
+                                    ChevronRightIcon { class: "w-3.5 h-3.5".to_string() }
+                                }
+                            }
+                            div { class: "grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3",
+                                // BTCMap API events
+                                for (ev, dist_km) in btc_events_list.iter().take(6) {
                                     div {
-                                        key: "place-skel-{i}",
-                                        class: "h-28 rounded-2xl bg-muted/70",
+                                        key: "btc-ev-{ev.id}",
+                                        class: "rounded-2xl border border-orange-500/25 bg-orange-500/5 p-3.5 flex flex-col justify-between gap-2 shadow-2xs",
+                                        div { class: "space-y-1",
+                                            div { class: "flex items-center justify-between gap-2",
+                                                span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-orange-500/15 text-orange-600 dark:text-orange-400",
+                                                    BitcoinIcon { class: "w-3 h-3".to_string() }
+                                                    "BTCMap Event"
+                                                }
+                                                span { class: "text-[11px] text-muted-foreground tabular-nums",
+                                                    "{places::format_distance_km(*dist_km)}"
+                                                }
+                                            }
+                                            p { class: "text-sm font-semibold text-foreground leading-snug break-words",
+                                                "{ev.name}"
+                                            }
+                                            p { class: "text-xs text-muted-foreground",
+                                                {ev.starts_at.format("%a, %b %e · %H:%M UTC").to_string()}
+                                            }
+                                        }
+                                        div { class: "flex flex-wrap items-center gap-3 pt-1 text-xs",
+                                            if crate::utils::validation::is_valid_http_url(&ev.website) {
+                                                a {
+                                                    href: ev.website.clone(),
+                                                    target: "_blank",
+                                                    rel: "noopener noreferrer",
+                                                    class: "inline-flex items-center gap-1 font-semibold text-blue-600 dark:text-blue-400 hover:underline",
+                                                    "Event Details"
+                                                    ExternalLinkIcon { class: "w-3 h-3".to_string() }
+                                                }
+                                            }
+                                            if let Some(osm_id) = ev
+                                                .place_osm_id
+                                                .as_deref()
+                                                .and_then(|s| s.parse::<nostrblue_protocol::places::OsmId>().ok())
+                                            {
+                                                Link {
+                                                    to: super::osm_route(&osm_id),
+                                                    class: "inline-flex items-center gap-0.5 font-medium text-muted-foreground hover:text-foreground hover:underline",
+                                                    "Venue"
+                                                    ChevronRightIcon { class: "w-3 h-3".to_string() }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                // Nostr NIP-52 nearby events
+                                for ev in nostr_events_list.iter().take(6) {
+                                    {
+                                        let naddr = ev.naddr().to_string();
+                                        let date_label = chrono::DateTime::from_timestamp(
+                                            ev.start_timestamp() as i64,
+                                            0,
+                                        )
+                                        .map(|dt| dt.format("%a, %b %e · %H:%M UTC").to_string())
+                                        .unwrap_or_else(|| "Upcoming".to_string());
+                                        let loc_label = ev.locations().first().cloned();
+                                        rsx! {
+                                            Link {
+                                                key: "nostr-ev-{ev.coordinate()}",
+                                                to: crate::route_paths::calendar_event_detail(&naddr, Some("places")),
+                                                class: "rounded-2xl border border-border/60 bg-card shadow-xs hover:border-blue-500/40 p-3.5 flex flex-col justify-between gap-2 transition",
+                                                div { class: "space-y-1",
+                                                    span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-blue-500/12 text-blue-600 dark:text-blue-400 w-fit",
+                                                        CalendarDaysIcon { class: "w-3 h-3".to_string() }
+                                                        "Nostr Event"
+                                                    }
+                                                    p { class: "text-sm font-semibold text-foreground leading-snug break-words",
+                                                        "{ev.title()}"
+                                                    }
+                                                    p { class: "text-xs text-muted-foreground", "{date_label}" }
+                                                    if let Some(loc) = loc_label {
+                                                        p { class: "text-[11px] text-muted-foreground line-clamp-1", "{loc}" }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
-                        if matches!(&*osm.read(), Some(Err(_))) {
-                            p { class: "text-muted-foreground text-xs",
-                                "OpenStreetMap results unavailable — showing Nostr & BTCMap places."
-                            }
-                        }
-                        if !status().is_empty() {
-                            p { class: "text-muted-foreground text-xs", "{status}" }
-                        }
-                        if results_snapshot.is_empty() && !searching {
-                            div { class: "p-10 text-center text-muted-foreground space-y-2 border border-dashed border-border rounded-2xl",
-                                MapPinIcon { class: "w-8 h-8 mx-auto opacity-40".to_string() }
-                                p { class: "text-sm font-semibold text-foreground",
-                                    "No places match within {radius_km():.0} km."
-                                }
-                                p { class: "text-xs",
-                                    "Try clearing filters, expanding your search area in Map view, or choosing a nearby city."
-                                }
-                            }
-                        } else {
-                            div { class: "grid grid-cols-1 lg:grid-cols-2 gap-3.5",
-                                for r in results_snapshot.iter() {
-                                    PlaceCard {
-                                        key: "{r.place.id}",
-                                        place: r.place.clone(),
-                                        user_lat: center().lat,
-                                        user_lon: center().lon,
-                                        rating: r.stars,
-                                        count: r.count,
-                                        open_override: Some(r.open_at_selected),
+                    }
+
+                    if searching {
+                        div { class: "grid grid-cols-1 lg:grid-cols-2 gap-3.5 animate-pulse",
+                            for i in 0..6 {
+                                div {
+                                    key: "place-skel-{i}",
+                                    class: "h-28 rounded-2xl border border-border/60 bg-card p-3.5 flex gap-3.5",
+                                    div { class: "w-20 h-20 rounded-xl bg-muted shrink-0" }
+                                    div { class: "flex-1 space-y-2 py-1",
+                                        div { class: "h-4 w-2/3 bg-muted rounded" }
+                                        div { class: "h-3 w-1/3 bg-muted rounded" }
+                                        div { class: "h-3 w-1/2 bg-muted rounded" }
                                     }
                                 }
                             }
                         }
-
-                        // Quiet below-the-list collaborative Trip Boards rail (§15)
-                        DomainBoardsRail {
-                            domain: BoardDomainId::TripBoard,
-                            heading: Some("Collaborative Trip Boards".to_string()),
-                            subtitle: Some("Curated itineraries & map pinboards from Nostr".to_string()),
-                            limit: 10,
+                    }
+                    if matches!(&*osm.read(), Some(Err(_))) {
+                        p { class: "text-muted-foreground text-xs",
+                            "OpenStreetMap results unavailable — showing Nostr & BTCMap places."
                         }
-
-                        a {
-                            class: "block pt-2 text-[11px] text-muted-foreground hover:underline",
-                            href: "https://www.openstreetmap.org/copyright",
-                            target: "_blank",
-                            rel: "noopener noreferrer",
-                            "© OpenStreetMap contributors · BTCMap v4 · Nostr (kind 37515)"
+                    }
+                    if !status().is_empty() {
+                        p { class: "text-muted-foreground text-xs", "{status}" }
+                    }
+                    if results_snapshot.is_empty() && !searching {
+                        div { class: "py-12 px-6 text-center text-muted-foreground space-y-3 border border-dashed border-border/80 rounded-2xl bg-card/40",
+                            div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface flex items-center justify-center text-blue-500",
+                                MapPinIcon { class: "w-6 h-6".to_string() }
+                            }
+                            p { class: "text-sm font-semibold text-foreground",
+                                "No places match within {radius_km():.0} km."
+                            }
+                            p { class: "text-xs max-w-md mx-auto",
+                                "Try clearing filters, expanding your search area in Map view, or choosing a nearby city."
+                            }
+                            if has_active_filters {
+                                button {
+                                    r#type: "button",
+                                    class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-gradient-to-r from-blue-500 to-blue-600 text-white shadow-xs shadow-blue-500/25 hover:from-blue-600 hover:to-blue-700 transition cursor-pointer",
+                                    onclick: move |_| {
+                                        filters.write().clear();
+                                        category.set(None);
+                                        input.set(String::new());
+                                        keyword.set(String::new());
+                                        open_offset_secs.set(0);
+                                    },
+                                    XIcon { class: "w-3.5 h-3.5".to_string() }
+                                    "Clear filters"
+                                }
+                            }
                         }
+                    } else {
+                        div { class: "grid grid-cols-1 lg:grid-cols-2 gap-3.5",
+                            for r in results_snapshot.iter() {
+                                PlaceCard {
+                                    key: "{r.place.id}",
+                                    place: r.place.clone(),
+                                    user_lat: center().lat,
+                                    user_lon: center().lon,
+                                    rating: r.stars,
+                                    count: r.count,
+                                    open_override: Some(r.open_at_selected),
+                                }
+                            }
+                        }
+                    }
+
+                    // Quiet below-the-list collaborative Trip Boards rail (§15)
+                    DomainBoardsRail {
+                        domain: BoardDomainId::TripBoard,
+                        heading: Some("Collaborative Trip Boards".to_string()),
+                        subtitle: Some("Curated itineraries & map pinboards from Nostr".to_string()),
+                        limit: 10,
+                    }
+
+                    a {
+                        class: "block pt-2 text-[11px] text-muted-foreground hover:underline",
+                        href: "https://www.openstreetmap.org/copyright",
+                        target: "_blank",
+                        rel: "noopener noreferrer",
+                        "© OpenStreetMap contributors · BTCMap v4 · Nostr (kind 37515)"
                     }
                 }
             }
@@ -1040,7 +1088,7 @@ fn PlacesFullMapView(
     let events_for_click = btc_events.clone();
 
     rsx! {
-        div { class: "relative flex-1 min-h-[24rem] isolate overflow-hidden",
+        div { class: "relative w-full h-[calc(100dvh-16rem)] sm:h-[calc(100dvh-14.5rem)] min-h-[26rem] isolate overflow-hidden",
             MapCanvas {
                 handle,
                 center,
@@ -1072,7 +1120,7 @@ fn PlacesFullMapView(
             div { class: "absolute top-3 left-3 right-12 flex flex-wrap gap-2 items-center pointer-events-none",
                 button {
                     r#type: "button",
-                    class: "pointer-events-auto px-3.5 py-2 rounded-full text-xs font-semibold bg-primary text-primary-foreground shadow-md hover:bg-primary/90 transition cursor-pointer",
+                    class: "pointer-events-auto px-3.5 py-2 rounded-full text-xs font-semibold bg-gradient-to-r from-blue-500 to-blue-600 text-white shadow-md shadow-blue-500/30 hover:from-blue-600 hover:to-blue-700 transition cursor-pointer",
                     onclick: move |_| on_search_area.call((view(), view_radius_km())),
                     "Search this area"
                 }
@@ -1129,8 +1177,9 @@ fn PlacesFullMapView(
                                 div { class: "flex items-center justify-end gap-2",
                                     Link {
                                         to: super::place_route(&row.place),
-                                        class: "px-3.5 py-1.5 rounded-full text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 transition",
-                                        "View Place →"
+                                        class: "inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full text-xs font-semibold bg-gradient-to-r from-blue-500 to-blue-600 text-white hover:from-blue-600 hover:to-blue-700 transition",
+                                        "View Place"
+                                        ChevronRightIcon { class: "w-3.5 h-3.5".to_string() }
                                     }
                                 }
                             }
@@ -1204,20 +1253,24 @@ fn TripBoardsBrowser() -> Element {
     let items = boards.read().clone();
 
     rsx! {
-        section { class: "max-w-6xl w-full mx-auto px-4 py-5 space-y-5 overflow-y-auto scrollbar-minimal",
+        section { class: "max-w-6xl w-full mx-auto px-3 sm:px-5 py-5 space-y-5",
             div { class: "flex flex-col sm:flex-row sm:items-center justify-between gap-3",
-                div {
-                    h2 { class: "text-lg font-bold text-foreground flex items-center gap-2",
-                        PinIcon { class: "w-5 h-5 text-primary".to_string(), filled: false }
-                        "Trip Planning Boards"
+                div { class: "flex items-start gap-3 min-w-0",
+                    div { class: "w-10 h-10 rounded-full nb-orb-surface flex items-center justify-center shrink-0 text-blue-500",
+                        PinIcon { class: "w-5 h-5".to_string(), filled: false }
                     }
-                    p { class: "text-xs text-muted-foreground mt-0.5",
-                        "Collaborative itineraries powered by NBIP-01 Pinboards — map routes, day sections, private packing lists, and GPX exports."
+                    div { class: "min-w-0",
+                        h2 { class: "text-lg font-bold tracking-tight text-foreground",
+                            "Trip Planning Boards"
+                        }
+                        p { class: "text-xs text-muted-foreground mt-0.5",
+                            "Collaborative itineraries powered by NBIP-01 Pinboards — map routes, day sections, private packing lists, and GPX exports."
+                        }
                     }
                 }
                 Link {
                     to: crate::route_paths::pinboard_new(),
-                    class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 transition self-start sm:self-auto",
+                    class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-gradient-to-r from-blue-500 to-blue-600 text-white shadow-xs shadow-blue-500/25 hover:from-blue-600 hover:to-blue-700 transition self-start sm:self-auto shrink-0",
                     PlusIcon { class: "w-3.5 h-3.5".to_string() }
                     "New Trip Board"
                 }
@@ -1228,7 +1281,7 @@ fn TripBoardsBrowser() -> Element {
                     for i in 0..6 {
                         div {
                             key: "tb-skel-{i}",
-                            class: "rounded-2xl border border-border bg-card overflow-hidden",
+                            class: "rounded-2xl border border-border/60 bg-card overflow-hidden",
                             div { class: "h-36 bg-muted" }
                             div { class: "p-3.5 space-y-2",
                                 div { class: "h-4 w-2/3 bg-muted rounded" }
@@ -1238,8 +1291,10 @@ fn TripBoardsBrowser() -> Element {
                     }
                 }
             } else if items.is_empty() {
-                div { class: "text-center py-14 border border-dashed border-border rounded-2xl space-y-3",
-                    CompassIcon { class: "w-9 h-9 mx-auto text-muted-foreground/50".to_string() }
+                div { class: "text-center py-14 px-6 border border-dashed border-border/80 rounded-2xl bg-card/40 space-y-3",
+                    div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface flex items-center justify-center text-blue-500",
+                        CompassIcon { class: "w-6 h-6".to_string() }
+                    }
                     p { class: "text-sm font-semibold text-foreground",
                         "No Trip Boards published on your relays yet"
                     }
@@ -1248,7 +1303,7 @@ fn TripBoardsBrowser() -> Element {
                     }
                     Link {
                         to: crate::route_paths::pinboard_new(),
-                        class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 transition",
+                        class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-gradient-to-r from-blue-500 to-blue-600 text-white shadow-xs shadow-blue-500/25 hover:from-blue-600 hover:to-blue-700 transition",
                         PlusIcon { class: "w-3.5 h-3.5".to_string() }
                         "Create First Trip Board"
                     }
@@ -1259,7 +1314,7 @@ fn TripBoardsBrowser() -> Element {
                         Link {
                             key: "{board.a_tag}",
                             to: crate::route_paths::pinboard_detail(&board.naddr),
-                            class: "group rounded-2xl border border-border/80 bg-card overflow-hidden hover:border-primary/40 hover:shadow-md transition flex flex-col",
+                            class: "group rounded-2xl border border-border/60 bg-card shadow-xs overflow-hidden hover:border-blue-500/40 hover:shadow-md transition flex flex-col",
                             div { class: "relative h-36 bg-muted overflow-hidden",
                                 if let Some(ref img) = board.image {
                                     img {
@@ -1269,19 +1324,19 @@ fn TripBoardsBrowser() -> Element {
                                         loading: "lazy",
                                     }
                                 } else {
-                                    div { class: "w-full h-full bg-gradient-to-br from-primary/20 via-muted to-emerald-500/15 flex items-center justify-center",
-                                        CompassIcon { class: "w-8 h-8 text-primary/60".to_string() }
+                                    div { class: "w-full h-full bg-gradient-to-br from-blue-500/15 via-muted to-emerald-500/15 flex items-center justify-center",
+                                        CompassIcon { class: "w-8 h-8 text-blue-500/60".to_string() }
                                     }
                                 }
                                 if board.collaborative {
                                     span { class: "absolute top-2.5 right-2.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-background/85 backdrop-blur-sm text-foreground",
-                                        UsersIcon { class: "w-3 h-3 text-primary".to_string() }
+                                        UsersIcon { class: "w-3 h-3 text-blue-500".to_string() }
                                         "Collaborative"
                                     }
                                 }
                             }
                             div { class: "p-3.5 space-y-1.5 flex-1 flex flex-col",
-                                h3 { class: "font-semibold text-sm text-foreground group-hover:text-primary transition-colors line-clamp-1",
+                                h3 { class: "font-semibold text-sm text-foreground group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors line-clamp-1",
                                     "{board.title}"
                                 }
                                 if let Some(ref desc) = board.description {
@@ -1378,26 +1433,32 @@ fn TravelPassportTab() -> Element {
     });
 
     rsx! {
-        section { class: "max-w-6xl w-full mx-auto px-4 py-5 space-y-5 overflow-y-auto scrollbar-minimal",
-            div { class: "flex flex-col sm:flex-row sm:items-center justify-between gap-2",
-                div {
-                    h2 { class: "text-lg font-bold text-foreground flex items-center gap-2",
-                        AwardIcon { class: "w-5 h-5 text-primary".to_string() }
-                        "Travel Scratch Map Passport"
+        section { class: "max-w-6xl w-full mx-auto px-3 sm:px-5 py-5 space-y-5",
+            div { class: "flex flex-col sm:flex-row sm:items-center justify-between gap-3",
+                div { class: "flex items-start gap-3 min-w-0",
+                    div { class: "w-10 h-10 rounded-full nb-orb-surface flex items-center justify-center shrink-0 text-blue-500",
+                        AwardIcon { class: "w-5 h-5".to_string() }
                     }
-                    p { class: "text-xs text-muted-foreground mt-0.5",
-                        "Your private NIP-44 encrypted travel log (`kind 30078`) — populated automatically whenever you Check In at a place."
+                    div { class: "min-w-0",
+                        h2 { class: "text-lg font-bold tracking-tight text-foreground",
+                            "Travel Scratch Map Passport"
+                        }
+                        p { class: "text-xs text-muted-foreground mt-0.5",
+                            "Your private NIP-44 encrypted travel log — populated automatically whenever you Check In at a place."
+                        }
                     }
                 }
-                span { class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 self-start sm:self-auto",
+                span { class: "inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25 self-start sm:self-auto shrink-0",
                     LockIcon { class: "w-3 h-3".to_string() }
                     "Encrypted & Private"
                 }
             }
 
             if !has_signer {
-                div { class: "text-center py-14 border border-dashed border-border rounded-2xl space-y-2.5",
-                    LockIcon { class: "w-9 h-9 mx-auto text-muted-foreground/50".to_string() }
+                div { class: "text-center py-14 px-6 border border-dashed border-border/80 rounded-2xl bg-card/40 space-y-3",
+                    div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface flex items-center justify-center text-blue-500",
+                        LockIcon { class: "w-6 h-6".to_string() }
+                    }
                     p { class: "text-sm font-semibold text-foreground",
                         "Sign in to unlock your private Travel Passport"
                     }
@@ -1408,23 +1469,25 @@ fn TravelPassportTab() -> Element {
             } else {
                 // Summary tiles
                 div { class: "grid grid-cols-3 gap-3",
-                    div { class: "rounded-2xl border border-border/80 bg-card p-3.5 text-center",
-                        p { class: "text-2xl font-bold text-foreground", "{passport_visits.len()}" }
-                        p { class: "text-[11px] text-muted-foreground", "Places Visited" }
+                    div { class: "rounded-2xl border border-border/60 bg-card shadow-xs p-4 text-center",
+                        p { class: "text-2xl font-bold text-foreground tabular-nums", "{passport_visits.len()}" }
+                        p { class: "text-[11px] text-muted-foreground mt-0.5", "Places Visited" }
                     }
-                    div { class: "rounded-2xl border border-border/80 bg-card p-3.5 text-center",
-                        p { class: "text-2xl font-bold text-foreground", "{unique_cities.len()}" }
-                        p { class: "text-[11px] text-muted-foreground", "Cities Explored" }
+                    div { class: "rounded-2xl border border-border/60 bg-card shadow-xs p-4 text-center",
+                        p { class: "text-2xl font-bold text-foreground tabular-nums", "{unique_cities.len()}" }
+                        p { class: "text-[11px] text-muted-foreground mt-0.5", "Cities Explored" }
                     }
-                    div { class: "rounded-2xl border border-border/80 bg-card p-3.5 text-center",
-                        p { class: "text-2xl font-bold text-orange-500", "{btc_checkins}" }
-                        p { class: "text-[11px] text-muted-foreground", "Bitcoin Check-Ins" }
+                    div { class: "rounded-2xl border border-border/60 bg-card shadow-xs p-4 text-center",
+                        p { class: "text-2xl font-bold text-orange-500 tabular-nums", "{btc_checkins}" }
+                        p { class: "text-[11px] text-muted-foreground mt-0.5", "Bitcoin Check-Ins" }
                     }
                 }
 
                 if passport_visits.is_empty() {
-                    div { class: "text-center py-12 border border-dashed border-border rounded-2xl space-y-2",
-                        CompassIcon { class: "w-9 h-9 mx-auto text-muted-foreground/50".to_string() }
+                    div { class: "text-center py-12 px-6 border border-dashed border-border/80 rounded-2xl bg-card/40 space-y-3",
+                        div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface flex items-center justify-center text-blue-500",
+                            CompassIcon { class: "w-6 h-6".to_string() }
+                        }
                         p { class: "text-sm font-semibold text-foreground", "No passport stamps yet" }
                         p { class: "text-xs text-muted-foreground max-w-md mx-auto",
                             "Open any place on the Nearby tab and tap \"Check In\" to stamp your private scratch map."
@@ -1432,7 +1495,7 @@ fn TravelPassportTab() -> Element {
                     }
                 } else {
                     // Interactive scratch map of private visited locations
-                    div { class: "h-72 sm:h-80 rounded-2xl overflow-hidden border border-border/80 bg-muted isolate",
+                    div { class: "h-72 sm:h-80 rounded-2xl overflow-hidden border border-border/60 bg-muted shadow-xs isolate",
                         MapCanvas {
                             handle,
                             center: passport_visits
@@ -1451,7 +1514,7 @@ fn TravelPassportTab() -> Element {
 
                     // Chronological Passport Stamps
                     div { class: "space-y-2.5",
-                        h3 { class: "text-xs font-bold uppercase tracking-wide text-muted-foreground",
+                        h3 { class: "text-[11px] font-semibold uppercase tracking-wider text-muted-foreground",
                             "Passport Stamps ({passport_visits.len()})"
                         }
                         div { class: "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3",
@@ -1478,7 +1541,7 @@ fn TravelPassportTab() -> Element {
                                     rsx! {
                                         div {
                                             key: "stamp-{visit.target}-{visit.visited_at}",
-                                            class: "rounded-2xl border border-border/80 bg-card p-3.5 flex items-start gap-3",
+                                            class: "rounded-2xl border border-border/60 bg-card shadow-xs hover:border-blue-500/40 p-3.5 flex items-start gap-3 transition",
                                             div { class: if visit.paid_bitcoin {
                                                 "w-9 h-9 rounded-xl bg-orange-500/15 text-orange-500 flex items-center justify-center shrink-0"
                                             } else {
@@ -1494,7 +1557,7 @@ fn TravelPassportTab() -> Element {
                                                 if let Some(route) = target_route {
                                                     Link {
                                                         to: route,
-                                                        class: "text-sm font-semibold text-foreground hover:text-primary transition line-clamp-1 block",
+                                                        class: "text-sm font-semibold text-foreground hover:text-blue-600 dark:hover:text-blue-400 transition line-clamp-1 block",
                                                         "{visit.name}"
                                                     }
                                                 } else {
@@ -1528,47 +1591,386 @@ fn TravelPassportTab() -> Element {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommunityFilter {
+    All,
+    Grade5,
+    Grade4Plus,
+    Large50Plus,
+}
+
+impl CommunityFilter {
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Grade5 => "5/5 Grade",
+            Self::Grade4Plus => "4+ Grade",
+            Self::Large50Plus => "50+ Merchants",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommunitySort {
+    Ranked,
+    Merchants,
+    VerifiedPct,
+}
+
+impl CommunitySort {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ranked => "Top Ranked",
+            Self::Merchants => "Most Merchants",
+            Self::VerifiedPct => "Verified %",
+        }
+    }
+}
+
+fn verified_pct(verified: u64, total: u64) -> u64 {
+    if total == 0 {
+        return 0;
+    }
+    ((verified.min(total) * 100) + (total / 2)) / total
+}
+
 #[component]
 fn CommunityRanking() -> Element {
-    let top = use_resource(|| async move { directory::client()?.top_communities().await });
+    let mut top = use_resource(|| async move { directory::client()?.top_communities().await });
+    let mut query = use_signal(String::new);
+    let mut filter = use_signal(|| CommunityFilter::All);
+    let mut sort = use_signal(|| CommunitySort::Ranked);
+
+    let active_filter = *filter.read();
+    let active_sort = *sort.read();
+    let search_term = query.read().trim().to_ascii_lowercase();
+    let has_filters = !search_term.is_empty() || active_filter != CommunityFilter::All;
+
     rsx! {
-        section { class: "max-w-3xl w-full mx-auto p-4 space-y-3 overflow-auto",
-            div { class: "flex items-center gap-2",
-                BitcoinIcon { class: "w-5 h-5 text-orange-500".to_string() }
-                h2 { class: "font-bold text-lg text-foreground", "Top Bitcoin Communities" }
+        section { class: "max-w-6xl w-full mx-auto px-3 sm:px-5 py-5 space-y-5",
+            div { class: "flex flex-col sm:flex-row sm:items-center justify-between gap-3",
+                div { class: "flex items-start gap-3 min-w-0",
+                    div { class: "w-10 h-10 rounded-full nb-orb-surface flex items-center justify-center shrink-0 text-orange-500",
+                        BitcoinIcon { class: "w-5 h-5".to_string() }
+                    }
+                    div { class: "min-w-0",
+                        h2 { class: "text-lg font-bold tracking-tight text-foreground",
+                            "Top Bitcoin Communities"
+                        }
+                        p { class: "text-xs text-muted-foreground mt-0.5",
+                            "BTCMap grades each circular-economy community by the share of local merchants verified in the past year."
+                        }
+                    }
+                }
+                button {
+                    r#type: "button",
+                    class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium bg-card hover:bg-accent border border-border/70 text-muted-foreground hover:text-foreground transition self-start sm:self-auto shrink-0 cursor-pointer",
+                    onclick: move |_| top.restart(),
+                    RefreshIcon { class: "w-3.5 h-3.5".to_string() }
+                    "Refresh"
+                }
             }
-            p { class: "text-sm text-muted-foreground",
-                "BTCMap grades each circular-economy community by the share of merchants verified in the past year."
-            }
+
             match &*top.read() {
                 None => rsx! {
-                    div { class: "space-y-2 animate-pulse",
-                        for i in 0..5 {
-                            div { key: "com-skel-{i}", class: "h-16 rounded-xl bg-muted/70" }
+                    div { class: "space-y-4 animate-pulse",
+                        div { class: "grid grid-cols-3 gap-3",
+                            for i in 0..3 {
+                                div {
+                                    key: "com-stat-skel-{i}",
+                                    class: "h-20 rounded-2xl border border-border/60 bg-card",
+                                }
+                            }
+                        }
+                        div { class: "grid grid-cols-1 md:grid-cols-2 gap-3.5",
+                            for i in 0..8 {
+                                div {
+                                    key: "com-skel-{i}",
+                                    class: "h-28 rounded-2xl border border-border/60 bg-card p-4 space-y-3",
+                                    div { class: "flex items-center justify-between gap-2",
+                                        div { class: "h-4 w-1/2 bg-muted rounded" }
+                                        div { class: "h-6 w-16 bg-muted rounded-full" }
+                                    }
+                                    div { class: "h-2 w-full bg-muted rounded-full" }
+                                    div { class: "h-3 w-1/3 bg-muted rounded" }
+                                }
+                            }
                         }
                     }
                 },
-                Some(Err(_)) => rsx! {
-                    p { class: "text-sm text-muted-foreground", "Community rankings unavailable" }
+                Some(Err(err)) => rsx! {
+                    div { class: "text-center py-14 px-6 border border-dashed border-border/80 rounded-2xl bg-card/40 space-y-3",
+                        div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface flex items-center justify-center text-amber-500",
+                            AlertTriangleIcon { class: "w-6 h-6".to_string() }
+                        }
+                        p { class: "text-sm font-semibold text-foreground",
+                            "Community rankings unavailable"
+                        }
+                        p { class: "text-xs text-muted-foreground max-w-md mx-auto",
+                            "{err}"
+                        }
+                        button {
+                            r#type: "button",
+                            class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-gradient-to-r from-blue-500 to-blue-600 text-white shadow-xs shadow-blue-500/25 hover:from-blue-600 hover:to-blue-700 transition cursor-pointer",
+                            onclick: move |_| top.restart(),
+                            RefreshIcon { class: "w-3.5 h-3.5".to_string() }
+                            "Retry"
+                        }
+                    }
                 },
-                Some(Ok(rows)) => rsx! {
-                    for item in rows {
-                        a {
-                            class: "flex items-center gap-3 p-4 border border-border rounded-2xl bg-card hover:border-primary/40 hover:bg-accent/50 transition",
-                            href: format!("https://btcmap.org/community/{}", urlencoding::encode(&item.alias)),
-                            target: "_blank",
-                            rel: "noopener noreferrer",
-                            div { class: "grow min-w-0",
-                                strong { class: "text-sm font-semibold text-foreground block truncate",
-                                    "{item.name}"
+                Some(Ok(rows)) => {
+                    let total_communities = rows.len() as u64;
+                    let total_merchants: u64 = rows.iter().map(|c| c.places_total).sum();
+                    let total_verified: u64 = rows.iter().map(|c| c.places_verified_1y).sum();
+                    let overall_pct = verified_pct(total_verified, total_merchants);
+
+                    let mut filtered: Vec<(usize, &nostrblue_services_api::btcmap::RankedCommunity)> =
+                        rows.iter()
+                            .enumerate()
+                            .filter(|(_, item)| {
+                                let matches_search = search_term.is_empty()
+                                    || item.name.to_ascii_lowercase().contains(&search_term)
+                                    || item.alias.to_ascii_lowercase().contains(&search_term);
+                                let matches_grade = match active_filter {
+                                    CommunityFilter::All => true,
+                                    CommunityFilter::Grade5 => item.grade >= 5,
+                                    CommunityFilter::Grade4Plus => item.grade >= 4,
+                                    CommunityFilter::Large50Plus => item.places_total >= 50,
+                                };
+                                matches_search && matches_grade
+                            })
+                            .collect();
+
+                    match active_sort {
+                        CommunitySort::Ranked => {}
+                        CommunitySort::Merchants => {
+                            filtered.sort_compact_by_key(|(_, item)| {
+                                (
+                                    std::cmp::Reverse(item.places_total),
+                                    std::cmp::Reverse(item.places_verified_1y),
+                                )
+                            });
+                        }
+                        CommunitySort::VerifiedPct => {
+                            filtered.sort_compact_by_key(|(_, item)| {
+                                (
+                                    std::cmp::Reverse(verified_pct(
+                                        item.places_verified_1y,
+                                        item.places_total,
+                                    )),
+                                    std::cmp::Reverse(item.places_verified_1y),
+                                )
+                            });
+                        }
+                    }
+
+                    rsx! {
+                        // Summary metric tiles matching Travel Passport
+                        div { class: "grid grid-cols-3 gap-3",
+                            div { class: "rounded-2xl border border-border/60 bg-card shadow-xs p-3.5 sm:p-4 text-center",
+                                p { class: "text-xl sm:text-2xl font-bold text-foreground tabular-nums",
+                                    "{format_int_commas(total_communities)}"
                                 }
-                                p { class: "text-muted-foreground text-xs mt-0.5",
-                                    "{item.places_verified_1y} of {item.places_total} merchants verified"
+                                p { class: "text-[11px] text-muted-foreground mt-0.5", "Ranked Communities" }
+                            }
+                            div { class: "rounded-2xl border border-border/60 bg-card shadow-xs p-3.5 sm:p-4 text-center",
+                                p { class: "text-xl sm:text-2xl font-bold text-orange-500 tabular-nums",
+                                    "{format_int_commas(total_merchants)}"
+                                }
+                                p { class: "text-[11px] text-muted-foreground mt-0.5", "Total Merchants" }
+                            }
+                            div { class: "rounded-2xl border border-border/60 bg-card shadow-xs p-3.5 sm:p-4 text-center",
+                                p { class: "text-xl sm:text-2xl font-bold text-emerald-600 dark:text-emerald-400 tabular-nums",
+                                    "{overall_pct}%"
+                                }
+                                p { class: "text-[11px] text-muted-foreground mt-0.5 tabular-nums",
+                                    "{format_int_commas(total_verified)} Verified (1y)"
                                 }
                             }
-                            span { class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold bg-orange-500/10 text-orange-600 dark:text-orange-400 shrink-0",
-                                "{item.grade}/5"
-                                ExternalLinkIcon { class: "w-3 h-3".to_string() }
+                        }
+
+                        // Search, filter pills & segmented sort toolbar (§8C)
+                        div { class: "space-y-2.5",
+                            div { class: "flex flex-col sm:flex-row sm:items-center gap-2.5",
+                                div { class: "relative flex-1 min-w-0",
+                                    SearchIcon { class: "w-4 h-4 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none".to_string() }
+                                    input {
+                                        class: "{FIELD} w-full pl-9 pr-8 focus:outline-none focus:ring-2 focus:ring-blue-500/35 focus:border-blue-500/50 transition",
+                                        r#type: "search",
+                                        aria_label: "Filter communities",
+                                        placeholder: "Filter communities by name or alias…",
+                                        value: "{query}",
+                                        oninput: move |e| query.set(e.value()),
+                                    }
+                                    if !query.read().is_empty() {
+                                        button {
+                                            r#type: "button",
+                                            class: "absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
+                                            title: "Clear search",
+                                            onclick: move |_| query.set(String::new()),
+                                            XIcon { class: "w-3.5 h-3.5".to_string() }
+                                        }
+                                    }
+                                }
+                                // Segmented sort track (§8C)
+                                div { class: "inline-flex items-center p-0.5 rounded-full bg-muted/70 border border-border/60 overflow-x-auto scrollbar-hide self-start sm:self-auto shrink-0",
+                                    for option in [
+                                        CommunitySort::Ranked,
+                                        CommunitySort::Merchants,
+                                        CommunitySort::VerifiedPct,
+                                    ] {
+                                        button {
+                                            key: "csort-{option.label()}",
+                                            r#type: "button",
+                                            class: if active_sort == option {
+                                                "px-3 py-1.5 rounded-full text-xs font-semibold bg-background text-foreground shadow-2xs whitespace-nowrap transition cursor-pointer"
+                                            } else {
+                                                "px-3 py-1.5 rounded-full text-xs font-medium text-muted-foreground hover:text-foreground whitespace-nowrap transition cursor-pointer"
+                                            },
+                                            onclick: move |_| sort.set(option),
+                                            "{option.label()}"
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Horizontal filter pills (scrollbar-hide)
+                            div { class: "flex items-center gap-1.5 overflow-x-auto pb-0.5 scrollbar-hide",
+                                for preset in [
+                                    CommunityFilter::All,
+                                    CommunityFilter::Grade5,
+                                    CommunityFilter::Grade4Plus,
+                                    CommunityFilter::Large50Plus,
+                                ] {
+                                    button {
+                                        key: "cflt-{preset.label()}",
+                                        r#type: "button",
+                                        class: if active_filter == preset {
+                                            "px-3 py-1 rounded-full text-xs font-semibold bg-blue-500 text-white border border-blue-500 shadow-2xs whitespace-nowrap transition cursor-pointer"
+                                        } else {
+                                            "px-3 py-1 rounded-full text-xs font-medium bg-card hover:bg-accent text-muted-foreground hover:text-foreground border border-border/70 whitespace-nowrap transition cursor-pointer"
+                                        },
+                                        aria_pressed: active_filter == preset,
+                                        onclick: move |_| filter.set(preset),
+                                        "{preset.label()}"
+                                    }
+                                }
+                                if has_filters {
+                                    button {
+                                        r#type: "button",
+                                        class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium bg-muted/80 hover:bg-accent text-muted-foreground hover:text-foreground whitespace-nowrap transition cursor-pointer",
+                                        onclick: move |_| {
+                                            query.set(String::new());
+                                            filter.set(CommunityFilter::All);
+                                        },
+                                        XIcon { class: "w-3 h-3".to_string() }
+                                        "Clear"
+                                    }
+                                }
+                                span { class: "ml-auto text-xs text-muted-foreground tabular-nums whitespace-nowrap pl-2",
+                                    "{filtered.len()} shown"
+                                }
+                            }
+                        }
+
+                        if filtered.is_empty() {
+                            div { class: "text-center py-12 px-6 border border-dashed border-border/80 rounded-2xl bg-card/40 space-y-3",
+                                div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface flex items-center justify-center text-blue-500",
+                                    SearchIcon { class: "w-6 h-6".to_string() }
+                                }
+                                p { class: "text-sm font-semibold text-foreground",
+                                    "No communities match your filters"
+                                }
+                                p { class: "text-xs text-muted-foreground max-w-md mx-auto",
+                                    "Try a broader search term or reset the grade filter."
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-gradient-to-r from-blue-500 to-blue-600 text-white shadow-xs shadow-blue-500/25 hover:from-blue-600 hover:to-blue-700 transition cursor-pointer",
+                                    onclick: move |_| {
+                                        query.set(String::new());
+                                        filter.set(CommunityFilter::All);
+                                    },
+                                    XIcon { class: "w-3.5 h-3.5".to_string() }
+                                    "Clear filters"
+                                }
+                            }
+                        } else {
+                            div { class: "grid grid-cols-1 md:grid-cols-2 gap-3.5",
+                                for (orig_idx, item) in filtered {
+                                    {
+                                        let rank = orig_idx + 1;
+                                        let pct = verified_pct(
+                                            item.places_verified_1y,
+                                            item.places_total,
+                                        );
+                                        let rank_cls = match rank {
+                                            1 => "bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30",
+                                            2 => "bg-slate-400/15 text-slate-600 dark:text-slate-300 border border-slate-400/30",
+                                            3 => "bg-orange-500/15 text-orange-600 dark:text-orange-400 border border-orange-500/30",
+                                            _ => "bg-muted text-muted-foreground border border-border/50",
+                                        };
+                                        let grade_cls = if item.grade >= 5 {
+                                            "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25"
+                                        } else if item.grade >= 4 {
+                                            "bg-orange-500/12 text-orange-600 dark:text-orange-400 border border-orange-500/25"
+                                        } else {
+                                            "bg-muted text-muted-foreground border border-border/60"
+                                        };
+                                        let bar_cls = if pct >= 80 {
+                                            "bg-emerald-500"
+                                        } else if pct >= 50 {
+                                            "bg-orange-500"
+                                        } else {
+                                            "bg-blue-500"
+                                        };
+                                        rsx! {
+                                            a {
+                                                key: "comm-{item.alias}",
+                                                class: "group flex flex-col gap-3 p-4 rounded-2xl border border-border/60 bg-card shadow-xs hover:border-blue-500/40 hover:shadow-md transition",
+                                                href: format!("https://btcmap.org/community/{}", urlencoding::encode(&item.alias)),
+                                                target: "_blank",
+                                                rel: "noopener noreferrer",
+                                                div { class: "flex items-start justify-between gap-3",
+                                                    div { class: "flex items-center gap-3 min-w-0",
+                                                        span { class: "w-9 h-9 rounded-xl text-xs font-bold tabular-nums flex items-center justify-center shrink-0 {rank_cls}",
+                                                            "#{rank}"
+                                                        }
+                                                        div { class: "min-w-0",
+                                                            strong { class: "text-sm sm:text-base font-semibold text-foreground group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors block truncate",
+                                                                "{item.name}"
+                                                            }
+                                                            span { class: "text-[11px] text-muted-foreground font-mono block truncate",
+                                                                "@{item.alias}"
+                                                            }
+                                                        }
+                                                    }
+                                                    span { class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold tabular-nums shrink-0 {grade_cls}",
+                                                        StarFilledIcon { class: "w-3 h-3".to_string() }
+                                                        "{item.grade}/5"
+                                                        ExternalLinkIcon { class: "w-3 h-3 opacity-75".to_string() }
+                                                    }
+                                                }
+                                                div { class: "space-y-1.5",
+                                                    div { class: "h-1.5 w-full rounded-full bg-muted overflow-hidden",
+                                                        div {
+                                                            class: "h-full rounded-full transition-all duration-300 {bar_cls}",
+                                                            style: "width: {pct}%",
+                                                        }
+                                                    }
+                                                    div { class: "flex items-center justify-between gap-2 text-xs",
+                                                        span { class: "text-muted-foreground tabular-nums",
+                                                            "{format_int_commas(item.places_verified_1y)} of {format_int_commas(item.places_total)} merchants verified"
+                                                        }
+                                                        span { class: "font-semibold text-foreground tabular-nums",
+                                                            "{pct}%"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

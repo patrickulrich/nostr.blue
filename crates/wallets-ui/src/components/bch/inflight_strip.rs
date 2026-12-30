@@ -4,7 +4,7 @@ use dioxus::prelude::*;
 use nostrblue_protocol::bch_types::PendingTxStatus;
 use nostrblue_protocol::bch_uri::explorer_tx_url;
 
-use super::{format_bch_unit, truncate_mid};
+use super::{format_bch_unit, format_legacy_sweep_outcome, truncate_mid};
 use crate::components::icons::{
     AlertTriangleIcon, ClockIcon, ExternalLinkIcon, KeyIcon, RefreshIcon, ShieldIcon,
 };
@@ -388,32 +388,43 @@ pub fn BchInFlightStrip() -> Element {
                                 onchange: move |evt| tombstone_legacy.set(evt.checked()),
                                 class: "rounded border-border text-emerald-600 focus:ring-emerald-500",
                             }
-                            "Tombstone old relay backup after successful sweep"
+                            "Tombstone old relay backup after sweep (or if 0 balance)"
                         }
-                        button {
-                            r#type: "button",
-                            disabled: busy_key.read().as_deref() == Some("sweep-legacy-tip"),
-                            class: "px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition cursor-pointer disabled:opacity-50",
-                            onclick: move |_| {
-                                let should_tombstone = *tombstone_legacy.peek();
-                                busy_key.set(Some("sweep-legacy-tip".to_string()));
-                                feedback.set(None);
-                                spawn(async move {
-                                    match bch::sweep_legacy_nostr_tip_wallet(should_tombstone).await {
-                                        Ok(res) => feedback.set(Some(Ok(format!(
-                                            "Swept {} from legacy Nostr tip wallet (tx {})!",
-                                            format_bch_unit(res.amount_sats, unit),
-                                            truncate_mid(&res.txid, 10, 8)
-                                        )))),
-                                        Err(e) => feedback.set(Some(Err(e))),
-                                    }
-                                    busy_key.set(None);
-                                });
-                            },
-                            if busy_key.read().as_deref() == Some("sweep-legacy-tip") {
-                                "Decrypting & Sweeping…"
-                            } else {
-                                "Decrypt & Sweep Legacy Tip Wallet"
+                        div { class: "flex items-center gap-2 shrink-0",
+                            button {
+                                r#type: "button",
+                                disabled: busy_key.read().as_deref() == Some("sweep-legacy-tip"),
+                                class: "px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition cursor-pointer disabled:opacity-50",
+                                onclick: move |_| {
+                                    let should_tombstone = *tombstone_legacy.peek();
+                                    busy_key.set(Some("sweep-legacy-tip".to_string()));
+                                    feedback.set(None);
+                                    spawn(async move {
+                                        match bch::sweep_legacy_nostr_tip_wallet(should_tombstone)
+                                            .await
+                                        {
+                                            Ok(outcome) => feedback.set(Some(Ok(
+                                                format_legacy_sweep_outcome(&outcome, unit),
+                                            ))),
+                                            Err(e) => feedback.set(Some(Err(e))),
+                                        }
+                                        busy_key.set(None);
+                                    });
+                                },
+                                if busy_key.read().as_deref() == Some("sweep-legacy-tip") {
+                                    "Decrypting & Sweeping…"
+                                } else {
+                                    "Decrypt & Sweep Legacy Tip Wallet"
+                                }
+                            }
+                            button {
+                                r#type: "button",
+                                disabled: busy_key.read().as_deref() == Some("sweep-legacy-tip"),
+                                class: "px-2.5 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium text-muted-foreground hover:text-foreground transition cursor-pointer disabled:opacity-50",
+                                onclick: move |_| {
+                                    bch::dismiss_legacy_nostr_tip_wallet();
+                                },
+                                "Dismiss"
                             }
                         }
                     }

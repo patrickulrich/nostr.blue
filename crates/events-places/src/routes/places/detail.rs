@@ -91,8 +91,8 @@ fn OsmBusiness(osm: OsmId) -> Element {
         .map(|p| p.name.clone())
         .unwrap_or_else(|| "Place".to_string());
     rsx! {
-        div { class: "min-h-screen",
-            header { class: "sticky top-0 z-20 bg-background/85 backdrop-blur-md border-b border-border/70 pt-safe-top",
+        div { class: "min-h-dynamic-screen",
+            header { class: "sticky top-0 z-20 bg-background/85 backdrop-blur-md border-b border-border/70 pt-safe-top lg:pt-0",
                 div { class: "max-w-3xl mx-auto h-[52px] px-3 sm:px-5 flex items-center justify-between gap-2",
                     div { class: "flex items-center gap-2 min-w-0",
                         Link {
@@ -101,12 +101,14 @@ fn OsmBusiness(osm: OsmId) -> Element {
                             title: "Back to Places",
                             ArrowLeftIcon { class: "w-4 h-4".to_string() }
                         }
-                        MapPinIcon { class: "w-4 h-4 text-primary shrink-0".to_string() }
+                        MapPinIcon { class: "w-4 h-4 text-blue-500 shrink-0".to_string() }
                         span { class: "text-sm sm:text-base font-bold text-foreground truncate",
                             "{osm_title}"
                         }
                     }
-                    PublishQueueIndicator {}
+                    div { class: "lg:hidden shrink-0",
+                        PublishQueueIndicator {}
+                    }
                 }
             }
             div { class: "max-w-3xl mx-auto",
@@ -919,7 +921,7 @@ fn Reviews(place: Place) -> Element {
                             }
                             p { class: "whitespace-pre-wrap", "{review.text}" }
                             if !crate::platform::http::is_full_proxy_active() {
-                                div { class: "flex gap-2 overflow-auto",
+                                div { class: "flex gap-2 overflow-x-auto scrollbar-hide pb-0.5",
                                     for src in directory::photos(&review.photos) {
                                         img {
                                             class: "rounded-xl h-32",

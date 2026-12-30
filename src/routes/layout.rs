@@ -86,6 +86,70 @@ fn mobile_header_title(route: &Route) -> &'static str {
     }
 }
 
+fn browser_title(route: &Route) -> String {
+    match route {
+        Route::Home { .. } => "nostr.blue".to_string(),
+        Route::Notifications {} => "Notifications · nostr.blue".to_string(),
+        Route::PublishQueue {} => "Publish Queue · nostr.blue".to_string(),
+        Route::Search { q } if !q.trim().is_empty() => {
+            format!("Search: {} · nostr.blue", q.trim())
+        }
+        Route::Search { .. } => "Search · nostr.blue".to_string(),
+        Route::Hashtag { tag } if !tag.trim().trim_start_matches('#').is_empty() => {
+            format!("#{} · nostr.blue", tag.trim().trim_start_matches('#'))
+        }
+        Route::Profile { .. } => "Profile · nostr.blue".to_string(),
+        Route::Note { .. } => "Note · nostr.blue".to_string(),
+        Route::NoteNew { .. } => "New Note · nostr.blue".to_string(),
+        Route::Welcome {} => "Welcome · nostr.blue".to_string(),
+        Route::About {} => "About · nostr.blue".to_string(),
+        Route::Terms {} => "Terms · nostr.blue".to_string(),
+        Route::Privacy {} => "Privacy · nostr.blue".to_string(),
+        Route::Cookies {} => "Cookies · nostr.blue".to_string(),
+        Route::Csae {} => "Safety · nostr.blue".to_string(),
+        #[cfg(feature = "marketplace")]
+        Route::ShopCart {} => "Cart · Marketplace · nostr.blue".to_string(),
+        #[cfg(feature = "marketplace")]
+        Route::ShopCheckout {} => "Checkout · Marketplace · nostr.blue".to_string(),
+        #[cfg(feature = "marketplace")]
+        Route::ShopOrders {} => "My Orders · Marketplace · nostr.blue".to_string(),
+        #[cfg(feature = "marketplace")]
+        Route::ShopMerchant {} => "Seller Studio · Marketplace · nostr.blue".to_string(),
+        #[cfg(feature = "marketplace")]
+        Route::ShopMerchantOrders {} => "Seller Orders · Marketplace · nostr.blue".to_string(),
+        #[cfg(feature = "marketplace")]
+        Route::ShopMerchants {} => "Merchants · Marketplace · nostr.blue".to_string(),
+        #[cfg(feature = "marketplace")]
+        Route::ShopCollections {} => "Collections · Marketplace · nostr.blue".to_string(),
+        #[cfg(feature = "marketplace")]
+        Route::ShopCollectionNew {} => "New Collection · Marketplace · nostr.blue".to_string(),
+        #[cfg(feature = "marketplace")]
+        Route::ShopShippingNew {} => "New Shipping Option · Marketplace · nostr.blue".to_string(),
+        #[cfg(feature = "marketplace")]
+        Route::ShopShippingPolicy {} => "Shipping Policy Table · Marketplace · nostr.blue".to_string(),
+        #[cfg(feature = "marketplace")]
+        Route::ShopEvents {} => "Event Markets · Marketplace · nostr.blue".to_string(),
+        #[cfg(feature = "marketplace")]
+        Route::ShopEventNew {} => "Host Event Market · Marketplace · nostr.blue".to_string(),
+        #[cfg(feature = "marketplace")]
+        Route::ShopLegacy {} | Route::ShopLegacyStall { .. } => {
+            "Legacy Archive · Marketplace · nostr.blue".to_string()
+        }
+        #[cfg(feature = "marketplace")]
+        Route::ShopProductNew {} => "New Listing · Marketplace · nostr.blue".to_string(),
+        #[cfg(feature = "marketplace")]
+        Route::ShopProductEdit { .. } => "Edit Listing · Marketplace · nostr.blue".to_string(),
+        _ => {
+            let label = mobile_header_title(route);
+            if label == "nostr.blue" {
+                "nostr.blue".to_string()
+            } else {
+                format!("{label} · nostr.blue")
+            }
+        }
+    }
+}
+
 #[component]
 pub fn Layout() -> Element {
     use crate::stores::{auth_store, back_navigation};
@@ -109,6 +173,20 @@ pub fn Layout() -> Element {
     let mut route_announcement: Signal<String> = use_signal(String::new);
 
     let current_route_key = format!("{:?}", current_route);
+    // Keep the browser tab / desktop window title synced with every route transition.
+    // Dioxus `document::Title` does not reset `document.title` on unmount, so without a
+    // Layout-level sync any child route that mounts `document::Title` (such as `/marketplace`)
+    // would leave the tab title stuck when navigating away to routes without their own `Title`.
+    // Running during Layout render queues our base title effect before child `document::Title`
+    // mounts, so dynamic detail views can still override it cleanly.
+    let last_title_route = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(String::new())));
+    {
+        let mut last = last_title_route.borrow_mut();
+        if *last != current_route_key {
+            *last = current_route_key.clone();
+            dioxus::document::document().set_title(browser_title(&current_route));
+        }
+    }
     let route_for_intent_check = current_route.clone();
     use_effect(use_reactive(
         (&current_route_key, &route_for_intent_check),
@@ -718,6 +796,57 @@ pub fn Layout() -> Element {
                     rsx! {}
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_title_tracks_sections_and_resets_after_marketplace() {
+        assert_eq!(
+            browser_title(&Route::Home {
+                list: String::new(),
+            }),
+            "nostr.blue"
+        );
+        assert_eq!(browser_title(&Route::Photos {}), "Photos · nostr.blue");
+        assert_eq!(
+            browser_title(&Route::Notifications {}),
+            "Notifications · nostr.blue"
+        );
+        assert_eq!(
+            browser_title(&Route::Search {
+                q: "nostr".to_string(),
+            }),
+            "Search: nostr · nostr.blue"
+        );
+        assert_eq!(
+            browser_title(&Route::Hashtag {
+                tag: "#bitcoin".to_string(),
+            }),
+            "#bitcoin · nostr.blue"
+        );
+        #[cfg(feature = "places")]
+        assert_eq!(browser_title(&Route::PlacesHome {}), "Places · nostr.blue");
+        #[cfg(feature = "marketplace")]
+        {
+            assert_eq!(
+                browser_title(&Route::ShopHome {
+                    query: Default::default(),
+                }),
+                "Marketplace · nostr.blue"
+            );
+            assert_eq!(
+                browser_title(&Route::ShopCart {}),
+                "Cart · Marketplace · nostr.blue"
+            );
+            assert_eq!(
+                browser_title(&Route::ShopMerchant {}),
+                "Seller Studio · Marketplace · nostr.blue"
+            );
         }
     }
 }

@@ -149,6 +149,7 @@ pub struct BchWalletStore {
     pub stranded_receipts: Vec<StrandedTipReceipt>,
     pub legacy_bch_mnemonics_count: usize,
     pub has_legacy_tip_wallet_backup: bool,
+    pub legacy_tip_wallet_event_id: Option<String>,
     pub prefs: BchPrefsData,
     pub last_error: Option<String>,
 }
@@ -191,6 +192,7 @@ impl Default for BchWalletStore {
             stranded_receipts: Vec::new(),
             legacy_bch_mnemonics_count: 0,
             has_legacy_tip_wallet_backup: false,
+            legacy_tip_wallet_event_id: None,
             prefs: BchPrefsData::default(),
             last_error: None,
         }

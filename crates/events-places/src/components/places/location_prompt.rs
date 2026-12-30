@@ -1,7 +1,8 @@
-use crate::services::geocoding::{self, GeoLocation};
-use dioxus::prelude::*;
+use crate::components::icons::{ArrowLeftIcon, CompassIcon, MapPinIcon, SearchIcon};
 use crate::components::SheetTitle;
 use crate::components::{Sheet, SheetContent, SheetSide};
+use crate::services::geocoding::{self, GeoLocation};
+use dioxus::prelude::*;
 
 #[derive(Clone, PartialEq)]
 pub struct LocationResult {
@@ -37,51 +38,57 @@ pub fn PlacesLocationSearch(props: PlacesLocationSearchProps) -> Element {
             },
             SheetContent {
                 side: SheetSide::Bottom,
-                class: "p-0 rounded-t-2xl max-h-[80vh] overflow-auto".to_string(),
+                class: "p-0 rounded-t-2xl max-h-[80vh] overflow-y-auto scrollbar-styled".to_string(),
                 div { class: "flex flex-col",
                     SheetTitle { class: "sr-only", "Search for a city" }
-                    div { class: "sticky top-0 bg-background p-4 border-b border-border",
-                        div { class: "flex items-center gap-3",
+                    div { class: "sticky top-0 z-10 bg-background/90 backdrop-blur-md p-4 border-b border-border/70",
+                        div { class: "flex items-center gap-2.5",
                             button {
-                                class: "p-2 hover:bg-accent rounded-lg",
+                                r#type: "button",
+                                class: "p-2 hover:bg-accent text-muted-foreground hover:text-foreground rounded-full transition cursor-pointer shrink-0",
+                                title: "Close location search",
                                 onclick: move |_| props.on_close.call(()),
-                                "\u{2190}"
+                                ArrowLeftIcon { class: "w-4 h-4".to_string() }
                             }
-                            input {
-                                class: "flex-1 bg-muted rounded-lg px-4 py-2 text-sm outline-none focus:ring-2 focus:ring-ring",
-                                r#type: "text",
-                                placeholder: "Search for a city...",
-                                value: "{query}",
-                                autofocus: true,
-                                oninput: move |e: Event<FormData>| {
-                                    let val = e.value().clone();
-                                    query.set(val.clone());
-                                    if val.len() >= 2 {
-                                        is_searching.set(true);
-                                        error.set(None);
-                                        spawn(async move {
-                                            match geocoding::geocode_suggestions(&val, 5).await {
-                                                Ok(locs) => {
-                                                    results.set(locs);
-                                                    is_searching.set(false);
+                            div { class: "relative flex-1",
+                                SearchIcon { class: "w-4 h-4 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none".to_string() }
+                                input {
+                                    class: "w-full bg-muted/80 border border-border/70 rounded-xl pl-9 pr-4 py-2 text-sm text-foreground placeholder:text-muted-foreground outline-none focus:ring-2 focus:ring-blue-500/40 focus:border-blue-500/50 transition",
+                                    r#type: "text",
+                                    placeholder: "Search for a city or neighborhood…",
+                                    value: "{query}",
+                                    autofocus: true,
+                                    oninput: move |e: Event<FormData>| {
+                                        let val = e.value().clone();
+                                        query.set(val.clone());
+                                        if val.len() >= 2 {
+                                            is_searching.set(true);
+                                            error.set(None);
+                                            spawn(async move {
+                                                match geocoding::geocode_suggestions(&val, 5).await {
+                                                    Ok(locs) => {
+                                                        results.set(locs);
+                                                        is_searching.set(false);
+                                                    }
+                                                    Err(err) => {
+                                                        error.set(Some(err));
+                                                        is_searching.set(false);
+                                                    }
                                                 }
-                                                Err(err) => {
-                                                    error.set(Some(err));
-                                                    is_searching.set(false);
-                                                }
-                                            }
-                                        });
-                                    } else {
-                                        results.set(vec![]);
-                                    }
-                                },
+                                            });
+                                        } else {
+                                            results.set(vec![]);
+                                        }
+                                    },
+                                }
                             }
                         }
                     }
 
-                    div { class: "p-4",
+                    div { class: "p-4 space-y-2",
                         button {
-                            class: "w-full flex items-center gap-3 p-3 rounded-xl bg-accent/50 hover:bg-accent mb-3",
+                            r#type: "button",
+                            class: "w-full flex items-center gap-3 p-3 rounded-xl bg-blue-500/10 hover:bg-blue-500/15 border border-blue-500/20 text-blue-600 dark:text-blue-400 font-medium transition cursor-pointer",
                             onclick: {
                                 let on_select = props.on_select;
                                 move |_| {
@@ -116,13 +123,18 @@ pub fn PlacesLocationSearch(props: PlacesLocationSearchProps) -> Element {
                                     });
                                 }
                             },
-                            crate::components::icons::MapPinIcon { class: "w-5 h-5 text-muted-foreground".to_string() }
+                            CompassIcon { class: "w-4 h-4 shrink-0".to_string() }
                             span { class: "text-sm", "Use current location" }
                         }
 
                         if *is_searching.read() {
-                            div { class: "flex justify-center py-8",
-                                div { class: "w-6 h-6 border-2 border-current border-t-transparent rounded-full animate-spin" }
+                            div { class: "space-y-2 pt-2 animate-pulse",
+                                for i in 0..3 {
+                                    div {
+                                        key: "loc-skel-{i}",
+                                        class: "h-12 rounded-xl bg-muted/70",
+                                    }
+                                }
                             }
                         } else if let Some(err) = error.read().as_ref() {
                             p { class: "text-sm text-destructive text-center py-4", "{err}" }
@@ -134,7 +146,8 @@ pub fn PlacesLocationSearch(props: PlacesLocationSearchProps) -> Element {
                                     rsx! {
                                         button {
                                             key: "{loc.display_name}",
-                                            class: "w-full text-left p-3 rounded-xl hover:bg-accent transition",
+                                            r#type: "button",
+                                            class: "w-full flex items-start gap-2.5 text-left p-3 rounded-xl hover:bg-accent transition cursor-pointer",
                                             onclick: move |_| {
                                                 on_select.call(LocationResult {
                                                     lat: loc_clone.lat,
@@ -144,13 +157,16 @@ pub fn PlacesLocationSearch(props: PlacesLocationSearchProps) -> Element {
                                                     state: loc_clone.state.clone(),
                                                 });
                                             },
-                                            div { class: "font-medium text-sm", "{loc_clone.display_name}" }
-                                            if let Some(city) = &loc_clone.city {
-                                                div { class: "text-xs text-muted-foreground",
-                                                    {match (&loc_clone.state, &loc_clone.country) {
-                                                        (Some(s), _) => format!("{}, {}", city, s),
-                                                        _ => city.clone(),
-                                                    }}
+                                            MapPinIcon { class: "w-4 h-4 text-muted-foreground shrink-0 mt-0.5".to_string() }
+                                            div { class: "min-w-0",
+                                                div { class: "font-medium text-sm text-foreground truncate", "{loc_clone.display_name}" }
+                                                if let Some(city) = &loc_clone.city {
+                                                    div { class: "text-xs text-muted-foreground",
+                                                        {match (&loc_clone.state, &loc_clone.country) {
+                                                            (Some(s), _) => format!("{}, {}", city, s),
+                                                            _ => city.clone(),
+                                                        }}
+                                                    }
                                                 }
                                             }
                                         }
@@ -158,7 +174,7 @@ pub fn PlacesLocationSearch(props: PlacesLocationSearchProps) -> Element {
                                 }
                             }
                             if !results.read().is_empty() {
-                                p { class: "text-xs text-muted-foreground text-center mt-2",
+                                p { class: "text-xs text-muted-foreground text-center pt-1 tabular-nums",
                                     "{results.read().len()} results"
                                 }
                             }

@@ -12,12 +12,13 @@ pub fn AmenityFilter(props: AmenityFilterProps) -> Element {
     let selected = props.selected.clone();
 
     rsx! {
-        div { class: "flex gap-2 overflow-x-auto pb-2 scrollbar-styled",
+        div { class: "flex gap-1.5 overflow-x-auto pb-0.5 scrollbar-hide",
             button {
+                r#type: "button",
                 class: if selected.is_none() {
-                    "px-3 py-1.5 rounded-full text-sm font-medium whitespace-nowrap bg-blue-500 text-white border border-blue-500"
+                    "px-3 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap bg-blue-500 text-white border border-blue-500 shadow-2xs transition cursor-pointer"
                 } else {
-                    "px-3 py-1.5 rounded-full text-sm font-medium whitespace-nowrap bg-card hover:bg-accent border border-border transition"
+                    "px-3 py-1.5 rounded-full text-xs font-medium whitespace-nowrap bg-card text-muted-foreground hover:text-foreground hover:bg-accent border border-border/70 transition cursor-pointer"
                 },
                 onclick: {
                     let on_change = props.on_change;
@@ -34,10 +35,11 @@ pub fn AmenityFilter(props: AmenityFilterProps) -> Element {
                     rsx! {
                         button {
                             key: "{key}",
+                            r#type: "button",
                             class: if is_active {
-                                "px-3 py-1.5 rounded-full text-sm font-medium whitespace-nowrap bg-blue-500 text-white border border-blue-500"
+                                "px-3 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap bg-blue-500 text-white border border-blue-500 shadow-2xs transition cursor-pointer"
                             } else {
-                                "px-3 py-1.5 rounded-full text-sm font-medium whitespace-nowrap bg-card hover:bg-accent border border-border transition"
+                                "px-3 py-1.5 rounded-full text-xs font-medium whitespace-nowrap bg-card text-muted-foreground hover:text-foreground hover:bg-accent border border-border/70 transition cursor-pointer"
                             },
                             onclick: move |_| {
                                 if is_active {

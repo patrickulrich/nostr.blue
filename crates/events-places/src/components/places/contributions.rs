@@ -26,45 +26,56 @@ pub fn Connect(mut connected: Signal<bool>) -> Element {
         .map(|c| c.base().to_string())
         .unwrap_or_default();
     rsx! {
-        div { class: "text-sm space-y-2",
-            p { class: "text-muted-foreground break-all", "BTCMap · {base}" }
-            if !connected() {
-                p { "Sign in with your Nostr public key. BTCMap may create an account for you." }
-                button {
-                    class: BUTTON,
-                    disabled: pending() || base.is_empty(),
-                    onclick: move |_| {
-                        let server = base.clone();
-                        pending.set(true);
-                        async move {
-                            match auth::connect(&server).await {
-                                Ok(name) => {
-                                    connected.set(true);
-                                    message.set(format!("Connected as {name}"))
-                                }
-                                Err(e) => message.set(e),
-                            }
-                            pending.set(false)
-                        }
-                    },
-                    "Connect with Nostr"
+        div { class: "rounded-2xl border border-border/60 bg-card shadow-xs p-4 space-y-2.5 text-sm",
+            div { class: "flex flex-wrap items-center justify-between gap-2",
+                div { class: "min-w-0",
+                    p { class: "text-xs font-semibold text-foreground", "BTCMap Account" }
+                    p { class: "text-xs text-muted-foreground break-all", "{base}" }
                 }
-            } else {
-                button {
-                    class: BUTTON,
-                    disabled: pending(),
-                    onclick: move |_| async move {
-                        pending.set(true);
-                        let result = auth::disconnect().await;
-                        connected.set(false);
-                        message.set(result.err().unwrap_or_default());
-                        pending.set(false)
-                    },
-                    "Disconnect BTCMap"
+                if !connected() {
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-semibold bg-gradient-to-r from-blue-500 to-blue-600 text-white shadow-xs shadow-blue-500/25 hover:from-blue-600 hover:to-blue-700 disabled:opacity-50 transition cursor-pointer shrink-0",
+                        disabled: pending() || base.is_empty(),
+                        onclick: move |_| {
+                            let server = base.clone();
+                            pending.set(true);
+                            async move {
+                                match auth::connect(&server).await {
+                                    Ok(name) => {
+                                        connected.set(true);
+                                        message.set(format!("Connected as {name}"))
+                                    }
+                                    Err(e) => message.set(e),
+                                }
+                                pending.set(false)
+                            }
+                        },
+                        "Connect with Nostr"
+                    }
+                } else {
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-medium border border-border bg-background hover:bg-accent text-foreground disabled:opacity-50 transition cursor-pointer shrink-0",
+                        disabled: pending(),
+                        onclick: move |_| async move {
+                            pending.set(true);
+                            let result = auth::disconnect().await;
+                            connected.set(false);
+                            message.set(result.err().unwrap_or_default());
+                            pending.set(false)
+                        },
+                        "Disconnect BTCMap"
+                    }
+                }
+            }
+            if !connected() {
+                p { class: "text-xs text-muted-foreground leading-relaxed",
+                    "Sign in with your Nostr public key to access BTCMap saves and merchant verifications. BTCMap may create an account for you."
                 }
             }
             if !message().is_empty() {
-                p { role: "status", "{message}" }
+                p { role: "status", class: "text-xs text-muted-foreground", "{message}" }
             }
         }
     }

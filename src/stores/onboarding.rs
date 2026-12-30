@@ -280,17 +280,17 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
                 .iter()
                 .filter(|e| {
                     e.kind == nostr::event::Kind::ApplicationSpecificData
+                        && e.pubkey == pk
                         && e.tags.identifier().as_deref()
                             == Some(nostrblue_protocol::bch_tips::LEGACY_BCH_WALLET_D_TAG)
+                        && e.verify().is_ok()
                 })
-                .max_by_key(|e| e.created_at)
+                .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
+                && !nostrblue_protocol::bch_tips::is_legacy_wallet_event_tombstoned(
+                    latest_legacy_wallet,
+                )
             {
-                let trimmed = latest_legacy_wallet.content.trim();
-                if !trimmed.is_empty()
-                    && trimmed != nostrblue_protocol::bch_tips::LEGACY_WALLET_DELETED_SENTINEL
-                {
-                    result.has_legacy_bch_wallet_event = true;
-                }
+                result.has_legacy_bch_wallet_event = true;
             }
             if let Some(latest_contacts) = events
                 .iter()

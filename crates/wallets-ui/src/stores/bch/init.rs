@@ -5,7 +5,7 @@ use nostr::event::{EventBuilder, Kind};
 use nostr::filter::Filter;
 use nostr::key::PublicKey;
 use nostrblue_protocol::bch_tips::{
-    LEGACY_BCH_WALLET_D_TAG, LEGACY_WALLET_DELETED_SENTINEL,
+    is_legacy_wallet_event_tombstoned, LEGACY_BCH_WALLET_D_TAG, LEGACY_WALLET_DELETED_SENTINEL,
 };
 use nostrblue_protocol::bch_types::{
     BchDerivationScheme, BchError, BchFeeEstimate, BchHeaderSyncStatus, BchOutputRecipient,
@@ -294,14 +294,15 @@ pub async fn init_wallet() -> Result<(), String> {
         if !auth_store::session_current(session_gen) {
             return;
         }
-        if let Ok(exists) = probe_legacy_tip_wallet_exists(&pk).await
+        if let Ok(detected_event_id) = probe_legacy_tip_wallet_exists(&pk).await
             && auth_store::session_current(session_gen)
             && dioxus::core::Runtime::try_current().is_some()
         {
-            BCH_WALLET
-                .resolve()
+            let store = BCH_WALLET.resolve();
+            store
                 .has_legacy_tip_wallet_backup()
-                .set(exists);
+                .set(detected_event_id.is_some());
+            store.legacy_tip_wallet_event_id().set(detected_event_id);
         }
     });
 
@@ -676,25 +677,32 @@ pub async fn consolidate_utxos() -> Result<BchSendResult, String> {
     }
 }
 
-/// Sweep all clean BCH UTXOs from a compressed (`K`/`L`) or uncompressed (`5`) WIF key
-/// (including local QR-scanned gift stamps) into this wallet's HD receive address.
-pub async fn sweep_wif(wif: &str) -> Result<BchSendResult, String> {
+async fn sweep_wif_typed(wif: &str) -> Result<BchSendResult, BchError> {
     let _op = acquire_operation("Sweeping WIF paper wallet / stamp…").await;
     match call_bch_engine(BchWorkerRequest::SweepWif {
         custom_server: custom_server_pref(),
         wif: wif.to_string(),
         sig_scheme: sig_scheme_pref(),
     })
-    .await?
+    .await
     {
-        BchWorkerResponse::SendResult { result, snapshot } => {
+        Ok(BchWorkerResponse::SendResult { result, snapshot }) => {
             if let Some(snap) = snapshot {
                 apply_projected_snapshot(&snap);
             }
-            result.map_err(|e| e.to_string())
+            result
         }
-        _ => Err("Unexpected response from BCH SweepWif".to_string()),
+        Ok(_) => Err(BchError::Transport(
+            "Unexpected response from BCH SweepWif".to_string(),
+        )),
+        Err(e) => Err(BchError::Transport(e)),
     }
+}
+
+/// Sweep all clean BCH UTXOs from a compressed (`K`/`L`) or uncompressed (`5`) WIF key
+/// (including local QR-scanned gift stamps) into this wallet's HD receive address.
+pub async fn sweep_wif(wif: &str) -> Result<BchSendResult, String> {
+    sweep_wif_typed(wif).await.map_err(|e| e.to_string())
 }
 
 /// Sweep clean BCH UTXOs from an external 12/24-word BIP-39 phrase into this wallet.
@@ -813,9 +821,62 @@ pub fn dismiss_archived_legacy_bch_mnemonics() {
     update_bch_prefs(|p| p.dismissed_legacy_mnemonics_count = count);
 }
 
-/// Non-intrusive metadata-only check whether the signed-in user has an encrypted legacy
-/// `kind:30078` (`d = "bchnostr/tip-wallet"`) event on relays or local DB.
-async fn probe_legacy_tip_wallet_exists(pubkey_hex: &str) -> Result<bool, String> {
+/// Outcome of decrypting and checking/sweeping a legacy encrypted Nostr BCH tip-wallet backup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LegacyTipWalletSweepOutcome {
+    /// Broadcast a sweep transaction moving spendable BCH into the active HD wallet.
+    Swept {
+        result: BchSendResult,
+        tombstoned_on_relays: bool,
+        tombstone_warning: Option<String>,
+    },
+    /// Confirmed 0 spendable BCH (and 0 CashTokens / 0 immature coinbase UTXOs) on the legacy key.
+    /// The warning banner is dismissed; if the user opted in via `tombstone_after_sweep`, the
+    /// `kind:30078` backup was also tombstoned on relays.
+    Empty {
+        had_unspendable_dust: bool,
+        tombstoned_on_relays: bool,
+        tombstone_warning: Option<String>,
+    },
+    /// The `kind:30078` backup was already tombstoned (`__DELETED__` or empty); banner cleared.
+    AlreadyRemoved,
+}
+
+/// Classify a `sweep_wif_typed` error for legacy tip-wallet cleanup.
+///
+/// Returns:
+/// - `Some(false)` when Fulcrum verified 0 spendable BCH (and 0 CashTokens / immature coinbase).
+/// - `Some(true)` when Fulcrum verified only unspendable sub-dust BCH (< dust floor after fees,
+///   and 0 CashTokens / immature coinbase).
+/// - `None` for every other error (CashTokens protection, immature coinbase, network/Fulcrum/
+///   checkpoint/broadcast errors), which MUST fail closed without tombstoning or dismissing.
+fn classify_legacy_sweep_empty_error(err: &BchError) -> Option<bool> {
+    match err {
+        BchError::InsufficientFunds { available: 0, .. } => Some(false),
+        BchError::DustOutput { .. } => Some(true),
+        _ => None,
+    }
+}
+
+/// Dismiss the detected legacy encrypted Nostr BCH tip-wallet banner locally
+/// without decrypting or modifying relay backups.
+pub fn dismiss_legacy_nostr_tip_wallet() {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return;
+    }
+    let store = BCH_WALLET.resolve();
+    let detected_id = store.legacy_tip_wallet_event_id().peek().clone();
+    if let Some(event_id) = detected_id {
+        update_bch_prefs(|p| p.dismissed_legacy_wallet_event_id = Some(event_id));
+    }
+    store.has_legacy_tip_wallet_backup().set(false);
+    store.legacy_tip_wallet_event_id().set(None);
+}
+
+/// Non-intrusive metadata-only check whether the signed-in user has an active, non-dismissed
+/// legacy encrypted `kind:30078` (`d = "bchnostr/tip-wallet"`) event on relays or local DB.
+/// Returns `Ok(Some(event_id_hex))` when the warning banner should be shown.
+async fn probe_legacy_tip_wallet_exists(pubkey_hex: &str) -> Result<Option<String>, String> {
     let pk = PublicKey::parse(pubkey_hex).map_err(|e| e.to_string())?;
     let filter = Filter::new()
         .author(pk)
@@ -835,17 +896,10 @@ async fn probe_legacy_tip_wallet_exists(pubkey_hex: &str) -> Result<bool, String
         })
         .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
     else {
-        return Ok(false);
+        return Ok(None);
     };
-    if newest.content.trim().is_empty() {
-        return Ok(false);
-    }
-    let is_tombstoned_tag = newest.tags.iter().any(|t| {
-        let s = t.as_slice();
-        s.len() >= 2 && s[0] == "status" && s[1].eq_ignore_ascii_case("tombstoned")
-    });
-    if is_tombstoned_tag {
-        return Ok(false);
+    if is_legacy_wallet_event_tombstoned(&newest) {
+        return Ok(None);
     }
     let newest_id = newest.id.to_hex();
     let dismissed = dioxus::core::Runtime::try_current().is_some()
@@ -856,14 +910,76 @@ async fn probe_legacy_tip_wallet_exists(pubkey_hex: &str) -> Result<bool, String
             .dismissed_legacy_wallet_event_id
             .as_deref()
             .is_some_and(|id| id.eq_ignore_ascii_case(&newest_id));
-    Ok(!dismissed)
+    Ok((!dismissed).then_some(newest_id))
+}
+
+fn clear_legacy_tip_wallet_banner(dismissed_event_id: String) {
+    update_bch_prefs(|p| p.dismissed_legacy_wallet_event_id = Some(dismissed_event_id));
+    if dioxus::core::Runtime::try_current().is_some() {
+        let store = BCH_WALLET.resolve();
+        store.has_legacy_tip_wallet_backup().set(false);
+        store.legacy_tip_wallet_event_id().set(None);
+    }
+}
+
+async fn finalize_legacy_tip_wallet_cleanup(
+    signer: &crate::stores::signer::SignerType,
+    pk: &PublicKey,
+    newest_id: String,
+    newest_created_at_secs: u64,
+    tombstone_on_relays: bool,
+) -> (bool, Option<String>) {
+    let mut tombstoned = false;
+    let mut tombstone_warning = None;
+    let mut dismissed_id = newest_id;
+
+    if tombstone_on_relays {
+        match signer
+            .as_nostr_signer()
+            .nip44_encrypt(pk, LEGACY_WALLET_DELETED_SENTINEL)
+            .await
+        {
+            Ok(encrypted_tombstone) => {
+                let tombstone_ts = nostr::types::Timestamp::from(
+                    crate::platform::timestamp::now_secs()
+                        .max(newest_created_at_secs.saturating_add(1)),
+                );
+                let builder =
+                    EventBuilder::new(Kind::ApplicationSpecificData, encrypted_tombstone)
+                        .custom_created_at(tombstone_ts)
+                        .tags(vec![
+                            nostr::event::Tag::identifier(LEGACY_BCH_WALLET_D_TAG),
+                            nostr::event::Tag::custom("status", vec!["tombstoned".to_string()]),
+                        ]);
+                match publish_queue::enqueue_builder(builder, QueueEventType::Bch).await {
+                    Ok(tomb_ev) => {
+                        dismissed_id = tomb_ev.id.to_hex();
+                        tombstoned = true;
+                    }
+                    Err(e) => {
+                        tombstone_warning = Some(format!(
+                            "Failed to publish relay tombstone ({e}); banner dismissed locally."
+                        ));
+                    }
+                }
+            }
+            Err(e) => {
+                tombstone_warning = Some(format!(
+                    "Failed to encrypt relay tombstone ({e}); banner dismissed locally."
+                ));
+            }
+        }
+    }
+
+    clear_legacy_tip_wallet_banner(dismissed_id);
+    (tombstoned, tombstone_warning)
 }
 
 /// Strictly user-initiated 1-click decrypt, sweep, and optional tombstone of an existing
 /// legacy NIP-44 `kind:30078` (`d = "bchnostr/tip-wallet"`) single-WIF backup.
 pub async fn sweep_legacy_nostr_tip_wallet(
     tombstone_after_sweep: bool,
-) -> Result<BchSendResult, String> {
+) -> Result<LegacyTipWalletSweepOutcome, String> {
     if !*nostr_client::HAS_SIGNER.peek() {
         return Err(
             "Sign in with an active signer to decrypt and sweep a legacy BCH tip-wallet backup."
@@ -897,6 +1013,12 @@ pub async fn sweep_legacy_nostr_tip_wallet(
         .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
         .ok_or("No verified legacy encrypted BCH tip-wallet backup found on relays.")?;
     let newest_id = newest.id.to_hex();
+    let newest_created_at_secs = newest.created_at.as_secs();
+
+    if is_legacy_wallet_event_tombstoned(&newest) {
+        clear_legacy_tip_wallet_banner(newest_id);
+        return Ok(LegacyTipWalletSweepOutcome::AlreadyRemoved);
+    }
 
     let decrypted = Zeroizing::new(
         signer
@@ -908,16 +1030,8 @@ pub async fn sweep_legacy_nostr_tip_wallet(
     let wif = {
         let trimmed = decrypted.trim();
         if trimmed.is_empty() || trimmed == LEGACY_WALLET_DELETED_SENTINEL {
-            update_bch_prefs(|p| p.dismissed_legacy_wallet_event_id = Some(newest_id));
-            if dioxus::core::Runtime::try_current().is_some() {
-                BCH_WALLET
-                    .resolve()
-                    .has_legacy_tip_wallet_backup()
-                    .set(false);
-            }
-            return Err(
-                "Legacy BCH tip-wallet backup was already deleted (tombstoned).".to_string(),
-            );
+            clear_legacy_tip_wallet_banner(newest_id);
+            return Ok(LegacyTipWalletSweepOutcome::AlreadyRemoved);
         }
 
         let extracted = if validate_mainnet_wif(trimmed).is_ok() {
@@ -942,63 +1056,65 @@ pub async fn sweep_legacy_nostr_tip_wallet(
     };
     drop(decrypted);
 
-    let result = sweep_wif(&wif).await?;
+    let sweep_res = sweep_wif_typed(&wif).await;
     drop(wif);
 
-    // Hard-block BOTH kind:30078 tombstoning AND banner dismissal whenever clean UTXOs (#101+),
-    // CashTokens UTXOs, or immature coinbase UTXOs still remain unrecovered on the swept key!
-    if let Some(ref rem) = result.sweep_remainder
-        && rem.has_unrecovered_funds()
-    {
-        let notice = format_sweep_remainder_notice(&format!("tx {}", result.txid), rem);
-        if dioxus::core::Runtime::try_current().is_some() {
-            BCH_WALLET.resolve().last_error().set(Some(notice));
-            BCH_WALLET
-                .resolve()
-                .has_legacy_tip_wallet_backup()
-                .set(true);
-        }
-        return Ok(result);
-    }
+    match sweep_res {
+        Ok(result) => {
+            // Hard-block BOTH kind:30078 tombstoning AND banner dismissal whenever clean UTXOs
+            // (#101+), CashTokens UTXOs, or immature coinbase UTXOs still remain unrecovered!
+            if let Some(ref rem) = result.sweep_remainder
+                && rem.has_unrecovered_funds()
+            {
+                let notice = format_sweep_remainder_notice(&format!("tx {}", result.txid), rem);
+                if dioxus::core::Runtime::try_current().is_some() {
+                    let store = BCH_WALLET.resolve();
+                    store.last_error().set(Some(notice));
+                    store.has_legacy_tip_wallet_backup().set(true);
+                    store.legacy_tip_wallet_event_id().set(Some(newest_id));
+                }
+                return Ok(LegacyTipWalletSweepOutcome::Swept {
+                    result,
+                    tombstoned_on_relays: false,
+                    tombstone_warning: None,
+                });
+            }
 
-    if tombstone_after_sweep {
-        let encrypted_tombstone = signer
-            .as_nostr_signer()
-            .nip44_encrypt(&pk, LEGACY_WALLET_DELETED_SENTINEL)
-            .await
-            .map_err(|e| {
-                format!(
-                    "Swept funds ({}) but failed to encrypt tombstone: {e}",
-                    result.txid
-                )
-            })?;
-        let builder =
-            EventBuilder::new(Kind::ApplicationSpecificData, encrypted_tombstone).tags(vec![
-                nostr::event::Tag::identifier(LEGACY_BCH_WALLET_D_TAG),
-                nostr::event::Tag::custom("status", vec!["tombstoned".to_string()]),
-            ]);
-        if let Ok(tomb_ev) = publish_queue::enqueue_builder(builder, QueueEventType::Bch).await {
-            update_bch_prefs(|p| p.dismissed_legacy_wallet_event_id = Some(tomb_ev.id.to_hex()));
-        } else {
-            update_bch_prefs(|p| p.dismissed_legacy_wallet_event_id = Some(newest_id));
+            let (tombstoned_on_relays, tombstone_warning) = finalize_legacy_tip_wallet_cleanup(
+                &signer,
+                &pk,
+                newest_id,
+                newest_created_at_secs,
+                tombstone_after_sweep,
+            )
+            .await;
+            Ok(LegacyTipWalletSweepOutcome::Swept {
+                result,
+                tombstoned_on_relays,
+                tombstone_warning,
+            })
         }
-        if dioxus::core::Runtime::try_current().is_some() {
-            BCH_WALLET
-                .resolve()
-                .has_legacy_tip_wallet_backup()
-                .set(false);
-        }
-    } else {
-        update_bch_prefs(|p| p.dismissed_legacy_wallet_event_id = Some(newest_id));
-        if dioxus::core::Runtime::try_current().is_some() {
-            BCH_WALLET
-                .resolve()
-                .has_legacy_tip_wallet_backup()
-                .set(false);
+        Err(err) => {
+            if let Some(had_unspendable_dust) = classify_legacy_sweep_empty_error(&err) {
+                let (tombstoned_on_relays, tombstone_warning) =
+                    finalize_legacy_tip_wallet_cleanup(
+                        &signer,
+                        &pk,
+                        newest_id,
+                        newest_created_at_secs,
+                        tombstone_after_sweep,
+                    )
+                    .await;
+                Ok(LegacyTipWalletSweepOutcome::Empty {
+                    had_unspendable_dust,
+                    tombstoned_on_relays,
+                    tombstone_warning,
+                })
+            } else {
+                Err(err.to_string())
+            }
         }
     }
-
-    Ok(result)
 }
 
 /// Record a stranded tip receipt (tx broadcast on-chain, Nostr receipt publish failed).
@@ -1087,4 +1203,59 @@ pub fn clear_error_banner() {
 pub(crate) fn shutdown_runtime() {
     stop_background_monitors();
     shutdown_sync();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_sweep_empty_error_classification_fails_closed_for_protected_and_network_errors() {
+        // Strictly 0 spendable sats -> safe to clear / optional user tombstone.
+        assert_eq!(
+            classify_legacy_sweep_empty_error(&BchError::InsufficientFunds {
+                available: 0,
+                required: 546,
+            }),
+            Some(false)
+        );
+        // Sub-dust after fees (already verified free of CashTokens & immature coinbase).
+        assert_eq!(
+            classify_legacy_sweep_empty_error(&BchError::DustOutput {
+                amount: 120,
+                dust_floor: 546,
+            }),
+            Some(true)
+        );
+
+        // Non-zero insufficient funds, CashTokens, immature coinbase, and network/broadcast
+        // errors MUST fail closed so backups are never tombstoned or dismissed unsafely.
+        assert_eq!(
+            classify_legacy_sweep_empty_error(&BchError::InsufficientFunds {
+                available: 1_000,
+                required: 5_000,
+            }),
+            None
+        );
+        assert_eq!(
+            classify_legacy_sweep_empty_error(&BchError::CashTokensProtected(
+                "quarantined".into()
+            )),
+            None
+        );
+        assert_eq!(
+            classify_legacy_sweep_empty_error(&BchError::InvalidTx(
+                "immature coinbase".into()
+            )),
+            None
+        );
+        assert_eq!(
+            classify_legacy_sweep_empty_error(&BchError::Transport("timeout".into())),
+            None
+        );
+        assert_eq!(
+            classify_legacy_sweep_empty_error(&BchError::BroadcastAmbiguous("uncertain".into())),
+            None
+        );
+    }
 }

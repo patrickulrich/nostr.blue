@@ -34,7 +34,7 @@ use nostrblue_protocol::bch_tips::{format_bch_number, parse_bch_to_sats};
 use nostrblue_protocol::nip99_commerce::{format_int_commas, format_market_price_compact};
 
 use crate::services::payments::btc_price;
-use crate::stores::bch::BchDisplayUnit;
+use crate::stores::bch::{BchDisplayUnit, LegacyTipWalletSweepOutcome};
 use crate::stores::ui::settings_store::SETTINGS;
 
 /// Cross-tab navigation & prefill intent emitted by Quick Actions, Scan QR, and Banners.
@@ -152,4 +152,55 @@ pub fn truncate_mid(s: &str, head: usize, tail: usize) -> String {
     let left: String = chars[..head].iter().collect();
     let right: String = chars[chars.len().saturating_sub(tail)..].iter().collect();
     format!("{left}…{right}")
+}
+
+/// Format a human-readable confirmation notice for a completed legacy tip-wallet sweep/check.
+pub fn format_legacy_sweep_outcome(
+    outcome: &LegacyTipWalletSweepOutcome,
+    unit: BchDisplayUnit,
+) -> String {
+    match outcome {
+        LegacyTipWalletSweepOutcome::Swept {
+            result,
+            tombstoned_on_relays,
+            tombstone_warning,
+        } => {
+            let base = format!(
+                "Swept {} from legacy Nostr tip wallet (tx {})",
+                format_bch_unit(result.amount_sats, unit),
+                truncate_mid(&result.txid, 10, 8)
+            );
+            if let Some(warn) = tombstone_warning {
+                format!("{base}! {warn}")
+            } else if *tombstoned_on_relays {
+                format!("{base} and tombstoned the old relay backup!")
+            } else {
+                format!("{base}!")
+            }
+        }
+        LegacyTipWalletSweepOutcome::Empty {
+            had_unspendable_dust,
+            tombstoned_on_relays,
+            tombstone_warning,
+        } => {
+            let base = if *had_unspendable_dust {
+                "Legacy Nostr BCH tip wallet has only unspendable dust (below the 546-sat dust floor after fees)"
+            } else {
+                "Legacy Nostr BCH tip wallet has 0 balance"
+            };
+            if let Some(warn) = tombstone_warning {
+                format!("{base}. {warn}")
+            } else if *tombstoned_on_relays {
+                format!("{base} — old relay backup tombstoned and warning cleared.")
+            } else {
+                format!(
+                    "{base} — warning dismissed. (Relay backup left intact; you can tombstone it anytime from Settings.)"
+                )
+            }
+        }
+        LegacyTipWalletSweepOutcome::AlreadyRemoved => {
+            "Legacy Nostr BCH tip wallet backup was already tombstoned — warning cleared."
+                .to_string()
+        }
+    }
 }
