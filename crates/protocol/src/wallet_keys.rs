@@ -64,18 +64,13 @@ fn derive_child_priv(
     Ok((child_key, child_chain))
 }
 
-pub(crate) fn derive_bip32_secp_privkey(
-    mnemonic: &str,
-    passphrase: Option<&str>,
+fn derive_bip32_secp_node_from_seed(
+    seed: &[u8; 64],
     path: &[u32],
-) -> Result<SecpSecretKey, String> {
-    let parsed = Mnemonic::parse_in_normalized(bip39::Language::English, mnemonic.trim())
-        .map_err(|e| format!("Invalid BIP-39 mnemonic: {e}"))?;
-    let seed = Zeroizing::new(parsed.to_seed_normalized(passphrase.unwrap_or("")));
-
+) -> Result<(SecpSecretKey, Zeroizing<[u8; 32]>), String> {
     let mut master_mac =
         HmacSha512::new_from_slice(b"Bitcoin seed").map_err(|e| format!("HMAC init failed: {e}"))?;
-    master_mac.update(&*seed);
+    master_mac.update(seed);
     let master: Zeroizing<[u8; 64]> = Zeroizing::new(master_mac.finalize().into_bytes().into());
 
     let mut key = SecpSecretKey::from_slice(&master[..32])
@@ -89,6 +84,141 @@ pub(crate) fn derive_bip32_secp_privkey(
         key = next_key;
         chain = next_chain;
     }
+    Ok((key, chain))
+}
+
+/// Cached 64-byte BIP-39 seed derived once via PBKDF2-HMAC-SHA512.
+///
+/// Automatically zeroized on drop and redacted from `Debug` output so callers
+/// deriving multiple accounts, epochs, or child indices pay PBKDF2 once instead
+/// of per-index.
+#[derive(Clone)]
+pub struct Bip39Seed {
+    bytes: Zeroizing<[u8; 64]>,
+}
+
+impl std::fmt::Debug for Bip39Seed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Bip39Seed(<redacted>)")
+    }
+}
+
+impl Bip39Seed {
+    /// Parse a BIP-39 English mnemonic and derive its 64-byte seed once.
+    pub fn from_mnemonic(mnemonic: &str, passphrase: Option<&str>) -> Result<Self, String> {
+        let parsed = Mnemonic::parse_in_normalized(bip39::Language::English, mnemonic.trim())
+            .map_err(|e| format!("Invalid BIP-39 mnemonic: {e}"))?;
+        let bytes = Zeroizing::new(parsed.to_seed_normalized(passphrase.unwrap_or("")));
+        Ok(Self { bytes })
+    }
+
+    /// Derive a cached BIP-32 branch key at `m/44'/1237'/{account}'/{type_index}`.
+    pub fn derive_nostr_hd_branch(
+        &self,
+        account: u32,
+        type_index: u32,
+    ) -> Result<NostrHdBranchKey, String> {
+        NostrHdBranchKey::from_seed(self, account, type_index)
+    }
+
+    /// Derive a single Nostr [`Keys`] at `m/44'/1237'/{account}'/{type_index}/{index}`.
+    pub fn derive_nostr_hd_key(
+        &self,
+        account: u32,
+        type_index: u32,
+        index: u32,
+    ) -> Result<Keys, String> {
+        self.derive_nostr_hd_branch(account, type_index)?
+            .derive_index(index)
+    }
+}
+
+/// Cached BIP-32 extended private key at `m/44'/1237'/{account}'/{type_index}`.
+///
+/// Stores the zeroized parent scalar, chain code, and compressed parent pubkey
+/// so deriving child indices `0..N` performs a single unhardened BIP-32 step
+/// (one HMAC-SHA512 + scalar tweak) with zero PBKDF2-HMAC-SHA512 overhead.
+#[derive(Clone)]
+pub struct NostrHdBranchKey {
+    key_bytes: Zeroizing<[u8; 32]>,
+    chain_code: Zeroizing<[u8; 32]>,
+    parent_pubkey: [u8; 33],
+}
+
+impl std::fmt::Debug for NostrHdBranchKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NostrHdBranchKey(<redacted>)")
+    }
+}
+
+impl NostrHdBranchKey {
+    /// Derive a cached branch key directly from a BIP-39 mnemonic + optional passphrase.
+    pub fn from_mnemonic(
+        mnemonic: &str,
+        passphrase: Option<&str>,
+        account: u32,
+        type_index: u32,
+    ) -> Result<Self, String> {
+        let seed = Bip39Seed::from_mnemonic(mnemonic, passphrase)?;
+        Self::from_seed(&seed, account, type_index)
+    }
+
+    /// Derive a cached branch key at `m/44'/1237'/{account}'/{type_index}` from a
+    /// precomputed [`Bip39Seed`].
+    pub fn from_seed(seed: &Bip39Seed, account: u32, type_index: u32) -> Result<Self, String> {
+        if account & HARDENED_BIT != 0 || type_index & HARDENED_BIT != 0 {
+            return Err("BIP-32 path component out of range (must be < 2^31)".to_string());
+        }
+        let path = [
+            BIP32_PURPOSE | HARDENED_BIT,
+            BIP32_NOSTR_COIN | HARDENED_BIT,
+            account | HARDENED_BIT,
+            type_index,
+        ];
+        let (key, chain_code) = derive_bip32_secp_node_from_seed(&seed.bytes, &path)?;
+        let secp = Secp256k1::signing_only();
+        let parent_pubkey = SecpPublicKey::from_secret_key(&secp, &key).serialize();
+        let key_bytes = Zeroizing::new(key.secret_bytes());
+        Ok(Self {
+            key_bytes,
+            chain_code,
+            parent_pubkey,
+        })
+    }
+
+    /// Derive the unhardened child [`Keys`] at `index` (`0..2^31`) under this branch.
+    pub fn derive_index(&self, index: u32) -> Result<Keys, String> {
+        if index & HARDENED_BIT != 0 {
+            return Err("BIP-32 path component out of range (must be < 2^31)".to_string());
+        }
+        let mut mac = HmacSha512::new_from_slice(&*self.chain_code)
+            .map_err(|e| format!("HMAC init failed: {e}"))?;
+        mac.update(&self.parent_pubkey);
+        mac.update(&index.to_be_bytes());
+        let output: Zeroizing<[u8; 64]> = Zeroizing::new(mac.finalize().into_bytes().into());
+
+        let il = SecpSecretKey::from_slice(&output[..32])
+            .map_err(|e| format!("Invalid derived scalar: {e}"))?;
+        let parent_scalar = Scalar::from_be_bytes(*self.key_bytes)
+            .map_err(|e| format!("Invalid parent scalar: {e}"))?;
+        let child_key = il
+            .add_tweak(&parent_scalar)
+            .map_err(|e| format!("BIP-32 scalar tweak failed: {e}"))?;
+
+        let raw = Zeroizing::new(child_key.secret_bytes());
+        let nostr_sk =
+            SecretKey::from_slice(&*raw).map_err(|e| format!("Invalid Nostr secret key: {e}"))?;
+        Ok(Keys::new(nostr_sk))
+    }
+}
+
+pub(crate) fn derive_bip32_secp_privkey(
+    mnemonic: &str,
+    passphrase: Option<&str>,
+    path: &[u32],
+) -> Result<SecpSecretKey, String> {
+    let seed = Bip39Seed::from_mnemonic(mnemonic, passphrase)?;
+    let (key, _chain) = derive_bip32_secp_node_from_seed(&seed.bytes, path)?;
     Ok(key)
 }
 
@@ -105,21 +235,8 @@ pub fn derive_nostr_hd_key(
     type_index: u32,
     index: u32,
 ) -> Result<Keys, String> {
-    if account & HARDENED_BIT != 0 || type_index & HARDENED_BIT != 0 || index & HARDENED_BIT != 0 {
-        return Err("BIP-32 path component out of range (must be < 2^31)".to_string());
-    }
-    let path = [
-        BIP32_PURPOSE | HARDENED_BIT,
-        BIP32_NOSTR_COIN | HARDENED_BIT,
-        account | HARDENED_BIT,
-        type_index,
-        index,
-    ];
-    let key = derive_bip32_secp_privkey(mnemonic, passphrase, &path)?;
-    let raw = Zeroizing::new(key.secret_bytes());
-    let nostr_sk =
-        SecretKey::from_slice(&*raw).map_err(|e| format!("Invalid Nostr secret key: {e}"))?;
-    Ok(Keys::new(nostr_sk))
+    let seed = Bip39Seed::from_mnemonic(mnemonic, passphrase)?;
+    seed.derive_nostr_hd_key(account, type_index, index)
 }
 
 /// Non-overlapping derivation paths rooted in the unified BIP-39 Funding Key.
@@ -579,5 +696,37 @@ mod tests {
         let k0 = derive_nostr_hd_key(&words, None, 38383, 0, 0).unwrap();
         let k1 = derive_nostr_hd_key(&words, None, 38383, 0, 1).unwrap();
         assert_ne!(k0.public_key(), k1.public_key());
+    }
+
+    #[test]
+    fn test_cached_branch_matches_mnemonic_derivation_across_epochs_and_indices() {
+        let words =
+            "leader monkey parrot ring guide accident before fence cannon height naive bean";
+        for passphrase in [None, Some("passphrase")] {
+            let seed = Bip39Seed::from_mnemonic(words, passphrase).unwrap();
+            assert_eq!(format!("{seed:?}"), "Bip39Seed(<redacted>)");
+            for epoch in [0u32, 1, 3] {
+                let branch = seed.derive_nostr_hd_branch(38383, epoch).unwrap();
+                assert_eq!(format!("{branch:?}"), "NostrHdBranchKey(<redacted>)");
+                for idx in [0u32, 1, 2, 5, 42, 200] {
+                    let direct = derive_nostr_hd_key(words, passphrase, 38383, epoch, idx).unwrap();
+                    let cached = branch.derive_index(idx).unwrap();
+                    assert_eq!(
+                        cached.secret_key().to_secret_hex(),
+                        direct.secret_key().to_secret_hex(),
+                        "secret mismatch for epoch={epoch} idx={idx} passphrase={passphrase:?}"
+                    );
+                    assert_eq!(
+                        cached.public_key().to_hex(),
+                        direct.public_key().to_hex(),
+                        "pubkey mismatch for epoch={epoch} idx={idx} passphrase={passphrase:?}"
+                    );
+                }
+                assert!(
+                    branch.derive_index(HARDENED_BIT).is_err(),
+                    "hardened child index must be rejected"
+                );
+            }
+        }
     }
 }

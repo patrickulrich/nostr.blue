@@ -633,6 +633,9 @@ fn post_logout_async(
 }
 
 fn login_start_sync() {
+    crate::stores::user_prefs::migration::mark_post_login_started(
+        crate::stores::auth_store::session_generation(),
+    );
     crate::stores::user_prefs::migration::mark_load_scheduled();
     crate::stores::onboarding::init_for_active_account();
     crate::stores::notifications::load_checked_at();
@@ -644,8 +647,29 @@ fn login_settle(generation: u64) {
 
 fn login_post_relays(generation: u64) -> lifecycle::LocalBoxFuture<'static, ()> {
     Box::pin(async move {
+        #[cfg(feature = "mostro")]
+        {
+            if crate::routes::mostro_split::has_local_mostro_state()
+                || *lifecycle::MOSTRO_ACTIVATED.peek()
+            {
+                if lifecycle::mostro_runtime_port().is_none() {
+                    let _ = crate::routes::mostro_split::ensure_mostro_loaded().await;
+                    if !crate::stores::auth_store::session_current(generation) {
+                        return;
+                    }
+                } else {
+                    crate::routes::mostro_split::maybe_activate_mostro_from_local_state();
+                }
+            }
+        }
         crate::stores::user_prefs::migration::load_preferences().await;
-        #[cfg(not(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "spark")))]
+        #[cfg(not(any(
+            feature = "cashu",
+            feature = "scruple",
+            feature = "bch",
+            feature = "spark",
+            feature = "mostro"
+        )))]
         let _ = generation;
         #[cfg(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "spark"))]
         if !crate::stores::auth_store::session_current(generation) {
@@ -752,7 +776,8 @@ fn login_post_lists(generation: u64) -> lifecycle::LocalBoxFuture<'static, ()> {
         }
         #[cfg(feature = "mostro")]
         {
-            if crate::routes::mostro_split::has_local_mostro_state()
+            if (crate::routes::mostro_split::has_local_mostro_state()
+                || *lifecycle::MOSTRO_ACTIVATED.peek())
                 && lifecycle::mostro_runtime_port().is_none()
             {
                 let _ = crate::routes::mostro_split::ensure_mostro_loaded().await;
@@ -763,11 +788,22 @@ fn login_post_lists(generation: u64) -> lifecycle::LocalBoxFuture<'static, ()> {
                 crate::routes::mostro_split::maybe_activate_mostro_from_local_state();
             }
             if let Some(port) = lifecycle::mostro_runtime_port() {
+                if matches!(
+                    *crate::stores::user_prefs::MOSTRO_PREFS_LOAD_STATE.peek(),
+                    crate::stores::ui::sidebar_store::Nip78LoadState::Pending
+                        | crate::stores::ui::sidebar_store::Nip78LoadState::Loading
+                ) {
+                    port.load_and_migrate_prefs().await;
+                    if !crate::stores::auth_store::session_current(generation) {
+                        return;
+                    }
+                }
                 port.on_login_post_lists(generation).await;
                 if !crate::stores::auth_store::session_current(generation) {
                     return;
                 }
             }
+            crate::stores::user_prefs::migration::mark_post_login_mostro_handoff_done(generation);
         }
         crate::stores::user_prefs::sidecar::stop_subscriptions().await;
         if !crate::stores::auth_store::session_current(generation) {

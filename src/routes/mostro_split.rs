@@ -7,6 +7,7 @@
 //! `nostrblue-mostro`, and `mostro-core` stay out of first-visit `main.wasm`
 //! unless the user has local Mostro state or navigates to a Mostro surface.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Once};
 
 use dioxus::prelude::*;
@@ -15,6 +16,29 @@ use nostrblue_core::lifecycle;
 use crate::components::lazy_vertical::LazyVerticalBoundary;
 
 static MOSTRO_HOOKS_INIT: Once = Once::new();
+const NO_SESSION_GEN: u64 = u64::MAX;
+static MOSTRO_PREFS_LOAD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static MOSTRO_PREFS_SUB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static MOSTRO_PREFS_LOAD_SEQ: AtomicU64 = AtomicU64::new(0);
+static LAST_POST_LISTS_GEN: AtomicU64 = AtomicU64::new(NO_SESSION_GEN);
+
+fn try_claim_post_lists_generation(generation: u64) -> bool {
+    let mut current = LAST_POST_LISTS_GEN.load(Ordering::Acquire);
+    loop {
+        if current != NO_SESSION_GEN && current >= generation {
+            return false;
+        }
+        match LAST_POST_LISTS_GEN.compare_exchange_weak(
+            current,
+            generation,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(observed) => current = observed,
+        }
+    }
+}
 
 /// Lightweight check (zero `nostrblue-mostro-ui` static edges) for whether this
 /// device/account has local Mostro keys, daemon config, trades, or a `/mostro`
@@ -219,6 +243,12 @@ impl lifecycle::MostroRuntimePort for MostroRuntimeImpl {
 
     fn on_login_post_lists(&self, generation: u64) -> lifecycle::LocalBoxFuture<'static, ()> {
         Box::pin(async move {
+            if !crate::stores::auth_store::session_current(generation) {
+                return;
+            }
+            if !try_claim_post_lists_generation(generation) {
+                return;
+            }
             // Re-hydrate per-session keys & caches on every account login/switch (`C5`),
             // not only on the first tab mount.
             init_mostro_for_active_session();
@@ -265,8 +295,28 @@ impl lifecycle::MostroRuntimePort for MostroRuntimeImpl {
         Box::pin(async {
             use crate::stores::ui::sidebar_store::Nip78LoadState;
             use crate::stores::user_prefs::load::{load_slot, SlotLoad};
+            use crate::stores::user_prefs::migration::MostroLoadInFlightGuard;
             use crate::stores::user_prefs::mostro_blob::MostroPrefsBlob;
             use crate::stores::user_prefs::MOSTRO_SLOT;
+
+            let session_gen = crate::stores::auth_store::session_generation();
+            let seq_before = MOSTRO_PREFS_LOAD_SEQ.load(Ordering::Acquire);
+            let _in_flight = MostroLoadInFlightGuard::enter();
+            let _lock = MOSTRO_PREFS_LOAD_LOCK.lock().await;
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return;
+            }
+            // If another concurrent caller finished a load while we waited on
+            // the lock, reuse its result rather than issuing a duplicate fetch.
+            if MOSTRO_PREFS_LOAD_SEQ.load(Ordering::Acquire) != seq_before {
+                return;
+            }
+            if matches!(
+                *MOSTRO_SLOT.load_state.peek(),
+                Nip78LoadState::Loaded | Nip78LoadState::LoadedDefaults
+            ) {
+                return;
+            }
 
             // Ensure `MOSTRO_KEYS` and local caches are hydrated for the newly
             // signed-in account BEFORE `MostroPrefsBlob::open()` attempts to
@@ -274,6 +324,9 @@ impl lifecycle::MostroRuntimePort for MostroRuntimeImpl {
             init_mostro_for_active_session();
 
             let mostro = load_slot::<MostroPrefsBlob>().await;
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return;
+            }
             let mostro_confirmed_absent = matches!(mostro, SlotLoad::NotFound)
                 && matches!(
                     *MOSTRO_SLOT.load_state.peek(),
@@ -285,17 +338,22 @@ impl lifecycle::MostroRuntimePort for MostroRuntimeImpl {
             {
                 log::warn!("Failed to load P2P settings: {e}");
             }
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return;
+            }
             if let Err(e) =
                 nostrblue_mostro_ui::stores::mostro::nip78::check_p2p_terms_accepted().await
             {
                 log::warn!("Failed to check Mostro terms: {e}");
             }
+            MOSTRO_PREFS_LOAD_SEQ.fetch_add(1, Ordering::Release);
         })
     }
 
     fn start_prefs_subscription(&self) -> lifecycle::LocalBoxFuture<'static, ()> {
         Box::pin(async {
             use crate::stores::user_prefs::mostro_blob::MostroPrefsBlob;
+            let _lock = MOSTRO_PREFS_SUB_LOCK.lock().await;
             crate::stores::user_prefs::sidecar::start_slot_subscription::<MostroPrefsBlob>().await;
         })
     }
@@ -465,28 +523,84 @@ fn ensure_mostro_chunk_initialized() {
                 crate::stores::ui::sidebar_store::Nip78LoadState::default();
         });
         // If the user is already authenticated and relays settled before this
-        // chunk mounted lazily, kick off Mostro prefs load + background monitor.
+        // chunk mounted lazily, coordinate with any active `run_post_login_init`
+        // pipeline so we neither duplicate post-login init nor let `SettleOnExit`
+        // overwrite `MOSTRO_SLOT` from `Loading` to `Failed` mid-flight.
         if crate::stores::auth_store::is_authenticated()
             && *crate::stores::nostr_client::HAS_SIGNER.peek()
             && *crate::stores::relay::USER_RELAYS_APPLIED.peek()
             && dioxus::core::Runtime::try_current().is_some()
         {
+            use crate::stores::ui::sidebar_store::Nip78LoadState;
+            use crate::stores::user_prefs::{migration, MOSTRO_SLOT};
+
             let session_gen = crate::stores::auth_store::session_generation();
-            crate::platform::spawn::spawn_forever_catch_unwind(
-                "mostro_lazy_post_login_bootstrap",
-                async move {
-                    let port = MostroRuntimeImpl;
-                    lifecycle::MostroRuntimePort::load_and_migrate_prefs(&port).await;
-                    if !crate::stores::auth_store::session_current(session_gen) {
-                        return;
-                    }
-                    lifecycle::MostroRuntimePort::on_login_post_lists(&port, session_gen).await;
-                    if !crate::stores::auth_store::session_current(session_gen) {
-                        return;
-                    }
-                    lifecycle::MostroRuntimePort::start_prefs_subscription(&port).await;
-                },
-            );
+            let post_login_active = migration::is_post_login_active_for(session_gen);
+            let prefs_done = migration::is_post_login_prefs_done_for(session_gen);
+            let handoff_done = migration::is_post_login_mostro_handoff_done_for(session_gen);
+
+            if post_login_active && !prefs_done {
+                // `run_post_login_init` has not yet reached the Mostro step in
+                // `load_preferences()`; mark `MOSTRO_SLOT` loading (if pending)
+                // and let the active pipeline drive prefs load,
+                // `on_login_post_lists`, and `start_subscriptions` once.
+                if matches!(*MOSTRO_SLOT.load_state.peek(), Nip78LoadState::Pending) {
+                    *MOSTRO_SLOT.load_state.write() = Nip78LoadState::Loading;
+                }
+            } else if post_login_active && !handoff_done {
+                // `load_preferences()` already passed its Mostro step, but
+                // `login_post_lists()` has not completed yet. Kick off only
+                // the prefs load now while holding `MostroLoadInFlightGuard`
+                // so `SettleOnExit` cannot clobber `MOSTRO_SLOT` mid-flight;
+                // `login_post_lists()` will drive `on_login_post_lists` and
+                // `start_subscriptions` once.
+                if matches!(*MOSTRO_SLOT.load_state.peek(), Nip78LoadState::Pending) {
+                    *MOSTRO_SLOT.load_state.write() = Nip78LoadState::Loading;
+                }
+                let in_flight = migration::MostroLoadInFlightGuard::enter();
+                let spawn_seq = MOSTRO_PREFS_LOAD_SEQ.load(Ordering::Acquire);
+                crate::platform::spawn::spawn_forever_catch_unwind(
+                    "mostro_lazy_prefs_bootstrap",
+                    async move {
+                        let _in_flight = in_flight;
+                        if !crate::stores::auth_store::session_current(session_gen) {
+                            return;
+                        }
+                        if MOSTRO_PREFS_LOAD_SEQ.load(Ordering::Acquire) == spawn_seq {
+                            let port = MostroRuntimeImpl;
+                            lifecycle::MostroRuntimePort::load_and_migrate_prefs(&port).await;
+                        }
+                    },
+                );
+            } else {
+                // Post-login pipeline already finished (or passed its Mostro
+                // handoff): run the full lazy bootstrap once for this session.
+                if matches!(*MOSTRO_SLOT.load_state.peek(), Nip78LoadState::Pending) {
+                    *MOSTRO_SLOT.load_state.write() = Nip78LoadState::Loading;
+                }
+                let in_flight = migration::MostroLoadInFlightGuard::enter();
+                let spawn_seq = MOSTRO_PREFS_LOAD_SEQ.load(Ordering::Acquire);
+                crate::platform::spawn::spawn_forever_catch_unwind(
+                    "mostro_lazy_post_login_bootstrap",
+                    async move {
+                        let port = MostroRuntimeImpl;
+                        if crate::stores::auth_store::session_current(session_gen)
+                            && MOSTRO_PREFS_LOAD_SEQ.load(Ordering::Acquire) == spawn_seq
+                        {
+                            lifecycle::MostroRuntimePort::load_and_migrate_prefs(&port).await;
+                        }
+                        drop(in_flight);
+                        if !crate::stores::auth_store::session_current(session_gen) {
+                            return;
+                        }
+                        lifecycle::MostroRuntimePort::on_login_post_lists(&port, session_gen).await;
+                        if !crate::stores::auth_store::session_current(session_gen) {
+                            return;
+                        }
+                        lifecycle::MostroRuntimePort::start_prefs_subscription(&port).await;
+                    },
+                );
+            }
         }
     });
 }

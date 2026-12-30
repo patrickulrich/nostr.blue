@@ -802,12 +802,26 @@ fn build_background_chat_routes_all_daemons() -> HashMap<PublicKey, Vec<Backgrou
     let Some(keys) = try_get_mostro_keys() else {
         return map;
     };
+    // Deduplicate per-index key derivations within a pass (even with the cached
+    // BIP-32 branch key, multiple range/reused entries skip redundant EC math).
+    let mut derived_trade_keys: HashMap<Option<u32>, Keys> = HashMap::new();
     for trade in trade_store::monitored_trades_all_daemons() {
+        if trade.counterparty_pubkey.is_none() && trade.solver_pubkey.is_none() {
+            continue;
+        }
         let Ok(resolved) = node_config::resolve_daemon_for_trade(&trade) else {
             continue;
         };
-        let Ok(tk) = keys.get_trade_key_for_trade(trade.trade_index, trade.privacy_mode) else {
-            continue;
+        let key_slot = trade.trade_index.filter(|&idx| idx > 0);
+        let tk = if let Some(cached) = derived_trade_keys.get(&key_slot) {
+            cached.clone()
+        } else {
+            let Ok(derived) = keys.get_trade_key_for_trade(trade.trade_index, trade.privacy_mode)
+            else {
+                continue;
+            };
+            derived_trade_keys.insert(key_slot, derived.clone());
+            derived
         };
         let my_pk = tk.public_key();
         if let Some(ref cp_hex) = trade.counterparty_pubkey

@@ -17,6 +17,7 @@ use nostrblue_icons::{
     ImageAltIcon, InfoIcon, LockIcon, PollIcon, SendIcon, ShieldIcon, SpinnerIcon, TrashIcon,
     XIcon,
 };
+use nostrblue_platform::spawn::spawn_forever_catch_unwind;
 use nostrblue_platform::timestamp::now_secs;
 use nostrblue_protocol::format::truncate_pubkey;
 use nostrblue_protocol::marmot_media::MAX_ENCRYPTED_MEDIA_BYTES;
@@ -39,9 +40,10 @@ use crate::components::event_inspector_modal::{
 use crate::components::group_avatar::MarmotGroupAvatar;
 use crate::components::media_attachment::MarmotMediaAttachmentView;
 use crate::components::message_index::{
-    DeletionSource, GroupMessageIndex, ReactionEntry, extract_imeta_attachments, format_retention_label,
-    format_system_row, is_known_inner_kind, quote_event_id, reply_to_event_id,
-    resolve_group_display_title, resolve_thread_root_id,
+    ADMIN_REMOVE_CONTENT_V1, DeletionSource, GroupMessageIndex, ReactionEntry, ReportReason,
+    build_admin_remove_tags, build_dismissal_tags, build_report_tags, extract_imeta_attachments,
+    format_retention_label, format_system_row, is_known_inner_kind, quote_event_id,
+    reply_to_event_id, resolve_group_display_title, resolve_thread_root_id,
 };
 use crate::components::poll_card::{CreatePollModal, MarmotPollCard};
 use crate::components::thread_sheet::ThreadDrawerSheet;
@@ -1013,29 +1015,45 @@ pub fn MarmotChatWorkspace(
                                                             let tid = target_id_remove.clone();
                                                             let rid = rep_id_remove.clone();
                                                             let toast = toast;
-                                                            spawn(async move {
+                                                            spawn_forever_catch_unwind("marmot_mod_remove_message", async move {
                                                                 if let Some(port) = marmot_ui_port() {
-                                                                    let _ = port
+                                                                    match port
                                                                         .send_group_rumor(
                                                                             gid.clone(),
                                                                             KIND_INNER_ADMIN_REMOVE,
-                                                                            "Removed by admin".to_string(),
-                                                                            vec![vec!["e".to_string(), tid]],
+                                                                            ADMIN_REMOVE_CONTENT_V1.to_string(),
+                                                                            build_admin_remove_tags(&tid),
                                                                         )
-                                                                        .await;
-                                                                    let _ = port
-                                                                        .send_group_rumor(
-                                                                            gid,
-                                                                            KIND_INNER_REVIEW,
-                                                                            String::new(),
-                                                                            vec![
-                                                                                vec!["L".to_string(), "marmot.moderation".to_string()],
-                                                                                vec!["l".to_string(), "dismissed".to_string(), "marmot.moderation".to_string()],
-                                                                                vec!["e".to_string(), rid],
-                                                                            ],
-                                                                        )
-                                                                        .await;
-                                                                    toast.success("Message removed".to_string(), ToastOptions::new());
+                                                                        .await
+                                                                    {
+                                                                        Ok(_) => {
+                                                                            if let Err(e) = port
+                                                                                .send_group_rumor(
+                                                                                    gid,
+                                                                                    KIND_INNER_REVIEW,
+                                                                                    String::new(),
+                                                                                    build_dismissal_tags(&[&rid]),
+                                                                                )
+                                                                                .await
+                                                                            {
+                                                                                toast.error(
+                                                                                    format!("Message removed, but report dismiss failed: {e}"),
+                                                                                    ToastOptions::new(),
+                                                                                );
+                                                                            } else {
+                                                                                toast.success(
+                                                                                    "Message removed".to_string(),
+                                                                                    ToastOptions::new(),
+                                                                                );
+                                                                            }
+                                                                        }
+                                                                        Err(e) => {
+                                                                            toast.error(
+                                                                                format!("Remove failed: {e}"),
+                                                                                ToastOptions::new(),
+                                                                            );
+                                                                        }
+                                                                    }
                                                                 }
                                                             });
                                                         },
@@ -1048,18 +1066,14 @@ pub fn MarmotChatWorkspace(
                                                             let gid = gid_dismiss.clone();
                                                             let rid = rep_id_dismiss.clone();
                                                             let toast = toast;
-                                                            spawn(async move {
+                                                            spawn_forever_catch_unwind("marmot_mod_dismiss_report", async move {
                                                                 if let Some(port) = marmot_ui_port() {
                                                                     match port
                                                                         .send_group_rumor(
                                                                             gid,
                                                                             KIND_INNER_REVIEW,
                                                                             String::new(),
-                                                                            vec![
-                                                                                vec!["L".to_string(), "marmot.moderation".to_string()],
-                                                                                vec!["l".to_string(), "dismissed".to_string(), "marmot.moderation".to_string()],
-                                                                                vec!["e".to_string(), rid],
-                                                                            ],
+                                                                            build_dismissal_tags(&[&rid]),
                                                                         )
                                                                         .await
                                                                     {
@@ -1095,6 +1109,8 @@ fn DeleteMessageModal(
 ) -> Element {
     let toast = consume_toast();
     let open = use_signal(|| true);
+    let mut submitting = use_signal(|| false);
+    let mut error_msg: Signal<Option<String>> = use_signal(|| None);
     let can_delete_for_all =
         target_msg.sender_pubkey_hex.eq_ignore_ascii_case(&our_pk) || is_admin;
     let is_own = target_msg.sender_pubkey_hex.eq_ignore_ascii_case(&our_pk);
@@ -1102,59 +1118,116 @@ fn DeleteMessageModal(
     let gid_me = group_id;
     let tid_all = target_msg.event_id.clone();
     let tid_me = target_msg.event_id;
+    let busy = *submitting.read();
 
     rsx! {
         Modal {
             open,
             on_close: Some(on_close),
+            dismissible: !busy,
             title: Some("Delete Message".to_string()),
             size: Some(ModalSize::Sm),
             div { class: "p-4 space-y-3",
                 p { class: "text-xs text-muted-foreground",
                     "Choose whether to retract this message for all group members or remove it only on this device."
                 }
+                if let Some(ref err) = *error_msg.read() {
+                    div { class: "rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive break-words",
+                        "{err}"
+                    }
+                }
                 div { class: "flex flex-col gap-2",
                     if can_delete_for_all {
                         button {
                             r#type: "button",
-                            class: "w-full py-2 px-3 rounded-xl bg-destructive text-destructive-foreground text-xs font-semibold hover:opacity-90 transition cursor-pointer",
+                            disabled: busy,
+                            class: "w-full py-2 px-3 rounded-xl bg-destructive text-destructive-foreground text-xs font-semibold hover:opacity-90 disabled:opacity-50 transition cursor-pointer inline-flex items-center justify-center gap-1.5",
                             onclick: move |_| {
+                                if *submitting.peek() {
+                                    return;
+                                }
                                 let gid = gid_all.clone();
                                 let tid = tid_all.clone();
                                 let toast = toast;
-                                on_close.call(());
+                                submitting.set(true);
+                                error_msg.set(None);
                                 spawn(async move {
-                                    if let Some(port) = marmot_ui_port() {
-                                        let res = if is_own {
-                                            port.send_group_message_delete(gid, tid, None).await
+                                    let res = if let Some(port) = marmot_ui_port() {
+                                        if is_own {
+                                            port.send_group_message_delete(gid, tid, None)
+                                                .await
+                                                .map(|_| ())
                                         } else {
                                             port.send_group_rumor(
                                                 gid,
                                                 KIND_INNER_ADMIN_REMOVE,
-                                                "Removed by admin".to_string(),
-                                                vec![vec!["e".to_string(), tid]],
+                                                ADMIN_REMOVE_CONTENT_V1.to_string(),
+                                                build_admin_remove_tags(&tid),
                                             )
                                             .await
-                                        };
-                                        if let Err(e) = res {
-                                            toast.error(format!("Delete failed: {e}"), ToastOptions::new());
+                                            .map(|_| ())
+                                        }
+                                    } else {
+                                        Err("Marmot port unavailable".to_string())
+                                    };
+                                    match res {
+                                        Ok(()) => {
+                                            toast.success(
+                                                if is_own {
+                                                    "Message deleted".to_string()
+                                                } else {
+                                                    "Message removed by admin".to_string()
+                                                },
+                                                ToastOptions::new(),
+                                            );
+                                            on_close.call(());
+                                        }
+                                        Err(e) => {
+                                            submitting.set(false);
+                                            error_msg.set(Some(e.clone()));
+                                            toast.error(
+                                                format!("Delete failed: {e}"),
+                                                ToastOptions::new(),
+                                            );
                                         }
                                     }
                                 });
                             },
+                            if busy {
+                                SpinnerIcon { class: "w-3.5 h-3.5 animate-spin".to_string() }
+                            }
                             if is_own { "Delete for everyone" } else { "Remove for everyone (Admin)" }
                         }
                     }
                     button {
                         r#type: "button",
-                        class: "w-full py-2 px-3 rounded-xl border border-border bg-card hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer",
+                        disabled: busy,
+                        class: "w-full py-2 px-3 rounded-xl border border-border bg-card hover:bg-accent disabled:opacity-50 text-xs font-medium text-foreground transition cursor-pointer",
                         onclick: move |_| {
+                            if *submitting.peek() {
+                                return;
+                            }
                             let gid = gid_me.clone();
                             let tid = tid_me.clone();
-                            on_close.call(());
+                            let toast = toast;
+                            submitting.set(true);
+                            error_msg.set(None);
                             spawn(async move {
-                                if let Some(port) = marmot_ui_port() {
-                                    let _ = port.delete_group_message_local(gid, tid).await;
+                                let res = if let Some(port) = marmot_ui_port() {
+                                    port.delete_group_message_local(gid, tid).await
+                                } else {
+                                    Err("Marmot port unavailable".to_string())
+                                };
+                                match res {
+                                    Ok(()) => on_close.call(()),
+                                    Err(e) => {
+                                        submitting.set(false);
+                                        error_msg.set(Some(e.clone()));
+                                        toast.error(
+                                            format!("Delete failed: {e}"),
+                                            ToastOptions::new(),
+                                        );
+                                    }
                                 }
                             });
                         },
@@ -1162,8 +1235,13 @@ fn DeleteMessageModal(
                     }
                     button {
                         r#type: "button",
-                        class: "w-full py-2 px-3 rounded-xl text-xs text-muted-foreground hover:text-foreground cursor-pointer",
-                        onclick: move |_| on_close.call(()),
+                        disabled: busy,
+                        class: "w-full py-2 px-3 rounded-xl text-xs text-muted-foreground hover:text-foreground disabled:opacity-50 cursor-pointer",
+                        onclick: move |_| {
+                            if !*submitting.peek() {
+                                on_close.call(());
+                            }
+                        },
                         "Cancel"
                     }
                 }
@@ -1180,65 +1258,125 @@ fn ReportMessageModal(
 ) -> Element {
     let toast = consume_toast();
     let open = use_signal(|| true);
+    let mut selected_reason = use_signal(|| ReportReason::Spam);
     let mut report_reason = use_signal(String::new);
+    let mut submitting = use_signal(|| false);
+    let mut error_msg: Signal<Option<String>> = use_signal(|| None);
+    let busy = *submitting.read();
+    let current_reason = *selected_reason.read();
 
     rsx! {
         Modal {
             open,
             on_close: Some(on_close),
+            dismissible: !busy,
             title: Some("Report Message to Group Admins".to_string()),
             size: Some(ModalSize::Sm),
             div { class: "p-4 space-y-3",
                 p { class: "text-xs text-muted-foreground",
                     "Reports stay end-to-end encrypted inside this MLS group and are reviewed by group admins."
                 }
+                div { class: "space-y-1.5",
+                    p { class: "text-[11px] font-medium text-foreground", "Category (NIP-56)" }
+                    div { class: "flex flex-wrap gap-1.5",
+                        for &reason_opt in ReportReason::ALL {
+                            {
+                                let active = current_reason == reason_opt;
+                                let btn_class = if active {
+                                    "px-2.5 py-1 rounded-full border border-destructive/60 bg-destructive/15 text-destructive text-xs font-semibold transition cursor-pointer disabled:opacity-50"
+                                } else {
+                                    "px-2.5 py-1 rounded-full border border-border bg-card hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer disabled:opacity-50"
+                                };
+                                rsx! {
+                                    button {
+                                        key: "report-reason-{reason_opt.as_str()}",
+                                        r#type: "button",
+                                        aria_pressed: active,
+                                        disabled: busy,
+                                        class: "{btn_class}",
+                                        onclick: move |_| selected_reason.set(reason_opt),
+                                        "{reason_opt.label()}"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 textarea {
                     rows: "3",
-                    placeholder: "Reason (spam, abuse, off-topic…)",
+                    disabled: busy,
+                    placeholder: "Additional details (optional)…",
                     value: "{report_reason}",
-                    class: "w-full rounded-xl border border-border bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-primary/40",
+                    class: "w-full rounded-xl border border-border bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-primary/40 disabled:opacity-50",
                     oninput: move |e| report_reason.set(e.value()),
+                }
+                if let Some(ref err) = *error_msg.read() {
+                    div { class: "rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive break-words",
+                        "{err}"
+                    }
                 }
                 div { class: "flex justify-end gap-2",
                     button {
                         r#type: "button",
-                        class: "px-3 py-1.5 rounded-xl border border-border text-xs font-medium text-foreground cursor-pointer",
-                        onclick: move |_| on_close.call(()),
+                        disabled: busy,
+                        class: "px-3 py-1.5 rounded-xl border border-border text-xs font-medium text-foreground disabled:opacity-50 cursor-pointer",
+                        onclick: move |_| {
+                            if !*submitting.peek() {
+                                on_close.call(());
+                            }
+                        },
                         "Cancel"
                     }
                     button {
                         r#type: "button",
-                        class: "px-3.5 py-1.5 rounded-xl bg-destructive text-destructive-foreground text-xs font-semibold cursor-pointer",
+                        disabled: busy,
+                        class: "px-3.5 py-1.5 rounded-xl bg-destructive text-destructive-foreground text-xs font-semibold disabled:opacity-50 cursor-pointer inline-flex items-center gap-1.5",
                         onclick: move |_| {
-                            let reason = report_reason.peek().trim().to_string();
+                            if *submitting.peek() {
+                                return;
+                            }
+                            let details = report_reason.peek().trim().to_string();
+                            let reason_cat = *selected_reason.peek();
                             let gid = group_id.clone();
                             let eid = target_msg.event_id.clone();
                             let sender = target_msg.sender_pubkey_hex.clone();
                             let toast = toast;
-                            on_close.call(());
+                            submitting.set(true);
+                            error_msg.set(None);
                             spawn(async move {
-                                if let Some(port) = marmot_ui_port() {
-                                    let tags = vec![
-                                        vec!["e".to_string(), eid, "other".to_string()],
-                                        vec!["p".to_string(), sender],
-                                    ];
-                                    match port
-                                        .send_group_rumor(gid, KIND_INNER_REPORT, reason, tags)
+                                let res = if let Some(port) = marmot_ui_port() {
+                                    let tags = build_report_tags(&eid, &sender, reason_cat);
+                                    port.send_group_rumor(gid, KIND_INNER_REPORT, details, tags)
                                         .await
-                                    {
-                                        Ok(_) => toast.success(
+                                        .map(|_| ())
+                                } else {
+                                    Err("Marmot port unavailable".to_string())
+                                };
+                                match res {
+                                    Ok(()) => {
+                                        toast.success(
                                             "Report submitted to group admins".to_string(),
                                             ToastOptions::new(),
-                                        ),
-                                        Err(e) => toast.error(
+                                        );
+                                        on_close.call(());
+                                    }
+                                    Err(e) => {
+                                        submitting.set(false);
+                                        error_msg.set(Some(e.clone()));
+                                        toast.error(
                                             format!("Report failed: {e}"),
                                             ToastOptions::new(),
-                                        ),
+                                        );
                                     }
                                 }
                             });
                         },
-                        "Submit Report"
+                        if busy {
+                            SpinnerIcon { class: "w-3.5 h-3.5 animate-spin".to_string() }
+                            "Submitting…"
+                        } else {
+                            "Submit Report"
+                        }
                     }
                 }
             }

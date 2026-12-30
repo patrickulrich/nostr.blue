@@ -534,6 +534,39 @@ pub struct MarmotMaintenancePlan {
     pub effects: MarmotDrainedEffects,
 }
 
+/// Correlates an auto-emitted `kind 461` outer event in
+/// `MarmotDrainedEffects::auto_app_messages` with its MDK owed sibling Welcome
+/// ID and 32-byte carrier ID so delivery/failure is recorded only after relay
+/// publication succeeds or fails.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarmotSiblingWelcomeCarrierRef {
+    pub outer_event_id_hex: String,
+    pub owed_id_hex: String,
+    pub carrier_hex: String,
+}
+
+/// Admitted `kind 461` sibling Welcome carrying a `0xF2E1` external
+/// ratchet-tree reference whose blob must be fetched unauthenticated from
+/// Blossom before calling `CompleteSiblingRatchetTreeJoin`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarmotPendingSiblingRatchetTreeJoin {
+    pub message_id_hex: String,
+    pub ratchet_tree_urls: Vec<String>,
+    pub ratchet_tree_sha256_hex: String,
+}
+
+/// Retained sealed outbound Welcome owed by MDK `Engine::outstanding_sent_welcomes`
+/// for cold-restart delivery recovery.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MarmotOutstandingSentWelcome {
+    pub mls_group_id_hex: String,
+    pub welcome_id_hex: String,
+    pub recipient_pubkey_hex: String,
+    pub gift_wrap_event: Event,
+    #[serde(default)]
+    pub rewrap_material_b64: Option<String>,
+}
+
 /// Side effects drained atomically from MDK after any engine transition.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MarmotDrainedEffects {
@@ -572,10 +605,22 @@ pub struct MarmotDrainedEffects {
     /// `group_relays` immediately.
     #[serde(default)]
     pub auto_app_messages: Vec<(Event, Vec<String>)>,
+    /// Carrier tracking metadata for `kind 461` entries inside `auto_app_messages`.
+    #[serde(default)]
+    pub auto_sibling_welcome_carriers: Vec<MarmotSiblingWelcomeCarrierRef>,
     /// Settled `Reinitialized` predecessor group IDs whose Phase 2 (`G_new`
     /// Epoch-1 creation & Welcome fanout) this device owes as `primary_creator`.
     #[serde(default)]
     pub owed_reinit_phase2_group_ids: Vec<String>,
+    /// Hex IDs of MDK durable `pending_application_events` rows (`MessageReceived`
+    /// / `GroupJoined`) to acknowledge via `AcknowledgePendingApplicationEvents`
+    /// ONLY once the host has durably persisted them.
+    #[serde(default)]
+    pub pending_app_event_ids: Vec<String>,
+    /// Admitted `kind 461` sibling Welcomes requiring an unauthenticated `0xF2E1`
+    /// ratchet-tree blob fetch before joining.
+    #[serde(default)]
+    pub pending_sibling_ratchet_tree_joins: Vec<MarmotPendingSiblingRatchetTreeJoin>,
 }
 
 /// Serializable representation of a staged kind-30443 KeyPackage event builder.
@@ -1430,6 +1475,55 @@ pub enum MarmotWorkerRequest {
         old_group_id_hex: String,
         now_secs: u64,
     },
+    /// Re-mark partitions dirty in `MarmotEngineStorage` when `commit_partition_ops`
+    /// fails so subsequent saves never drop unpersisted mutations.
+    RestoreDirtyPartitionOps {
+        ops: Vec<StoragePartitionOp>,
+    },
+    /// Acknowledge durably persisted `pending_application_events` rows in MDK storage.
+    AcknowledgePendingApplicationEvents {
+        ids: Vec<String>,
+    },
+    /// Record that a `kind 461` sibling Welcome carrier reached relays.
+    MarkSiblingWelcomeDelivered {
+        owed_id_hex: String,
+        carrier_hex: String,
+    },
+    /// Clear a `kind 461` sibling Welcome carrier after relay publication failed.
+    MarkSiblingWelcomeSendFailed {
+        owed_id_hex: String,
+        carrier_hex: String,
+    },
+    /// Complete a stashed `0xF2E1` sibling Welcome join once its Blossom blob is downloaded.
+    CompleteSiblingRatchetTreeJoin {
+        message_id_hex: String,
+        ratchet_tree_blob_b64: String,
+    },
+    /// Bind a main-thread-sealed classical (`kind 444`) NIP-59 gift-wrap Welcome
+    /// onto its MDK `UnsealedWelcome` row (releasing any `0xF2E1` ratchet-tree
+    /// blob atomically via `Engine::bind_sealed_ratchet_tree_welcomes`).
+    BindSealedWelcome {
+        local_id_hex: String,
+        recipient_pubkey_hex: String,
+        gift_wrap_event: Event,
+        #[serde(default)]
+        rewrap_material_b64: Option<String>,
+        now_secs: u64,
+    },
+    /// Mark a bound outbound Welcome delivered in MDK (`Engine::mark_sent_welcome_delivered`).
+    MarkOutboundWelcomeDelivered {
+        welcome_id_hex: String,
+    },
+    /// List retained sealed outbound Welcomes still owed by MDK (`Engine::outstanding_sent_welcomes`).
+    ListOutstandingSentWelcomes {
+        now_secs: u64,
+    },
+    /// Inspect an unwrapped stored rejoin Welcome using `inspect_rejoin_welcome_for_ratchet_tree_fetch`
+    /// to check whether an external `0xF2E1` ratchet-tree blob must be fetched first.
+    InspectRejoinWelcomeRatchetTree {
+        welcome_id_hex: String,
+        rejoin_unwrapped: MarmotRejoinUnwrapped,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1463,7 +1557,7 @@ pub enum MarmotWorkerResponse {
         bundle: Box<AddMemberBundle>,
         group_relays: Vec<String>,
         partition_ops: Vec<StoragePartitionOp>,
-        effects: MarmotDrainedEffects,
+        effects: Box<MarmotDrainedEffects>,
     },
     EpochPin(MarmotEpochPin),
     EncryptedApp(Box<MarmotEncryptedAppResult>),
@@ -1506,6 +1600,16 @@ pub enum MarmotWorkerResponse {
     DeviceLink(Box<MarmotDeviceLinkResult>),
     ReinitReadiness(MarmotReinitReadiness),
     ReinitPhase2(Box<MarmotReinitPhase2Result>),
+    OutstandingSentWelcomes {
+        welcomes: Vec<MarmotOutstandingSentWelcome>,
+        #[serde(default)]
+        partition_ops: Vec<StoragePartitionOp>,
+    },
+    RejoinRatchetTreeFetch {
+        requires_fetch: bool,
+        ratchet_tree_urls: Vec<String>,
+        ratchet_tree_sha256_hex: Option<String>,
+    },
 }
 
 #[cfg(test)]

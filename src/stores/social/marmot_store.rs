@@ -90,6 +90,12 @@ struct PendingOutboundWelcome {
     #[serde(default)]
     rewrap_material_b64: Option<String>,
     #[serde(default)]
+    local_id_hex: Option<String>,
+    #[serde(default)]
+    bound_welcome_id_hex: Option<String>,
+    #[serde(default)]
+    bound_welcome_delivered: bool,
+    #[serde(default)]
     last_pow_difficulty: u8,
     #[serde(default)]
     attempts: u32,
@@ -160,6 +166,7 @@ static LAST_WRITTEN_MESSAGES_GEN: AtomicU64 = AtomicU64::new(0);
 static INIT_MUTEX: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static MESSAGES_WRITE_MUTEX: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static OUTBOUND_WELCOMES_MUTEX: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static FLUSH_OUTBOUND_WELCOMES_MUTEX: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static GROUP_COMMIT_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     OnceLock::new();
 static ARMED_CONVERGENCE_TIMERS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
@@ -184,6 +191,10 @@ fn messages_write_mutex() -> &'static tokio::sync::Mutex<()> {
 
 fn outbound_welcomes_mutex() -> &'static tokio::sync::Mutex<()> {
     OUTBOUND_WELCOMES_MUTEX.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn flush_outbound_welcomes_mutex() -> &'static tokio::sync::Mutex<()> {
+    FLUSH_OUTBOUND_WELCOMES_MUTEX.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 fn group_commit_lock(mls_group_id_hex: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -378,7 +389,7 @@ pub async fn retry_pending_send(mls_group_id_hex: &str, send_id: &str) -> Result
             })
             .await
         {
-            let _ = commit_partition_ops(&pubkey_hex, &m.partition_ops).await;
+            commit_partition_ops(&pubkey_hex, &m.partition_ops).await?;
         }
         arm_convergence_timer(
             pubkey_hex,
@@ -664,25 +675,25 @@ async fn persist_messages_change(
     delete_message: Option<(String, String)>,
     delete_group: Option<String>,
     prune_before_secs: Option<u64>,
-) {
+) -> Result<(), String> {
     #[cfg(target_arch = "wasm32")]
     let web_delta =
         collect_web_touched_messages(&upserts, &delete_message, &delete_group, prune_before_secs);
 
-    let _ = persist_chat_messages_delta(
+    persist_chat_messages_delta(
         pubkey_hex,
         upserts,
         delete_message,
         delete_group,
         prune_before_secs,
     )
-    .await;
+    .await?;
     #[cfg(target_arch = "wasm32")]
     {
         let (updated, deleted) = web_delta;
         if !updated.is_empty() || !deleted.is_empty() {
             let _write_guard = messages_write_mutex().lock().await;
-            let _ = persist_web_group_messages(pubkey_hex, updated, deleted).await;
+            persist_web_group_messages(pubkey_hex, updated, deleted).await?;
         }
         let _ = (&MESSAGES_SAVE_GEN, &LAST_WRITTEN_MESSAGES_GEN, &messages_storage_key);
     }
@@ -695,6 +706,7 @@ async fn persist_messages_change(
             &messages_storage_key,
         );
     }
+    Ok(())
 }
 
 fn spawn_persist_messages_change(
@@ -705,14 +717,17 @@ fn spawn_persist_messages_change(
     prune_before_secs: Option<u64>,
 ) {
     platform_spawn::spawn_detached(async move {
-        persist_messages_change(
+        if let Err(e) = persist_messages_change(
             &pubkey_hex,
             upserts,
             delete_message,
             delete_group,
             prune_before_secs,
         )
-        .await;
+        .await
+        {
+            log::error!("Failed persisting Marmot messages: {e}");
+        }
     });
 }
 
@@ -785,7 +800,7 @@ pub async fn delete_group_message_local(
                 None,
                 None,
             )
-            .await;
+            .await?;
         }
     }
     Ok(())
@@ -852,7 +867,11 @@ pub async fn sweep_expired_messages() -> usize {
     }
     if removed_count > 0 {
         bump_marmot_messages_revision();
-        persist_messages_change(&pubkey_hex, Vec::new(), None, None, Some(now)).await;
+        if let Err(e) =
+            persist_messages_change(&pubkey_hex, Vec::new(), None, None, Some(now)).await
+        {
+            log::error!("Failed persisting expired Marmot message sweep: {e}");
+        }
     }
     removed_count
 }
@@ -928,6 +947,7 @@ fn next_welcome_pow_target(current: u8, requested: Option<u8>) -> Option<u8> {
 ///
 /// Returns `(fully_delivered, any_accepted_this_pass, last_error)`.
 async fn publish_pending_welcome_with_pow(
+    pubkey_hex: &str,
     item: &mut PendingOutboundWelcome,
     session_gen: u64,
 ) -> (bool, bool, Option<String>) {
@@ -938,6 +958,24 @@ async fn publish_pending_welcome_with_pow(
         .cloned()
         .collect();
     if remaining_urls.is_empty() {
+        if !item.bound_welcome_delivered
+            && auth_store::session_current(session_gen)
+            && let Some(welcome_id_hex) = item.bound_welcome_id_hex.clone()
+            && let Ok(MarmotWorkerResponse::Mutation(m)) =
+                call_marmot_engine(MarmotWorkerRequest::MarkOutboundWelcomeDelivered {
+                    welcome_id_hex,
+                })
+                .await
+        {
+            if let Err(e) = commit_partition_ops(pubkey_hex, &m.partition_ops).await {
+                log::error!(
+                    "Failed persisting MarkOutboundWelcomeDelivered for {}: {e}",
+                    item.id
+                );
+            } else {
+                item.bound_welcome_delivered = true;
+            }
+        }
         return (true, true, None);
     }
 
@@ -977,6 +1015,42 @@ async fn publish_pending_welcome_with_pow(
 
     if !auth_store::session_current(session_gen) {
         return (false, false, Some("Account session changed".to_string()));
+    }
+
+    // Bind main-thread-sealed classical (`kind 444`) Welcomes onto MDK's
+    // `UnsealedWelcome` row so any attached `0xF2E1` ratchet-tree blob
+    // atomically transitions to `Released` and MDK tracks delivery custody.
+    if item.bound_welcome_id_hex.is_none()
+        && let (Some(local_id_hex), Some(wrap)) =
+            (item.local_id_hex.clone(), item.gift_wrap_event.clone())
+    {
+        let wrap_id_hex = wrap.id.to_hex();
+        match call_marmot_engine(MarmotWorkerRequest::BindSealedWelcome {
+            local_id_hex,
+            recipient_pubkey_hex: item.invited_pubkey_hex.clone(),
+            gift_wrap_event: wrap,
+            rewrap_material_b64: item.rewrap_material_b64.clone(),
+            now_secs: timestamp::now_secs(),
+        })
+        .await
+        {
+            Ok(MarmotWorkerResponse::Mutation(m)) => {
+                if let Err(e) = commit_partition_ops(pubkey_hex, &m.partition_ops).await {
+                    log::error!(
+                        "Failed persisting BindSealedWelcome for {}: {e}",
+                        item.id
+                    );
+                } else {
+                    item.bound_welcome_id_hex = Some(wrap_id_hex);
+                }
+            }
+            Ok(_) => {
+                log::warn!("Unexpected response from Marmot BindSealedWelcome");
+            }
+            Err(e) => {
+                log::warn!("Marmot BindSealedWelcome failed for {}: {e}", item.id);
+            }
+        }
     }
 
     // Pre-check cached NIP-11 & learned PoW requirements across remaining relays.
@@ -1118,13 +1192,124 @@ async fn publish_pending_welcome_with_pow(
         .inbox_urls
         .iter()
         .all(|u| item.accepted_relays.contains(u));
-    (fully_delivered, any_accepted || !item.accepted_relays.is_empty(), last_err)
+    let any_accepted_ever = any_accepted || !item.accepted_relays.is_empty();
+    if any_accepted_ever
+        && !item.bound_welcome_delivered
+        && auth_store::session_current(session_gen)
+        && let Some(welcome_id_hex) = item.bound_welcome_id_hex.clone()
+    {
+        match call_marmot_engine(MarmotWorkerRequest::MarkOutboundWelcomeDelivered {
+            welcome_id_hex,
+        })
+        .await
+        {
+            Ok(MarmotWorkerResponse::Mutation(m)) => {
+                if let Err(e) = commit_partition_ops(pubkey_hex, &m.partition_ops).await {
+                    log::error!(
+                        "Failed persisting MarkOutboundWelcomeDelivered for {}: {e}",
+                        item.id
+                    );
+                } else {
+                    item.bound_welcome_delivered = true;
+                }
+            }
+            Ok(_) => {
+                log::warn!("Unexpected response from Marmot MarkOutboundWelcomeDelivered");
+            }
+            Err(e) => {
+                log::warn!(
+                    "Marmot MarkOutboundWelcomeDelivered failed for {}: {e}",
+                    item.id
+                );
+            }
+        }
+    }
+    (fully_delivered, any_accepted_ever, last_err)
 }
 
 async fn flush_pending_outbound_welcomes(session_gen: u64) {
+    let _flush_guard = flush_outbound_welcomes_mutex().lock().await;
+    if !auth_store::session_current(session_gen) {
+        return;
+    }
     let Ok(pubkey_hex) = active_pubkey_hex() else {
         return;
     };
+    let now = timestamp::now_secs();
+
+    // Recover any MDK-owed sealed Welcomes (from cold restarts or prior
+    // crashes after commit confirmation) before draining the retry queue.
+    if let Ok(MarmotWorkerResponse::OutstandingSentWelcomes {
+        welcomes: mdk_owed,
+        partition_ops,
+    }) = call_marmot_engine(MarmotWorkerRequest::ListOutstandingSentWelcomes { now_secs: now }).await
+    {
+        if !partition_ops.is_empty()
+            && let Err(e) = commit_partition_ops(&pubkey_hex, &partition_ops).await
+        {
+            log::error!("Failed persisting ListOutstandingSentWelcomes partitions: {e}");
+        }
+        if !mdk_owed.is_empty()
+            && auth_store::session_current(session_gen)
+            && let Some(client) = nostr_client::get_client()
+        {
+            let existing_bound_ids: HashSet<String> = {
+                let _guard = outbound_welcomes_mutex().lock().await;
+                load_pending_outbound_welcomes(&pubkey_hex)
+                    .await
+                    .into_iter()
+                    .flat_map(|w| {
+                        let mut ids = Vec::new();
+                        if let Some(bid) = w.bound_welcome_id_hex {
+                            ids.push(bid);
+                        }
+                        if let Some(ev) = w.gift_wrap_event {
+                            ids.push(ev.id.to_hex());
+                        }
+                        ids
+                    })
+                    .collect()
+            };
+            for ow in mdk_owed {
+                if !auth_store::session_current(session_gen) {
+                    return;
+                }
+                if existing_bound_ids.contains(&ow.welcome_id_hex) {
+                    continue;
+                }
+                let Ok(peer_pk) = PublicKey::parse(&ow.recipient_pubkey_hex) else {
+                    continue;
+                };
+                let inbox_urls: Vec<String> = dms::inbox_relay_urls_for(&client, peer_pk)
+                    .await
+                    .into_iter()
+                    .map(|u| u.to_string())
+                    .collect();
+                if inbox_urls.is_empty() {
+                    continue;
+                }
+                let item = PendingOutboundWelcome {
+                    id: format!("mdk:{}", ow.welcome_id_hex),
+                    mls_group_id_hex: ow.mls_group_id_hex,
+                    invited_pubkey_hex: ow.recipient_pubkey_hex,
+                    inbox_urls,
+                    accepted_relays: Vec::new(),
+                    welcome_rumor_444: None,
+                    gift_wrap_event: Some(ow.gift_wrap_event),
+                    rewrap_material_b64: ow.rewrap_material_b64,
+                    local_id_hex: None,
+                    bound_welcome_id_hex: Some(ow.welcome_id_hex),
+                    bound_welcome_delivered: false,
+                    last_pow_difficulty: 0,
+                    attempts: 0,
+                    next_retry_at: 0,
+                    created_at: now,
+                };
+                upsert_pending_outbound_welcome(&pubkey_hex, item).await;
+            }
+        }
+    }
+
     let pending = {
         let _guard = outbound_welcomes_mutex().lock().await;
         load_pending_outbound_welcomes(&pubkey_hex).await
@@ -1132,35 +1317,65 @@ async fn flush_pending_outbound_welcomes(session_gen: u64) {
     if pending.is_empty() {
         return;
     }
-    let now = timestamp::now_secs();
-    let mut updated_items: Vec<PendingOutboundWelcome> = Vec::new();
-    let mut changed = false;
+
+    let mut removed_ids: HashSet<String> = HashSet::new();
+    let mut updated_by_id: HashMap<String, PendingOutboundWelcome> = HashMap::new();
 
     for mut item in pending {
         if !auth_store::session_current(session_gen) {
-            updated_items.push(item);
-            continue;
+            break;
         }
         if now.saturating_sub(item.created_at) > 7 * 24 * 60 * 60 {
-            changed = true;
+            removed_ids.insert(item.id);
             continue;
         }
         if item.next_retry_at > now {
-            updated_items.push(item);
             continue;
         }
-        let (fully_delivered, _, _) = publish_pending_welcome_with_pow(&mut item, session_gen).await;
-        changed = true;
-        if !fully_delivered {
+        let (fully_delivered, _, _) =
+            publish_pending_welcome_with_pow(&pubkey_hex, &mut item, session_gen).await;
+        if fully_delivered {
+            removed_ids.insert(item.id);
+        } else {
             item.attempts = item.attempts.saturating_add(1);
             item.next_retry_at = now.saturating_add(welcome_retry_backoff_secs(item.attempts));
-            updated_items.push(item);
+            updated_by_id.insert(item.id.clone(), item);
         }
     }
 
-    if changed && auth_store::session_current(session_gen) {
+    if (!removed_ids.is_empty() || !updated_by_id.is_empty())
+        && auth_store::session_current(session_gen)
+    {
+        // Re-read under `outbound_welcomes_mutex()` and merge deltas so any
+        // Welcomes concurrently queued by `deliver_outbound_welcomes` during
+        // network delivery are never clobbered.
         let _guard = outbound_welcomes_mutex().lock().await;
-        save_pending_outbound_welcomes(&pubkey_hex, &updated_items).await;
+        let mut current = load_pending_outbound_welcomes(&pubkey_hex).await;
+        current.retain(|w| !removed_ids.contains(&w.id));
+        for existing in &mut current {
+            if let Some(updated) = updated_by_id.remove(&existing.id) {
+                for relay in updated.accepted_relays {
+                    if !existing.accepted_relays.contains(&relay) {
+                        existing.accepted_relays.push(relay);
+                    }
+                }
+                if updated.gift_wrap_event.is_some() {
+                    existing.gift_wrap_event = updated.gift_wrap_event;
+                }
+                if updated.rewrap_material_b64.is_some() {
+                    existing.rewrap_material_b64 = updated.rewrap_material_b64;
+                }
+                if updated.bound_welcome_id_hex.is_some() {
+                    existing.bound_welcome_id_hex = updated.bound_welcome_id_hex;
+                }
+                existing.bound_welcome_delivered |= updated.bound_welcome_delivered;
+                existing.last_pow_difficulty =
+                    existing.last_pow_difficulty.max(updated.last_pow_difficulty);
+                existing.attempts = existing.attempts.max(updated.attempts);
+                existing.next_retry_at = existing.next_retry_at.max(updated.next_retry_at);
+            }
+        }
+        save_pending_outbound_welcomes(&pubkey_hex, &current).await;
     }
 }
 
@@ -1178,7 +1393,7 @@ async fn deliver_outbound_welcomes(
         return Ok(0);
     }
     let client = nostr_client::get_client().ok_or_else(|| "Client not initialized".to_string())?;
-    let owner_pk_hex = active_pubkey_hex().ok();
+    let owner_pk_hex = active_pubkey_hex()?;
     let now = timestamp::now_secs();
     let mut delivered = 0usize;
     let mut last_err: Option<String> = None;
@@ -1213,20 +1428,26 @@ async fn deliver_outbound_welcomes(
                 local_id_hex,
                 rewrap_material_b64,
                 ..
-            } => PendingOutboundWelcome {
-                id: format!("pq:{mls_group_id_hex}:{local_id_hex}"),
-                mls_group_id_hex: mls_group_id_hex.to_string(),
-                invited_pubkey_hex: recipient_hex,
-                inbox_urls,
-                accepted_relays: Vec::new(),
-                welcome_rumor_444: None,
-                gift_wrap_event: Some(gift_wrap_event),
-                rewrap_material_b64,
-                last_pow_difficulty: 0,
-                attempts: 0,
-                next_retry_at: 0,
-                created_at: now,
-            },
+            } => {
+                let bound_id = gift_wrap_event.id.to_hex();
+                PendingOutboundWelcome {
+                    id: format!("pq:{mls_group_id_hex}:{local_id_hex}"),
+                    mls_group_id_hex: mls_group_id_hex.to_string(),
+                    invited_pubkey_hex: recipient_hex,
+                    inbox_urls,
+                    accepted_relays: Vec::new(),
+                    welcome_rumor_444: None,
+                    gift_wrap_event: Some(gift_wrap_event),
+                    rewrap_material_b64,
+                    local_id_hex: Some(local_id_hex),
+                    bound_welcome_id_hex: Some(bound_id),
+                    bound_welcome_delivered: false,
+                    last_pow_difficulty: 0,
+                    attempts: 0,
+                    next_retry_at: 0,
+                    created_at: now,
+                }
+            }
             MarmotOutboundWelcome::ClassicalRumor {
                 rumor_444,
                 local_id_hex,
@@ -1245,6 +1466,9 @@ async fn deliver_outbound_welcomes(
                     welcome_rumor_444: Some(rumor_444),
                     gift_wrap_event: None,
                     rewrap_material_b64: None,
+                    local_id_hex: Some(local_id_hex),
+                    bound_welcome_id_hex: None,
+                    bound_welcome_delivered: false,
                     last_pow_difficulty: 0,
                     attempts: 0,
                     next_retry_at: 0,
@@ -1255,12 +1479,10 @@ async fn deliver_outbound_welcomes(
 
         // Persist durably BEFORE network publish so crashes or partial relay
         // outages never lose either PQ `442` or Classical `444` Welcomes.
-        if let Some(ref owner_pk) = owner_pk_hex {
-            upsert_pending_outbound_welcome(owner_pk, pending_item.clone()).await;
-        }
+        upsert_pending_outbound_welcome(&owner_pk_hex, pending_item.clone()).await;
 
         let (fully_delivered, any_accepted, err_opt) =
-            publish_pending_welcome_with_pow(&mut pending_item, session_gen).await;
+            publish_pending_welcome_with_pow(&owner_pk_hex, &mut pending_item, session_gen).await;
         if any_accepted {
             delivered += 1;
         }
@@ -1271,15 +1493,13 @@ async fn deliver_outbound_welcomes(
             );
             last_err = Some(e);
         }
-        if let Some(ref owner_pk) = owner_pk_hex {
-            if fully_delivered {
-                remove_pending_outbound_welcome(owner_pk, &pending_item.id).await;
-            } else {
-                pending_item.attempts = pending_item.attempts.saturating_add(1);
-                pending_item.next_retry_at =
-                    now.saturating_add(welcome_retry_backoff_secs(pending_item.attempts));
-                upsert_pending_outbound_welcome(owner_pk, pending_item).await;
-            }
+        if fully_delivered {
+            remove_pending_outbound_welcome(&owner_pk_hex, &pending_item.id).await;
+        } else {
+            pending_item.attempts = pending_item.attempts.saturating_add(1);
+            pending_item.next_retry_at =
+                now.saturating_add(welcome_retry_backoff_secs(pending_item.attempts));
+            upsert_pending_outbound_welcome(&owner_pk_hex, pending_item).await;
         }
     }
 
@@ -1294,6 +1514,39 @@ async fn deliver_outbound_welcomes(
 // ---------------------------------------------------------------------------
 // Drained MDK side-effect applier + convergence timers
 // ---------------------------------------------------------------------------
+
+/// Apply the refreshed `MarmotInitResult` returned by cross-tab `ReloadPartitions`
+/// on Web WASM so updated groups, pending Welcomes, handled IDs, KeyPackage refs,
+/// and drained effects are never discarded.
+#[cfg(target_arch = "wasm32")]
+pub(super) async fn apply_reloaded_init_result(
+    pubkey_hex: &str,
+    init_res: nostrblue_protocol::marmot_types::MarmotInitResult,
+) {
+    let session_gen = auth_store::session_generation();
+    if !active_pubkey_hex()
+        .is_ok_and(|active| active.eq_ignore_ascii_case(pubkey_hex))
+    {
+        return;
+    }
+    refresh_group_signal(init_res.groups);
+    refresh_pending_welcomes_signal(init_res.pending_welcomes);
+    if let Ok(mut handled) = handled_welcomes_lock().lock() {
+        for id in init_res.handled_welcome_ids {
+            handled.insert(id);
+        }
+    }
+    if let Some(kp_ref) = init_res.active_kp_ref_hex {
+        *MARMOT_KEY_PACKAGE_REF.write() = Some(kp_ref);
+    }
+    Box::pin(apply_drained_effects(
+        pubkey_hex,
+        init_res.effects,
+        false,
+        session_gen,
+    ))
+    .await;
+}
 
 async fn apply_drained_effects(
     pubkey_hex: &str,
@@ -1450,14 +1703,43 @@ async fn apply_drained_effects(
         }
     }
 
-    if !changed_messages.is_empty() {
-        spawn_persist_messages_change(
-            pubkey_hex.to_string(),
-            changed_messages,
-            None,
-            None,
-            None,
-        );
+    let messages_persisted = if !changed_messages.is_empty() {
+        match persist_messages_change(pubkey_hex, changed_messages, None, None, None).await {
+            Ok(()) => true,
+            Err(e) => {
+                log::error!("Failed persisting decrypted Marmot messages: {e}");
+                false
+            }
+        }
+    } else {
+        true
+    };
+
+    // Acknowledge durable MDK `pending_application_events` ONLY after the host
+    // has durably persisted every decrypted message / join row they produced.
+    if messages_persisted
+        && !effects.pending_app_event_ids.is_empty()
+        && auth_store::session_current(session_gen)
+    {
+        match call_marmot_engine(MarmotWorkerRequest::AcknowledgePendingApplicationEvents {
+            ids: effects.pending_app_event_ids,
+        })
+        .await
+        {
+            Ok(MarmotWorkerResponse::Mutation(m)) => {
+                if let Err(e) = commit_partition_ops(pubkey_hex, &m.partition_ops).await {
+                    log::error!(
+                        "Failed persisting AcknowledgePendingApplicationEvents: {e}"
+                    );
+                }
+            }
+            Ok(_) => {
+                log::warn!("Unexpected response from Marmot AcknowledgePendingApplicationEvents");
+            }
+            Err(e) => {
+                log::warn!("Marmot AcknowledgePendingApplicationEvents failed: {e}");
+            }
+        }
     }
 
     // 3. Dispatch MDK auto-proposals (e.g., re-proposed SelfRemove).
@@ -1477,20 +1759,94 @@ async fn apply_drained_effects(
 
     // 3b. Dispatch protocol-level auto application messages (`460` private KP
     //     hand-off, `461` sibling Welcome, `463` ReInit KP offer).
+    //     `461` sibling Welcomes require confirmed relay publication BEFORE
+    //     calling `MarkSiblingWelcomeDelivered` (or `MarkSiblingWelcomeSendFailed`
+    //     on publish failure so MDK immediately re-arms retry).
+    let mut sibling_carriers: HashMap<
+        String,
+        nostrblue_protocol::marmot_types::MarmotSiblingWelcomeCarrierRef,
+    > = effects
+        .auto_sibling_welcome_carriers
+        .into_iter()
+        .map(|c| (c.outer_event_id_hex.clone(), c))
+        .collect();
     for (outer_ev, mut relays) in effects.auto_app_messages {
         if relays.is_empty() {
             relays = fallback_group_relays();
         }
-        if let Ok(mut seen) = seen_events_lock().lock() {
-            seen.insert(outer_ev.id.to_hex());
+        let outer_id_hex = outer_ev.id.to_hex();
+        if let Some(carrier_ref) = sibling_carriers.remove(&outer_id_hex) {
+            let pk = pubkey_hex.to_string();
+            platform_spawn::spawn_forever_catch_unwind("marmot_sibling_welcome_publish", async move {
+                if !auth_store::session_current(session_gen) {
+                    return;
+                }
+                let accepted =
+                    nostr_client::send_presigned_event_confirmed(outer_ev, relays)
+                        .await
+                        .is_ok_and(|r| r.is_success());
+                if !auth_store::session_current(session_gen) {
+                    return;
+                }
+                if accepted {
+                    if let Ok(mut seen) = seen_events_lock().lock() {
+                        seen.insert(outer_id_hex);
+                    }
+                    match call_marmot_engine(MarmotWorkerRequest::MarkSiblingWelcomeDelivered {
+                        owed_id_hex: carrier_ref.owed_id_hex,
+                        carrier_hex: carrier_ref.carrier_hex,
+                    })
+                    .await
+                    {
+                        Ok(MarmotWorkerResponse::Mutation(m)) => {
+                            if let Err(e) = commit_partition_ops(&pk, &m.partition_ops).await {
+                                log::error!(
+                                    "Failed persisting MarkSiblingWelcomeDelivered: {e}"
+                                );
+                            }
+                        }
+                        Ok(_) => {
+                            log::warn!("Unexpected response from Marmot MarkSiblingWelcomeDelivered");
+                        }
+                        Err(e) => {
+                            log::warn!("Marmot MarkSiblingWelcomeDelivered failed: {e}");
+                        }
+                    }
+                } else {
+                    match call_marmot_engine(MarmotWorkerRequest::MarkSiblingWelcomeSendFailed {
+                        owed_id_hex: carrier_ref.owed_id_hex,
+                        carrier_hex: carrier_ref.carrier_hex,
+                    })
+                    .await
+                    {
+                        Ok(MarmotWorkerResponse::Mutation(m)) => {
+                            if let Err(e) = commit_partition_ops(&pk, &m.partition_ops).await {
+                                log::error!(
+                                    "Failed persisting MarkSiblingWelcomeSendFailed: {e}"
+                                );
+                            }
+                        }
+                        Ok(_) => {
+                            log::warn!("Unexpected response from Marmot MarkSiblingWelcomeSendFailed");
+                        }
+                        Err(e) => {
+                            log::warn!("Marmot MarkSiblingWelcomeSendFailed failed: {e}");
+                        }
+                    }
+                }
+            });
+        } else {
+            if let Ok(mut seen) = seen_events_lock().lock() {
+                seen.insert(outer_id_hex);
+            }
+            let _ = publish_queue::enqueue_targeted(
+                outer_ev,
+                QueueEventType::Group,
+                relays,
+                HashMap::new(),
+            )
+            .await;
         }
-        let _ = publish_queue::enqueue_targeted(
-            outer_ev,
-            QueueEventType::Group,
-            relays,
-            HashMap::new(),
-        )
-        .await;
     }
 
     // 4. Dispatch MDK auto-publishes (SelfRemove auto-commits, Disband, StepDown) in background.
@@ -1545,7 +1901,7 @@ async fn apply_drained_effects(
             if !auth_store::session_current(session_gen) {
                 return;
             }
-            let _ = sync_group_messages_subset(Some(&resync_gids)).await;
+            let _ = sync_group_messages_subset(Some(&resync_gids), true).await;
         });
     }
 
@@ -1594,6 +1950,67 @@ async fn apply_drained_effects(
             }
             if let Err(e) = complete_reinit_phase2(&old_gid).await {
                 log::warn!("Marmot ReInit Phase 2 for {old_gid} failed: {e}");
+            }
+        });
+    }
+
+    // 9. Complete any admitted `kind 461` sibling Welcomes carrying a `0xF2E1`
+    //    external ratchet-tree reference via unauthenticated Blossom download.
+    for sib in effects.pending_sibling_ratchet_tree_joins {
+        let pk = pubkey_hex.to_string();
+        platform_spawn::spawn_forever_catch_unwind("marmot_sibling_rt_join", async move {
+            if !auth_store::session_current(session_gen) {
+                return;
+            }
+            let blob_b64 = match download_ratchet_tree_blob(
+                &sib.ratchet_tree_urls,
+                Some(&sib.ratchet_tree_sha256_hex),
+            )
+            .await
+            {
+                Ok(b64) => b64,
+                Err(e) => {
+                    log::warn!(
+                        "Sibling Welcome {} 0xF2E1 ratchet-tree download failed: {e}",
+                        sib.message_id_hex
+                    );
+                    return;
+                }
+            };
+            if !auth_store::session_current(session_gen) {
+                return;
+            }
+            match call_marmot_engine(MarmotWorkerRequest::CompleteSiblingRatchetTreeJoin {
+                message_id_hex: sib.message_id_hex.clone(),
+                ratchet_tree_blob_b64: blob_b64,
+            })
+            .await
+            {
+                Ok(MarmotWorkerResponse::Mutation(m)) => {
+                    if !auth_store::session_current(session_gen) {
+                        return;
+                    }
+                    if let Err(e) = commit_partition_ops(&pk, &m.partition_ops).await {
+                        log::error!(
+                            "Failed persisting CompleteSiblingRatchetTreeJoin for {}: {e}",
+                            sib.message_id_hex
+                        );
+                        return;
+                    }
+                    if let Some(groups) = m.groups {
+                        refresh_group_signal(groups);
+                    }
+                    Box::pin(apply_drained_effects(&pk, m.effects, notify_live, session_gen)).await;
+                }
+                Ok(_) => {
+                    log::warn!("Unexpected response from Marmot CompleteSiblingRatchetTreeJoin");
+                }
+                Err(e) => {
+                    log::warn!(
+                        "Marmot CompleteSiblingRatchetTreeJoin failed for {}: {e}",
+                        sib.message_id_hex
+                    );
+                }
             }
         });
     }
@@ -1717,7 +2134,14 @@ async fn publish_staged_commit_classified(
                 })
                 .await
             {
-                let _ = commit_partition_ops(pubkey_hex, &m.partition_ops).await;
+                if let Err(persist_err) = commit_partition_ops(pubkey_hex, &m.partition_ops).await {
+                    log::error!(
+                        "Failed persisting PublishFailed rollback for {mls_group_id_hex}: {persist_err}"
+                    );
+                    return Err(format!(
+                        "Group relays rejected the MLS Commit ({detail}); rollback persistence failed: {persist_err}"
+                    ));
+                }
                 if let Some(groups) = m.groups {
                     refresh_group_signal(groups);
                 }
@@ -1735,7 +2159,14 @@ async fn publish_staged_commit_classified(
                 })
                 .await
             {
-                let _ = commit_partition_ops(pubkey_hex, &m.partition_ops).await;
+                if let Err(persist_err) = commit_partition_ops(pubkey_hex, &m.partition_ops).await {
+                    log::error!(
+                        "Failed persisting PublishFailed unknown-completion rollback for {mls_group_id_hex}: {persist_err}"
+                    );
+                    return Err(format!(
+                        "MLS Commit delivery could not be confirmed ({detail}); rollback persistence failed: {persist_err}"
+                    ));
+                }
                 if let Some(groups) = m.groups {
                     refresh_group_signal(groups);
                 }
@@ -1752,7 +2183,7 @@ async fn publish_staged_commit_classified(
             });
             platform_spawn::spawn_forever_catch_unwind("marmot_unknown_commit_resync", async move {
                 if auth_store::session_current(session_gen) {
-                    let _ = sync_group_messages_subset(Some(&[gid_owned])).await;
+                    let _ = sync_group_messages_subset(Some(&[gid_owned]), true).await;
                 }
             });
             Err(format!(
@@ -1817,7 +2248,10 @@ pub async fn run_maintenance_pass_if_due(session_gen: u64, force: bool) {
     if !auth_store::session_current(session_gen) {
         return;
     }
-    let _ = commit_partition_ops(&pubkey_hex, &plan.partition_ops).await;
+    if let Err(e) = commit_partition_ops(&pubkey_hex, &plan.partition_ops).await {
+        log::error!("Failed persisting Marmot maintenance plan partitions: {e}");
+        return;
+    }
     Box::pin(apply_drained_effects(
         &pubkey_hex,
         plan.effects,
@@ -1838,8 +2272,9 @@ pub async fn run_maintenance_pass_if_due(session_gen: u64, force: bool) {
                     now_secs: timestamp::now_secs(),
                 })
                 .await
+            && let Err(e) = commit_partition_ops(&pubkey_hex, &m.partition_ops).await
         {
-            let _ = commit_partition_ops(&pubkey_hex, &m.partition_ops).await;
+            log::error!("Failed persisting MarkGroupMaintenanceRotated: {e}");
         }
     }
 
@@ -1880,8 +2315,9 @@ pub async fn run_maintenance_pass_if_due(session_gen: u64, force: bool) {
                     blob_sha256_hex: blob.blob_sha256_hex,
                 })
                 .await
+            && let Err(e) = commit_partition_ops(&pubkey_hex, &m.partition_ops).await
         {
-            let _ = commit_partition_ops(&pubkey_hex, &m.partition_ops).await;
+            log::error!("Failed persisting MarkRatchetTreeBlobDeleted: {e}");
         }
     }
 }
@@ -1934,7 +2370,12 @@ fn arm_convergence_timer(pubkey_hex: String, mls_group_id_hex: String, session_g
                     delay_ms,
                     partition_ops,
                 }) => {
-                    let _ = commit_partition_ops(&pubkey_hex, &partition_ops).await;
+                    if let Err(e) = commit_partition_ops(&pubkey_hex, &partition_ops).await {
+                        log::error!(
+                            "Failed persisting PrepareConvergenceDelay for {mls_group_id_hex}: {e}"
+                        );
+                        break;
+                    }
                     delay_ms
                 }
                 _ => None,
@@ -1960,7 +2401,12 @@ fn arm_convergence_timer(pubkey_hex: String, mls_group_id_hex: String, session_g
             else {
                 break;
             };
-            let _ = commit_partition_ops(&pubkey_hex, &conv.partition_ops).await;
+            if let Err(e) = commit_partition_ops(&pubkey_hex, &conv.partition_ops).await {
+                log::error!(
+                    "Failed persisting AdvanceConvergence for {mls_group_id_hex}: {e}"
+                );
+                break;
+            }
             refresh_group_signal(conv.groups);
             apply_drained_effects(&pubkey_hex, conv.effects, true, session_gen).await;
 
@@ -2010,7 +2456,11 @@ async fn dispatch_convergence_release(
                 }
                 let msg = *local_msg;
                 append_decrypted_message(msg.clone());
-                persist_messages_change(pubkey_hex, vec![msg], None, None, None).await;
+                if let Err(e) =
+                    persist_messages_change(pubkey_hex, vec![msg], None, None, None).await
+                {
+                    log::error!("Failed persisting released Marmot message: {e}");
+                }
             }
             if let Some(intent_id) = queued_intent_id_hex {
                 if accepted {
@@ -2033,8 +2483,12 @@ async fn dispatch_convergence_release(
                         intent_id_hex: intent_id,
                     }
                 };
-                if let Ok(MarmotWorkerResponse::Mutation(m)) = call_marmot_engine(req).await {
-                    let _ = commit_partition_ops(pubkey_hex, &m.partition_ops).await;
+                if let Ok(MarmotWorkerResponse::Mutation(m)) = call_marmot_engine(req).await
+                    && let Err(e) = commit_partition_ops(pubkey_hex, &m.partition_ops).await
+                {
+                    log::error!(
+                        "Failed persisting queued app intent settlement for {mls_group_id_hex}: {e}"
+                    );
                 }
             }
         }
@@ -2074,8 +2528,12 @@ async fn dispatch_convergence_release(
                         intent_id_hex: intent_id,
                     }
                 };
-                if let Ok(MarmotWorkerResponse::Mutation(m)) = call_marmot_engine(req).await {
-                    let _ = commit_partition_ops(pubkey_hex, &m.partition_ops).await;
+                if let Ok(MarmotWorkerResponse::Mutation(m)) = call_marmot_engine(req).await
+                    && let Err(e) = commit_partition_ops(pubkey_hex, &m.partition_ops).await
+                {
+                    log::error!(
+                        "Failed persisting queued proposal intent settlement for {mls_group_id_hex}: {e}"
+                    );
                 }
             }
         }
@@ -2329,7 +2787,7 @@ async fn publish_staged_key_packages_confirmed(
                     })
                     .await
                 {
-                    let _ = commit_partition_ops(pubkey_hex, &m.partition_ops).await;
+                    commit_partition_ops(pubkey_hex, &m.partition_ops).await?;
                 }
             }
             Ok(res) if res.all_deterministically_rejected() => {
@@ -2340,8 +2798,9 @@ async fn publish_staged_key_packages_confirmed(
                             kp_ref_hex: kp_ref.clone(),
                         })
                         .await
+                        && let Err(e) = commit_partition_ops(pubkey_hex, &m.partition_ops).await
                     {
-                        let _ = commit_partition_ops(pubkey_hex, &m.partition_ops).await;
+                        log::error!("Failed persisting rejected KeyPackage deletion: {e}");
                     }
                     // If the primary 0x0001 slot failed before exposure, also clean
                     // up any unexposed secondary 0x0020 bundle from the same batch.
@@ -2352,8 +2811,12 @@ async fn publish_staged_key_packages_confirmed(
                                     kp_ref_hex: remaining.kp_ref_hex.clone(),
                                 })
                                 .await
+                                && let Err(e) =
+                                    commit_partition_ops(pubkey_hex, &m.partition_ops).await
                             {
-                                let _ = commit_partition_ops(pubkey_hex, &m.partition_ops).await;
+                                log::error!(
+                                    "Failed persisting secondary KeyPackage deletion: {e}"
+                                );
                             }
                         }
                         return Err(format!(
@@ -2696,8 +3159,11 @@ pub async fn create_group_with_options(
                                 reason: "upload_failed".to_string(),
                             })
                             .await
+                            && let Err(e) = commit_partition_ops(&pubkey_hex, &m.partition_ops).await
                         {
-                            let _ = commit_partition_ops(&pubkey_hex, &m.partition_ops).await;
+                            log::error!(
+                                "Failed persisting AbortCreateGroupExternalTree rollback: {e}"
+                            );
                         }
                         return Err(upload_err);
                     }
@@ -2997,7 +3463,7 @@ pub async fn invite_member(mls_group_id_hex: &str, peer_input: &str) -> Result<S
             group_relays,
             partition_ops,
             effects,
-        } => (*bundle, group_relays, partition_ops, effects),
+        } => (*bundle, group_relays, partition_ops, *effects),
         _ => return Err("Unexpected response from Marmot StageAddMember".to_string()),
     };
     commit_partition_ops(&pubkey_hex, &stage_ops).await?;
@@ -3033,8 +3499,11 @@ pub async fn invite_member(mls_group_id_hex: &str, peer_input: &str) -> Result<S
                                 pending_ref: bundle.pending_ref,
                             })
                             .await
+                            && let Err(e) = commit_partition_ops(&pubkey_hex, &m.partition_ops).await
                         {
-                            let _ = commit_partition_ops(&pubkey_hex, &m.partition_ops).await;
+                            log::error!(
+                                "Failed persisting external-tree invite finalize rollback: {e}"
+                            );
                         }
                         return Err(
                             "Failed finalizing external ratchet-tree Welcomes; invite rolled back"
@@ -3051,8 +3520,11 @@ pub async fn invite_member(mls_group_id_hex: &str, peer_input: &str) -> Result<S
                     })
                     .await
                 {
-                    let _ = commit_partition_ops(&pubkey_hex, &m.partition_ops).await;
-                    if let Some(groups) = m.groups {
+                    if let Err(e) = commit_partition_ops(&pubkey_hex, &m.partition_ops).await {
+                        log::error!(
+                            "Failed persisting external-tree invite upload rollback: {e}"
+                        );
+                    } else if let Some(groups) = m.groups {
                         refresh_group_signal(groups);
                     }
                 }
@@ -3155,7 +3627,11 @@ async fn send_app_event_pinned(
             seen.insert(local_msg.event_id.clone());
         }
         append_decrypted_message(local_msg.clone());
-        persist_messages_change(&pubkey_hex, vec![local_msg.clone()], None, None, None).await;
+        if let Err(e) =
+            persist_messages_change(&pubkey_hex, vec![local_msg.clone()], None, None, None).await
+        {
+            log::error!("Failed persisting outbound Marmot message: {e}");
+        }
         publish_queue::enqueue_targeted(
             outer_event,
             QueueEventType::Group,
@@ -3188,7 +3664,11 @@ async fn send_app_event_pinned(
             created_at: local_msg.created_at,
         });
         append_decrypted_message(local_msg.clone());
-        persist_messages_change(&pubkey_hex, vec![local_msg.clone()], None, None, None).await;
+        if let Err(e) =
+            persist_messages_change(&pubkey_hex, vec![local_msg.clone()], None, None, None).await
+        {
+            log::error!("Failed persisting queued outbound Marmot message: {e}");
+        }
         arm_convergence_timer(
             pubkey_hex.clone(),
             mls_group_id_hex.to_string(),
@@ -3484,7 +3964,7 @@ pub async fn fetch_and_decrypt_group_media_bytes(
     let mut ciphertext = None;
     let mut last_err = String::from("Failed to download encrypted attachment");
     for url in urls {
-        match crate::stores::blossom_store::download_blob_checked(
+        match crate::stores::blossom_store::download_public_blob_unauthenticated(
             &url,
             Some(&attachment.ciphertext_sha256),
         )
@@ -3617,7 +4097,12 @@ pub async fn fetch_and_decrypt_group_avatar_bytes(
     for server in servers {
         let base = server.trim_end_matches('/');
         let url = format!("{base}/{hash_hex}");
-        match crate::stores::blossom_store::download_blob_checked(&url, Some(&hash_hex)).await {
+        match crate::stores::blossom_store::download_public_blob_unauthenticated(
+            &url,
+            Some(&hash_hex),
+        )
+        .await
+        {
             Ok(bytes) => {
                 ciphertext = Some(bytes);
                 break;
@@ -3932,7 +4417,7 @@ pub async fn reset_group_local_state(mls_group_id_hex: &str) -> Result<(), Strin
         Some(mls_group_id_hex.to_string()),
         None,
     )
-    .await;
+    .await?;
     apply_drained_effects(&pubkey_hex, mutation.effects, false, session_gen).await;
     Ok(())
 }
@@ -3998,20 +4483,53 @@ pub fn dismiss_welcome(wrap_event_id: &str) {
         };
         if let Ok(MarmotWorkerResponse::Mutation(m)) =
             call_marmot_engine(MarmotWorkerRequest::MarkWelcomeHandled {
-                welcome_id_hex: wrap_id,
+                welcome_id_hex: wrap_id.clone(),
             })
             .await
         {
-            let _ = commit_partition_ops(&pubkey_hex, &m.partition_ops).await;
-            if let Some(welcomes) = m.pending_welcomes {
+            if let Err(e) = commit_partition_ops(&pubkey_hex, &m.partition_ops).await {
+                log::error!("Failed persisting MarkWelcomeHandled for {wrap_id}: {e}");
+            } else if let Some(welcomes) = m.pending_welcomes {
                 refresh_pending_welcomes_signal(welcomes);
             }
         }
     });
 }
 
-/// Accept a pending Welcome (downloading an external ratchet-tree blob from
-/// Blossom first when `requires_ratchet_tree_fetch` is true).
+/// Download an external `0xF2E1` ratchet-tree ciphertext blob from public
+/// Blossom locator URLs strictly WITHOUT BUD-11 `Authorization: Nostr` headers
+/// or HTTP 402 payment prompts.
+async fn download_ratchet_tree_blob(
+    urls: &[String],
+    expected_sha256: Option<&str>,
+) -> Result<String, String> {
+    let mut downloaded = None;
+    let mut last_err = "Failed to download external ratchet tree blob".to_string();
+    for url in urls {
+        if !nostrblue_protocol::validation::is_public_media_url(url) {
+            last_err = format!("Refusing non-public external ratchet-tree URL: {url}");
+            continue;
+        }
+        match crate::stores::blossom_store::download_public_blob_unauthenticated(
+            url,
+            expected_sha256,
+        )
+        .await
+        {
+            Ok(bytes) => {
+                downloaded = Some(bytes);
+                break;
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    let blob = downloaded.ok_or(last_err)?;
+    Ok(BASE64_STD.encode(&blob))
+}
+
+/// Accept a pending Welcome (downloading an external `0xF2E1` ratchet-tree blob
+/// unauthenticated from Blossom first when required for either an initial join
+/// or a Rejoin Welcome).
 pub async fn accept_welcome(wrap_event_id: &str) -> Result<MarmotGroupSummary, String> {
     let session_gen = auth_store::session_generation();
     ensure_initialized_async().await?;
@@ -4025,29 +4543,15 @@ pub async fn accept_welcome(wrap_event_id: &str) -> Result<MarmotGroupSummary, S
     let mut ratchet_tree_blob_b64: Option<String> = None;
     if let Some(ref pw) = pending
         && pw.requires_ratchet_tree_fetch
+        && !pw.info.ratchet_tree_urls.is_empty()
     {
-        let mut downloaded = None;
-        let mut last_err = "Failed to download external ratchet tree blob".to_string();
-        for url in &pw.info.ratchet_tree_urls {
-            if !nostrblue_protocol::validation::is_public_media_url(url) {
-                last_err = format!("Refusing non-public external ratchet-tree URL: {url}");
-                continue;
-            }
-            match crate::stores::blossom_store::download_blob_checked(
-                url,
+        ratchet_tree_blob_b64 = Some(
+            download_ratchet_tree_blob(
+                &pw.info.ratchet_tree_urls,
                 pw.info.ratchet_tree_sha256_hex.as_deref(),
             )
-            .await
-            {
-                Ok(bytes) => {
-                    downloaded = Some(bytes);
-                    break;
-                }
-                Err(e) => last_err = e,
-            }
-        }
-        let blob = downloaded.ok_or(last_err)?;
-        ratchet_tree_blob_b64 = Some(BASE64_STD.encode(&blob));
+            .await?,
+        );
     }
 
     let mut rejoin_unwrapped: Option<MarmotRejoinUnwrapped> = None;
@@ -4072,12 +4576,38 @@ pub async fn accept_welcome(wrap_event_id: &str) -> Result<MarmotGroupSummary, S
         if !auth_store::session_current(session_gen) {
             return Err("Account session changed".to_string());
         }
-        rejoin_unwrapped = Some(MarmotRejoinUnwrapped {
+        let unwrapped = MarmotRejoinUnwrapped {
             gift_wrap_json,
             seal_json: raw.seal_json,
             rumor_json: raw.rumor_json,
             local_state_token_b64,
-        });
+        };
+        // Inspect the unwrapped Rejoin Welcome via MDK's
+        // `inspect_rejoin_welcome_for_ratchet_tree_fetch` whenever we haven't
+        // already downloaded its external `0xF2E1` ratchet-tree blob.
+        if ratchet_tree_blob_b64.is_none()
+            && let MarmotWorkerResponse::RejoinRatchetTreeFetch {
+                requires_fetch: true,
+                ratchet_tree_urls,
+                ratchet_tree_sha256_hex,
+            } = call_marmot_engine(MarmotWorkerRequest::InspectRejoinWelcomeRatchetTree {
+                welcome_id_hex: wrap_event_id.to_string(),
+                rejoin_unwrapped: unwrapped.clone(),
+            })
+            .await?
+        {
+            ratchet_tree_blob_b64 = Some(
+                download_ratchet_tree_blob(
+                    &ratchet_tree_urls,
+                    ratchet_tree_sha256_hex.as_deref(),
+                )
+                .await?,
+            );
+            if !auth_store::session_current(session_gen) {
+                return Err("Account session changed".to_string());
+            }
+        }
+        rejoin_unwrapped = Some(unwrapped);
     }
 
     let join_res = match call_marmot_engine(MarmotWorkerRequest::AcceptPendingWelcome {
@@ -4318,20 +4848,30 @@ pub fn process_live_group_event(event: Event) {
         if !auth_store::session_current(session_gen) {
             return;
         }
-        let _ = process_incoming_group_events_locked(vec![event], true, session_gen).await;
+        let _ = process_incoming_group_events_locked(vec![event], true, false, session_gen).await;
     });
+}
+
+struct BatchIngestSummary {
+    processed: usize,
+    failed_groups: HashSet<String>,
 }
 
 async fn process_incoming_group_events_locked(
     ordered: Vec<Event>,
     notify_live: bool,
+    bypass_seen: bool,
     session_gen: u64,
-) -> usize {
+) -> BatchIngestSummary {
+    let mut summary = BatchIngestSummary {
+        processed: 0,
+        failed_groups: HashSet::new(),
+    };
     if ordered.is_empty() || !auth_store::session_current(session_gen) {
-        return 0;
+        return summary;
     }
     let Ok(pubkey_hex) = active_pubkey_hex() else {
-        return 0;
+        return summary;
     };
     let mut h_to_mls: HashMap<String, String> = HashMap::new();
     for g in MARMOT_GROUPS.peek().iter() {
@@ -4356,27 +4896,34 @@ async fn process_incoming_group_events_locked(
         by_group.entry(key).or_default().push(ev);
     }
 
-    let mut total = 0usize;
     for (group_key, mut events) in by_group {
         let lock = group_commit_lock(&group_key);
         let _guard = lock.lock().await;
         if !auth_store::session_current(session_gen) {
-            return total;
+            return summary;
         }
         events.sort_compact_by_key(|e| (e.created_at, e.id));
 
         let mut all_ops: Vec<StoragePartitionOp> = Vec::new();
+        let mut newly_seen_eids: Vec<String> = Vec::new();
+        let mut batch_effects: Vec<MarmotDrainedEffects> = Vec::new();
+        let mut latest_groups: Option<Vec<MarmotGroupSummary>> = None;
+        let mut group_processed = 0usize;
+        let mut group_failed = false;
+
         for event in events {
             if !auth_store::session_current(session_gen) {
-                return total;
+                return summary;
             }
             let eid = event.id.to_hex();
-            let already_seen = seen_events_lock()
-                .lock()
-                .map(|s| s.contains(&eid))
-                .unwrap_or(false);
-            if already_seen {
-                continue;
+            if !bypass_seen {
+                let already_seen = seen_events_lock()
+                    .lock()
+                    .map(|s| s.contains(&eid))
+                    .unwrap_or(false);
+                if already_seen {
+                    continue;
+                }
             }
             let proc = match call_marmot_engine(MarmotWorkerRequest::ProcessGroupEvent {
                 event: event.clone(),
@@ -4384,20 +4931,32 @@ async fn process_incoming_group_events_locked(
             .await
             {
                 Ok(MarmotWorkerResponse::ProcessedEvent(p)) => *p,
-                _ => continue,
+                Ok(_) => {
+                    log::warn!("Unexpected response from Marmot ProcessGroupEvent for {group_key}");
+                    group_failed = true;
+                    continue;
+                }
+                Err(e) => {
+                    log::warn!("Marmot ProcessGroupEvent failed for {group_key}: {e}");
+                    group_failed = true;
+                    continue;
+                }
             };
             all_ops.extend(proc.partition_ops);
             if let Some(groups) = proc.groups {
-                refresh_group_signal(groups);
+                latest_groups = Some(groups);
             }
-            if !matches!(
-                proc.outcome,
-                Ok(nostrblue_protocol::marmot_types::MarmotProcessedEvent::PeelDeferred { .. })
-                    | Ok(nostrblue_protocol::marmot_types::MarmotProcessedEvent::Retryable { .. })
-                    | Err(_)
-            ) && let Ok(mut seen) = seen_events_lock().lock()
-            {
-                seen.insert(eid);
+            match &proc.outcome {
+                Ok(nostrblue_protocol::marmot_types::MarmotProcessedEvent::Retryable { .. })
+                | Err(_) => {
+                    group_failed = true;
+                }
+                Ok(nostrblue_protocol::marmot_types::MarmotProcessedEvent::PeelDeferred {
+                    ..
+                }) => {}
+                _ => {
+                    newly_seen_eids.push(eid);
+                }
             }
             if !proc.effects.messages.is_empty()
                 || matches!(
@@ -4406,44 +4965,98 @@ async fn process_incoming_group_events_locked(
                         | Ok(nostrblue_protocol::marmot_types::MarmotProcessedEvent::EpochAdvanced { .. })
                 )
             {
-                total += 1;
+                group_processed += 1;
             }
-            apply_drained_effects(&pubkey_hex, proc.effects, notify_live, session_gen).await;
+            batch_effects.push(proc.effects);
         }
 
-        if !all_ops.is_empty() {
-            let _ = commit_partition_ops(&pubkey_hex, &all_ops).await;
+        if !all_ops.is_empty()
+            && let Err(e) = commit_partition_ops(&pubkey_hex, &all_ops).await
+        {
+            log::error!(
+                "Failed persisting Marmot batch partitions for {group_key}: {e}; skipping cursor advance"
+            );
+            summary.failed_groups.insert(group_key);
+            continue;
+        }
+
+        if !newly_seen_eids.is_empty()
+            && let Ok(mut seen) = seen_events_lock().lock()
+        {
+            for eid in newly_seen_eids {
+                seen.insert(eid);
+            }
+        }
+        if let Some(groups) = latest_groups {
+            refresh_group_signal(groups);
+        }
+        summary.processed += group_processed;
+        for eff in batch_effects {
+            apply_drained_effects(&pubkey_hex, eff, notify_live, session_gen).await;
         }
 
         // Advance convergence once per group batch after ingest.
-        if group_key != "__unknown__"
-            && auth_store::session_current(session_gen)
-            && let Ok(MarmotWorkerResponse::Convergence(conv)) =
-                call_marmot_engine(MarmotWorkerRequest::AdvanceConvergence {
-                    mls_group_id_hex: Some(group_key.clone()),
-                })
-                .await
-        {
-            let _ = commit_partition_ops(&pubkey_hex, &conv.partition_ops).await;
-            refresh_group_signal(conv.groups);
-            apply_drained_effects(&pubkey_hex, conv.effects, notify_live, session_gen).await;
-            for rel in conv.releases {
-                dispatch_convergence_release(&pubkey_hex, &group_key, rel, session_gen).await;
+        if group_key != "__unknown__" && auth_store::session_current(session_gen) {
+            match call_marmot_engine(MarmotWorkerRequest::AdvanceConvergence {
+                mls_group_id_hex: Some(group_key.clone()),
+            })
+            .await
+            {
+                Ok(MarmotWorkerResponse::Convergence(conv)) => {
+                    if let Err(e) = commit_partition_ops(&pubkey_hex, &conv.partition_ops).await {
+                        log::error!(
+                            "Failed persisting AdvanceConvergence for {group_key}: {e}"
+                        );
+                        group_failed = true;
+                    } else {
+                        refresh_group_signal(conv.groups);
+                        apply_drained_effects(&pubkey_hex, conv.effects, notify_live, session_gen)
+                            .await;
+                        for rel in conv.releases {
+                            dispatch_convergence_release(
+                                &pubkey_hex,
+                                &group_key,
+                                rel,
+                                session_gen,
+                            )
+                            .await;
+                        }
+                        if conv.next_cutoff_delay_ms.is_some() {
+                            arm_convergence_timer(
+                                pubkey_hex.clone(),
+                                group_key.clone(),
+                                session_gen,
+                            );
+                        }
+                    }
+                }
+                Ok(_) => {
+                    log::warn!("Unexpected response from Marmot AdvanceConvergence for {group_key}");
+                    group_failed = true;
+                }
+                Err(e) => {
+                    log::warn!("Marmot AdvanceConvergence failed for {group_key}: {e}");
+                    group_failed = true;
+                }
             }
-            if conv.next_cutoff_delay_ms.is_some() {
-                arm_convergence_timer(pubkey_hex.clone(), group_key.clone(), session_gen);
-            }
+        }
+
+        if group_failed {
+            summary.failed_groups.insert(group_key);
         }
     }
 
-    total
+    summary
 }
 
 async fn sync_group_messages() -> Result<usize, String> {
-    sync_group_messages_subset(None).await
+    sync_group_messages_subset(None, false).await
 }
 
-async fn sync_group_messages_subset(only_groups: Option<&[String]>) -> Result<usize, String> {
+async fn sync_group_messages_subset(
+    only_groups: Option<&[String]>,
+    recovery_resync: bool,
+) -> Result<usize, String> {
     let session_gen = auth_store::session_generation();
     let groups: Vec<MarmotGroupSummary> = MARMOT_GROUPS
         .peek()
@@ -4519,11 +5132,17 @@ async fn sync_group_messages_subset(only_groups: Option<&[String]>) -> Result<us
             let norm_relay = relay_str.trim_end_matches('/').to_ascii_lowercase();
             let cursor_key = (group.mls_group_id_hex.clone(), norm_relay.clone());
             let prev_cursor = cursor_map.get(&cursor_key).copied();
-            let since_ts = prev_cursor
-                .map(|c| Timestamp::from(c.saturating_sub(SYNC_CURSOR_OVERLAP_SECS)));
+            // On recovery resync, bypass stale high-water cursors so missed
+            // commits/events prior to the cursor are actually re-fetched.
+            let since_ts = if recovery_resync {
+                None
+            } else {
+                prev_cursor.map(|c| Timestamp::from(c.saturating_sub(SYNC_CURSOR_OVERLAP_SECS)))
+            };
 
             let mut max_seen_ts = prev_cursor.unwrap_or(0);
             let mut synced_via_nip77 = false;
+            let mut relay_fetch_complete = false;
 
             // 1. Prefer NIP-77 Negentropy down-sync when the relay advertises
             //    NIP-77 and is not in the negative cache.
@@ -4547,13 +5166,22 @@ async fn sync_group_messages_subset(only_groups: Option<&[String]>) -> Result<us
                 .await
                 {
                     Ok(report) if report.succeeded > 0 => {
-                        synced_via_nip77 = true;
-                        if let Ok(db_events) = client.database().query(neg_filter).await {
-                            for ev in db_events {
-                                max_seen_ts = max_seen_ts.max(ev.created_at.as_secs());
-                                if seen_fetch_ids.insert(ev.id) {
-                                    all_events.push(ev);
+                        match client.database().query(neg_filter).await {
+                            Ok(db_events) => {
+                                synced_via_nip77 = true;
+                                relay_fetch_complete = true;
+                                for ev in db_events {
+                                    max_seen_ts = max_seen_ts.max(ev.created_at.as_secs());
+                                    if seen_fetch_ids.insert(ev.id) {
+                                        all_events.push(ev);
+                                    }
                                 }
+                            }
+                            Err(e) => {
+                                log::warn!(
+                                    "Local DB query after NIP-77 sync failed for group {} on {relay_str}: {e}",
+                                    group.name
+                                );
                             }
                         }
                     }
@@ -4580,6 +5208,8 @@ async fn sync_group_messages_subset(only_groups: Option<&[String]>) -> Result<us
                     .unwrap_or(RELAY_REPLAY_PAGE_LIMIT);
                 let mut until_ts: Option<Timestamp> = None;
                 let mut seen_page_ids: HashSet<nostr::event::EventId> = HashSet::new();
+                let mut fetch_errored = false;
+                let mut reached_end = false;
                 for _page in 0..MAX_SYNC_PAGES_PER_GROUP {
                     if !auth_store::session_current(session_gen) {
                         return Ok(0);
@@ -4625,18 +5255,22 @@ async fn sync_group_messages_subset(only_groups: Option<&[String]>) -> Result<us
                             }
                             // Detect relay page clamping (either `page_limit` or 500-event hard cap).
                             if page_len < page_limit && page_len < RELAY_REPLAY_PAGE_LIMIT {
+                                reached_end = true;
                                 break;
                             }
                             let Some(oldest) = min_ts else {
+                                reached_end = true;
                                 break;
                             };
                             if let Some(since) = since_ts
                                 && oldest <= since
                             {
+                                reached_end = true;
                                 break;
                             }
                             if new_in_page == 0 || until_ts == Some(oldest) {
                                 if oldest.as_secs() == 0 {
+                                    reached_end = true;
                                     break;
                                 }
                                 until_ts = Some(Timestamp::from(oldest.as_secs().saturating_sub(1)));
@@ -4649,20 +5283,36 @@ async fn sync_group_messages_subset(only_groups: Option<&[String]>) -> Result<us
                                 "Failed to sync kind-445 events for group {} on {relay_str}: {e}",
                                 group.name
                             );
+                            fetch_errored = true;
                             break;
                         }
                     }
                 }
+                relay_fetch_complete = !fetch_errored && reached_end;
             }
 
-            if max_seen_ts > prev_cursor.unwrap_or(0) {
+            if relay_fetch_complete && max_seen_ts > prev_cursor.unwrap_or(0) {
                 cursor_map.insert(cursor_key, max_seen_ts);
                 cursor_updates.push((group.mls_group_id_hex.clone(), norm_relay, max_seen_ts));
             }
         }
     }
 
-    let processed = process_incoming_group_events_locked(all_events, false, session_gen).await;
+    let ingest = process_incoming_group_events_locked(
+        all_events,
+        false,
+        recovery_resync,
+        session_gen,
+    )
+    .await;
+
+    // Never advance high-water cursors for groups whose ingestion or persistence
+    // encountered an error/retryable failure.
+    if ingest.failed_groups.contains("__unknown__") {
+        cursor_updates.clear();
+    } else if !ingest.failed_groups.is_empty() {
+        cursor_updates.retain(|(gid, _, _)| !ingest.failed_groups.contains(gid));
+    }
 
     if !cursor_updates.is_empty()
         && auth_store::session_current(session_gen)
@@ -4673,10 +5323,10 @@ async fn sync_group_messages_subset(only_groups: Option<&[String]>) -> Result<us
             })
             .await
     {
-        let _ = commit_partition_ops(pk, &m.partition_ops).await;
+        commit_partition_ops(pk, &m.partition_ops).await?;
     }
 
-    Ok(processed)
+    Ok(ingest.processed)
 }
 
 // ---------------------------------------------------------------------------

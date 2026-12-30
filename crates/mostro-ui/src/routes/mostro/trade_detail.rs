@@ -661,12 +661,21 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                     if rating_guard.is_stale(stamp) {
                         return;
                     }
-                    for event in events.into_iter() {
+                    let mut newest: Option<(Timestamp, String, mostro_core::prelude::Rating)> =
+                        None;
+                    for event in events {
                         if let Some((pubkey, rating)) =
-                            crate::stores::mostro::ratings::parse_rating_event(&event)
+                            crate::stores::mostro::ratings::parse_rating_event(&event, &daemon_pk)
+                            && pubkey.eq_ignore_ascii_case(&cpk)
+                            && newest
+                                .as_ref()
+                                .is_none_or(|(prev_ts, _, _)| event.created_at >= *prev_ts)
                         {
-                            crate::stores::mostro::ratings::upsert_rating(pubkey, rating);
+                            newest = Some((event.created_at, pubkey, rating));
                         }
+                    }
+                    if let Some((_, pubkey, rating)) = newest {
+                        crate::stores::mostro::ratings::upsert_rating(pubkey, rating);
                     }
                 }
                 if !rating_guard.is_stale(stamp) {

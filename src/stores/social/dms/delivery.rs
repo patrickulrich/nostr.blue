@@ -539,6 +539,52 @@ pub async fn update_group_subject(
     Ok(())
 }
 
+/// Build a clean NIP-17 kind-15 encrypted file rumor without NIP-89 client
+/// fingerprinting tags, attaching recipient `p` tags, optional reply (`e`),
+/// optional group `subject`, optional NIP-40 `expiration` (`now + expiration_secs`),
+/// optional NIP-36 `content-warning`, and the encrypted file metadata tags.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_nip17_file_rumor(
+    sender_pk: PublicKey,
+    recipients: &[PublicKey],
+    uploaded_url: String,
+    reply_to: Option<EventId>,
+    subject: Option<&str>,
+    expiration_secs: Option<u64>,
+    content_warning: Option<&str>,
+    file_tags: Vec<nostr::event::Tag>,
+) -> UnsignedEvent {
+    use nostr::event::{EventBuilder, FinalizeUnsignedEvent, Tag};
+    let mut tags: Vec<Tag> = recipients.iter().map(|pk| Tag::public_key(*pk)).collect();
+    if let Some(reply_id) = reply_to {
+        tags.push(Tag::event(reply_id));
+    }
+    if let Some(subj) = subject.map(str::trim).filter(|s| !s.is_empty()) {
+        tags.push(Tag::custom("subject", [subj.to_string()]));
+    }
+    if let Some(ttl) = expiration_secs.filter(|&s| s > 0) {
+        let expires_at = crate::platform::timestamp::now_secs().saturating_add(ttl);
+        tags.push(Tag::custom("expiration", [expires_at.to_string()]));
+    }
+    if let Some(cw) = content_warning {
+        let trimmed = cw.trim();
+        if trimmed.is_empty() {
+            tags.push(Tag::custom("content-warning", Vec::<String>::new()));
+        } else {
+            tags.push(Tag::custom("content-warning", [trimmed.to_string()]));
+        }
+    }
+    tags.extend(file_tags);
+    let mut rumor = EventBuilder::new(
+        Kind::Custom(nostrblue_protocol::nip17_media::KIND_ENCRYPTED_FILE_MESSAGE),
+        uploaded_url,
+    )
+    .tags(tags)
+    .finalize_unsigned(sender_pk);
+    rumor.ensure_id();
+    rumor
+}
+
 /// Encrypt a file locally with AES-256-GCM (NIP-17 `kind 15`), upload ONLY the
 /// ciphertext to the user's Blossom server (failing fast on error — never
 /// falling back to unencrypted upload), and gift-wrap the `kind 15` rumor to
@@ -551,7 +597,35 @@ pub async fn send_dm_media(
     reply_to: Option<EventId>,
     subject: Option<String>,
 ) -> Result<PublishResult, String> {
-    use nostr::event::{EventBuilder, FinalizeUnsignedEvent, Tag};
+    send_dm_media_with_options(
+        conversation_key,
+        bytes,
+        filename,
+        mime_type,
+        reply_to,
+        subject,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Full-featured NIP-17 `kind 15` encrypted attachment send supporting optional
+/// NIP-40 `expiration_secs` TTL (which also attaches the jittered outer
+/// gift-wrap expiration via `signer::gift_wrap_with_seal`) and optional NIP-36
+/// `content_warning` (`Some("")` = generic warning, `Some(reason)` = warning
+/// with reason).
+#[allow(clippy::too_many_arguments)]
+pub async fn send_dm_media_with_options(
+    conversation_key: String,
+    bytes: Vec<u8>,
+    filename: String,
+    mime_type: String,
+    reply_to: Option<EventId>,
+    subject: Option<String>,
+    expiration_secs: Option<u64>,
+    content_warning: Option<String>,
+) -> Result<PublishResult, String> {
     if bytes.is_empty() {
         return Err("Cannot send an empty attachment".to_string());
     }
@@ -578,34 +652,23 @@ pub async fn send_dm_media(
             .await
             .map_err(|e| format!("Encrypted attachment upload failed (not sent unencrypted): {e}"))?;
 
-    let mut tags: Vec<Tag> = delivery
-        .recipient_pks
-        .iter()
-        .map(|pk| Tag::public_key(*pk))
-        .collect();
-    if let Some(reply_id) = reply_to {
-        tags.push(Tag::event(reply_id));
-    }
-    if let Some(subj) = subject.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        tags.push(Tag::custom("subject", [subj.to_string()]));
-    }
-    tags.extend(
-        nostrblue_protocol::nip17_media::build_nip17_file_tags_with_thumbhash(
-            &clean_mime,
-            &encrypted,
-            dim.as_deref(),
-            blurhash.as_deref(),
-            thumbhash.as_deref(),
-        ),
+    let file_tags = nostrblue_protocol::nip17_media::build_nip17_file_tags_with_thumbhash(
+        &clean_mime,
+        &encrypted,
+        dim.as_deref(),
+        blurhash.as_deref(),
+        thumbhash.as_deref(),
     );
-
-    let mut rumor = EventBuilder::new(
-        Kind::Custom(nostrblue_protocol::nip17_media::KIND_ENCRYPTED_FILE_MESSAGE),
+    let rumor = build_nip17_file_rumor(
+        delivery.sender_pk,
+        &delivery.recipient_pks,
         uploaded_url,
-    )
-    .tags(tags)
-    .finalize_unsigned(delivery.sender_pk);
-    rumor.ensure_id();
+        reply_to,
+        subject.as_deref(),
+        expiration_secs,
+        content_warning.as_deref(),
+        file_tags,
+    );
 
     let preview = if filename.trim().is_empty() {
         format!("[Encrypted {clean_mime}]")
@@ -619,7 +682,7 @@ pub async fn send_dm_media(
         preview,
         reply_to,
         subject,
-        None,
+        expiration_secs,
     )
     .await
 }
@@ -866,4 +929,116 @@ pub async fn send_dm_with_temporary_keys(
         failed_relays: vec![],
         event: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::key::Keys;
+
+    #[test]
+    fn build_nip17_file_rumor_attaches_expiration_and_content_warning() {
+        let sender = Keys::generate();
+        let recipient = Keys::generate();
+        let before = crate::platform::timestamp::now_secs();
+        let rumor = build_nip17_file_rumor(
+            sender.public_key(),
+            &[recipient.public_key()],
+            "https://blossom.example.com/deadbeef".to_string(),
+            None,
+            Some("Secret Chat"),
+            Some(3600),
+            Some("Spoilers"),
+            Vec::new(),
+        );
+        let after = crate::platform::timestamp::now_secs();
+
+        assert_eq!(
+            rumor.kind,
+            Kind::Custom(nostrblue_protocol::nip17_media::KIND_ENCRYPTED_FILE_MESSAGE)
+        );
+        assert!(rumor.id.is_some());
+
+        let exp = rumor
+            .tags
+            .iter()
+            .find(|t| t.kind() == "expiration")
+            .and_then(|t| t.content())
+            .and_then(|s| s.parse::<u64>().ok())
+            .expect("expiration tag must be set");
+        assert!(exp >= before + 3600 && exp <= after + 3600);
+
+        let cw = rumor
+            .tags
+            .iter()
+            .find(|t| t.kind() == "content-warning")
+            .expect("content-warning tag must be set");
+        assert_eq!(cw.as_slice(), &["content-warning", "Spoilers"]);
+
+        // Empty content warning string produces a bare `["content-warning"]` tag;
+        // zero TTL omits `expiration`.
+        let bare = build_nip17_file_rumor(
+            sender.public_key(),
+            &[recipient.public_key()],
+            "https://blossom.example.com/deadbeef".to_string(),
+            None,
+            None,
+            Some(0),
+            Some("   "),
+            Vec::new(),
+        );
+        assert!(bare.tags.iter().all(|t| t.kind() != "expiration"));
+        let bare_cw = bare
+            .tags
+            .iter()
+            .find(|t| t.kind() == "content-warning")
+            .expect("bare content-warning tag must be set");
+        assert_eq!(bare_cw.as_slice(), &["content-warning"]);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32"), not(feature = "web")))]
+mod async_tests {
+    use super::*;
+    use nostr::key::Keys;
+
+    #[tokio::test]
+    async fn file_rumor_gift_wrap_preserves_custom_outer_expiration() {
+        let sender = Keys::generate();
+        let receiver = Keys::generate();
+        let rumor = build_nip17_file_rumor(
+            sender.public_key(),
+            &[receiver.public_key()],
+            "https://blossom.example.com/deadbeef".to_string(),
+            None,
+            None,
+            Some(3600),
+            Some("Sensitive"),
+            Vec::new(),
+        );
+        let rumor_exp = rumor
+            .tags
+            .iter()
+            .find(|t| t.kind() == "expiration")
+            .and_then(|t| t.content())
+            .and_then(|s| s.parse::<u64>().ok())
+            .expect("rumor expiration");
+
+        let (wrap, _seal) = crate::stores::signer::gift_wrap_with_seal(
+            &sender,
+            receiver.public_key(),
+            rumor,
+        )
+        .await
+        .expect("gift_wrap_with_seal succeeds");
+        let outer_exp = wrap
+            .tags
+            .iter()
+            .find(|t| t.kind() == "expiration")
+            .and_then(|t| t.content())
+            .and_then(|s| s.parse::<u64>().ok())
+            .expect("outer gift wrap expiration must be set");
+        assert!(outer_exp >= rumor_exp + 48 * 60 * 60);
+        assert_eq!(outer_exp % (6 * 60 * 60), 0);
+    }
 }

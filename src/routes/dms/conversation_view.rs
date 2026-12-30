@@ -927,18 +927,21 @@ fn DmComposer(
         let active_ttl = *expiration_secs.peek();
         let active_cw = (*cw_enabled.peek()).then(|| cw_reason.peek().clone());
         let current_subject = dms::get_conversation(&recipient).and_then(|c| c.subject);
+        let had_staged_files = !files_to_send.is_empty();
         spawn(async move {
             // Encrypt and send any staged OS-shared attachments first, popping
             // each succeeded file so partial failure preserves remaining items.
             for file in files_to_send {
                 let preview = format!("[Encrypted {}]", file.mime_type);
-                match dms::send_dm_media(
+                match dms::send_dm_media_with_options(
                     recipient.clone(),
                     file.bytes,
                     file.name.clone(),
                     file.mime_type,
                     active_reply,
                     current_subject.clone(),
+                    active_ttl,
+                    active_cw.clone(),
                 )
                 .await
                 {
@@ -964,6 +967,10 @@ fn DmComposer(
 
             if content.trim().is_empty() {
                 sending.set(false);
+                if had_staged_files {
+                    cw_enabled.set(false);
+                    cw_reason.set(String::new());
+                }
                 return;
             }
 
@@ -1034,7 +1041,12 @@ fn DmComposer(
         move |answer: FilePicked| {
             let mut uploading_media = uploading_media;
             let mut send_feedback = send_feedback;
+            let mut reply_to = reply_to;
+            let mut cw_enabled = cw_enabled;
+            let mut cw_reason = cw_reason;
             let active_reply = reply_to.peek().as_ref().map(|(id, _)| *id);
+            let active_ttl = *expiration_secs.peek();
+            let active_cw = (*cw_enabled.peek()).then(|| cw_reason.peek().clone());
             match answer {
                 Ok(file) => {
                     let ck = ck.clone();
@@ -1043,18 +1055,22 @@ fn DmComposer(
                     send_feedback.set(None);
                     spawn(async move {
                         let preview = format!("[Encrypted {}]", file.mime_type);
-                        match dms::send_dm_media(
+                        match dms::send_dm_media_with_options(
                             ck.clone(),
                             file.bytes,
                             file.name,
                             file.mime_type,
                             active_reply,
                             subj,
+                            active_ttl,
+                            active_cw,
                         )
                         .await
                         {
                             Ok(_) => {
                                 reply_to.set(None);
+                                cw_enabled.set(false);
+                                cw_reason.set(String::new());
                                 if let Some(cb) = preview_cb {
                                     cb.call((ck, preview));
                                 }
@@ -1103,6 +1119,8 @@ fn DmComposer(
                 let subj = subject_for_drop.clone();
                 let preview_cb = on_preview_update;
                 let mut uploading_media = uploading_media;
+                let mut cw_enabled = cw_enabled;
+                let mut cw_reason = cw_reason;
                 async move {
                     evt.prevent_default();
                     drag_over.set(false);
@@ -1123,12 +1141,27 @@ fn DmComposer(
                                 .filter(|m| !m.is_empty())
                                 .unwrap_or_else(|| mime_type_from_filename(&name).to_string());
                             let active_reply = reply_to.peek().as_ref().map(|(id, _)| *id);
+                            let active_ttl = *expiration_secs.peek();
+                            let active_cw = (*cw_enabled.peek()).then(|| cw_reason.peek().clone());
                             uploading_media.set(true);
                             send_feedback.set(None);
                             let preview = format!("[Encrypted {mime}]");
-                            match dms::send_dm_media(ck.clone(), bytes_vec, name, mime, active_reply, subj).await {
+                            match dms::send_dm_media_with_options(
+                                ck.clone(),
+                                bytes_vec,
+                                name,
+                                mime,
+                                active_reply,
+                                subj,
+                                active_ttl,
+                                active_cw,
+                            )
+                            .await
+                            {
                                 Ok(_) => {
                                     reply_to.set(None);
+                                    cw_enabled.set(false);
+                                    cw_reason.set(String::new());
                                     if let Some(cb) = preview_cb {
                                         cb.call((ck, preview));
                                     }

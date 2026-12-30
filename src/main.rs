@@ -283,6 +283,7 @@ fn spawn_unified_prefs_load_retry() {
     #[cfg(feature = "mostro")]
     use crate::stores::user_prefs::MOSTRO_PREFS_LOAD_STATE;
     use crate::stores::user_prefs::USER_PREFS_STATE;
+    let boot_gen = auth_store::session_generation();
     crate::platform::spawn::spawn_forever_catch_unwind("prefs_load_retry", async move {
         const POLL_MS: u32 = 500;
         let started = universal_time::Instant::now();
@@ -290,8 +291,8 @@ fn spawn_unified_prefs_load_retry() {
         #[cfg(feature = "mostro")]
         let mut retried_mostro = false;
         loop {
-            // Read-only / logged-out restore: `load_*` are no-ops there.
-            if !auth_store::is_authenticated() {
+            // Read-only / logged-out / superseded restore: `load_*` are no-ops there.
+            if !auth_store::is_authenticated() || !auth_store::session_current(boot_gen) {
                 return;
             }
             // Main first, then p2p: the main blob may restore the Mostro
@@ -300,13 +301,36 @@ fn spawn_unified_prefs_load_retry() {
                 retried_main = true;
                 log::info!("Retrying failed unified prefs load (nostr.blue/prefs, once)");
                 let _ = crate::stores::user_prefs::load::load_user_prefs().await;
+                if !auth_store::session_current(boot_gen) {
+                    return;
+                }
             }
             #[cfg(feature = "mostro")]
             if !retried_mostro && MOSTRO_PREFS_LOAD_STATE.peek().is_failed() {
-                retried_mostro = true;
                 if let Some(port) = nostrblue_core::lifecycle::mostro_runtime_port() {
+                    retried_mostro = true;
                     log::info!("Retrying failed unified prefs load (nostr.blue/p2p, once)");
                     port.load_and_migrate_prefs().await;
+                    if !auth_store::session_current(boot_gen) {
+                        return;
+                    }
+                } else {
+                    let mostro_activated = *nostrblue_core::lifecycle::MOSTRO_ACTIVATED.peek();
+                    // Load the Mostro split chunk before consuming the one-shot
+                    // boot retry so a not-yet-registered port never burns it.
+                    if mostro_activated
+                        && crate::routes::mostro_split::ensure_mostro_loaded().await
+                        && auth_store::session_current(boot_gen)
+                        && MOSTRO_PREFS_LOAD_STATE.peek().is_failed()
+                        && let Some(port) = nostrblue_core::lifecycle::mostro_runtime_port()
+                    {
+                        retried_mostro = true;
+                        log::info!("Retrying failed unified prefs load (nostr.blue/p2p, once)");
+                        port.load_and_migrate_prefs().await;
+                        if !auth_store::session_current(boot_gen) {
+                            return;
+                        }
+                    }
                 }
             }
             let main_done = retried_main
@@ -317,9 +341,9 @@ fn spawn_unified_prefs_load_retry() {
             #[cfg(feature = "mostro")]
             let mostro_done = retried_mostro
                 || !*nostrblue_core::lifecycle::MOSTRO_ACTIVATED.peek()
-                || !matches!(
+                || matches!(
                     &*MOSTRO_PREFS_LOAD_STATE.peek(),
-                    Nip78LoadState::Pending | Nip78LoadState::Loading
+                    Nip78LoadState::Loaded | Nip78LoadState::LoadedDefaults
                 );
             #[cfg(not(feature = "mostro"))]
             let mostro_done = true;

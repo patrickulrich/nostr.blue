@@ -610,10 +610,18 @@ pub fn new_order(
 
 /// Ask the daemon to restore the user's session state.
 ///
-/// Per the daemon (`restore_session.rs`): payload is `None`. Reply is
-/// `Action::RestoreData(RestoreSessionInfo)`.
+/// Per the daemon (`restore_session.rs` & `app.rs::manage_errors`): payload is
+/// `None`. Setting a monotonic `request_id` lets `restore.rs` fast-fail on
+/// correlated `CantDo` refusals (which echo `request_id`), while successful
+/// `RestoreSession` replies still match with `request_id: None`.
 pub fn restore_session() -> Message {
-    Message::new_restore(None)
+    Message::Restore(MessageKind::new(
+        None,
+        Some(next_request_id()),
+        None,
+        Action::RestoreSession,
+        None,
+    ))
 }
 
 /// Ask the daemon for the last trade index it has seen for this user.
@@ -914,6 +922,7 @@ mod tests {
     fn test_keys() -> MostroKeys {
         let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
         let id = wallet_keys::derive_nostr_hd_key(words, None, 38383, 0, 0).unwrap();
+        let trade_branch = wallet_keys::NostrHdBranchKey::from_mnemonic(words, None, 38383, 0).unwrap();
         MostroKeys {
             mnemonic: crate::utils::zeroize_string::ZeroizeString(words.to_string()),
             trade_index: 0,
@@ -922,6 +931,7 @@ mod tests {
             identity_epoch: 0,
             owner_pubkey_hex: None,
             privacy_mode: false,
+            trade_branch,
         }
     }
 
@@ -1159,6 +1169,13 @@ mod tests {
         let m = restore_session();
         assert!(matches!(m, Message::Restore(_)));
         assert!(m.verify());
+        let first_id = m.get_inner_message_kind().request_id;
+        assert!(
+            first_id.is_some(),
+            "restore_session must carry a request_id so CantDo replies correlate for fast-fail"
+        );
+        let m2 = restore_session();
+        assert_ne!(first_id, m2.get_inner_message_kind().request_id);
     }
 
     #[test]

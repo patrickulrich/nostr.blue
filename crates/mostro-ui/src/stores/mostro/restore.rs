@@ -277,9 +277,12 @@ pub async fn fetch_own_user_info() -> Result<mostro_core::user::UserInfo, String
 
     let expected_gen = crate::stores::auth_store::session_generation();
     super::client::ensure_node_relays_connected().await;
+    if !crate::stores::auth_store::session_current(expected_gen) {
+        return Err("Session changed while fetching user info".to_string());
+    }
     let message = flow::user_info();
     let pow = resolve_effective_pow(&node, daemon_pk).await;
-    if crate::stores::auth_store::session_generation() != expected_gen {
+    if !crate::stores::auth_store::session_current(expected_gen) {
         return Err("Session changed while fetching user info".to_string());
     }
 
@@ -302,6 +305,10 @@ pub async fn fetch_own_user_info() -> Result<mostro_core::user::UserInfo, String
         "mostro user_info",
     )
     .await?;
+    if !crate::stores::auth_store::session_current(expected_gen) {
+        reply_watch.close().await;
+        return Err("Session changed while fetching user info".to_string());
+    }
 
     if let Err(e) = send_mostro_message(
         &message,
@@ -315,6 +322,10 @@ pub async fn fetch_own_user_info() -> Result<mostro_core::user::UserInfo, String
     {
         reply_watch.close().await;
         return Err(e);
+    }
+    if !crate::stores::auth_store::session_current(expected_gen) {
+        reply_watch.close().await;
+        return Err("Session changed while fetching user info".to_string());
     }
 
     let watch_keys = ephemeral_keys.clone();
@@ -339,6 +350,10 @@ pub async fn fetch_own_user_info() -> Result<mostro_core::user::UserInfo, String
         .await;
     reply_watch.close().await;
 
+    if !crate::stores::auth_store::session_current(expected_gen) {
+        return Err("Session changed while fetching user info".to_string());
+    }
+
     let Some(unwrapped) = reply else {
         return Err("Daemon did not reply to user-info request within 15s".to_string());
     };
@@ -352,7 +367,7 @@ pub async fn fetch_own_user_info() -> Result<mostro_core::user::UserInfo, String
             };
             let current_daemon_matches = node_config::try_get()
                 .is_some_and(|c| c.pubkey.eq_ignore_ascii_case(&node.pubkey));
-            if crate::stores::auth_store::session_generation() == expected_gen
+            if crate::stores::auth_store::session_current(expected_gen)
                 && current_daemon_matches
             {
                 *OWN_REPUTATION.write() = Some(info.clone());
@@ -367,7 +382,7 @@ pub async fn fetch_own_user_info() -> Result<mostro_core::user::UserInfo, String
                 )))
             ) {
                 let empty = mostro_core::user::UserInfo::default();
-                if crate::stores::auth_store::session_generation() == expected_gen {
+                if crate::stores::auth_store::session_current(expected_gen) {
                     *OWN_REPUTATION.write() = Some(empty.clone());
                 }
                 Ok(empty)
@@ -398,13 +413,16 @@ pub async fn request_last_trade_index() -> Result<(), String> {
 
     let expected_gen = crate::stores::auth_store::session_generation();
     super::client::ensure_node_relays_connected().await;
+    if !crate::stores::auth_store::session_current(expected_gen) {
+        return Ok(());
+    }
     let pow = super::client::resolve_effective_pow_for_action(
         &node,
         node_pk,
         &MostroAction::LastTradeIndex,
     )
     .await;
-    if crate::stores::auth_store::session_generation() != expected_gen {
+    if !crate::stores::auth_store::session_current(expected_gen) {
         return Ok(());
     }
 
@@ -416,7 +434,12 @@ pub async fn request_last_trade_index() -> Result<(), String> {
         session_gen: expected_gen,
         restore_gen: RESTORE_GENERATION.load(Ordering::SeqCst),
     };
-    match fetch_last_trade_index_stage(&client, &target, &mostro_keys.identity_keys, pow).await {
+    let result =
+        fetch_last_trade_index_stage(&client, &target, &mostro_keys.identity_keys, pow).await;
+    if !crate::stores::auth_store::session_current(expected_gen) {
+        return Ok(());
+    }
+    match result {
         Ok(Some(remote_idx)) => {
             if let Err(e) = keys::sync_trade_index_locked(remote_idx) {
                 log::warn!("Failed to sync trade index from LastTradeIndex: {e}");
@@ -521,6 +544,10 @@ async fn fetch_last_trade_index_stage(
         "mostro last_trade_index",
     )
     .await?;
+    if !crate::stores::auth_store::session_current(target.session_gen) {
+        reply_watch.close().await;
+        return Ok(None);
+    }
 
     if let Err(e) = send_mostro_message(
         &message,
@@ -534,6 +561,10 @@ async fn fetch_last_trade_index_stage(
     {
         reply_watch.close().await;
         return Err(e);
+    }
+    if !crate::stores::auth_store::session_current(target.session_gen) {
+        reply_watch.close().await;
+        return Ok(None);
     }
 
     let watch_keys = ephemeral_keys.clone();
@@ -579,12 +610,19 @@ async fn fetch_last_trade_index_stage(
 }
 
 async fn request_restore_with_retry(max_retries: u32) -> Result<(), String> {
+    let session_gen = crate::stores::auth_store::session_generation();
     let mut attempt = 0;
     loop {
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return Ok(());
+        }
         attempt += 1;
         match request_restore_inner().await {
             Ok(()) => return Ok(()),
             Err(e) => {
+                if !crate::stores::auth_store::session_current(session_gen) {
+                    return Ok(());
+                }
                 if attempt >= max_retries {
                     *RESTORE_STATE.write() = RestoreState {
                         stage: RestoreStage::Failed,
@@ -600,6 +638,9 @@ async fn request_restore_with_retry(max_retries: u32) -> Result<(), String> {
                     "Restore attempt {attempt}/{max_retries} failed: {e} — retrying in {delay:?}"
                 );
                 crate::platform::timer::sleep(delay).await;
+                if !crate::stores::auth_store::session_current(session_gen) {
+                    return Ok(());
+                }
             }
         }
     }
@@ -731,6 +772,22 @@ async fn request_restore_inner() -> Result<(), String> {
 /// Bounded `limit` for the one-shot restore-reply fetch fallback.
 const RESTORE_FALLBACK_LIMIT: usize = 50;
 
+/// Pure Stage 1 reply matcher for `Action::RestoreSession` + correlated `Action::CantDo`.
+///
+/// Upstream `mostrod` builds `RestoreSession` replies via `Message::new_restore(...)`
+/// (which carries `request_id: None`), while `manage_errors` → `enqueue_cant_do_msg`
+/// echoes the caller's `request_id` on `CantDo` refusals (e.g. `MaintenanceMode`).
+/// Keeping `RestoreSession` independent of `request_id` preserves compatibility with
+/// real daemons while correlating `CantDo` by `expected_req_id` enables fast-fail.
+fn matches_restore_stage1_reply(message: &Message, expected_req_id: Option<u64>) -> bool {
+    let inner = message.get_inner_message_kind();
+    if inner.action == MostroAction::RestoreSession {
+        return true;
+    }
+    inner.action == MostroAction::CantDo
+        && expected_req_id.is_some_and(|req| inner.request_id == Some(req))
+}
+
 /// One-shot targeted fetch fallback for a missed Stage 1 `RestoreSession` reply.
 async fn fetch_restore_stage1_fallback(
     client: &std::sync::Arc<nostr_sdk::prelude::Client>,
@@ -743,6 +800,9 @@ async fn fetch_restore_stage1_fallback(
         &target.daemon_relays,
     )
     .await;
+    if !is_restore_current(target) {
+        return None;
+    }
     let receiver_pk = receiver_keys.public_key();
     let filter = Filter::new()
         .kind(nostr::event::Kind::PrivateDirectMessage)
@@ -765,7 +825,10 @@ async fn fetch_restore_stage1_fallback(
     .await
     {
         Ok(events) => {
-            for event in events.into_iter() {
+            if !is_restore_current(target) {
+                return None;
+            }
+            for event in events {
                 let unwrapped = match unwrap_mostro_response_from(
                     &event,
                     receiver_keys,
@@ -776,13 +839,7 @@ async fn fetch_restore_stage1_fallback(
                     Ok(Some(u)) => u.message,
                     _ => continue,
                 };
-                let inner = unwrapped.get_inner_message_kind();
-                if inner.action == MostroAction::RestoreSession {
-                    return Some(unwrapped);
-                }
-                if inner.action == MostroAction::CantDo
-                    && expected_req_id.is_some_and(|req| inner.request_id == Some(req))
-                {
+                if matches_restore_stage1_reply(&unwrapped, expected_req_id) {
                     return Some(unwrapped);
                 }
             }
@@ -839,16 +896,11 @@ fn spawn_sequential_restore_pipeline(
                             Ok(Some(u)) => u,
                             _ => return None,
                         };
-                    let inner = unwrapped.message.get_inner_message_kind();
-                    if inner.action == MostroAction::RestoreSession {
-                        return Some(unwrapped.message);
+                    if matches_restore_stage1_reply(&unwrapped.message, restore_req_id) {
+                        Some(unwrapped.message)
+                    } else {
+                        None
                     }
-                    if inner.action == MostroAction::CantDo
-                        && restore_req_id.is_some_and(|req| inner.request_id == Some(req))
-                    {
-                        return Some(unwrapped.message);
-                    }
-                    None
                 }
             })
             .await;
@@ -982,12 +1034,21 @@ fn spawn_sequential_restore_pipeline(
         }
 
         // ── Commit: advance `trade_index` BEFORE persisting restored rows (`H22`) ──
+        let Some(precomputed_indices) =
+            build_trade_index_map_yielding(&mostro_keys, &stage2_orders, target.session_gen).await
+        else {
+            return;
+        };
+        if !is_restore_current(&target) {
+            return;
+        }
         let count = commit_restored_session(
             &target,
             &mostro_keys,
             &restore_info,
             &stage2_orders,
             remote_lti,
+            Some(&precomputed_indices),
         );
 
         let _ = trade_store::publish().await;
@@ -1153,6 +1214,7 @@ pub async fn handle_restore_event(
     event: &nostr::event::Event,
     identity_keys: &nostr::key::Keys,
 ) -> bool {
+    let session_gen = crate::stores::auth_store::session_generation();
     let mostro_keys = match keys::try_get() {
         Some(k) => k,
         None => return false,
@@ -1180,6 +1242,9 @@ pub async fn handle_restore_event(
             }
         }
     };
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return false;
+    }
 
     let action = message.inner_action().unwrap_or(MostroAction::CantDo);
     handle_restore_message(action, &message, &mostro_keys)
@@ -1317,6 +1382,7 @@ fn commit_restored_session(
     payload: &mostro_core::prelude::RestoreSessionInfo,
     stage2_orders: &[mostro_core::prelude::SmallOrder],
     remote_lti: Option<u32>,
+    precomputed_indices: Option<&std::collections::HashMap<String, u32>>,
 ) -> usize {
     // 1. Advance monotonic `trade_index` BEFORE persisting restored rows (`H22`/`M13`).
     let max_order_idx = payload
@@ -1599,9 +1665,10 @@ fn commit_restored_session(
     }
 
     if !stage2_orders.is_empty() {
-        let _ = merge_small_orders_for_daemon(
+        let _ = merge_small_orders_for_daemon_with_map(
             stage2_orders,
             Some((&target.daemon_pubkey_hex, &target.daemon_relays)),
+            precomputed_indices,
         );
     }
 
@@ -1649,7 +1716,7 @@ fn handle_restore_data(message: &Message, keys: &keys::MostroKeys) {
         session_gen: crate::stores::auth_store::session_generation(),
         restore_gen: RESTORE_GENERATION.load(Ordering::SeqCst),
     };
-    let count = commit_restored_session(&target, keys, payload, &[], None);
+    let count = commit_restored_session(&target, keys, payload, &[], None, None);
 
     *RESTORE_STATE.write() = RestoreState {
         stage: RestoreStage::Done,
@@ -1664,7 +1731,13 @@ fn handle_restore_data(message: &Message, keys: &keys::MostroKeys) {
     let order_ids: Vec<uuid::Uuid> = payload.restore_orders.iter().map(|o| o.order_id).collect();
     let target_bg = target.clone();
     crate::platform::spawn::spawn_forever_catch_unwind("mostro_restore_unsolicited_enrich", async move {
+        if !is_restore_current(&target_bg) {
+            return;
+        }
         let _ = trade_store::publish().await;
+        if !is_restore_current(&target_bg) {
+            return;
+        }
         enrich_from_order_events_for_target(&target_bg).await;
     });
     request_order_details(order_ids);
@@ -1730,7 +1803,7 @@ fn request_order_details(order_ids: Vec<uuid::Uuid>) {
     crate::platform::spawn::spawn_forever_catch_unwind("mostro_restore_stage2_orders", async move {
         let pow = resolve_effective_pow(&node_clone, node_pk).await;
         for chunk in order_ids.chunks(chunk_size) {
-            if crate::stores::auth_store::session_generation() != expected_gen {
+            if !crate::stores::auth_store::session_current(expected_gen) {
                 return;
             }
             let ephemeral_keys = Keys::generate();
@@ -1759,6 +1832,10 @@ fn request_order_details(order_ids: Vec<uuid::Uuid>) {
                     continue;
                 }
             };
+            if !crate::stores::auth_store::session_current(expected_gen) {
+                reply_watch.close().await;
+                return;
+            }
 
             let message = flow::request_orders(chunk.to_vec());
             if let Err(e) = send_mostro_message(
@@ -1772,6 +1849,9 @@ fn request_order_details(order_ids: Vec<uuid::Uuid>) {
             .await
             {
                 reply_watch.close().await;
+                if !crate::stores::auth_store::session_current(expected_gen) {
+                    return;
+                }
                 log::warn!("Failed to send Stage 2 Orders request: {e}");
                 super::enqueue_background_toast(
                     "Mostro restore".to_string(),
@@ -1781,6 +1861,10 @@ fn request_order_details(order_ids: Vec<uuid::Uuid>) {
                     ),
                 );
                 continue;
+            }
+            if !crate::stores::auth_store::session_current(expected_gen) {
+                reply_watch.close().await;
+                return;
             }
 
             let watch_keys = ephemeral_keys.clone();
@@ -1805,7 +1889,7 @@ fn request_order_details(order_ids: Vec<uuid::Uuid>) {
                 .await;
             reply_watch.close().await;
 
-            if crate::stores::auth_store::session_generation() != expected_gen {
+            if !crate::stores::auth_store::session_current(expected_gen) {
                 return;
             }
             if let Some(unwrapped) = reply
@@ -1830,9 +1914,13 @@ fn handle_orders_response(message: &Message) {
 
     let enriched = merge_small_orders(orders);
     if enriched > 0 {
+        let expected_gen = crate::stores::auth_store::session_generation();
         crate::platform::spawn::spawn_forever_catch_unwind(
             "mostro_restore_stage2_publish",
             async move {
+                if !crate::stores::auth_store::session_current(expected_gen) {
+                    return;
+                }
                 let _ = trade_store::publish().await;
             },
         );
@@ -1891,17 +1979,175 @@ fn extract_maker_pubkey_from_small_order(
     raw.and_then(super::client::normalize_pubkey_hex)
 }
 
+/// Infer `fixed_price_sats` from a daemon `SmallOrder` ONLY while the order is
+/// still `Status::Pending` with `amount > 0`.
+///
+/// Upstream `mostrod` sets `order.amount > 0` for market-priced orders as soon
+/// as they are taken (and `SmallOrder` omits `price_from_api`), so post-take
+/// `amount > 0` cannot be distinguished from a live market quote.
+fn inferred_fixed_price_sats(small_order: &mostro_core::prelude::SmallOrder) -> Option<i64> {
+    if small_order.status == Some(mostro_core::order::Status::Pending) && small_order.amount > 0 {
+        Some(small_order.amount)
+    } else {
+        None
+    }
+}
+
+/// Incremental, cached per-batch BIP-32 trade-pubkey scanner.
+///
+/// Uses `MostroKeys::get_trade_key_by_index` (backed by the cached
+/// `NostrHdBranchKey`, zero PBKDF2) and advances `next_to_derive` at most once
+/// across an entire batch of restored `SmallOrder`s.
+struct IncrementalTradeIndexScanner<'a> {
+    keys: &'a keys::MostroKeys,
+    scan_end: u32,
+    next_to_derive: u32,
+    by_pubkey_hex: std::collections::HashMap<String, u32>,
+}
+
+impl<'a> IncrementalTradeIndexScanner<'a> {
+    fn new(
+        keys: &'a keys::MostroKeys,
+        precomputed: Option<&std::collections::HashMap<String, u32>>,
+    ) -> Self {
+        let scan_end = keys
+            .trade_index
+            .saturating_add(50)
+            .clamp(200, keys::MAX_TRADE_INDEX);
+        Self {
+            keys,
+            scan_end,
+            next_to_derive: if precomputed.is_some() {
+                scan_end.saturating_add(1)
+            } else {
+                1
+            },
+            by_pubkey_hex: precomputed.cloned().unwrap_or_default(),
+        }
+    }
+
+    fn find_for_order(&mut self, order: &mostro_core::prelude::SmallOrder) -> Option<u32> {
+        let buyer = order
+            .buyer_trade_pubkey
+            .as_deref()
+            .and_then(super::client::normalize_pubkey_hex);
+        let seller = order
+            .seller_trade_pubkey
+            .as_deref()
+            .and_then(super::client::normalize_pubkey_hex);
+        if buyer.is_none() && seller.is_none() {
+            return None;
+        }
+        if let Some(ref b) = buyer
+            && let Some(&idx) = self.by_pubkey_hex.get(b)
+        {
+            return Some(idx);
+        }
+        if let Some(ref s) = seller
+            && let Some(&idx) = self.by_pubkey_hex.get(s)
+        {
+            return Some(idx);
+        }
+        while self.next_to_derive <= self.scan_end {
+            let idx = self.next_to_derive;
+            self.next_to_derive = self.next_to_derive.saturating_add(1);
+            if let Ok(tk) = self.keys.get_trade_key_by_index(idx) {
+                let pk = tk.public_key().to_hex();
+                let matched = buyer.as_deref().is_some_and(|b| b == pk)
+                    || seller.as_deref().is_some_and(|s| s == pk);
+                self.by_pubkey_hex.insert(pk, idx);
+                if matched {
+                    return Some(idx);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Cooperatively precompute `(trade_pubkey_hex -> trade_index)` for any
+/// restored orders that still need trade-index discovery, yielding every 64
+/// indices on WASM so large trade histories never stall the UI thread.
+///
+/// Returns `None` if the auth session changed mid-scan.
+async fn build_trade_index_map_yielding(
+    mostro_keys: &keys::MostroKeys,
+    orders: &[mostro_core::prelude::SmallOrder],
+    session_gen: u64,
+) -> Option<std::collections::HashMap<String, u32>> {
+    let mut targets: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for small_order in orders {
+        let Some(id) = small_order.id else {
+            continue;
+        };
+        let needs_index = trade_store::find_by_order_id(&id.to_string())
+            .is_none_or(|t| t.trade_index.is_none());
+        if !needs_index {
+            continue;
+        }
+        if let Some(b) = small_order
+            .buyer_trade_pubkey
+            .as_deref()
+            .and_then(super::client::normalize_pubkey_hex)
+        {
+            targets.insert(b);
+        }
+        if let Some(s) = small_order
+            .seller_trade_pubkey
+            .as_deref()
+            .and_then(super::client::normalize_pubkey_hex)
+        {
+            targets.insert(s);
+        }
+    }
+    let mut found = std::collections::HashMap::new();
+    if targets.is_empty() {
+        return Some(found);
+    }
+    let scan_end = mostro_keys
+        .trade_index
+        .saturating_add(50)
+        .clamp(200, keys::MAX_TRADE_INDEX);
+    for idx in 1..=scan_end {
+        if let Ok(tk) = mostro_keys.get_trade_key_by_index(idx) {
+            let pk = tk.public_key().to_hex();
+            if targets.remove(&pk) {
+                found.insert(pk, idx);
+                if targets.is_empty() {
+                    break;
+                }
+            }
+        }
+        if idx % 64 == 0 {
+            crate::platform::timer::sleep_ms(0).await;
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return None;
+            }
+        }
+    }
+    Some(found)
+}
+
 /// Merge a list of `SmallOrder` records into `TRADES`, tagging newly reconstructed
 /// rows with `daemon_override` when supplied (preventing cross-daemon pollution).
 pub fn merge_small_orders_for_daemon(
     orders: &[mostro_core::prelude::SmallOrder],
     daemon_override: Option<(&str, &[String])>,
 ) -> usize {
+    merge_small_orders_for_daemon_with_map(orders, daemon_override, None)
+}
+
+fn merge_small_orders_for_daemon_with_map(
+    orders: &[mostro_core::prelude::SmallOrder],
+    daemon_override: Option<(&str, &[String])>,
+    precomputed_indices: Option<&std::collections::HashMap<String, u32>>,
+) -> usize {
     let mostro_keys = match keys::try_get() {
         Some(k) => k,
         None => return 0,
     };
 
+    let mut scanner = IncrementalTradeIndexScanner::new(&mostro_keys, precomputed_indices);
     let mut enriched = 0;
     for small_order in orders {
         let order_id = match small_order.id {
@@ -1910,7 +2156,12 @@ pub fn merge_small_orders_for_daemon(
         };
         let mut trade = match trade_store::find_by_order_id(&order_id) {
             Some(t) => t,
-            None => create_trade_from_small_order(&mostro_keys, small_order, daemon_override),
+            None => create_trade_from_small_order_with_scanner(
+                &mostro_keys,
+                &mut scanner,
+                small_order,
+                daemon_override,
+            ),
         };
 
         if trade.d_tag.is_empty() {
@@ -1931,6 +2182,13 @@ pub fn merge_small_orders_for_daemon(
         }
         if trade.sats_amount.is_none() && small_order.amount > 0 {
             trade.sats_amount = Some(small_order.amount);
+        }
+        // Preserve any existing local `fixed_price_sats`; only infer from daemon
+        // `SmallOrder` when the order is still `Status::Pending && amount > 0`.
+        if trade.fixed_price_sats.is_none()
+            && let Some(fixed_sats) = inferred_fixed_price_sats(small_order)
+        {
+            trade.fixed_price_sats = Some(fixed_sats);
         }
         if trade.maker_pubkey.is_empty()
             && let Some(maker_pk) = extract_maker_pubkey_from_small_order(small_order)
@@ -1969,7 +2227,7 @@ pub fn merge_small_orders_for_daemon(
 
         // Keep `(trade_index, my_trade_pubkey)` consistent if either was missing.
         if trade.trade_index.is_none()
-            && let Some(idx) = derive_my_trade_index(&mostro_keys, small_order)
+            && let Some(idx) = scanner.find_for_order(small_order)
         {
             trade.trade_index = Some(idx);
             if let Ok(k) = mostro_keys.get_trade_key_by_index(idx) {
@@ -2101,44 +2359,37 @@ fn derive_counterparty(
     }
 }
 
+#[cfg(test)]
 fn derive_my_trade_index(
     mostro_keys: &keys::MostroKeys,
     order: &mostro_core::prelude::SmallOrder,
 ) -> Option<u32> {
-    let buyer = order
-        .buyer_trade_pubkey
-        .as_deref()
-        .and_then(super::client::normalize_pubkey_hex);
-    let seller = order
-        .seller_trade_pubkey
-        .as_deref()
-        .and_then(super::client::normalize_pubkey_hex);
-    if buyer.is_none() && seller.is_none() {
-        return None;
-    }
-    let scan_end = mostro_keys
-        .trade_index
-        .saturating_add(50)
-        .clamp(200, keys::MAX_TRADE_INDEX);
-    for idx in 1..=scan_end {
-        if let Ok(tk) = mostro_keys.get_trade_key_by_index(idx) {
-            let pk = tk.public_key().to_hex();
-            if buyer.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(&pk))
-                || seller.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&pk))
-            {
-                return Some(idx);
-            }
-        }
-    }
-    None
+    let mut scanner = IncrementalTradeIndexScanner::new(mostro_keys, None);
+    scanner.find_for_order(order)
 }
 
+#[cfg(test)]
 fn create_trade_from_small_order(
     mostro_keys: &keys::MostroKeys,
     small_order: &mostro_core::prelude::SmallOrder,
     daemon_override: Option<(&str, &[String])>,
 ) -> Trade {
-    let my_idx = derive_my_trade_index(mostro_keys, small_order);
+    let mut scanner = IncrementalTradeIndexScanner::new(mostro_keys, None);
+    create_trade_from_small_order_with_scanner(
+        mostro_keys,
+        &mut scanner,
+        small_order,
+        daemon_override,
+    )
+}
+
+fn create_trade_from_small_order_with_scanner(
+    mostro_keys: &keys::MostroKeys,
+    scanner: &mut IncrementalTradeIndexScanner<'_>,
+    small_order: &mostro_core::prelude::SmallOrder,
+    daemon_override: Option<(&str, &[String])>,
+) -> Trade {
+    let my_idx = scanner.find_for_order(small_order);
     let my_trade_pubkey = match my_idx {
         Some(idx) => mostro_keys
             .get_trade_key_by_index(idx)
@@ -2242,7 +2493,7 @@ fn create_trade_from_small_order(
         cashu_pm_signatures: Vec::new(),
         scruple_receive_address: None,
         scruple_txid: None,
-        fixed_price_sats: None,
+        fixed_price_sats: inferred_fixed_price_sats(small_order),
         daemon_fee_rate: None,
         pending_payout_invoice: None,
         add_invoice_drift_warning: None,
@@ -2273,6 +2524,9 @@ pub async fn recover_orders_batch(order_ids: Vec<uuid::Uuid>) -> Result<usize, S
 
     let expected_gen = crate::stores::auth_store::session_generation();
     super::client::ensure_node_relays_connected().await;
+    if !crate::stores::auth_store::session_current(expected_gen) {
+        return Ok(0);
+    }
     let message = flow::request_orders(order_ids);
     let pow = super::client::resolve_effective_pow_for_action(
         &node,
@@ -2280,7 +2534,7 @@ pub async fn recover_orders_batch(order_ids: Vec<uuid::Uuid>) -> Result<usize, S
         &MostroAction::Orders,
     )
     .await;
-    if crate::stores::auth_store::session_generation() != expected_gen {
+    if !crate::stores::auth_store::session_current(expected_gen) {
         return Ok(0);
     }
 
@@ -2302,6 +2556,10 @@ pub async fn recover_orders_batch(order_ids: Vec<uuid::Uuid>) -> Result<usize, S
         "mostro recover_orders_batch",
     )
     .await?;
+    if !crate::stores::auth_store::session_current(expected_gen) {
+        reply_watch.close().await;
+        return Ok(0);
+    }
 
     if let Err(e) = send_mostro_message(
         &message,
@@ -2315,6 +2573,10 @@ pub async fn recover_orders_batch(order_ids: Vec<uuid::Uuid>) -> Result<usize, S
     {
         reply_watch.close().await;
         return Err(e);
+    }
+    if !crate::stores::auth_store::session_current(expected_gen) {
+        reply_watch.close().await;
+        return Ok(0);
     }
 
     let watch_keys = ephemeral_keys.clone();
@@ -2339,6 +2601,10 @@ pub async fn recover_orders_batch(order_ids: Vec<uuid::Uuid>) -> Result<usize, S
         .await;
     reply_watch.close().await;
 
+    if !crate::stores::auth_store::session_current(expected_gen) {
+        return Ok(0);
+    }
+
     let Some(unwrapped) = reply else {
         return Err("Daemon did not reply to batch order recovery within 20s".to_string());
     };
@@ -2349,8 +2615,21 @@ pub async fn recover_orders_batch(order_ids: Vec<uuid::Uuid>) -> Result<usize, S
                 Some(MostroPayload::Orders(list)) => list.as_slice(),
                 _ => &[],
             };
-            let count = merge_small_orders(orders);
-            if count > 0 {
+            let Some(precomputed) =
+                build_trade_index_map_yielding(&mostro_keys, orders, expected_gen).await
+            else {
+                return Ok(0);
+            };
+            if !crate::stores::auth_store::session_current(expected_gen) {
+                return Ok(0);
+            }
+            let daemon_hex = daemon_pk.to_hex();
+            let count = merge_small_orders_for_daemon_with_map(
+                orders,
+                Some((&daemon_hex, &node.relays)),
+                Some(&precomputed),
+            );
+            if count > 0 && crate::stores::auth_store::session_current(expected_gen) {
                 let _ = trade_store::publish().await;
             }
             Ok(count)
@@ -2412,6 +2691,9 @@ pub async fn recover_order_by_id_on(
         &node.relays,
     )
     .await;
+    if !crate::stores::auth_store::session_current(expected_gen) {
+        return Ok(0);
+    }
     let message = flow::request_orders(vec![order_id]);
     let pow = super::client::resolve_effective_pow_for_action(
         node,
@@ -2419,7 +2701,7 @@ pub async fn recover_order_by_id_on(
         &MostroAction::Orders,
     )
     .await;
-    if crate::stores::auth_store::session_generation() != expected_gen {
+    if !crate::stores::auth_store::session_current(expected_gen) {
         return Ok(0);
     }
 
@@ -2442,6 +2724,10 @@ pub async fn recover_order_by_id_on(
         "mostro recover_order_by_id",
     )
     .await?;
+    if !crate::stores::auth_store::session_current(expected_gen) {
+        reply_watch.close().await;
+        return Ok(0);
+    }
 
     if let Err(e) = send_mostro_message(
         &message,
@@ -2455,6 +2741,10 @@ pub async fn recover_order_by_id_on(
     {
         reply_watch.close().await;
         return Err(e);
+    }
+    if !crate::stores::auth_store::session_current(expected_gen) {
+        reply_watch.close().await;
+        return Ok(0);
     }
 
     let watch_keys = ephemeral_keys.clone();
@@ -2484,6 +2774,10 @@ pub async fn recover_order_by_id_on(
         .await;
     reply_watch.close().await;
 
+    if !crate::stores::auth_store::session_current(expected_gen) {
+        return Ok(0);
+    }
+
     let unwrapped = match reply {
         Some(unwrapped) => unwrapped,
         None if reply_end == WatchEnd::StreamClosed => {
@@ -2510,11 +2804,25 @@ pub async fn recover_order_by_id_on(
             if let Some(MostroPayload::Orders(orders)) =
                 &unwrapped.message.get_inner_message_kind().payload
             {
-                let count =
-                    merge_small_orders_for_daemon(orders, Some((&daemon_hex, &node.relays)));
-                if count > 0 {
+                let Some(precomputed) =
+                    build_trade_index_map_yielding(&mostro_keys, orders, expected_gen).await
+                else {
+                    return Ok(0);
+                };
+                if !crate::stores::auth_store::session_current(expected_gen) {
+                    return Ok(0);
+                }
+                let count = merge_small_orders_for_daemon_with_map(
+                    orders,
+                    Some((&daemon_hex, &node.relays)),
+                    Some(&precomputed),
+                );
+                if count > 0 && crate::stores::auth_store::session_current(expected_gen) {
                     let _ = trade_store::publish().await;
                 }
+            }
+            if !crate::stores::auth_store::session_current(expected_gen) {
+                return Ok(0);
             }
             if trade_store::find_by_order_id(&order_id.to_string()).is_some() {
                 log::info!("Recovered Mostro order {order_id} by ID on daemon {daemon_hex}");
@@ -2644,6 +2952,13 @@ mod tests {
     fn test_keys(privacy_mode: bool) -> keys::MostroKeys {
         let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
         let id = nostrblue_protocol::wallet_keys::derive_nostr_hd_key(words, None, keys::MOSTRO_ACCOUNT, 0, 0).unwrap();
+        let trade_branch = nostrblue_protocol::wallet_keys::NostrHdBranchKey::from_mnemonic(
+            words,
+            None,
+            keys::MOSTRO_ACCOUNT,
+            0,
+        )
+        .unwrap();
         keys::MostroKeys {
             mnemonic: crate::utils::zeroize_string::ZeroizeString(words.to_string()),
             trade_index: 5,
@@ -2652,6 +2967,7 @@ mod tests {
             identity_epoch: 0,
             owner_pubkey_hex: None,
             privacy_mode,
+            trade_branch,
         }
     }
 
@@ -3230,5 +3546,132 @@ mod tests {
             trade_status_from_dispute_status("seller-refunded", None),
             TradeStatus::CanceledByAdmin
         );
+    }
+
+    #[test]
+    fn test_fixed_price_sats_inferred_only_when_pending_and_preserved_on_merge() {
+        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
+        let mk = test_keys(false);
+        let pending_fixed = mostro_core::prelude::SmallOrder {
+            id: Some(uuid::Uuid::new_v4()),
+            kind: Some(mostro_core::order::Kind::Sell),
+            status: Some(mostro_core::order::Status::Pending),
+            amount: 50_000,
+            fiat_code: "USD".to_string(),
+            fiat_amount: 50,
+            ..Default::default()
+        };
+        assert_eq!(inferred_fixed_price_sats(&pending_fixed), Some(50_000));
+        let created_pending_fixed = create_trade_from_small_order(&mk, &pending_fixed, None);
+        assert_eq!(created_pending_fixed.fixed_price_sats, Some(50_000));
+
+        let pending_market = mostro_core::prelude::SmallOrder {
+            status: Some(mostro_core::order::Status::Pending),
+            amount: 0,
+            ..pending_fixed.clone()
+        };
+        assert_eq!(inferred_fixed_price_sats(&pending_market), None);
+
+        // Post-take `amount > 0` may be a live market quote — must NOT infer `fixed_price_sats`.
+        let active_quoted = mostro_core::prelude::SmallOrder {
+            status: Some(mostro_core::order::Status::Active),
+            amount: 49_500,
+            ..pending_fixed.clone()
+        };
+        assert_eq!(inferred_fixed_price_sats(&active_quoted), None);
+        let created_active = create_trade_from_small_order(&mk, &active_quoted, None);
+        assert_eq!(created_active.fixed_price_sats, None);
+
+        // Merging an Active SmallOrder into an existing local Trade must preserve
+        // the local trade's captured `fixed_price_sats`.
+        *keys::MOSTRO_KEYS.write() = keys::MostroKeyState::Ready(mk);
+        let oid = uuid::Uuid::new_v4();
+        let mut local = Trade::new_pending(
+            oid.to_string(),
+            "daemon".to_string(),
+            "maker".to_string(),
+            TradeRole::Maker,
+            "sell".to_string(),
+            "50".to_string(),
+            "USD".to_string(),
+            Some(50_000),
+            0.0,
+            vec!["Wise".to_string()],
+            Some(1),
+        );
+        local.fixed_price_sats = Some(50_000);
+        trade_store::replace_all_trades(vec![local]);
+
+        let active_reply = mostro_core::prelude::SmallOrder {
+            id: Some(oid),
+            kind: Some(mostro_core::order::Kind::Sell),
+            status: Some(mostro_core::order::Status::Active),
+            amount: 49_500,
+            fiat_code: "USD".to_string(),
+            fiat_amount: 50,
+            ..Default::default()
+        };
+        assert_eq!(merge_small_orders(&[active_reply]), 1);
+        let merged = trade_store::find_by_order_id(&oid.to_string()).expect("merged trade");
+        assert_eq!(
+            merged.fixed_price_sats,
+            Some(50_000),
+            "existing local fixed_price_sats must survive daemon restore merge"
+        );
+        assert_eq!(merged.status, TradeStatus::Active);
+
+        trade_store::clear_memory();
+        keys::clear_memory();
+    }
+
+    #[test]
+    fn test_matches_restore_stage1_reply_accepts_none_success_and_correlated_cant_do() {
+        use mostro_core::message::MessageKind;
+
+        let req = flow::restore_session();
+        let rid = req
+            .get_inner_message_kind()
+            .request_id
+            .expect("restore_session must set request_id");
+
+        // Upstream `mostrod` success reply uses `Message::new_restore(...)` (`request_id: None`).
+        let ok_reply = Message::new_restore(Some(MostroPayload::RestoreData(
+            mostro_core::prelude::RestoreSessionInfo::default(),
+        )));
+        assert_eq!(ok_reply.get_inner_message_kind().request_id, None);
+        assert!(matches_restore_stage1_reply(&ok_reply, Some(rid)));
+
+        // Upstream `mostrod` `CantDo` echoes the caller's `request_id` for fast-fail.
+        let matching_cant_do = Message::cant_do(
+            None,
+            Some(rid),
+            Some(MostroPayload::CantDo(Some(CantDoReason::MaintenanceMode))),
+        );
+        assert!(matches_restore_stage1_reply(&matching_cant_do, Some(rid)));
+
+        // Uncorrelated `CantDo` (wrong request_id or None) must NOT fast-fail our restore.
+        let other_cant_do = Message::cant_do(
+            None,
+            Some(rid.wrapping_add(1)),
+            Some(MostroPayload::CantDo(Some(CantDoReason::NotFound))),
+        );
+        assert!(!matches_restore_stage1_reply(&other_cant_do, Some(rid)));
+        let no_id_cant_do = Message::cant_do(
+            None,
+            None,
+            Some(MostroPayload::CantDo(Some(CantDoReason::NotFound))),
+        );
+        assert!(!matches_restore_stage1_reply(&no_id_cant_do, Some(rid)));
+
+        // Unrelated action must not match Stage 1.
+        let lti = Message::Restore(MessageKind::new(
+            None,
+            Some(rid),
+            Some(5),
+            MostroAction::LastTradeIndex,
+            None,
+        ));
+        assert!(!matches_restore_stage1_reply(&lti, Some(rid)));
     }
 }

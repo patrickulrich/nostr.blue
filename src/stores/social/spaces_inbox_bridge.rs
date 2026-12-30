@@ -403,7 +403,7 @@ async fn fetch_nip29_inbox_groups(
                 .find(|t| t.as_slice().first().map(String::as_str) == Some("picture"))
                 .and_then(|t| t.as_slice().get(1))
                 .map(|s| s.trim().to_string())
-                .filter(|s| s.starts_with("https://") || s.starts_with("http://"));
+                .filter(|s| crate::utils::validation::is_public_media_url(s));
             meta_by_gid.insert(gid, (name, picture));
         }
     }
@@ -670,7 +670,7 @@ fn parse_nip28_json_meta(raw: &str) -> (Option<String>, Option<String>) {
         .get("picture")
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        .filter(|s| crate::utils::validation::is_public_media_url(s))
         .map(str::to_string);
     (name, pic)
 }
@@ -759,8 +759,10 @@ fn project_spaces_rows_pure(
                         preview_sender_pubkey: g.last_sender_pubkey.clone(),
                         avatar: g
                             .picture
-                            .clone()
-                            .map(UnifiedChatAvatar::ImageUrl)
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|url| crate::utils::validation::is_public_media_url(url))
+                            .map(|url| UnifiedChatAvatar::ImageUrl(url.to_string()))
                             .unwrap_or_else(|| UnifiedChatAvatar::RelayIcon(relay_host_label(&g.relay_url))),
                         last_activity_ts: g.last_activity_ts,
                         unread_count: g.unread_count,
@@ -865,8 +867,10 @@ fn project_spaces_rows_pure(
                 preview_sender_pubkey: ch.last_sender_pubkey.clone(),
                 avatar: ch
                     .picture
-                    .clone()
-                    .map(UnifiedChatAvatar::ImageUrl)
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|url| crate::utils::validation::is_public_media_url(url))
+                    .map(|url| UnifiedChatAvatar::ImageUrl(url.to_string()))
                     .unwrap_or_else(|| UnifiedChatAvatar::MultiUser(Vec::new())),
                 last_activity_ts: ch.last_activity_ts,
                 unread_count: ch.unread_count,
@@ -956,5 +960,68 @@ mod tests {
         assert_eq!(folder.title, "groups.example.com");
         assert_eq!(folder.unread_count, 3);
         assert_eq!(folder.last_activity_ts, 200);
+    }
+
+    #[test]
+    fn spaces_picture_urls_reject_ssrf_and_non_https() {
+        let (_, safe_pic) = parse_nip28_json_meta(
+            r#"{"name":"Safe","picture":"https://cdn.example.com/ch.webp"}"#,
+        );
+        assert_eq!(
+            safe_pic.as_deref(),
+            Some("https://cdn.example.com/ch.webp")
+        );
+
+        for bad in [
+            "http://cdn.example.com/ch.png",
+            "https://127.0.0.1/ch.png",
+            "https://localhost/ch.png",
+            "https://[::ffff:10.0.0.1]/ch.png",
+            "https://169.254.169.254/latest/meta-data",
+            "https://user:pass@cdn.example.com/ch.png",
+            "javascript:alert(1)",
+            "data:image/png;base64,AA==",
+        ] {
+            let json = serde_json::json!({ "name": "Bad", "picture": bad }).to_string();
+            let (_, parsed_pic) = parse_nip28_json_meta(&json);
+            assert_eq!(parsed_pic, None, "unsafe picture {bad} must be rejected");
+        }
+
+        let mut prefs = dms::DmPrefsData::default();
+        prefs.enabled_chat_feeds.push(ChatFeedType::Nip29);
+        prefs.enabled_chat_feeds.push(ChatFeedType::Nip28);
+        prefs.nip29_inbox_mode = Nip29InboxMode::Inline;
+
+        let mut groups = sample_groups();
+        groups[0].picture = Some("https://cdn.example.com/g.png".to_string());
+        groups[1].picture = Some("https://[::ffff:127.0.0.1]/ssrf.png".to_string());
+
+        let mut channels = sample_channels();
+        channels[0].picture = Some("http://10.0.0.1/lan.png".to_string());
+
+        let rows = project_spaces_rows_pure(&groups, &channels, &prefs);
+        let safe_group = rows
+            .iter()
+            .find(|r| matches!(&r.id, UnifiedChatId::Nip29 { group_id, .. } if group_id == "builders"))
+            .expect("safe group row");
+        assert_eq!(
+            safe_group.avatar,
+            UnifiedChatAvatar::ImageUrl("https://cdn.example.com/g.png".to_string())
+        );
+
+        let unsafe_group = rows
+            .iter()
+            .find(|r| matches!(&r.id, UnifiedChatId::Nip29 { group_id, .. } if group_id == "design"))
+            .expect("unsafe group row");
+        assert!(matches!(unsafe_group.avatar, UnifiedChatAvatar::RelayIcon(_)));
+
+        let unsafe_channel = rows
+            .iter()
+            .find(|r| matches!(&r.id, UnifiedChatId::Nip28(_)))
+            .expect("unsafe channel row");
+        assert!(!matches!(
+            unsafe_channel.avatar,
+            UnifiedChatAvatar::ImageUrl(_)
+        ));
     }
 }

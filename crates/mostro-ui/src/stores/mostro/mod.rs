@@ -207,6 +207,7 @@ pub use trade_store::{
 /// verified by the account-reset contract test — so every Mostro signal cleared
 /// here is automatically wiped on Vault lock too.
 pub fn reset_mostro_memory() {
+    keys::clear_memory();
     creation_ledger::reset();
     *TRADE_UNREAD.write() = 0;
     *ACTIVE_TRADE_VIEW_ID.write() = None;

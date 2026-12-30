@@ -15,7 +15,7 @@
 //!   are returned as exact MDK-formatted `UnsignedEvent` rumors for `BlueSigner`
 //!   NIP-59 gift-wrapping on the main thread.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -40,18 +40,19 @@ use cgka_traits::app_components::{
     ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, AccountEntryV1, AppComponentData,
     BLOSSOM_LOCATOR_KIND_V1, DEVICE_ROSTER_COMPONENT_ID, DeviceEntryV1, DeviceRosterOperationV1,
     DeviceRosterUpdateV1, DeviceRosterV1, DeviceSettingsV1, DeviceSlotId, DeviceStatusV1,
-    EncryptedMediaPolicyV2, GROUP_ADMIN_POLICY_COMPONENT_ID, GROUP_AVATAR_URL_COMPONENT_ID,
-    GROUP_BLOSSOM_IMAGE_COMPONENT_ID, GROUP_ENCRYPTED_MEDIA_V1_COMPONENT_ID,
-    GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID, GROUP_MESSAGE_RETENTION_COMPONENT_ID,
-    GROUP_REINIT_COMPONENT_ID, GroupAvatarUrlV1, GroupBlossomImageV1, LEAF_INSTANCE_COMPONENT_ID,
-    ML_DSA_44_PUBLIC_KEY_LEN, ML_DSA_44_SIGNATURE_LEN, NOSTR_ROUTING_COMPONENT_ID,
-    NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, NostrRoutingV1, PRIVATE_USE_APP_COMPONENT_ID_START,
-    canonicalize_marmot_media_type, decode_device_roster_v1, decode_encrypted_media_policy_v2,
-    decode_group_avatar_url_v1, decode_group_blossom_image_v1, decode_nostr_routing_v1,
-    decode_quic_varint, default_group_components, derive_suite_slot_hex,
-    encode_device_roster_update_v1, encode_device_roster_v1, encode_encrypted_media_policy_v2,
-    encode_group_avatar_url_v1, encode_group_blossom_image_v1, encode_nostr_routing_v1,
-    encode_quic_varint,
+    DeviceTagClaim, EncryptedMediaPolicyV2, GROUP_ADMIN_POLICY_COMPONENT_ID,
+    GROUP_AVATAR_URL_COMPONENT_ID, GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
+    GROUP_ENCRYPTED_MEDIA_V1_COMPONENT_ID, GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
+    GROUP_MESSAGE_RETENTION_COMPONENT_ID, GROUP_REINIT_COMPONENT_ID, GroupAvatarUrlV1,
+    GroupBlossomImageV1, LEAF_INSTANCE_COMPONENT_ID, ML_DSA_44_PUBLIC_KEY_LEN,
+    ML_DSA_44_SIGNATURE_LEN, NOSTR_ROUTING_COMPONENT_ID, NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+    NostrRoutingV1, PRIVATE_USE_APP_COMPONENT_ID_START, canonicalize_marmot_media_type,
+    decode_device_roster_v1, decode_encrypted_media_policy_v2, decode_group_avatar_url_v1,
+    decode_group_blossom_image_v1, decode_nostr_routing_v1, decode_quic_varint,
+    default_group_components, derive_suite_slot_hex, encode_device_roster_update_v1,
+    encode_device_roster_v1, encode_encrypted_media_policy_v2, encode_group_avatar_url_v1,
+    encode_group_blossom_image_v1, encode_nostr_routing_v1, encode_quic_varint,
+    reject_unsafe_group_avatar_contact_url, valid_sibling_welcome_relays,
 };
 use cgka_traits::app_event::{
     AppMessageRetentionDecision, MarmotAppEvent, group_system_event_material,
@@ -59,10 +60,11 @@ use cgka_traits::app_event::{
 use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
 use cgka_traits::engine::{
     CgkaEngine, ChosenGroup, CreateGroupOptions, CreateGroupRequest, EpochPin, ForwardedInvitation,
-    FoundingLink, GroupEvent, KeyPackage, OutboundWelcome, SendIntent, SendResult,
+    FoundingLink, GroupEvent, KeyPackage, OutboundWelcome, SealedWelcome, SendIntent, SendResult,
     SiblingKeyPackage,
 };
 use cgka_traits::engine_state::{EpochState, PendingStateRef};
+use cgka_traits::error::EngineError;
 use cgka_traits::group::ProtocolProfile;
 use cgka_traits::ingest::{
     IngestOutcome, InputRejectionCategory, LocalIngestState, PeeledContent, PeeledMessage,
@@ -70,6 +72,7 @@ use cgka_traits::ingest::{
 use cgka_traits::maintenance::{
     GroupMaintenanceState, KeyPackageLifecycleState, MaintenancePhase,
 };
+use cgka_traits::message::{MessageState, StoredMessagePayload};
 use cgka_traits::peeler::{InboxSealer, WelcomeReceivePolicy};
 use cgka_traits::ratchet_tree_reference::{
     OutboundRatchetTreeBlobState, OutboundRatchetTreeMode, RatchetTreeLocator, RatchetTreeReference,
@@ -107,11 +110,12 @@ use nostrblue_protocol::marmot_types::{
     MarmotEncryptedAppResult, MarmotEpochPin, MarmotGroupAlert, MarmotGroupMutationResult,
     MarmotGroupSummary, MarmotInboxIngestResult, MarmotInitResult, MarmotInspectedPeerKpSummary,
     MarmotMaintenancePlan, MarmotMutationResult, MarmotOutboundWelcome,
-    MarmotOwnedKeyPackageHealth, MarmotPairingStatus, MarmotPendingWelcomeInfo,
-    MarmotPreparedGroupAvatar, MarmotPreparedRatchetTreeBlob, MarmotProcessEventOutcome,
-    MarmotProcessedEvent, MarmotReinitPhase2Result, MarmotReinitReadiness, MarmotRejoinUnwrapped,
-    MarmotSasEmoji, MarmotStagedCommitResult, MarmotSystemRowInvalidation, StagedKeyPackageData,
-    StoragePartitionOp, validate_nostr_relay_url,
+    MarmotOutstandingSentWelcome, MarmotOwnedKeyPackageHealth, MarmotPairingStatus,
+    MarmotPendingSiblingRatchetTreeJoin, MarmotPendingWelcomeInfo, MarmotPreparedGroupAvatar,
+    MarmotPreparedRatchetTreeBlob, MarmotProcessEventOutcome, MarmotProcessedEvent,
+    MarmotReinitPhase2Result, MarmotReinitReadiness, MarmotRejoinUnwrapped, MarmotSasEmoji,
+    MarmotSiblingWelcomeCarrierRef, MarmotStagedCommitResult, MarmotSystemRowInvalidation,
+    StagedKeyPackageData, StoragePartitionOp, validate_nostr_relay_url,
 };
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::crypto::OpenMlsCrypto;
@@ -123,7 +127,9 @@ use transport_nostr_peeler::{
 use zeroize::{Zeroizing, Zeroize};
 
 use crate::mdk_storage::MarmotEngineStorage;
-use crate::mdk_storage::partitions::{StoredPendingRatchetTreeWelcome, StoredSiblingKeyPackage};
+use crate::mdk_storage::partitions::{
+    StoredPendingRatchetTreeWelcome, StoredSiblingKeyPackage, StoredStashedSiblingWelcome,
+};
 
 const OPERATED_CIPHERSUITE_IDS: [u16; 2] = [CIPHERSUITE_CLASSICAL_0X0001, CIPHERSUITE_PQ_0X0020];
 const GROUP_IMAGE_VERSION: &str = "marmot-group-image-v1";
@@ -570,6 +576,7 @@ pub struct MdkAccountSession {
     active_existing_session_id: Option<SessionId>,
     pending_pairing_device_group_id: Option<GroupId>,
     pairing_peer_ciphersuite: Option<Ciphersuite>,
+    in_flight_sibling_welcome_carriers: HashSet<Vec<u8>>,
     last_known_now_secs: u64,
 }
 
@@ -584,6 +591,83 @@ impl MdkAccountSession {
 
     pub fn storage(&self) -> &MarmotEngineStorage {
         &self.storage
+    }
+
+    /// True when in-memory staged MLS operations (`PreparedFoundingCreate`,
+    /// staged external-tree invite Welcomes, or any live group in
+    /// `EpochState::PendingPublish`) cannot be safely discarded by a
+    /// cross-tab partition reload.
+    pub fn has_blocking_staged_state(&self) -> bool {
+        if !self.prepared_founding_creates.is_empty()
+            || !self.staged_external_invite_welcomes.is_empty()
+        {
+            return true;
+        }
+        if let Some(engine) = self.engine.as_ref()
+            && let Ok(groups) = self.storage.list_groups()
+        {
+            for gid in groups {
+                if matches!(
+                    engine.epoch_state(&gid),
+                    Some(EpochState::PendingPublish(_))
+                ) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Reload storage partitions written by another tab while preserving live
+    /// in-memory pairing and auxiliary session state. Refuses destructive
+    /// reload while staged MLS commits or external-tree operations are in
+    /// flight, and leaves `self` untouched if reloading fails or lacks proofs.
+    pub fn reload_partitions(
+        &mut self,
+        loaded: &LoadedMarmotPartitions,
+        now_secs: u64,
+    ) -> Result<MarmotInitResult, String> {
+        if self.has_blocking_staged_state() {
+            return Err(
+                "Cannot reload Marmot partitions while a staged MLS commit or external-tree operation is in flight"
+                    .to_string(),
+            );
+        }
+        let (mut fresh, init_res) = Self::init(&self.pubkey_hex, loaded, now_secs)?;
+        if self.engine.is_some() && !init_res.ready {
+            return Err(
+                "Reloaded Marmot partitions are missing account identity proofs; keeping live session"
+                    .to_string(),
+            );
+        }
+        fresh.pairing_new = self.pairing_new.take();
+        fresh.pairing_existing = self.pairing_existing.take();
+        fresh.active_existing_session_id = self.active_existing_session_id.take();
+        fresh.pending_pairing_device_group_id = self.pending_pairing_device_group_id.take();
+        fresh.pairing_peer_ciphersuite = self.pairing_peer_ciphersuite.take();
+        fresh.in_flight_sibling_welcome_carriers =
+            std::mem::take(&mut self.in_flight_sibling_welcome_carriers);
+        for (wid, entry) in self.pending_ratchet_tree_welcomes.drain() {
+            if !init_res
+                .handled_welcome_ids
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(&wid))
+            {
+                fresh.pending_ratchet_tree_welcomes.entry(wid).or_insert(entry);
+            }
+        }
+        for (cid, ts) in self.commit_timestamps.drain().take(4_096) {
+            fresh.commit_timestamps.entry(cid).or_insert(ts);
+        }
+        for (gid, ts) in self.last_group_activity_secs.drain() {
+            fresh
+                .last_group_activity_secs
+                .entry(gid)
+                .and_modify(|cur| *cur = (*cur).max(ts))
+                .or_insert(ts);
+        }
+        *self = fresh;
+        Ok(init_res)
     }
 
     fn engine(&self) -> Result<&Engine<MarmotEngineStorage>, String> {
@@ -641,6 +725,7 @@ impl MdkAccountSession {
             active_existing_session_id: None,
             pending_pairing_device_group_id: None,
             pairing_peer_ciphersuite: None,
+            in_flight_sibling_welcome_carriers: HashSet::new(),
             last_known_now_secs: now_secs,
         };
 
@@ -823,7 +908,8 @@ impl MdkAccountSession {
                 }
 
                 self.engine = Some(engine);
-                let effects = self.drain_effects(self.last_known_now_secs)?;
+                let mut effects = self.drain_effects(self.last_known_now_secs)?;
+                self.retry_stashed_sibling_welcomes(self.last_known_now_secs, &mut effects);
                 let groups = self.list_groups();
                 let owned_key_packages = self.list_owned_key_packages(self.last_known_now_secs);
                 let active_kp_ref_hex = owned_key_packages.first().map(|kp| kp.kp_ref_hex.clone());
@@ -1565,11 +1651,17 @@ impl MdkAccountSession {
     // -----------------------------------------------------------------------
 
     fn convert_outbound_welcomes(
-        &self,
+        &mut self,
         welcomes: Vec<OutboundWelcome>,
         now_secs: u64,
     ) -> Result<Vec<MarmotOutboundWelcome>, String> {
         let mut out = Vec::with_capacity(welcomes.len());
+        let mut sealed_to_bind: Vec<SealedWelcome> = Vec::new();
+        let mut release_bounds: BTreeMap<[u8; 32], (u64, u64)> = BTreeMap::new();
+        let retention_secs = self
+            .engine()
+            .map(|e| e.ratchet_tree_custody().policy().retention_secs)
+            .unwrap_or(7 * 24 * 60 * 60);
         let clock: Arc<dyn WallClock> = Arc::new(PinnableWallClock::pinned(now_secs));
         let sealer = NostrInboxSealer::new(
             Arc::new(PreDecryptedMarmotSigner::pubkey_only(self.pubkey)),
@@ -1585,10 +1677,39 @@ impl MdkAccountSession {
                 .ok_or_else(|| "MDK OutboundWelcome missing WelcomeMetadata".to_string())?;
 
             if metadata.pq_wrap.is_some() {
-                let (transport_msg, rewrap_material) =
+                let (mut transport_msg, rewrap_material) =
                     futures::executor::block_on(sealer.seal_welcome_for_pow(&welcome, 0))
                         .map_err(|e| format!("failed sealing PQ kind-442 Welcome: {e}"))?;
+                transport_msg.envelope = TransportEnvelope::Welcome {
+                    recipient: welcome.recipient.clone(),
+                };
                 let gift_wrap_event = transport_message_to_nostr_event(&transport_msg)?;
+                if let Ok(record) = self.storage.get_message(&welcome.local_id)
+                    && let Ok(StoredMessagePayload::UnsealedWelcome {
+                        ratchet_tree_pending,
+                        ..
+                    }) = StoredMessagePayload::decode(&record.payload)
+                {
+                    if let Some(pending) = ratchet_tree_pending {
+                        let available_until = metadata
+                            .ratchet_tree_reference
+                            .as_ref()
+                            .map(|r| r.available_until)
+                            .unwrap_or_else(|| now_secs.saturating_add(retention_secs));
+                        release_bounds
+                            .entry(pending.blob_sha256)
+                            .and_modify(|(min_rel, max_until)| {
+                                *min_rel = (*min_rel).min(now_secs);
+                                *max_until = (*max_until).max(available_until);
+                            })
+                            .or_insert((now_secs, available_until));
+                    }
+                    sealed_to_bind.push(SealedWelcome {
+                        local_id: welcome.local_id.clone(),
+                        message: transport_msg,
+                        rewrap_material: rewrap_material.clone(),
+                    });
+                }
                 out.push(MarmotOutboundWelcome::PreWrapped {
                     recipient_pubkey_hex,
                     gift_wrap_event,
@@ -1604,7 +1725,201 @@ impl MdkAccountSession {
                 });
             }
         }
+
+        if !sealed_to_bind.is_empty() {
+            let releases: Vec<([u8; 32], u64, u64)> = release_bounds
+                .into_iter()
+                .map(|(sha, (released_at, available_until))| (sha, released_at, available_until))
+                .collect();
+            self.engine_mut()?
+                .bind_sealed_ratchet_tree_welcomes(&sealed_to_bind, &releases, None)
+                .map_err(|e| format!("bind_sealed_ratchet_tree_welcomes failed: {e}"))?;
+        }
+
         Ok(out)
+    }
+
+    /// Bind a main-thread-sealed classical (`kind 444`) NIP-59 gift-wrap
+    /// Welcome onto its MDK `UnsealedWelcome` row, atomically releasing any
+    /// attached `0xF2E1` external ratchet-tree blob to `Released`.
+    pub fn bind_sealed_welcome(
+        &mut self,
+        local_id_hex: &str,
+        recipient_pubkey_hex: &str,
+        gift_wrap_event: &Event,
+        rewrap_material_b64: Option<&str>,
+        now_secs: u64,
+    ) -> Result<Vec<StoragePartitionOp>, String> {
+        self.last_known_now_secs = now_secs.max(self.last_known_now_secs);
+        let local_id_bytes = hex::decode(local_id_hex.trim())
+            .map_err(|e| format!("invalid local_id_hex `{local_id_hex}`: {e}"))?;
+        let local_id = MessageId::new(local_id_bytes);
+        let recipient = parse_member_id(recipient_pubkey_hex)?;
+
+        let record = match self.storage.get_message(&local_id) {
+            Ok(rec) => rec,
+            Err(StorageError::NotFound) => {
+                // Idempotent when already bound under the sealed transport ID.
+                return Ok(Vec::new());
+            }
+            Err(e) => return Err(format!("failed reading unsealed Welcome row: {e}")),
+        };
+        let Ok(StoredMessagePayload::UnsealedWelcome {
+            ratchet_tree_pending,
+            ..
+        }) = StoredMessagePayload::decode(&record.payload)
+        else {
+            return Ok(Vec::new());
+        };
+
+        let mut transport_msg = nostr_event_to_transport_message(gift_wrap_event)?;
+        transport_msg.envelope = TransportEnvelope::Welcome { recipient };
+        let rewrap_material = match rewrap_material_b64 {
+            Some(b64) if !b64.is_empty() => Some(
+                BASE64_STANDARD
+                    .decode(b64.as_bytes())
+                    .map_err(|e| format!("invalid rewrap_material_b64: {e}"))?,
+            ),
+            _ => None,
+        };
+
+        let mut releases = Vec::new();
+        if let Some(pending) = ratchet_tree_pending {
+            let retention_secs = self
+                .engine()?
+                .ratchet_tree_custody()
+                .policy()
+                .retention_secs;
+            let available_until = self
+                .storage
+                .get_outbound_ratchet_tree_blob(&pending.blob_sha256)
+                .ok()
+                .flatten()
+                .and_then(|b| b.available_until)
+                .unwrap_or_else(|| now_secs.saturating_add(retention_secs));
+            releases.push((pending.blob_sha256, now_secs, available_until));
+        }
+
+        let sealed = SealedWelcome {
+            local_id,
+            message: transport_msg,
+            rewrap_material,
+        };
+        self.engine_mut()?
+            .bind_sealed_ratchet_tree_welcomes(&[sealed], &releases, None)
+            .map_err(|e| format!("bind_sealed_ratchet_tree_welcomes failed: {e}"))?;
+        self.storage
+            .take_dirty_partition_ops()
+            .map_err(|e| format!("failed exporting dirty partitions: {e}"))
+    }
+
+    /// Mark a bound outbound Welcome as delivered in MDK (`MessageState::Processed`).
+    pub fn mark_outbound_welcome_delivered(
+        &mut self,
+        welcome_id_hex: &str,
+    ) -> Result<Vec<StoragePartitionOp>, String> {
+        let id_bytes = hex::decode(welcome_id_hex.trim())
+            .map_err(|e| format!("invalid welcome_id_hex `{welcome_id_hex}`: {e}"))?;
+        let wid = MessageId::new(id_bytes);
+        if let Err(err) = self.engine()?.mark_sent_welcome_delivered(&wid) {
+            // Idempotent if already marked delivered, superseded, or untracked.
+            let settled_or_missing = matches!(
+                err,
+                EngineError::Storage(StorageError::NotFound) | EngineError::Backend(_)
+            );
+            if !settled_or_missing {
+                return Err(format!("mark_sent_welcome_delivered failed: {err}"));
+            }
+        }
+        self.storage
+            .take_dirty_partition_ops()
+            .map_err(|e| format!("failed exporting dirty partitions: {e}"))
+    }
+
+    /// List retained sealed outbound Welcomes owed by MDK for cold-restart
+    /// delivery recovery, first sealing/binding any stranded PQ unsealed rows.
+    pub fn list_outstanding_sent_welcomes(
+        &mut self,
+        now_secs: u64,
+    ) -> Result<(Vec<MarmotOutstandingSentWelcome>, Vec<StoragePartitionOp>), String> {
+        self.last_known_now_secs = now_secs.max(self.last_known_now_secs);
+        // Best-effort seal & bind of any stranded PQ unsealed owed Welcomes.
+        if let Ok((unsealed, _)) = self
+            .engine()
+            .and_then(|e| e.unsealed_owed_welcomes_with_refs().map_err(|err| err.to_string()))
+        {
+            let pq_unsealed: Vec<OutboundWelcome> = unsealed
+                .into_iter()
+                .filter_map(|(mut welcome, pending_rt)| {
+                    let is_pq = welcome
+                        .metadata
+                        .as_ref()
+                        .is_some_and(|m| m.pq_wrap.is_some());
+                    if !is_pq {
+                        return None;
+                    }
+                    if let Some(pending) = pending_rt {
+                        let blob = self
+                            .storage
+                            .get_outbound_ratchet_tree_blob(&pending.blob_sha256)
+                            .ok()??;
+                        if blob.locators.is_empty()
+                            || blob.state == OutboundRatchetTreeBlobState::Condemned
+                        {
+                            return None;
+                        }
+                        let retention_secs = self
+                            .engine()
+                            .ok()?
+                            .ratchet_tree_custody()
+                            .policy()
+                            .retention_secs;
+                        let until = blob
+                            .available_until
+                            .unwrap_or_else(|| now_secs.saturating_add(retention_secs));
+                        let rt_ref = blob.to_reference(until).ok()?;
+                        if let Some(meta) = welcome.metadata.as_mut() {
+                            meta.ratchet_tree_reference = Some(rt_ref);
+                        }
+                    }
+                    Some(welcome)
+                })
+                .collect();
+            if !pq_unsealed.is_empty() {
+                let _ = self.convert_outbound_welcomes(pq_unsealed, now_secs);
+            }
+        }
+
+        let outstanding = self
+            .engine()?
+            .outstanding_sent_welcomes()
+            .map_err(|e| format!("outstanding_sent_welcomes failed: {e}"))?;
+        let mut out = Vec::with_capacity(outstanding.len());
+        for (gid, msg) in outstanding {
+            let TransportEnvelope::Welcome { recipient } = &msg.envelope else {
+                continue;
+            };
+            let Ok(gift_wrap_event) = transport_message_to_nostr_event(&msg) else {
+                continue;
+            };
+            let rewrap_material_b64 = self
+                .engine()
+                .ok()
+                .and_then(|e| e.outbound_welcome_rewrap_material(&msg.id).ok().flatten())
+                .map(|bytes| BASE64_STANDARD.encode(&bytes));
+            out.push(MarmotOutstandingSentWelcome {
+                mls_group_id_hex: hex::encode(gid.as_slice()),
+                welcome_id_hex: hex::encode(msg.id.as_slice()),
+                recipient_pubkey_hex: hex::encode(recipient.as_slice()),
+                gift_wrap_event,
+                rewrap_material_b64,
+            });
+        }
+        let partition_ops = self
+            .storage
+            .take_dirty_partition_ops()
+            .map_err(|e| format!("failed exporting dirty partitions: {e}"))?;
+        Ok((out, partition_ops))
     }
 
     /// Re-wrap an outbound PQ (`kind 442`) or classical (`kind 13` seal) Welcome
@@ -1801,14 +2116,16 @@ impl MdkAccountSession {
             .and_then(|b| decode_group_avatar_url_v1(b).ok());
         let avatar_url = avatar_v1
             .as_ref()
-            .filter(|a| !a.url.is_empty())
+            .filter(|a| !a.url.is_empty() && reject_unsafe_group_avatar_contact_url(&a.url).is_ok())
             .map(|a| a.url.clone());
         let avatar_dim = avatar_v1
             .as_ref()
+            .filter(|_| avatar_url.is_some())
             .filter(|a| !a.dim.is_empty())
             .and_then(|a| String::from_utf8(a.dim.clone()).ok());
         let avatar_thumbhash = avatar_v1
             .as_ref()
+            .filter(|_| avatar_url.is_some())
             .filter(|a| !a.thumbhash.is_empty())
             .map(|a| BASE64_STANDARD.encode(&a.thumbhash));
 
@@ -1957,13 +2274,20 @@ impl MdkAccountSession {
         if let Ok(stored) = self.storage.list_welcomes() {
             for pw in stored {
                 let wid = hex::encode(pw.message_id.as_slice());
-                if out.iter().any(|existing| existing.welcome_id_hex == wid) {
-                    continue;
-                }
                 let (is_rejoin, welcomer_pubkey_hex) = match &pw.rejoin {
                     Some(r) => (true, Some(hex::encode(r.welcomer.as_slice()))),
                     None => (false, None),
                 };
+                if let Some(existing) = out.iter_mut().find(|existing| existing.welcome_id_hex == wid)
+                {
+                    if is_rejoin {
+                        existing.is_rejoin = true;
+                    }
+                    if existing.welcomer_pubkey_hex.is_none() {
+                        existing.welcomer_pubkey_hex = welcomer_pubkey_hex;
+                    }
+                    continue;
+                }
                 let existing_summary = self.extract_group_summary(&pw.group_id).ok();
                 let group_name = existing_summary
                     .as_ref()
@@ -1997,6 +2321,25 @@ impl MdkAccountSession {
                     .and_then(|tm| transport_message_to_nostr_event(&tm).ok())
                     .map(|ev| ev.created_at.as_secs())
                     .unwrap_or(self.last_known_now_secs);
+                let rt_meta = self
+                    .storage
+                    .get_pending_ratchet_tree_welcome(&wid)
+                    .ok()
+                    .flatten();
+                let (
+                    requires_ratchet_tree_fetch,
+                    ratchet_tree_urls,
+                    ratchet_tree_sha256_hex,
+                    ratchet_tree_size,
+                ) = match rt_meta {
+                    Some(stored_rt) => (
+                        true,
+                        stored_rt.info.ratchet_tree_urls.clone(),
+                        stored_rt.info.ratchet_tree_sha256_hex.clone(),
+                        stored_rt.info.ratchet_tree_size,
+                    ),
+                    None => (false, Vec::new(), None, None),
+                };
                 out.push(MarmotPendingWelcomeInfo {
                     welcome_id_hex: wid,
                     mls_group_id_hex: hex::encode(pw.group_id.as_slice()),
@@ -2006,10 +2349,10 @@ impl MdkAccountSession {
                     relays,
                     ciphersuite,
                     is_post_quantum,
-                    requires_ratchet_tree_fetch: false,
-                    ratchet_tree_urls: Vec::new(),
-                    ratchet_tree_sha256_hex: None,
-                    ratchet_tree_size: None,
+                    requires_ratchet_tree_fetch,
+                    ratchet_tree_urls,
+                    ratchet_tree_sha256_hex,
+                    ratchet_tree_size,
                     is_rejoin,
                     created_at,
                 });
@@ -2043,6 +2386,32 @@ impl MdkAccountSession {
         fallback_now_secs
     }
 
+    pub fn acknowledge_pending_application_events(
+        &mut self,
+        ids: &[String],
+    ) -> Result<Vec<StoragePartitionOp>, String> {
+        let mut msg_ids = Vec::with_capacity(ids.len());
+        for raw in ids {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(bytes) = hex::decode(trimmed)
+                && !bytes.is_empty()
+            {
+                msg_ids.push(MessageId::new(bytes));
+            }
+        }
+        if !msg_ids.is_empty() {
+            self.storage
+                .delete_pending_application_events(&msg_ids)
+                .map_err(|e| format!("delete_pending_application_events failed: {e}"))?;
+        }
+        self.storage
+            .take_dirty_partition_ops()
+            .map_err(|e| format!("failed exporting dirty partitions: {e}"))
+    }
+
     fn drain_effects(&mut self, now_secs: u64) -> Result<MarmotDrainedEffects, String> {
         let (events, auto_publishes_raw, auto_proposals_raw, pending_conv) = {
             let engine = self.engine_mut()?;
@@ -2055,6 +2424,7 @@ impl MdkAccountSession {
         };
 
         let mut effects = MarmotDrainedEffects::default();
+        let mut worker_ack_ids: Vec<MessageId> = Vec::new();
 
         for ev in events {
             match ev {
@@ -2098,35 +2468,42 @@ impl MdkAccountSession {
                                     effects.auto_app_messages.push((outer_ev, relays));
                                 }
                             }
+                            worker_ack_ids.push(message_id);
                             continue;
                         }
                         if inner_kind == KIND_REINIT_KP_OFFER {
                             // Valid kind-463 ReInit offers are stored inside MDK's
                             // `group.reinit_offers` during ingest; keep them out of chat.
+                            worker_ack_ids.push(message_id);
                             continue;
                         }
                         if matches!(
                             inner_kind,
                             KIND_PRIVATE_KP_REQUEST | KIND_PRIVATE_KP_HANDOFF | KIND_SIBLING_WELCOME
                         ) {
-                            let is_dg = self
+                            let is_trusted_dg = self
                                 .storage
-                                .get_group(&group_id)
+                                .trusted_device_group_id()
                                 .ok()
-                                .is_some_and(|g| {
-                                    g.required_capabilities
-                                        .app_components
-                                        .contains(DEVICE_ROSTER_COMPONENT_ID)
-                                });
-                            if is_dg {
+                                .flatten()
+                                .as_ref()
+                                == Some(&group_id);
+                            let should_ack = if is_trusted_dg {
                                 self.handle_device_group_control_message(
                                     &group_id,
                                     &message_id,
+                                    epoch,
+                                    sender_leaf_index,
                                     inner_kind,
                                     &app_ev,
                                     now_secs,
                                     &mut effects,
-                                );
+                                )
+                            } else {
+                                true
+                            };
+                            if should_ack {
+                                worker_ack_ids.push(message_id);
                             }
                             continue;
                         }
@@ -2138,9 +2515,13 @@ impl MdkAccountSession {
                             }) => (retention_seconds, expires_at),
                             None => (0, None),
                         };
+                        let outer_event_id = hex::encode(message_id.as_slice());
+                        if !effects.pending_app_event_ids.contains(&outer_event_id) {
+                            effects.pending_app_event_ids.push(outer_event_id.clone());
+                        }
                         effects.messages.push(DecryptedMarmotMessage {
                             event_id: app_ev.id,
-                            outer_event_id: hex::encode(message_id.as_slice()),
+                            outer_event_id,
                             mls_group_id_hex: hex::encode(group_id.as_slice()),
                             nostr_group_id_hex,
                             sender_pubkey_hex: sender_hex,
@@ -2157,6 +2538,10 @@ impl MdkAccountSession {
                             media_secret_hex: encrypted_media_secret
                                 .map(|s| hex::encode(s.as_bytes())),
                         });
+                    } else {
+                        // Malformed or invalid-sender inner payload can never project;
+                        // acknowledge immediately so it does not replay forever.
+                        worker_ack_ids.push(message_id);
                     }
                 }
                 GroupEvent::GroupStateChanged {
@@ -2233,10 +2618,18 @@ impl MdkAccountSession {
                         restored: true,
                     });
                 }
-                GroupEvent::GroupJoined { group_id, .. } => {
+                GroupEvent::GroupJoined {
+                    group_id,
+                    via_welcome,
+                    ..
+                } => {
                     effects
                         .joined_group_ids
                         .push(hex::encode(group_id.as_slice()));
+                    let welcome_id_hex = hex::encode(via_welcome.as_slice());
+                    if !effects.pending_app_event_ids.contains(&welcome_id_hex) {
+                        effects.pending_app_event_ids.push(welcome_id_hex);
+                    }
                 }
                 GroupEvent::LocalGroupCopyTerminated {
                     group_id,
@@ -2416,6 +2809,18 @@ impl MdkAccountSession {
             .map(|gid| hex::encode(gid.as_slice()))
             .collect();
 
+        if !worker_ack_ids.is_empty() {
+            let _ = self
+                .storage
+                .delete_pending_application_events(&worker_ack_ids);
+        }
+
+        // If any chat group transitioned to removed or unrecoverable, retry
+        // held stashed sibling Welcomes immediately.
+        if !effects.terminated_group_ids.is_empty() || !effects.unrecoverable_group_ids.is_empty() {
+            self.retry_stashed_sibling_welcomes(now_secs, &mut effects);
+        }
+
         // Flush any owed sibling Welcomes (`kind 461`) into our trusted device group.
         self.flush_owed_sibling_welcomes(now_secs, &mut effects);
 
@@ -2437,16 +2842,32 @@ impl MdkAccountSession {
     }
 
     fn activate_joined_device_group_if_needed(&mut self, gid: &GroupId) {
-        let is_dg = self
+        // Never overwrite an already-established trusted device group.
+        if self
             .storage
-            .get_group(gid)
+            .trusted_device_group_id()
             .ok()
-            .is_some_and(|g| {
-                g.required_capabilities
-                    .app_components
-                    .contains(DEVICE_ROSTER_COMPONENT_ID)
-            });
-        if is_dg {
+            .flatten()
+            .is_some()
+        {
+            return;
+        }
+        // If a SAS pairing expectation named a specific device group ID, only
+        // that exact group ID may become the trusted device group.
+        if let Some(ref expected) = self.pending_pairing_device_group_id
+            && expected != gid
+        {
+            return;
+        }
+        let self_id = MemberId::new(self.pubkey.to_bytes().to_vec());
+        let is_valid_own_dg = self.storage.get_group(gid).ok().is_some_and(|g| {
+            g.required_capabilities
+                .app_components
+                .contains(DEVICE_ROSTER_COMPONENT_ID)
+                && !g.members.is_empty()
+                && g.members.iter().all(|m| m.id == self_id)
+        });
+        if is_valid_own_dg {
             let _ = self.storage.set_trusted_device_group_id(Some(gid));
             if let Ok(engine) = self.engine_mut() {
                 let _ = engine.set_device_tag_group(Some(gid.clone()));
@@ -2455,15 +2876,60 @@ impl MdkAccountSession {
         }
     }
 
+    /// Verify that the MLS leaf sending a device-group control message (`459`,
+    /// `460`, or `461`) at `epoch` carries a valid `0x800f` device tag bound to
+    /// `claimed_from`, and that `claimed_from` is another active/listed sibling
+    /// slot in `roster` (never self, never untagged, never a removed slot).
+    fn verify_device_group_sender(
+        &self,
+        device_group_id: &GroupId,
+        roster: &DeviceRosterV1,
+        epoch: EpochId,
+        sender_leaf_index: Option<u32>,
+        claimed_from: &DeviceSlotId,
+    ) -> bool {
+        if *claimed_from == self.primary_kp_slot || !roster.devices.contains_key(claimed_from) {
+            return false;
+        }
+        let Some(leaf_idx) = sender_leaf_index else {
+            return false;
+        };
+        let claim = self.engine().ok().and_then(|e| {
+            e.member_device_tag_claim_at(device_group_id, epoch, leaf_idx, roster)
+                .ok()
+                .flatten()
+        });
+        matches!(claim, Some(DeviceTagClaim::Device(slot)) if slot == *claimed_from)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn handle_device_group_control_message(
         &mut self,
         device_group_id: &GroupId,
         message_id: &MessageId,
+        epoch: EpochId,
+        sender_leaf_index: Option<u32>,
         inner_kind: u16,
         app_ev: &MarmotAppEvent,
         now_secs: u64,
         effects: &mut MarmotDrainedEffects,
-    ) {
+    ) -> bool {
+        let Ok((roster, dg_suite)) = self.engine().and_then(|e| {
+            let bytes = e
+                .app_component(device_group_id, DEVICE_ROSTER_COMPONENT_ID)
+                .map_err(|err| err.to_string())?
+                .ok_or_else(|| "missing device roster".to_string())?;
+            let roster = decode_device_roster_v1(&bytes)?;
+            let suite = e
+                .group_ciphersuite(device_group_id)
+                .map_err(|err| err.to_string())?;
+            Ok((roster, suite))
+        }) else {
+            return false;
+        };
+        if !roster.devices.contains_key(&self.primary_kp_slot) {
+            return true;
+        }
         let group_relays = self
             .extract_group_summary(device_group_id)
             .map(|g| g.relays)
@@ -2471,13 +2937,21 @@ impl MdkAccountSession {
         match inner_kind {
             KIND_PRIVATE_KP_REQUEST => {
                 let Ok(req) = PrivateKeyPackageRequest::decode(&app_ev.content) else {
-                    return;
+                    return true;
                 };
-                if req.to != self.primary_kp_slot || req.from == self.primary_kp_slot {
-                    return;
+                if req.to != self.primary_kp_slot
+                    || !self.verify_device_group_sender(
+                        device_group_id,
+                        &roster,
+                        epoch,
+                        sender_leaf_index,
+                        &req.from,
+                    )
+                {
+                    return true;
                 }
                 let Ok(suite) = Ciphersuite::try_from(req.ciphersuite) else {
-                    return;
+                    return true;
                 };
                 let issued_count = self
                     .engine_mut()
@@ -2493,13 +2967,13 @@ impl MdkAccountSession {
                     })
                     .unwrap_or(0);
                 if issued_count == 0 {
-                    return;
+                    return true;
                 }
                 let Ok(all_issued) = self
                     .engine()
                     .and_then(|e| e.issued_private_key_packages().map_err(|err| err.to_string()))
                 else {
-                    return;
+                    return true;
                 };
                 let unqueued: Vec<_> = all_issued
                     .into_iter()
@@ -2513,7 +2987,7 @@ impl MdkAccountSession {
                     })
                     .collect();
                 if unqueued.is_empty() {
-                    return;
+                    return true;
                 }
                 let batches = partition_hand_off_batches(&unqueued, |r| r.key_package.len());
                 let mut queued_refs = Vec::new();
@@ -2567,30 +3041,26 @@ impl MdkAccountSession {
                 {
                     let _ = engine.set_private_key_package_hand_offs_queued(&queued_refs, true);
                 }
+                true
             }
             KIND_PRIVATE_KP_HANDOFF => {
                 let Ok(raw) = BASE64_STANDARD.decode(app_ev.content.as_bytes()) else {
-                    return;
+                    return true;
                 };
                 let Ok(hand_off) = PrivateKeyPackageHandOff::decode(&raw) else {
-                    return;
+                    return true;
                 };
-                if hand_off.to != self.primary_kp_slot || hand_off.from == self.primary_kp_slot {
-                    return;
+                if hand_off.to != self.primary_kp_slot
+                    || !self.verify_device_group_sender(
+                        device_group_id,
+                        &roster,
+                        epoch,
+                        sender_leaf_index,
+                        &hand_off.from,
+                    )
+                {
+                    return true;
                 }
-                let Ok((roster, dg_suite)) = self.engine().and_then(|e| {
-                    let bytes = e
-                        .app_component(device_group_id, DEVICE_ROSTER_COMPONENT_ID)
-                        .map_err(|err| err.to_string())?
-                        .ok_or_else(|| "missing device roster".to_string())?;
-                    let roster = decode_device_roster_v1(&bytes)?;
-                    let suite = e
-                        .group_ciphersuite(device_group_id)
-                        .map_err(|err| err.to_string())?;
-                    Ok((roster, suite))
-                }) else {
-                    return;
-                };
                 let account_id = MemberId::new(self.pubkey.to_bytes().to_vec());
                 let mut valid_items = Vec::new();
                 for kp in &hand_off.key_packages {
@@ -2617,38 +3087,499 @@ impl MdkAccountSession {
                         now_secs,
                     );
                 }
+                true
             }
             KIND_SIBLING_WELCOME => {
                 let Ok(raw) = BASE64_STANDARD.decode(app_ev.content.as_bytes()) else {
-                    return;
+                    return true;
                 };
                 let Ok(sw) = SiblingWelcome::decode(&raw) else {
-                    return;
+                    return true;
                 };
-                if sw.to != self.primary_kp_slot || sw.from == self.primary_kp_slot {
-                    return;
+                if sw.to != self.primary_kp_slot
+                    || !self.verify_device_group_sender(
+                        device_group_id,
+                        &roster,
+                        epoch,
+                        sender_leaf_index,
+                        &sw.from,
+                    )
+                {
+                    return true;
                 }
-                if let Ok(SiblingWelcomeJoin::Settled(_)) = self.engine_mut().and_then(|e| {
+                if !valid_sibling_welcome_relays(&sw.relays) {
+                    return true;
+                }
+                let kp_issued_to_sender = self
+                    .engine()
+                    .ok()
+                    .and_then(|e| e.issued_private_key_packages().ok())
+                    .is_some_and(|issued| {
+                        issued.iter().any(|rec| {
+                            rec.key_package_ref == sw.key_package_ref
+                                && rec.recipient_slot == sw.from
+                        })
+                    });
+                if !kp_issued_to_sender {
+                    return true;
+                }
+                let message_id_hex = hex::encode(message_id.as_slice());
+
+                // External ratchet-tree (`0xF2E1`) sibling Welcome: inspect
+                // non-consumingly and either stash as `Held` or queue unauth
+                // Blossom fetch on the host before calling
+                // `join_sibling_welcome_with_ratchet_tree`.
+                if let Some(rt_ref) = sw.ratchet_tree.clone() {
+                    if rt_ref.validate().is_err() || now_secs >= rt_ref.available_until {
+                        return true;
+                    }
+                    let inspection = match self.engine().and_then(|e| {
+                        e.inspect_sibling_welcome_for_ratchet_tree_fetch(
+                            message_id,
+                            &sw,
+                            Some(MdkTimestamp(app_ev.created_at)),
+                        )
+                        .map_err(|err| err.to_string())
+                    }) {
+                        Ok(insp) => insp,
+                        Err(_) => return false,
+                    };
+                    match inspection {
+                        RatchetTreeFetchInspection::Ready { .. } => {
+                            let stashed = self
+                                .storage
+                                .put_stashed_sibling_welcome(StoredStashedSiblingWelcome {
+                                    message_id_hex: message_id_hex.clone(),
+                                    raw_content: raw,
+                                    created_at: app_ev.created_at,
+                                    received_at: now_secs,
+                                    held_group_id_hex: None,
+                                })
+                                .is_ok();
+                            if stashed {
+                                let urls: Vec<String> = rt_ref
+                                    .locators
+                                    .iter()
+                                    .map(|loc| loc.value.clone())
+                                    .collect();
+                                if !effects
+                                    .pending_sibling_ratchet_tree_joins
+                                    .iter()
+                                    .any(|p| p.message_id_hex == message_id_hex)
+                                {
+                                    effects.pending_sibling_ratchet_tree_joins.push(
+                                        MarmotPendingSiblingRatchetTreeJoin {
+                                            message_id_hex,
+                                            ratchet_tree_urls: urls,
+                                            ratchet_tree_sha256_hex: hex::encode(
+                                                rt_ref.blob_sha256,
+                                            ),
+                                        },
+                                    );
+                                }
+                            }
+                            return stashed;
+                        }
+                        RatchetTreeFetchInspection::SiblingHeld { group_id } => {
+                            return self
+                                .storage
+                                .put_stashed_sibling_welcome(StoredStashedSiblingWelcome {
+                                    message_id_hex,
+                                    raw_content: raw,
+                                    created_at: app_ev.created_at,
+                                    received_at: now_secs,
+                                    held_group_id_hex: Some(hex::encode(group_id.as_slice())),
+                                })
+                                .is_ok();
+                        }
+                        RatchetTreeFetchInspection::AlreadyProcessed { .. }
+                        | RatchetTreeFetchInspection::Rejected(_) => return true,
+                    }
+                }
+
+                // Inline ratchet-tree sibling Welcome.
+                match self.engine_mut().and_then(|e| {
                     e.join_sibling_welcome(
                         message_id,
                         &sw,
                         Some(MdkTimestamp(app_ev.created_at)),
                     )
                     .map_err(|err| err.to_string())
-                }) && let Ok(engine) = self.engine_mut()
+                }) {
+                    Ok(SiblingWelcomeJoin::Settled(_)) => {
+                        self.drain_nested_sibling_join_events(effects);
+                        true
+                    }
+                    Ok(SiblingWelcomeJoin::Held { group_id }) => self
+                        .storage
+                        .put_stashed_sibling_welcome(StoredStashedSiblingWelcome {
+                            message_id_hex,
+                            raw_content: raw,
+                            created_at: app_ev.created_at,
+                            received_at: now_secs,
+                            held_group_id_hex: Some(hex::encode(group_id.as_slice())),
+                        })
+                        .is_ok(),
+                    Err(_) => self
+                        .storage
+                        .put_stashed_sibling_welcome(StoredStashedSiblingWelcome {
+                            message_id_hex,
+                            raw_content: raw,
+                            created_at: app_ev.created_at,
+                            received_at: now_secs,
+                            held_group_id_hex: None,
+                        })
+                        .is_ok(),
+                }
+            }
+            _ => true,
+        }
+    }
+
+    fn drain_nested_sibling_join_events(&mut self, effects: &mut MarmotDrainedEffects) {
+        if let Ok(engine) = self.engine_mut() {
+            for nested in engine.drain_events() {
+                if let GroupEvent::GroupJoined {
+                    group_id,
+                    via_welcome,
+                    ..
+                } = nested
                 {
-                    for nested in engine.drain_events() {
-                        if let GroupEvent::GroupJoined { group_id, .. } = nested {
-                            let gid_hex = hex::encode(group_id.as_slice());
-                            if !effects.joined_group_ids.contains(&gid_hex) {
-                                effects.joined_group_ids.push(gid_hex);
-                            }
-                        }
+                    let gid_hex = hex::encode(group_id.as_slice());
+                    if !effects.joined_group_ids.contains(&gid_hex) {
+                        effects.joined_group_ids.push(gid_hex);
+                    }
+                    let wid_hex = hex::encode(via_welcome.as_slice());
+                    if !effects.pending_app_event_ids.contains(&wid_hex) {
+                        effects.pending_app_event_ids.push(wid_hex);
                     }
                 }
             }
-            _ => {}
         }
+    }
+
+    /// Retry durable stashed `kind 461` sibling Welcomes (`Held` waiting for an
+    /// active chat copy to become removed/unrecoverable, or awaiting `0xF2E1`
+    /// ratchet-tree blob fetch).
+    fn retry_stashed_sibling_welcomes(
+        &mut self,
+        now_secs: u64,
+        effects: &mut MarmotDrainedEffects,
+    ) {
+        let Ok(stashed) = self.storage.list_stashed_sibling_welcomes() else {
+            return;
+        };
+        if stashed.is_empty() {
+            return;
+        }
+        let issued = self
+            .engine()
+            .and_then(|e| e.issued_private_key_packages().map_err(|err| err.to_string()))
+            .unwrap_or_default();
+
+        for mut record in stashed {
+            let (Ok(sw), Ok(carrier_bytes)) = (
+                SiblingWelcome::decode(&record.raw_content),
+                hex::decode(&record.message_id_hex),
+            ) else {
+                let _ = self
+                    .storage
+                    .remove_stashed_sibling_welcome(&record.message_id_hex);
+                continue;
+            };
+            let carrier_id = MessageId::new(carrier_bytes);
+            // Join only while the carrier message is still delivered (`Processed`).
+            match self.storage.get_message(&carrier_id) {
+                Ok(msg) if msg.state == MessageState::Processed => {}
+                Ok(_) | Err(StorageError::NotFound) => {
+                    let _ = self
+                        .storage
+                        .remove_stashed_sibling_welcome(&record.message_id_hex);
+                    continue;
+                }
+                Err(_) => continue,
+            }
+
+            if let Some(ref held_gid_hex) = record.held_group_id_hex {
+                let kp_held = issued.iter().any(|rec| {
+                    rec.key_package_ref == sw.key_package_ref
+                        && rec.recipient_slot == sw.from
+                        && now_secs < rec.not_after
+                });
+                let Ok(held_gid_bytes) = hex::decode(held_gid_hex) else {
+                    let _ = self
+                        .storage
+                        .remove_stashed_sibling_welcome(&record.message_id_hex);
+                    continue;
+                };
+                let held_gid = GroupId::new(held_gid_bytes);
+                if !kp_held || self.storage.is_group_forgotten(&held_gid).unwrap_or(false) {
+                    let _ = self
+                        .storage
+                        .remove_stashed_sibling_welcome(&record.message_id_hex);
+                    continue;
+                }
+                match self.storage.get_group(&held_gid) {
+                    Ok(g) if g.disbanded.is_some() => {
+                        let _ = self
+                            .storage
+                            .remove_stashed_sibling_welcome(&record.message_id_hex);
+                        continue;
+                    }
+                    Ok(g) if g.removed || g.unrecoverable => {}
+                    Ok(_) | Err(_) => continue,
+                }
+            }
+
+            if let Some(rt_ref) = sw.ratchet_tree.clone() {
+                if rt_ref.validate().is_err() || now_secs >= rt_ref.available_until {
+                    let _ = self
+                        .storage
+                        .remove_stashed_sibling_welcome(&record.message_id_hex);
+                    continue;
+                }
+                match self.engine().and_then(|e| {
+                    e.inspect_sibling_welcome_for_ratchet_tree_fetch(
+                        &carrier_id,
+                        &sw,
+                        Some(MdkTimestamp(record.created_at)),
+                    )
+                    .map_err(|err| err.to_string())
+                }) {
+                    Ok(RatchetTreeFetchInspection::Ready { .. }) => {
+                        if record.held_group_id_hex.is_some() {
+                            record.held_group_id_hex = None;
+                            let _ = self.storage.put_stashed_sibling_welcome(record.clone());
+                        }
+                        if !effects
+                            .pending_sibling_ratchet_tree_joins
+                            .iter()
+                            .any(|p| p.message_id_hex == record.message_id_hex)
+                        {
+                            effects.pending_sibling_ratchet_tree_joins.push(
+                                MarmotPendingSiblingRatchetTreeJoin {
+                                    message_id_hex: record.message_id_hex,
+                                    ratchet_tree_urls: rt_ref
+                                        .locators
+                                        .iter()
+                                        .map(|l| l.value.clone())
+                                        .collect(),
+                                    ratchet_tree_sha256_hex: hex::encode(rt_ref.blob_sha256),
+                                },
+                            );
+                        }
+                    }
+                    Ok(RatchetTreeFetchInspection::SiblingHeld { group_id }) => {
+                        record.held_group_id_hex = Some(hex::encode(group_id.as_slice()));
+                        let _ = self.storage.put_stashed_sibling_welcome(record);
+                    }
+                    Ok(
+                        RatchetTreeFetchInspection::AlreadyProcessed { .. }
+                        | RatchetTreeFetchInspection::Rejected(_),
+                    ) => {
+                        let _ = self
+                            .storage
+                            .remove_stashed_sibling_welcome(&record.message_id_hex);
+                    }
+                    Err(_) => {}
+                }
+                continue;
+            }
+
+            match self.engine_mut().and_then(|e| {
+                e.join_sibling_welcome(
+                    &carrier_id,
+                    &sw,
+                    Some(MdkTimestamp(record.created_at)),
+                )
+                .map_err(|err| err.to_string())
+            }) {
+                Ok(SiblingWelcomeJoin::Settled(_)) => {
+                    let _ = self
+                        .storage
+                        .remove_stashed_sibling_welcome(&record.message_id_hex);
+                    self.drain_nested_sibling_join_events(effects);
+                }
+                Ok(SiblingWelcomeJoin::Held { group_id }) => {
+                    record.held_group_id_hex = Some(hex::encode(group_id.as_slice()));
+                    let _ = self.storage.put_stashed_sibling_welcome(record);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// Complete a stashed `0xF2E1` external ratchet-tree sibling Welcome join
+    /// once the host fetches the encrypted ratchet-tree blob unauthenticated.
+    pub fn complete_sibling_ratchet_tree_join(
+        &mut self,
+        message_id_hex: &str,
+        ratchet_tree_blob_b64: &str,
+    ) -> Result<MarmotMutationResult, String> {
+        let normalized = message_id_hex.trim().to_ascii_lowercase();
+        let Some(mut stashed) = self
+            .storage
+            .get_stashed_sibling_welcome(&normalized)
+            .map_err(|e| format!("failed reading stashed sibling Welcome: {e}"))?
+        else {
+            return Ok(MarmotMutationResult {
+                identity_pubkey_hex: self.pubkey_hex.clone(),
+                groups: None,
+                pending_welcomes: None,
+                partition_ops: Vec::new(),
+                effects: MarmotDrainedEffects::default(),
+            });
+        };
+        let carrier_bytes = hex::decode(&stashed.message_id_hex)
+            .map_err(|e| format!("invalid stashed sibling message_id_hex: {e}"))?;
+        let carrier_id = MessageId::new(carrier_bytes);
+
+        match self.storage.get_message(&carrier_id) {
+            Ok(msg) if msg.state == MessageState::Processed => {}
+            Ok(_) | Err(StorageError::NotFound) => {
+                let _ = self.storage.remove_stashed_sibling_welcome(&normalized);
+                let partition_ops = self
+                    .storage
+                    .take_dirty_partition_ops()
+                    .map_err(|e| format!("failed exporting dirty partitions: {e}"))?;
+                return Ok(MarmotMutationResult {
+                    identity_pubkey_hex: self.pubkey_hex.clone(),
+                    groups: None,
+                    pending_welcomes: None,
+                    partition_ops,
+                    effects: MarmotDrainedEffects::default(),
+                });
+            }
+            Err(e) => return Err(format!("failed checking sibling Welcome carrier: {e}")),
+        }
+
+        let sw = SiblingWelcome::decode(&stashed.raw_content)
+            .map_err(|e| format!("invalid stashed SiblingWelcome payload: {e}"))?;
+        let rt_ref = sw
+            .ratchet_tree
+            .clone()
+            .ok_or_else(|| "stashed SiblingWelcome missing 0xF2E1 ratchet_tree".to_string())?;
+        let inspection = self
+            .engine()?
+            .inspect_sibling_welcome_for_ratchet_tree_fetch(
+                &carrier_id,
+                &sw,
+                Some(MdkTimestamp(stashed.created_at)),
+            )
+            .map_err(|e| format!("inspect_sibling_welcome_for_ratchet_tree_fetch failed: {e}"))?;
+        let tree_key = match inspection {
+            RatchetTreeFetchInspection::Ready { tree_key, .. } => tree_key,
+            RatchetTreeFetchInspection::SiblingHeld { group_id } => {
+                stashed.held_group_id_hex = Some(hex::encode(group_id.as_slice()));
+                let _ = self.storage.put_stashed_sibling_welcome(stashed);
+                let partition_ops = self
+                    .storage
+                    .take_dirty_partition_ops()
+                    .map_err(|e| format!("failed exporting dirty partitions: {e}"))?;
+                return Ok(MarmotMutationResult {
+                    identity_pubkey_hex: self.pubkey_hex.clone(),
+                    groups: None,
+                    pending_welcomes: None,
+                    partition_ops,
+                    effects: MarmotDrainedEffects::default(),
+                });
+            }
+            RatchetTreeFetchInspection::AlreadyProcessed { .. }
+            | RatchetTreeFetchInspection::Rejected(_) => {
+                let _ = self.storage.remove_stashed_sibling_welcome(&normalized);
+                let partition_ops = self
+                    .storage
+                    .take_dirty_partition_ops()
+                    .map_err(|e| format!("failed exporting dirty partitions: {e}"))?;
+                return Ok(MarmotMutationResult {
+                    identity_pubkey_hex: self.pubkey_hex.clone(),
+                    groups: None,
+                    pending_welcomes: None,
+                    partition_ops,
+                    effects: MarmotDrainedEffects::default(),
+                });
+            }
+        };
+
+        let blob_bytes = BASE64_STANDARD
+            .decode(ratchet_tree_blob_b64.as_bytes())
+            .map_err(|e| format!("invalid sibling ratchet_tree_blob_b64: {e}"))?;
+        let tree_tls = decrypt_and_verify_ratchet_tree_blob(&blob_bytes, &rt_ref, &tree_key)
+            .map_err(|e| format!("sibling ratchet-tree blob verification failed: {e}"))?;
+
+        let joined = self
+            .engine_mut()?
+            .join_sibling_welcome_with_ratchet_tree(
+                &carrier_id,
+                &sw,
+                Some(MdkTimestamp(stashed.created_at)),
+                Some(&tree_tls),
+            )
+            .map_err(|e| format!("join_sibling_welcome_with_ratchet_tree failed: {e}"))?;
+
+        match joined {
+            SiblingWelcomeJoin::Held { group_id } => {
+                stashed.held_group_id_hex = Some(hex::encode(group_id.as_slice()));
+                let _ = self.storage.put_stashed_sibling_welcome(stashed);
+            }
+            SiblingWelcomeJoin::Settled(_) => {
+                let _ = self.storage.remove_stashed_sibling_welcome(&normalized);
+            }
+        }
+
+        let effects = self.drain_effects(self.last_known_now_secs)?;
+        let groups = Some(self.list_groups());
+        let partition_ops = self
+            .storage
+            .take_dirty_partition_ops()
+            .map_err(|e| format!("failed exporting dirty partitions: {e}"))?;
+        Ok(MarmotMutationResult {
+            identity_pubkey_hex: self.pubkey_hex.clone(),
+            groups,
+            pending_welcomes: None,
+            partition_ops,
+            effects,
+        })
+    }
+
+    pub fn mark_sibling_welcome_delivered(
+        &mut self,
+        owed_id_hex: &str,
+        carrier_hex: &str,
+    ) -> Result<Vec<StoragePartitionOp>, String> {
+        let owed_id = MessageId::new(
+            hex::decode(owed_id_hex.trim())
+                .map_err(|e| format!("invalid owed_id_hex `{owed_id_hex}`: {e}"))?,
+        );
+        let carrier = hex::decode(carrier_hex.trim())
+            .map_err(|e| format!("invalid carrier_hex `{carrier_hex}`: {e}"))?;
+        self.in_flight_sibling_welcome_carriers.remove(&carrier);
+        self.engine()?
+            .sibling_welcome_delivered(&owed_id, &carrier)
+            .map_err(|e| format!("sibling_welcome_delivered failed: {e}"))?;
+        self.storage
+            .take_dirty_partition_ops()
+            .map_err(|e| format!("failed exporting dirty partitions: {e}"))
+    }
+
+    pub fn mark_sibling_welcome_send_failed(
+        &mut self,
+        owed_id_hex: &str,
+        carrier_hex: &str,
+    ) -> Result<Vec<StoragePartitionOp>, String> {
+        let owed_id = MessageId::new(
+            hex::decode(owed_id_hex.trim())
+                .map_err(|e| format!("invalid owed_id_hex `{owed_id_hex}`: {e}"))?,
+        );
+        let carrier = hex::decode(carrier_hex.trim())
+            .map_err(|e| format!("invalid carrier_hex `{carrier_hex}`: {e}"))?;
+        self.in_flight_sibling_welcome_carriers.remove(&carrier);
+        self.engine()?
+            .sibling_welcome_send_failed(&owed_id, &carrier)
+            .map_err(|e| format!("sibling_welcome_send_failed failed: {e}"))?;
+        self.storage
+            .take_dirty_partition_ops()
+            .map_err(|e| format!("failed exporting dirty partitions: {e}"))
     }
 
     fn flush_owed_sibling_welcomes(&mut self, now_secs: u64, effects: &mut MarmotDrainedEffects) {
@@ -2664,13 +3595,44 @@ impl MdkAccountSession {
         if owed_list.is_empty() {
             return;
         }
+        let Ok(dg_record) = self.storage.get_group(&device_group_id) else {
+            return;
+        };
+        let Ok(pin) = self.engine().and_then(|e| {
+            let base_pin = e
+                .epoch_pin(&device_group_id)
+                .map_err(|err| err.to_string())?;
+            Ok(EpochPin {
+                epoch: dg_record.epoch,
+                ..base_pin
+            })
+        }) else {
+            return;
+        };
         let group_relays = self
             .extract_group_summary(&device_group_id)
             .map(|g| g.relays)
             .unwrap_or_default();
         for owed in owed_list {
-            if owed.carrier.is_some() {
-                continue;
+            if let Some(existing_carrier) = &owed.carrier {
+                if self
+                    .in_flight_sibling_welcome_carriers
+                    .contains(existing_carrier)
+                {
+                    continue;
+                }
+                // Recover orphaned carrier left behind by a previous crashed or
+                // interrupted session so the sibling Welcome is not stuck forever.
+                let cleared = self
+                    .engine()
+                    .and_then(|e| {
+                        e.sibling_welcome_send_failed(&owed.id, existing_carrier)
+                            .map_err(|err| err.to_string())
+                    })
+                    .unwrap_or(false);
+                if !cleared {
+                    continue;
+                }
             }
             let inner_ev = MarmotAppEvent::new(
                 self.pubkey_hex.clone(),
@@ -2679,7 +3641,9 @@ impl MdkAccountSession {
                 Vec::new(),
                 BASE64_STANDARD.encode(&owed.content),
             );
-            let carrier_bytes = inner_ev.id.as_bytes().to_vec();
+            let Ok(carrier_bytes) = hex::decode(&inner_ev.id) else {
+                continue;
+            };
             let Ok(payload) = inner_ev.encode() else {
                 continue;
             };
@@ -2697,19 +3661,26 @@ impl MdkAccountSession {
                 e.send(SendIntent::AppMessage {
                     group_id: device_group_id.clone(),
                     payload,
-                    expected_epoch: None,
+                    expected_epoch: Some(pin),
                     only_to_members: None,
                 })
                 .map_err(|err| err.to_string())
             }) {
                 Ok(SendResult::ApplicationMessage { msg, .. }) => {
                     if let Ok(outer_ev) = transport_message_to_nostr_event(&msg) {
+                        let outer_event_id_hex = outer_ev.id.to_hex();
+                        self.in_flight_sibling_welcome_carriers
+                            .insert(carrier_bytes.clone());
                         effects
                             .auto_app_messages
                             .push((outer_ev, group_relays.clone()));
-                        if let Ok(engine) = self.engine() {
-                            let _ = engine.sibling_welcome_delivered(&owed.id, &carrier_bytes);
-                        }
+                        effects
+                            .auto_sibling_welcome_carriers
+                            .push(MarmotSiblingWelcomeCarrierRef {
+                                outer_event_id_hex,
+                                owed_id_hex: hex::encode(owed.id.as_slice()),
+                                carrier_hex: hex::encode(&carrier_bytes),
+                            });
                     } else if let Ok(engine) = self.engine() {
                         let _ = engine.sibling_welcome_send_failed(&owed.id, &carrier_bytes);
                     }
@@ -3060,9 +4031,6 @@ impl MdkAccountSession {
         let rt_ref = blob
             .to_reference(available_until)
             .map_err(|e| format!("failed building RatchetTreeReference: {e}"))?;
-        let _ = self
-            .storage
-            .release_ratchet_tree_blob(&blob_sha256, now_secs, available_until);
 
         let raw_welcomes = match send_result {
             SendResult::FoundingGroupCreated { welcomes } => welcomes,
@@ -3909,6 +4877,9 @@ impl MdkAccountSession {
         if let Some(opt_url) = avatar_url {
             match opt_url {
                 Some(url) if !url.trim().is_empty() => {
+                    let trimmed_url = url.trim();
+                    reject_unsafe_group_avatar_contact_url(trimmed_url)
+                        .map_err(|e| format!("unsafe 0x8007 group avatar URL rejected: {e}"))?;
                     let dim_bytes = avatar_dim
                         .map(|s| s.into_bytes())
                         .unwrap_or_default();
@@ -3916,7 +4887,7 @@ impl MdkAccountSession {
                         .and_then(|b64| BASE64_STANDARD.decode(b64.as_bytes()).ok())
                         .unwrap_or_default();
                     let encoded = encode_group_avatar_url_v1(&GroupAvatarUrlV1 {
-                        url: url.trim().to_string(),
+                        url: trimmed_url.to_string(),
                         dim: dim_bytes,
                         thumbhash: thumb_bytes,
                     })
@@ -4237,7 +5208,7 @@ impl MdkAccountSession {
                                 ratchet_tree_urls: urls,
                                 ratchet_tree_sha256_hex: Some(hex::encode(rt_ref.blob_sha256)),
                                 ratchet_tree_size: Some(rt_ref.blob_size),
-                                is_rejoin: false,
+                                is_rejoin: self.storage.get_group(&group_id).is_ok(),
                                 created_at: now_secs,
                             };
                             let persisted = StoredPendingRatchetTreeWelcome {
@@ -4391,6 +5362,77 @@ impl MdkAccountSession {
         Ok((normalized, gift_wrap_json, token_b64))
     }
 
+    /// Inspect an unwrapped stored rejoin Welcome using
+    /// `Engine::inspect_rejoin_welcome_for_ratchet_tree_fetch` so the host can
+    /// fetch any `0xF2E1` external ratchet-tree blob before confirming rejoin.
+    pub fn inspect_rejoin_welcome_ratchet_tree(
+        &self,
+        welcome_id_hex: &str,
+        rejoin_unwrapped: MarmotRejoinUnwrapped,
+    ) -> Result<(bool, Vec<String>, Option<String>), String> {
+        let normalized = welcome_id_hex.trim().to_ascii_lowercase();
+        let wid_bytes = hex::decode(&normalized)
+            .map_err(|e| format!("invalid welcome_id_hex `{normalized}`: {e}"))?;
+        let wid = MessageId::new(wid_bytes);
+        let token_bytes = BASE64_STANDARD
+            .decode(rejoin_unwrapped.local_state_token_b64.as_bytes())
+            .map_err(|e| format!("invalid local_state_token_b64: {e}"))?;
+        let stored_msg = self
+            .engine()?
+            .stored_welcome(&wid, &token_bytes)
+            .map_err(|e| format!("stored_welcome failed: {e}"))?;
+        let gift_wrap = Event::from_json(&rejoin_unwrapped.gift_wrap_json)
+            .map_err(|e| format!("invalid rejoin gift_wrap_json: {e}"))?;
+        let seal_content = Event::from_json(&rejoin_unwrapped.seal_json)
+            .ok()
+            .map(|ev| ev.content);
+        let pre_signer = Arc::new(PreDecryptedMarmotSigner::for_gift_wrap(
+            self.pubkey,
+            gift_wrap.content.clone(),
+            rejoin_unwrapped.seal_json,
+            seal_content,
+            rejoin_unwrapped.rumor_json,
+        ));
+        let clock: Arc<dyn WallClock> =
+            Arc::new(PinnableWallClock::pinned(self.last_known_now_secs));
+        let sealer = NostrInboxSealer::new(pre_signer, clock)
+            .with_welcome_wrap_key_source(Arc::new(self.storage.clone()))
+            .with_welcome_receive_policy(WelcomeReceivePolicy::Transitional);
+        let opened = futures::executor::block_on(sealer.open_account_gift_wrap(&stored_msg))
+            .map_err(|e| format!("MDK open_account_gift_wrap for rejoin inspect failed: {e}"))?;
+        let peeled = match opened {
+            AccountGiftWrap::Welcome(peeled, _) => *peeled,
+            _ => return Err("stored rejoin gift wrap did not unseal as a Welcome".to_string()),
+        };
+        let rt_ref_opt = match &peeled.content {
+            PeeledContent::Welcome {
+                ratchet_tree_reference,
+                ..
+            } => ratchet_tree_reference.clone(),
+            _ => None,
+        };
+        let Some(rt_ref) = rt_ref_opt else {
+            return Ok((false, Vec::new(), None));
+        };
+        let inspection = self
+            .engine()?
+            .inspect_rejoin_welcome_for_ratchet_tree_fetch(&stored_msg, &peeled)
+            .map_err(|e| format!("inspect_rejoin_welcome_for_ratchet_tree_fetch failed: {e}"))?;
+        match inspection {
+            RatchetTreeFetchInspection::Ready { .. } => {
+                let urls: Vec<String> = rt_ref
+                    .locators
+                    .iter()
+                    .map(|loc| loc.value.clone())
+                    .collect();
+                Ok((true, urls, Some(hex::encode(rt_ref.blob_sha256))))
+            }
+            other => Err(format!(
+                "rejoin external ratchet-tree Welcome not ready: {other:?}"
+            )),
+        }
+    }
+
     pub fn accept_pending_welcome(
         &mut self,
         welcome_id_hex: &str,
@@ -4457,10 +5499,42 @@ impl MdkAccountSession {
             )
             .map_err(|e| format!("ratchet-tree blob verification failed: {e}"))?;
 
-            let gid = self
-                .engine_mut()?
-                .join_welcome_with_ratchet_tree(pending.msg, pending.peeled, Some(&tree_tls))
-                .map_err(|e| format!("join_welcome_with_ratchet_tree failed: {e}"))?;
+            let join_res = self.engine_mut()?.join_welcome_with_ratchet_tree(
+                pending.msg.clone(),
+                pending.peeled.clone(),
+                Some(&tree_tls),
+            );
+            let gid = match join_res {
+                Ok(gid) => gid,
+                Err(EngineError::InvalidTransition(ref t))
+                    if t.from == "ActiveMember" && t.to == "JoinWelcome" =>
+                {
+                    // Explicit user acceptance of a `0xF2E1` Welcome targeting an
+                    // existing group: MDK just recorded the rejoin offer token, so
+                    // complete the consented rejoin immediately with the verified tree.
+                    let token = self
+                        .storage
+                        .list_welcomes()
+                        .map_err(|e| format!("failed listing rejoin offer: {e}"))?
+                        .into_iter()
+                        .find(|w| w.message_id == pending.msg.id)
+                        .and_then(|w| w.rejoin.map(|r| r.local_state_token))
+                        .ok_or_else(|| {
+                            "rejoin confirmation required but stored offer missing".to_string()
+                        })?;
+                    self.engine_mut()?
+                        .confirm_group_rejoin_with_ratchet_tree(
+                            &pending.msg.id,
+                            &token,
+                            pending.peeled,
+                            Some(&tree_tls),
+                        )
+                        .map_err(|e| format!("confirm_group_rejoin_with_ratchet_tree failed: {e}"))?
+                }
+                Err(e) => {
+                    return Err(format!("join_welcome_with_ratchet_tree failed: {e}"));
+                }
+            };
             self.pending_ratchet_tree_welcomes.remove(&normalized);
             let _ = self.storage.remove_pending_ratchet_tree_welcome(&normalized);
             let _ = self.storage.mark_welcome_handled(normalized);
@@ -4550,8 +5624,10 @@ impl MdkAccountSession {
             };
             let inspection = self
                 .engine()?
-                .inspect_welcome_for_ratchet_tree_fetch(&stored_msg, &peeled)
-                .map_err(|e| format!("rejoin inspect_welcome_for_ratchet_tree_fetch failed: {e}"))?;
+                .inspect_rejoin_welcome_for_ratchet_tree_fetch(&stored_msg, &peeled)
+                .map_err(|e| {
+                    format!("rejoin inspect_rejoin_welcome_for_ratchet_tree_fetch failed: {e}")
+                })?;
             let tree_key = match inspection {
                 RatchetTreeFetchInspection::Ready { tree_key, .. } => tree_key,
                 other => {
@@ -5124,7 +6200,8 @@ impl MdkAccountSession {
             })
             .collect();
 
-        let effects = self.drain_effects(now_secs)?;
+        let mut effects = self.drain_effects(now_secs)?;
+        self.retry_stashed_sibling_welcomes(now_secs, &mut effects);
         let partition_ops = self
             .storage
             .take_dirty_partition_ops()
@@ -5566,8 +6643,11 @@ impl MdkAccountSession {
             };
             let partition_ops = if let Some(ref link) = linked_for_expect {
                 // Persist `DeviceGroupWelcomeExpectation` BEFORE returning `Confirm (455)`.
-                self.persist_device_group_welcome_expectation(link, now_secs)?
+                let ops = self.persist_device_group_welcome_expectation(link, now_secs)?;
+                self.pairing_new = None;
+                ops
             } else if is_ended {
+                self.pairing_new = None;
                 self.withdraw_pending_device_group_expectation()
             } else {
                 Vec::new()
@@ -5812,6 +6892,7 @@ impl MdkAccountSession {
                     // Persist `DeviceGroupWelcomeExpectation` BEFORE publishing `Confirm (455)`.
                     let partition_ops =
                         self.persist_device_group_welcome_expectation(&link, now_secs)?;
+                    self.pairing_new = None;
                     let msg = PairingMessage::Confirm(confirm);
                     return Ok((
                         Some(MarmotPairingStatus {

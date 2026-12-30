@@ -315,8 +315,9 @@ fn build_marmot_rows(
             }
         } else if let Some(ref url) = g.avatar_url
             && !url.trim().is_empty()
+            && crate::utils::validation::is_public_media_url(url.trim())
         {
-            UnifiedChatAvatar::ImageUrl(url.clone())
+            UnifiedChatAvatar::ImageUrl(url.trim().to_string())
         } else if is_one_to_one {
             UnifiedChatAvatar::SingleUser(other_members[0].clone())
         } else if !other_members.is_empty() {
@@ -700,6 +701,62 @@ mod tests {
             crate::stores::social::marmot_store::reset();
             dms::clear_caches();
             auth_store::AUTH_STATE.write().pubkey = None;
+        });
+    }
+
+    #[test]
+    fn marmot_avatar_url_rejects_ssrf_and_non_https_in_unified_rows() {
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let rt = vdom.runtime();
+        let _guard = dioxus::core::RuntimeGuard::new(rt.clone());
+        rt.in_scope(dioxus::core::ScopeId::ROOT, || {
+            let me = "11".repeat(32);
+            let prefs = dms::DmPrefsData::default();
+            let empty_reads: HashMap<String, u64> = HashMap::new();
+            let empty_drafts: HashMap<String, String> = HashMap::new();
+
+            let mut safe_group = sample_group("g_safe");
+            safe_group.avatar_url = Some("https://cdn.example.com/group.webp".to_string());
+
+            let bad_urls = [
+                "http://cdn.example.com/group.webp",
+                "https://127.0.0.1/group.png",
+                "https://localhost/group.png",
+                "https://10.0.0.1/group.png",
+                "https://169.254.169.254/latest/meta-data",
+                "https://[::ffff:127.0.0.1]/group.png",
+                "https://user:pass@cdn.example.com/group.png",
+                "javascript:alert(1)",
+                "data:image/png;base64,AA==",
+            ];
+            let mut groups = vec![safe_group];
+            for (i, url) in bad_urls.iter().enumerate() {
+                let mut g = sample_group(&format!("g_bad_{i}"));
+                g.avatar_url = Some((*url).to_string());
+                groups.push(g);
+            }
+            *MARMOT_GROUPS.write() = groups;
+
+            let rows = build_marmot_rows(&me, &prefs, &empty_reads, &empty_drafts);
+            let safe_row = rows
+                .iter()
+                .find(|r| r.id == UnifiedChatId::Marmot("g_safe".to_string()))
+                .expect("safe row present");
+            assert_eq!(
+                safe_row.avatar,
+                UnifiedChatAvatar::ImageUrl("https://cdn.example.com/group.webp".to_string())
+            );
+
+            for (i, url) in bad_urls.iter().enumerate() {
+                let bad_row = rows
+                    .iter()
+                    .find(|r| r.id == UnifiedChatId::Marmot(format!("g_bad_{i}")))
+                    .expect("bad row present");
+                assert!(
+                    !matches!(bad_row.avatar, UnifiedChatAvatar::ImageUrl(_)),
+                    "unsafe avatar_url {url} must not project to ImageUrl"
+                );
+            }
         });
     }
 }

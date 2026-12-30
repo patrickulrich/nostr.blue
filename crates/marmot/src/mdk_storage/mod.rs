@@ -19,7 +19,7 @@ use nostrblue_protocol::marmot_types::{LoadedMarmotPartitions, StoragePartitionO
 use openmls_impl::PartitionedOpenMlsStorage;
 use partitions::{
     AccountPartition, GroupAnchorsPartition, GroupPartition, StoredPendingRatchetTreeWelcome,
-    StoredSiblingKeyPackage, decode_partition, encode_partition,
+    StoredSiblingKeyPackage, StoredStashedSiblingWelcome, decode_partition, encode_partition,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -301,30 +301,6 @@ impl MarmotEngineStorage {
             })?;
             state.account = decode_partition::<AccountPartition>(&bytes)?;
         }
-        for (gid_hex, grp_b64) in &loaded.groups {
-            if grp_b64.is_empty() {
-                continue;
-            }
-            let gid = hex::decode(gid_hex).map_err(|e| {
-                StorageError::Serialization(format!("invalid group partition id `{gid_hex}`: {e}"))
-            })?;
-            let bytes = BASE64_STANDARD.decode(grp_b64.as_bytes()).map_err(|e| {
-                StorageError::Serialization(format!(
-                    "invalid base64 group partition `{gid_hex}`: {e}"
-                ))
-            })?;
-            let mut partition = decode_partition::<GroupPartition>(&bytes)?;
-            // Migrate any legacy inline snapshots/checkpoints into the split
-            // `group_anchors` partition seamlessly on load.
-            if !partition.snapshots.is_empty() || !partition.checkpoints.is_empty() {
-                let anchors = state.group_anchors.entry(gid.clone()).or_default();
-                anchors.snapshots.extend(std::mem::take(&mut partition.snapshots));
-                anchors
-                    .checkpoints
-                    .extend(std::mem::take(&mut partition.checkpoints));
-            }
-            state.groups.insert(gid, partition);
-        }
         for (gid_hex, anchors_b64) in &loaded.group_anchors {
             if anchors_b64.is_empty() {
                 continue;
@@ -343,6 +319,35 @@ impl MarmotEngineStorage {
                 })?;
             let anchors = decode_partition::<GroupAnchorsPartition>(&bytes)?;
             state.group_anchors.insert(gid, anchors);
+        }
+        for (gid_hex, grp_b64) in &loaded.groups {
+            if grp_b64.is_empty() {
+                continue;
+            }
+            let gid = hex::decode(gid_hex).map_err(|e| {
+                StorageError::Serialization(format!("invalid group partition id `{gid_hex}`: {e}"))
+            })?;
+            let bytes = BASE64_STANDARD.decode(grp_b64.as_bytes()).map_err(|e| {
+                StorageError::Serialization(format!(
+                    "invalid base64 group partition `{gid_hex}`: {e}"
+                ))
+            })?;
+            let mut partition = decode_partition::<GroupPartition>(&bytes)?;
+            // Migrate any legacy inline snapshots/checkpoints into the split
+            // `group_anchors` partition without overwriting existing anchor
+            // entries, and mark both partitions dirty so migration persists.
+            if !partition.snapshots.is_empty() || !partition.checkpoints.is_empty() {
+                let anchors = state.group_anchors.entry(gid.clone()).or_default();
+                for (name, snap) in std::mem::take(&mut partition.snapshots) {
+                    anchors.snapshots.entry(name).or_insert(snap);
+                }
+                for (cp_id, cp) in std::mem::take(&mut partition.checkpoints) {
+                    anchors.checkpoints.entry(cp_id).or_insert(cp);
+                }
+                state.mark_group_anchors_dirty(&gid);
+                state.mark_group_dirty(&gid);
+            }
+            state.groups.insert(gid, partition);
         }
         let inner = Arc::new(Mutex::new(state));
         let mls = PartitionedOpenMlsStorage::new_shared(inner.clone());
@@ -639,8 +644,98 @@ impl MarmotEngineStorage {
         Ok(())
     }
 
+    pub fn list_stashed_sibling_welcomes(&self) -> StorageResult<Vec<StoredStashedSiblingWelcome>> {
+        let state = self.lock()?;
+        let mut out: Vec<StoredStashedSiblingWelcome> = state
+            .account
+            .stashed_sibling_welcomes
+            .values()
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            (a.received_at, a.created_at, &a.message_id_hex).cmp(&(
+                b.received_at,
+                b.created_at,
+                &b.message_id_hex,
+            ))
+        });
+        Ok(out)
+    }
+
+    pub fn get_stashed_sibling_welcome(
+        &self,
+        message_id_hex: &str,
+    ) -> StorageResult<Option<StoredStashedSiblingWelcome>> {
+        let state = self.lock()?;
+        Ok(state
+            .account
+            .stashed_sibling_welcomes
+            .get(&message_id_hex.trim().to_ascii_lowercase())
+            .cloned())
+    }
+
+    pub fn put_stashed_sibling_welcome(
+        &self,
+        entry: StoredStashedSiblingWelcome,
+    ) -> StorageResult<bool> {
+        const MAX_STASHED_SIBLING_WELCOMES: usize = 64;
+        let mut state = self.lock()?;
+        state.ensure_writable()?;
+        let key = entry.message_id_hex.trim().to_ascii_lowercase();
+        if !state.account.stashed_sibling_welcomes.contains_key(&key)
+            && state.account.stashed_sibling_welcomes.len() >= MAX_STASHED_SIBLING_WELCOMES
+        {
+            let oldest_held = state
+                .account
+                .stashed_sibling_welcomes
+                .values()
+                .filter(|v| v.held_group_id_hex.is_some())
+                .min_by(|a, b| {
+                    (a.received_at, a.created_at, &a.message_id_hex).cmp(&(
+                        b.received_at,
+                        b.created_at,
+                        &b.message_id_hex,
+                    ))
+                })
+                .map(|v| v.message_id_hex.clone());
+            let Some(evict_key) = oldest_held else {
+                return Ok(false);
+            };
+            state.save_account_for_tx();
+            state.account.stashed_sibling_welcomes.remove(&evict_key);
+        } else {
+            state.save_account_for_tx();
+        }
+        let mut normalized = entry;
+        normalized.message_id_hex = key.clone();
+        state
+            .account
+            .stashed_sibling_welcomes
+            .insert(key, normalized);
+        state.mark_account_dirty();
+        Ok(true)
+    }
+
+    pub fn remove_stashed_sibling_welcome(&self, message_id_hex: &str) -> StorageResult<bool> {
+        let mut state = self.lock()?;
+        state.ensure_writable()?;
+        let key = message_id_hex.trim().to_ascii_lowercase();
+        if !state.account.stashed_sibling_welcomes.contains_key(&key) {
+            return Ok(false);
+        }
+        state.save_account_for_tx();
+        state.account.stashed_sibling_welcomes.remove(&key);
+        state.mark_account_dirty();
+        Ok(true)
+    }
+
     /// Drain dirty partition ops ready for encrypted commit to SQLite (Native)
     /// or IndexedDB `STORE_BLOBS` (Web WASM).
+    ///
+    /// Dirty flags are cleared only after every partition encodes cleanly; if
+    /// external persistence later fails, callers MUST invoke
+    /// [`Self::restore_dirty_from_ops`] so unpersisted state is re-exported on
+    /// the next commit.
     pub fn take_dirty_partition_ops(&self) -> StorageResult<Vec<StoragePartitionOp>> {
         let mut state = self.lock()?;
         if !state.tx_stack.is_empty() {
@@ -652,53 +747,90 @@ impl MarmotEngineStorage {
             ops.push(StoragePartitionOp::PutAccount {
                 bytes_b64: BASE64_STANDARD.encode(&bytes),
             });
-            state.dirty_account = false;
         }
-        let dirty_gids: Vec<Vec<u8>> = std::mem::take(&mut state.dirty_groups)
-            .into_iter()
-            .collect();
-        for gid in dirty_gids {
-            if let Some(partition) = state.groups.get(&gid) {
+        for gid in &state.dirty_groups {
+            if let Some(partition) = state.groups.get(gid) {
                 let bytes = encode_partition(partition)?;
                 ops.push(StoragePartitionOp::PutGroup {
-                    group_id_hex: hex::encode(&gid),
+                    group_id_hex: hex::encode(gid),
                     bytes_b64: BASE64_STANDARD.encode(&bytes),
                 });
             }
         }
-        let deleted_gids: Vec<Vec<u8>> = std::mem::take(&mut state.deleted_groups)
-            .into_iter()
-            .collect();
-        for gid in deleted_gids {
-            if !state.groups.contains_key(&gid) {
+        for gid in &state.deleted_groups {
+            if !state.groups.contains_key(gid) {
                 ops.push(StoragePartitionOp::DeleteGroup {
-                    group_id_hex: hex::encode(&gid),
+                    group_id_hex: hex::encode(gid),
                 });
             }
         }
-        let dirty_anchor_gids: Vec<Vec<u8>> = std::mem::take(&mut state.dirty_group_anchors)
-            .into_iter()
-            .collect();
-        for gid in dirty_anchor_gids {
-            if let Some(anchors) = state.group_anchors.get(&gid) {
+        for gid in &state.dirty_group_anchors {
+            if let Some(anchors) = state.group_anchors.get(gid) {
                 let bytes = encode_partition(anchors)?;
                 ops.push(StoragePartitionOp::PutGroupAnchors {
-                    group_id_hex: hex::encode(&gid),
+                    group_id_hex: hex::encode(gid),
                     bytes_b64: BASE64_STANDARD.encode(&bytes),
                 });
             }
         }
-        let deleted_anchor_gids: Vec<Vec<u8>> = std::mem::take(&mut state.deleted_group_anchors)
-            .into_iter()
-            .collect();
-        for gid in deleted_anchor_gids {
-            if !state.group_anchors.contains_key(&gid) {
+        for gid in &state.deleted_group_anchors {
+            if !state.group_anchors.contains_key(gid) {
                 ops.push(StoragePartitionOp::DeleteGroupAnchors {
-                    group_id_hex: hex::encode(&gid),
+                    group_id_hex: hex::encode(gid),
                 });
             }
         }
+        state.dirty_account = false;
+        state.dirty_groups.clear();
+        state.deleted_groups.clear();
+        state.dirty_group_anchors.clear();
+        state.deleted_group_anchors.clear();
         Ok(ops)
+    }
+
+    /// Re-mark partitions dirty after an external `commit_partition_ops` write
+    /// failure so unpersisted mutations are never lost on subsequent commits.
+    pub fn restore_dirty_from_ops(&self, ops: &[StoragePartitionOp]) -> StorageResult<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let mut state = self.lock()?;
+        for op in ops {
+            match op {
+                StoragePartitionOp::PutAccount { .. } => {
+                    state.mark_account_dirty();
+                }
+                StoragePartitionOp::PutGroup { group_id_hex, .. } => {
+                    if let Ok(gid) = hex::decode(group_id_hex)
+                        && state.groups.contains_key(&gid)
+                    {
+                        state.mark_group_dirty(&gid);
+                    }
+                }
+                StoragePartitionOp::DeleteGroup { group_id_hex } => {
+                    if let Ok(gid) = hex::decode(group_id_hex)
+                        && !state.groups.contains_key(&gid)
+                    {
+                        state.mark_group_deleted(&gid);
+                    }
+                }
+                StoragePartitionOp::PutGroupAnchors { group_id_hex, .. } => {
+                    if let Ok(gid) = hex::decode(group_id_hex)
+                        && state.group_anchors.contains_key(&gid)
+                    {
+                        state.mark_group_anchors_dirty(&gid);
+                    }
+                }
+                StoragePartitionOp::DeleteGroupAnchors { group_id_hex } => {
+                    if let Ok(gid) = hex::decode(group_id_hex)
+                        && !state.group_anchors.contains_key(&gid)
+                    {
+                        state.mark_group_anchors_deleted(&gid);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Export all currently stored partitions (used when bootstrapping persistence).

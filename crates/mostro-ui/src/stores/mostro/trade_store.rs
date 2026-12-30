@@ -1129,14 +1129,14 @@ pub fn get_trade_tracked(order_id: &str) -> Option<Trade> {
     TRADE_REGISTRY.resolve().get_tracked(order_id)
 }
 
-/// Encrypt/decrypt local trade cache using the local Mostro identity key
-/// (failing closed when keys are absent — never writing plaintext trade PII).
-fn encrypt_trades_cache(trades: &[Trade]) -> Option<String> {
+fn encrypt_trades_cache_with_keys(
+    trades: &[Trade],
+    storage_keys: &nostr::key::Keys,
+) -> Option<String> {
     let json = serde_json::to_string(trades).ok()?;
-    let mostro_keys = super::keys::try_get()?;
-    let pk = mostro_keys.identity_keys.public_key();
+    let pk = storage_keys.public_key();
     let ct = nostr::nips::nip44::encrypt(
-        mostro_keys.identity_keys.secret_key(),
+        storage_keys.secret_key(),
         &pk,
         &json,
         nostr::nips::nip44::Version::V2,
@@ -1145,12 +1145,51 @@ fn encrypt_trades_cache(trades: &[Trade]) -> Option<String> {
     Some(format!("{TRADES_CIPHERTEXT_PREFIX}{ct}"))
 }
 
-fn decrypt_trades_cache(raw: &str) -> Option<Vec<Trade>> {
+fn decrypt_trades_cache_with_keys(
+    raw: &str,
+    storage_keys: &nostr::key::Keys,
+    legacy_identity_keys: Option<&nostr::key::Keys>,
+) -> Option<Vec<Trade>> {
     if let Some(ct) = raw.strip_prefix(TRADES_CIPHERTEXT_PREFIX) {
+        let storage_pk = storage_keys.public_key();
+        if let Ok(pt) = nostr::nips::nip44::decrypt(storage_keys.secret_key(), &storage_pk, ct)
+            && let Ok(parsed) = serde_json::from_str(&pt)
+        {
+            return Some(parsed);
+        }
+        // Fallback for pre-fix caches written under epoch-bound `identity_keys`
+        // when `identity_epoch > 0`.
+        if let Some(id_keys) = legacy_identity_keys
+            && id_keys.public_key() != storage_pk
+        {
+            let id_pk = id_keys.public_key();
+            if let Ok(pt) = nostr::nips::nip44::decrypt(id_keys.secret_key(), &id_pk, ct) {
+                return serde_json::from_str(&pt).ok();
+            }
+        }
+        None
+    } else {
+        // One-time migration path for pre-Phase-8 plaintext cache entries.
+        serde_json::from_str(raw).ok()
+    }
+}
+
+/// Encrypt/decrypt local trade cache using the stable epoch-0 Mostro
+/// `storage_keys` (failing closed when keys are absent — never writing
+/// plaintext trade PII).
+fn encrypt_trades_cache(trades: &[Trade]) -> Option<String> {
+    let mostro_keys = super::keys::try_get()?;
+    encrypt_trades_cache_with_keys(trades, &mostro_keys.storage_keys)
+}
+
+fn decrypt_trades_cache(raw: &str) -> Option<Vec<Trade>> {
+    if raw.starts_with(TRADES_CIPHERTEXT_PREFIX) {
         let mostro_keys = super::keys::try_get()?;
-        let pk = mostro_keys.identity_keys.public_key();
-        let pt = nostr::nips::nip44::decrypt(mostro_keys.identity_keys.secret_key(), &pk, ct).ok()?;
-        serde_json::from_str(&pt).ok()
+        decrypt_trades_cache_with_keys(
+            raw,
+            &mostro_keys.storage_keys,
+            Some(&mostro_keys.identity_keys),
+        )
     } else {
         // One-time migration path for pre-Phase-8 plaintext cache entries.
         serde_json::from_str(raw).ok()
@@ -2154,5 +2193,45 @@ pub mod tests {
             &TradeStatus::PaymentFailed,
             false,
         ));
+    }
+
+    #[test]
+    fn trades_cache_uses_stable_storage_keys_with_legacy_identity_fallback() {
+        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
+        let storage_keys = nostr::key::Keys::generate();
+        let epoch1_identity = nostr::key::Keys::generate();
+        let sample = vec![Trade::new_pending(
+            "33333333-3333-3333-3333-333333333333".to_string(),
+            "daemon".to_string(),
+            "maker".to_string(),
+            TradeRole::Maker,
+            "sell".to_string(),
+            "50".to_string(),
+            "USD".to_string(),
+            Some(50_000),
+            0.0,
+            vec!["SEPA".to_string()],
+            Some(1),
+        )];
+
+        // Primary path: encrypt under stable storage_keys; decrypt succeeds even
+        // when identity_keys differs (epoch >= 1).
+        let ct = encrypt_trades_cache_with_keys(&sample, &storage_keys).expect("encrypt");
+        assert!(ct.starts_with(TRADES_CIPHERTEXT_PREFIX));
+        let decrypted =
+            decrypt_trades_cache_with_keys(&ct, &storage_keys, Some(&epoch1_identity))
+                .expect("decrypt with storage_keys");
+        assert_eq!(decrypted, sample);
+        // Must NOT be encrypted under epoch1_identity.
+        assert!(decrypt_trades_cache_with_keys(&ct, &epoch1_identity, None).is_none());
+
+        // Legacy fallback: a pre-fix cache encrypted under epoch1_identity still decrypts.
+        let legacy_ct =
+            encrypt_trades_cache_with_keys(&sample, &epoch1_identity).expect("legacy encrypt");
+        let recovered =
+            decrypt_trades_cache_with_keys(&legacy_ct, &storage_keys, Some(&epoch1_identity))
+                .expect("legacy identity fallback");
+        assert_eq!(recovered, sample);
     }
 }

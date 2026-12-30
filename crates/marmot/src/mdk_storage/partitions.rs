@@ -441,6 +441,20 @@ pub struct StoredSiblingKeyPackage {
     pub not_after: u64,
 }
 
+/// Durable stashed `kind 461` sibling Welcome awaiting either chat copy
+/// removal/unrecoverable (`held_group_id_hex.is_some()`) or external `0xF2E1`
+/// ratchet-tree blob fetch before joining.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredStashedSiblingWelcome {
+    pub message_id_hex: String,
+    pub raw_content: Vec<u8>,
+    pub created_at: u64,
+    #[serde(default)]
+    pub received_at: u64,
+    #[serde(default)]
+    pub held_group_id_hex: Option<String>,
+}
+
 /// Account-wide partition serialized atomically when account-scoped records change.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AccountPartition {
@@ -517,6 +531,10 @@ pub struct AccountPartition {
     /// `kind 460`, keyed by lowercase sender `DeviceSlotId` hex.
     #[serde(default)]
     pub received_sibling_key_packages: BTreeMap<String, Vec<StoredSiblingKeyPackage>>,
+    /// Durable stashed `kind 461` sibling Welcomes (`Held` or awaiting `0xF2E1`
+    /// ratchet-tree blob fetch), keyed by lowercase carrier message ID hex.
+    #[serde(default)]
+    pub stashed_sibling_welcomes: BTreeMap<String, StoredStashedSiblingWelcome>,
 }
 
 impl Default for AccountPartition {
@@ -554,6 +572,7 @@ impl Default for AccountPartition {
             group_sync_cursors: BTreeMap::new(),
             trusted_device_group_id_hex: None,
             received_sibling_key_packages: BTreeMap::new(),
+            stashed_sibling_welcomes: BTreeMap::new(),
         }
     }
 }

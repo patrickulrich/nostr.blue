@@ -21,6 +21,9 @@
 //!   session, so a route that deep-links in during boot waits for the blob
 //!   instead of racing it.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "mostro")]
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use dioxus::prelude::*;
@@ -59,8 +62,15 @@ pub const SETTLE_WAIT: Duration = Duration::from_secs(60);
 pub async fn load_preferences() {
     let generation = crate::stores::auth_store::session_generation();
     let main = load_slot::<UserPrefsBlob>().await;
+    if !crate::stores::auth_store::session_current(generation) {
+        return;
+    }
     if let Some(port) = nostrblue_core::lifecycle::mostro_runtime_port() {
         port.load_and_migrate_prefs().await;
+    }
+    #[cfg(feature = "mostro")]
+    if crate::stores::auth_store::session_current(generation) {
+        mark_post_login_prefs_done(generation);
     }
     // A superseded pipeline leaves the fallbacks to the one replacing it.
     if !crate::stores::auth_store::session_current(generation) {
@@ -164,17 +174,129 @@ pub async fn resolve_terms_acceptance(
     Ok(accepted || blob_says_accepted())
 }
 
+// ─── Post-login phase & Mostro lazy-bootstrap coordination ───────────────
+
+/// Sentinel meaning "no post-login pipeline active / no phase completed yet".
+/// Uses `u64::MAX` rather than `0` because unit tests start at generation `0`.
+const NO_SESSION_GEN: u64 = u64::MAX;
+
+static POST_LOGIN_ACTIVE_GEN: AtomicU64 = AtomicU64::new(NO_SESSION_GEN);
+#[cfg(feature = "mostro")]
+static POST_LOGIN_PREFS_DONE_GEN: AtomicU64 = AtomicU64::new(NO_SESSION_GEN);
+#[cfg(feature = "mostro")]
+static POST_LOGIN_MOSTRO_HANDOFF_DONE_GEN: AtomicU64 = AtomicU64::new(NO_SESSION_GEN);
+#[cfg(feature = "mostro")]
+static MOSTRO_LOAD_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// Record that `run_post_login_init` has started for `generation`.
+pub(crate) fn mark_post_login_started(generation: u64) {
+    POST_LOGIN_ACTIVE_GEN.store(generation, Ordering::Release);
+}
+
+#[cfg(feature = "mostro")]
+fn mark_post_login_prefs_done(generation: u64) {
+    POST_LOGIN_PREFS_DONE_GEN.store(generation, Ordering::Release);
+}
+
+/// Record that `login_post_lists` has passed its Mostro handoff for `generation`.
+#[cfg(feature = "mostro")]
+pub(crate) fn mark_post_login_mostro_handoff_done(generation: u64) {
+    POST_LOGIN_MOSTRO_HANDOFF_DONE_GEN.store(generation, Ordering::Release);
+}
+
+fn clear_post_login_active(generation: u64) {
+    let _ = POST_LOGIN_ACTIVE_GEN.compare_exchange(
+        generation,
+        NO_SESSION_GEN,
+        Ordering::AcqRel,
+        Ordering::Relaxed,
+    );
+}
+
+#[cfg(feature = "mostro")]
+pub(crate) fn is_post_login_active_for(generation: u64) -> bool {
+    POST_LOGIN_ACTIVE_GEN.load(Ordering::Acquire) == generation
+}
+
+#[cfg(feature = "mostro")]
+pub(crate) fn is_post_login_prefs_done_for(generation: u64) -> bool {
+    POST_LOGIN_PREFS_DONE_GEN.load(Ordering::Acquire) == generation
+}
+
+#[cfg(feature = "mostro")]
+pub(crate) fn is_post_login_mostro_handoff_done_for(generation: u64) -> bool {
+    POST_LOGIN_MOSTRO_HANDOFF_DONE_GEN.load(Ordering::Acquire) == generation
+}
+
+/// RAII guard tracking an in-flight Mostro preference load (including a
+/// deferred lazy bootstrap task) so [`SettleOnExit`] does not overwrite
+/// `MOSTRO_SLOT` from `Loading` to `Failed` while the load is still running.
+#[cfg(feature = "mostro")]
+pub(crate) struct MostroLoadInFlightGuard;
+
+#[cfg(feature = "mostro")]
+impl MostroLoadInFlightGuard {
+    pub(crate) fn enter() -> Self {
+        MOSTRO_LOAD_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+#[cfg(feature = "mostro")]
+impl Drop for MostroLoadInFlightGuard {
+    fn drop(&mut self) {
+        loop {
+            let cur = MOSTRO_LOAD_IN_FLIGHT.load(Ordering::Acquire);
+            if MOSTRO_LOAD_IN_FLIGHT
+                .compare_exchange_weak(
+                    cur,
+                    cur.saturating_sub(1),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                break;
+            }
+        }
+    }
+}
+
+fn is_mostro_load_in_flight() -> bool {
+    #[cfg(feature = "mostro")]
+    {
+        MOSTRO_LOAD_IN_FLIGHT.load(Ordering::Acquire) > 0
+    }
+    #[cfg(not(feature = "mostro"))]
+    {
+        false
+    }
+}
+
+fn should_schedule_mostro_slot() -> bool {
+    #[cfg(feature = "mostro")]
+    {
+        *nostrblue_core::lifecycle::MOSTRO_ACTIVATED.peek()
+            || crate::routes::mostro_split::has_local_mostro_state()
+    }
+    #[cfg(not(feature = "mostro"))]
+    {
+        false
+    }
+}
+
 // ─── "Has the blob loaded yet?" ─────────────────────────────────────────
 
-/// Mark both slots as about to load. Called synchronously when a session's
-/// post-login pipeline is created, so that the question has the answer *not
-/// yet* from the first moment of the session. Without it a slot sits at
-/// `Pending` until its load starts, several relay round-trips into the
-/// pipeline, and a caller would read that as "nothing is loading" and
-/// answer from an older source.
+/// Mark scheduled preference slots as about to load. Called synchronously when
+/// a session's post-login pipeline is created, so that the question has the
+/// answer *not yet* from the first moment of the session. `MOSTRO_SLOT` is only
+/// marked `Loading` when Mostro is active or has local state for this session,
+/// preventing non-Mostro sessions from spuriously settling `MOSTRO_SLOT` to
+/// `Failed` on exit.
 pub fn mark_load_scheduled() {
-    for state in [MAIN_SLOT.load_state, MOSTRO_SLOT.load_state] {
-        *state.write() = Nip78LoadState::Loading;
+    *MAIN_SLOT.load_state.write() = Nip78LoadState::Loading;
+    if should_schedule_mostro_slot() {
+        *MOSTRO_SLOT.load_state.write() = Nip78LoadState::Loading;
     }
 }
 
@@ -182,7 +304,9 @@ pub fn mark_load_scheduled() {
 /// ends without having run their loads (an early exit — no client, no
 /// pubkey). A state left at `Loading` would have every waiter time out and
 /// both retry watchers poll for nothing. Only its own session's states: a
-/// superseded pipeline leaves them to the pipeline that replaced it.
+/// superseded pipeline leaves them to the pipeline that replaced it, and an
+/// active lazy Mostro load holding [`MostroLoadInFlightGuard`] is not clobbered
+/// mid-flight.
 pub(crate) struct SettleOnExit {
     generation: u64,
 }
@@ -195,15 +319,19 @@ impl SettleOnExit {
 
 impl Drop for SettleOnExit {
     fn drop(&mut self) {
+        clear_post_login_active(self.generation);
         if !crate::stores::auth_store::session_current(self.generation) {
             return;
         }
-        for state in [MAIN_SLOT.load_state, MOSTRO_SLOT.load_state] {
-            if state.peek().is_loading() {
-                *state.write() = Nip78LoadState::Failed(
-                    "the session's preference load did not run".to_string(),
-                );
-            }
+        if MAIN_SLOT.load_state.peek().is_loading() {
+            *MAIN_SLOT.load_state.write() = Nip78LoadState::Failed(
+                "the session's preference load did not run".to_string(),
+            );
+        }
+        if MOSTRO_SLOT.load_state.peek().is_loading() && !is_mostro_load_in_flight() {
+            *MOSTRO_SLOT.load_state.write() = Nip78LoadState::Failed(
+                "the session's preference load did not run".to_string(),
+            );
         }
     }
 }
@@ -238,31 +366,71 @@ mod tests {
         runtime.in_scope(dioxus::core::ScopeId::ROOT, f);
     }
 
+    static SETTLE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn a_scheduled_load_is_settled_by_a_pipeline_that_never_reaches_it() {
+        let _guard = SETTLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         with_runtime(|| {
             assert!(matches!(*MAIN_SLOT.load_state.peek(), Nip78LoadState::Pending));
+            assert!(matches!(*MOSTRO_SLOT.load_state.peek(), Nip78LoadState::Pending));
+            let session_gen = crate::stores::auth_store::session_generation();
+            mark_post_login_started(session_gen);
+            mark_load_scheduled();
+            assert!(MAIN_SLOT.load_state.peek().is_loading());
+            // Without Mostro activated/local state, MOSTRO_SLOT is not spuriously
+            // marked Loading/Failed.
+            assert!(matches!(*MOSTRO_SLOT.load_state.peek(), Nip78LoadState::Pending));
+
+            // Without this a route waiting on the blob would wait out its
+            // whole timeout for a load that is never coming.
+            drop(SettleOnExit::new(session_gen));
+            assert!(MAIN_SLOT.load_state.peek().is_failed());
+            assert!(matches!(*MOSTRO_SLOT.load_state.peek(), Nip78LoadState::Pending));
+        });
+    }
+
+    #[cfg(feature = "mostro")]
+    #[test]
+    fn mostro_scheduled_load_settles_on_exit_unless_in_flight() {
+        let _guard = SETTLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        with_runtime(|| {
+            let session_gen = crate::stores::auth_store::session_generation();
+            *nostrblue_core::lifecycle::MOSTRO_ACTIVATED.write() = true;
+            mark_post_login_started(session_gen);
+            assert!(is_post_login_active_for(session_gen));
             mark_load_scheduled();
             assert!(MAIN_SLOT.load_state.peek().is_loading());
             assert!(MOSTRO_SLOT.load_state.peek().is_loading());
 
-            // Without this a route waiting on the blob would wait out its
-            // whole timeout for a load that is never coming.
-            drop(SettleOnExit::new(crate::stores::auth_store::session_generation()));
+            // An active lazy Mostro load holding `MostroLoadInFlightGuard` must
+            // NOT be clobbered to `Failed` when `SettleOnExit` drops mid-flight.
+            let in_flight = MostroLoadInFlightGuard::enter();
+            drop(SettleOnExit::new(session_gen));
+            assert!(!is_post_login_active_for(session_gen));
             assert!(MAIN_SLOT.load_state.peek().is_failed());
+            assert!(
+                MOSTRO_SLOT.load_state.peek().is_loading(),
+                "SettleOnExit must not overwrite in-flight Mostro load to Failed"
+            );
+
+            // Once no Mostro load is in flight, a pipeline exit settles a
+            // lingering Loading state to Failed so waiters do not hang.
+            drop(in_flight);
+            drop(SettleOnExit::new(session_gen));
             assert!(MOSTRO_SLOT.load_state.peek().is_failed());
         });
     }
 
     #[test]
     fn a_superseded_pipeline_leaves_the_states_to_its_successor() {
+        let _guard = SETTLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         with_runtime(|| {
             mark_load_scheduled();
             // A generation that is not the current one.
             let stale = crate::stores::auth_store::session_generation() + 1;
             drop(SettleOnExit::new(stale));
             assert!(MAIN_SLOT.load_state.peek().is_loading());
-            assert!(MOSTRO_SLOT.load_state.peek().is_loading());
         });
     }
 

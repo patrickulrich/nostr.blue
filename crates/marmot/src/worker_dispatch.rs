@@ -59,12 +59,10 @@ pub fn dispatch_worker_request(
             Ok(MarmotWorkerResponse::Init(Box::new(res)))
         }
         MarmotWorkerRequest::ReloadPartitions { loaded, now_secs } => {
-            let pubkey_hex = slot
-                .as_ref()
-                .map(|s| s.identity_pubkey_hex().to_string())
+            let session = slot
+                .as_mut()
                 .ok_or_else(|| "Marmot session not initialized".to_string())?;
-            let (session, init_res) = MdkAccountSession::init(&pubkey_hex, &loaded, now_secs)?;
-            *slot = Some(session);
+            let init_res = session.reload_partitions(&loaded, now_secs)?;
             Ok(MarmotWorkerResponse::Init(Box::new(init_res)))
         }
         MarmotWorkerRequest::Reset => {
@@ -281,7 +279,7 @@ pub fn dispatch_worker_request(
                 bundle: Box::new(bundle),
                 group_relays,
                 partition_ops,
-                effects,
+                effects: Box::new(effects),
             })
         }
         MarmotWorkerRequest::AttachRatchetTreeLocatorsAndFinalizeInvite {
@@ -825,6 +823,146 @@ pub fn dispatch_worker_request(
                 .ok_or_else(|| "Marmot session not initialized".to_string())?;
             let res = session.complete_reinit_phase2(&old_group_id_hex, now_secs)?;
             Ok(MarmotWorkerResponse::ReinitPhase2(Box::new(res)))
+        }
+        MarmotWorkerRequest::RestoreDirtyPartitionOps { ops } => {
+            if let Some(session) = slot.as_ref() {
+                session
+                    .storage()
+                    .restore_dirty_from_ops(&ops)
+                    .map_err(|e| format!("restore_dirty_from_ops failed: {e}"))?;
+            }
+            Ok(MarmotWorkerResponse::Ok)
+        }
+        MarmotWorkerRequest::AcknowledgePendingApplicationEvents { ids } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let partition_ops = session.acknowledge_pending_application_events(&ids)?;
+            Ok(MarmotWorkerResponse::Mutation(Box::new(
+                nostrblue_protocol::marmot_types::MarmotMutationResult {
+                    identity_pubkey_hex: session.identity_pubkey_hex().to_string(),
+                    groups: None,
+                    pending_welcomes: None,
+                    partition_ops,
+                    effects: MarmotDrainedEffects::default(),
+                },
+            )))
+        }
+        MarmotWorkerRequest::MarkSiblingWelcomeDelivered {
+            owed_id_hex,
+            carrier_hex,
+        } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let partition_ops =
+                session.mark_sibling_welcome_delivered(&owed_id_hex, &carrier_hex)?;
+            Ok(MarmotWorkerResponse::Mutation(Box::new(
+                nostrblue_protocol::marmot_types::MarmotMutationResult {
+                    identity_pubkey_hex: session.identity_pubkey_hex().to_string(),
+                    groups: None,
+                    pending_welcomes: None,
+                    partition_ops,
+                    effects: MarmotDrainedEffects::default(),
+                },
+            )))
+        }
+        MarmotWorkerRequest::MarkSiblingWelcomeSendFailed {
+            owed_id_hex,
+            carrier_hex,
+        } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let partition_ops =
+                session.mark_sibling_welcome_send_failed(&owed_id_hex, &carrier_hex)?;
+            Ok(MarmotWorkerResponse::Mutation(Box::new(
+                nostrblue_protocol::marmot_types::MarmotMutationResult {
+                    identity_pubkey_hex: session.identity_pubkey_hex().to_string(),
+                    groups: None,
+                    pending_welcomes: None,
+                    partition_ops,
+                    effects: MarmotDrainedEffects::default(),
+                },
+            )))
+        }
+        MarmotWorkerRequest::CompleteSiblingRatchetTreeJoin {
+            message_id_hex,
+            ratchet_tree_blob_b64,
+        } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let res =
+                session.complete_sibling_ratchet_tree_join(&message_id_hex, &ratchet_tree_blob_b64)?;
+            Ok(MarmotWorkerResponse::Mutation(Box::new(res)))
+        }
+        MarmotWorkerRequest::BindSealedWelcome {
+            local_id_hex,
+            recipient_pubkey_hex,
+            gift_wrap_event,
+            rewrap_material_b64,
+            now_secs,
+        } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let partition_ops = session.bind_sealed_welcome(
+                &local_id_hex,
+                &recipient_pubkey_hex,
+                &gift_wrap_event,
+                rewrap_material_b64.as_deref(),
+                now_secs,
+            )?;
+            Ok(MarmotWorkerResponse::Mutation(Box::new(
+                nostrblue_protocol::marmot_types::MarmotMutationResult {
+                    identity_pubkey_hex: session.identity_pubkey_hex().to_string(),
+                    groups: None,
+                    pending_welcomes: None,
+                    partition_ops,
+                    effects: MarmotDrainedEffects::default(),
+                },
+            )))
+        }
+        MarmotWorkerRequest::MarkOutboundWelcomeDelivered { welcome_id_hex } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let partition_ops = session.mark_outbound_welcome_delivered(&welcome_id_hex)?;
+            Ok(MarmotWorkerResponse::Mutation(Box::new(
+                nostrblue_protocol::marmot_types::MarmotMutationResult {
+                    identity_pubkey_hex: session.identity_pubkey_hex().to_string(),
+                    groups: None,
+                    pending_welcomes: None,
+                    partition_ops,
+                    effects: MarmotDrainedEffects::default(),
+                },
+            )))
+        }
+        MarmotWorkerRequest::ListOutstandingSentWelcomes { now_secs } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let (welcomes, partition_ops) = session.list_outstanding_sent_welcomes(now_secs)?;
+            Ok(MarmotWorkerResponse::OutstandingSentWelcomes {
+                welcomes,
+                partition_ops,
+            })
+        }
+        MarmotWorkerRequest::InspectRejoinWelcomeRatchetTree {
+            welcome_id_hex,
+            rejoin_unwrapped,
+        } => {
+            let session = slot
+                .as_ref()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let (requires_fetch, ratchet_tree_urls, ratchet_tree_sha256_hex) =
+                session.inspect_rejoin_welcome_ratchet_tree(&welcome_id_hex, rejoin_unwrapped)?;
+            Ok(MarmotWorkerResponse::RejoinRatchetTreeFetch {
+                requires_fetch,
+                ratchet_tree_urls,
+                ratchet_tree_sha256_hex,
+            })
         }
     }
 }

@@ -116,14 +116,13 @@ fn record_chat_storage_key(storage_key: &str) {
     }
 }
 
-/// Fail-closed NIP-44 encryption for local chat persistence: returns `None`
-/// (skipping local disk write) when Mostro keys are not loaded, so sensitive
-/// P2P chat logs are never written to storage in plaintext.
-fn encrypt_for_storage(plaintext: &str) -> Option<String> {
-    let mostro_keys = super::keys::try_get()?;
-    let pk = mostro_keys.identity_keys.public_key();
+fn encrypt_for_storage_with_keys(
+    plaintext: &str,
+    storage_keys: &nostr::key::Keys,
+) -> Option<String> {
+    let pk = storage_keys.public_key();
     let ct = nostr::nips::nip44::encrypt(
-        mostro_keys.identity_keys.secret_key(),
+        storage_keys.secret_key(),
         &pk,
         plaintext,
         nostr::nips::nip44::Version::V2,
@@ -132,11 +131,50 @@ fn encrypt_for_storage(plaintext: &str) -> Option<String> {
     Some(format!("{CHAT_CIPHERTEXT_PREFIX}{ct}"))
 }
 
-fn decrypt_from_storage(raw: &str) -> Option<String> {
+fn decrypt_from_storage_with_keys(
+    raw: &str,
+    storage_keys: &nostr::key::Keys,
+    legacy_identity_keys: Option<&nostr::key::Keys>,
+) -> Option<String> {
     if let Some(ct) = raw.strip_prefix(CHAT_CIPHERTEXT_PREFIX) {
+        let storage_pk = storage_keys.public_key();
+        if let Ok(pt) = nostr::nips::nip44::decrypt(storage_keys.secret_key(), &storage_pk, ct) {
+            return Some(pt);
+        }
+        // Fallback for pre-fix caches written under epoch-bound `identity_keys`
+        // when `identity_epoch > 0`.
+        if let Some(id_keys) = legacy_identity_keys
+            && id_keys.public_key() != storage_pk
+        {
+            let id_pk = id_keys.public_key();
+            if let Ok(pt) = nostr::nips::nip44::decrypt(id_keys.secret_key(), &id_pk, ct) {
+                return Some(pt);
+            }
+        }
+        None
+    } else {
+        // Legacy plaintext storage entry — still readable so upgrades don't lose history.
+        Some(raw.to_string())
+    }
+}
+
+/// Fail-closed NIP-44 encryption for local chat persistence using the stable
+/// epoch-0 `storage_keys`: returns `None` (skipping local disk write) when
+/// Mostro keys are not loaded, so sensitive P2P chat logs are never written
+/// to storage in plaintext.
+fn encrypt_for_storage(plaintext: &str) -> Option<String> {
+    let mostro_keys = super::keys::try_get()?;
+    encrypt_for_storage_with_keys(plaintext, &mostro_keys.storage_keys)
+}
+
+fn decrypt_from_storage(raw: &str) -> Option<String> {
+    if raw.starts_with(CHAT_CIPHERTEXT_PREFIX) {
         let mostro_keys = super::keys::try_get()?;
-        let pk = mostro_keys.identity_keys.public_key();
-        nostr::nips::nip44::decrypt(mostro_keys.identity_keys.secret_key(), &pk, ct).ok()
+        decrypt_from_storage_with_keys(
+            raw,
+            &mostro_keys.storage_keys,
+            Some(&mostro_keys.identity_keys),
+        )
     } else {
         // Legacy plaintext storage entry — still readable so upgrades don't lose history.
         Some(raw.to_string())
@@ -512,5 +550,28 @@ mod tests {
         let history = format!(r#"[{{"content":"c","sender_hex":"ab","is_me":true,"timestamp":1,"attachments":[{ATTACHMENT}]}}]"#);
         let messages: Vec<ChatMsg> = serde_json::from_str(&history).expect("the saved shape still parses");
         assert_eq!(messages[0].attachments.len(), 1);
+    }
+
+    #[test]
+    fn chat_cache_uses_stable_storage_keys_with_legacy_identity_fallback() {
+        let storage_keys = nostr::key::Keys::generate();
+        let epoch1_identity = nostr::key::Keys::generate();
+        let payload = r#"[{"content":"hello","sender_hex":"ab","is_me":true,"timestamp":42,"attachments":[]}]"#;
+
+        let ct = encrypt_for_storage_with_keys(payload, &storage_keys).expect("encrypt");
+        assert!(ct.starts_with(CHAT_CIPHERTEXT_PREFIX));
+        assert_eq!(
+            decrypt_from_storage_with_keys(&ct, &storage_keys, Some(&epoch1_identity)).as_deref(),
+            Some(payload)
+        );
+        assert!(decrypt_from_storage_with_keys(&ct, &epoch1_identity, None).is_none());
+
+        let legacy_ct =
+            encrypt_for_storage_with_keys(payload, &epoch1_identity).expect("legacy encrypt");
+        assert_eq!(
+            decrypt_from_storage_with_keys(&legacy_ct, &storage_keys, Some(&epoch1_identity))
+                .as_deref(),
+            Some(payload)
+        );
     }
 }

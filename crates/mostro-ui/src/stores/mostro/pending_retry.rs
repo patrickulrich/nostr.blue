@@ -168,6 +168,7 @@ pub fn clear() {
 /// Re-execute the stashed `TakeOrder` or `NewOrder` intent using the freshly
 /// synced trade index, returning the resulting `order_id` for navigation.
 pub async fn execute_retry() -> Result<String, String> {
+    let session_gen = crate::stores::auth_store::session_generation();
     // Validate transient preconditions BEFORE consuming `PENDING_TRADE_RETRY`
     // so a temporary rejection (restore in progress, maintenance, daemon switch)
     // never permanently discards the stashed retry (`L3`).
@@ -219,6 +220,9 @@ pub async fn execute_retry() -> Result<String, String> {
                 fiat_amount_override,
             })
             .await?;
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return Err("Session changed during order retry.".to_string());
+            }
             Ok(res.order_id)
         }
         PendingRetryIntent::NewOrder {
@@ -318,7 +322,13 @@ pub async fn execute_retry() -> Result<String, String> {
             });
 
             super::client::ensure_node_relays_connected().await;
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return Err("Session changed during order retry.".to_string());
+            }
             let pow = super::client::resolve_effective_pow(&node, node_pk).await;
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return Err("Session changed during order retry.".to_string());
+            }
 
             // Subscribe BEFORE sending (`C8`) so fast daemon ACKs (`NewOrder`,
             // `PayBondInvoice`, `CantDo`) are captured immediately.
@@ -348,6 +358,12 @@ pub async fn execute_retry() -> Result<String, String> {
             } else {
                 None
             };
+            if !crate::stores::auth_store::session_current(session_gen) {
+                if let Some(w) = reply_watch {
+                    w.close().await;
+                }
+                return Err("Session changed during order retry.".to_string());
+            }
 
             if let Err(e) = super::client::send_mostro_message(
                 &message,
@@ -362,10 +378,19 @@ pub async fn execute_retry() -> Result<String, String> {
                 if let Some(w) = reply_watch {
                     w.close().await;
                 }
+                if !crate::stores::auth_store::session_current(session_gen) {
+                    return Err("Session changed during order retry.".to_string());
+                }
                 super::trade_store::remove(&placeholder_id);
                 super::creation_ledger::remove_by_order_id(&placeholder_id);
                 let _ = super::trade_store::publish().await;
                 return Err(format!("Retry send failed: {e}"));
+            }
+            if !crate::stores::auth_store::session_current(session_gen) {
+                if let Some(w) = reply_watch {
+                    w.close().await;
+                }
+                return Err("Session changed during order retry.".to_string());
             }
 
             let mut final_order_id = placeholder_id.clone();
@@ -414,6 +439,10 @@ pub async fn execute_retry() -> Result<String, String> {
                     })
                     .await;
                 watcher.close().await;
+
+                if !crate::stores::auth_store::session_current(session_gen) {
+                    return Err("Session changed during order retry.".to_string());
+                }
 
                 if let Some((ack_event_id, action, unwrapped)) = ack {
                     super::dedup::mark_seen(ack_event_id);
@@ -496,6 +525,9 @@ pub async fn execute_retry() -> Result<String, String> {
                 }
             }
 
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return Err("Session changed during order retry.".to_string());
+            }
             let _ = super::trade_store::publish().await;
             Ok(final_order_id)
         }

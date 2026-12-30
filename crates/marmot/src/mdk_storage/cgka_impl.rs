@@ -174,12 +174,50 @@ fn delete_group_inner(state: &mut InnerState, id: &GroupId) -> StorageResult<boo
     let now_secs = cgka_engine::engine::SystemWallClock.now().0;
     condemn_group_blobs_inner(state, id, "group_wiped", now_secs);
 
+    let mut account_dirty = false;
+
     let before_routes = state.account.transport_routes.len();
     state
         .account
         .transport_routes
         .retain(|_, route| &route.group_id != id);
-    if state.account.transport_routes.len() != before_routes {
+    account_dirty |= state.account.transport_routes.len() != before_routes;
+
+    // Mirror SQLite `ON DELETE CASCADE` for every group-scoped table stored in
+    // `AccountPartition`.
+    let before_outbound_fanouts = state.account.outbound_fanouts.len();
+    state
+        .account
+        .outbound_fanouts
+        .retain(|f| f.group_id() != Some(id));
+    account_dirty |= state.account.outbound_fanouts.len() != before_outbound_fanouts;
+
+    let before_maintenance_obligations = state.account.maintenance_obligations.len();
+    state
+        .account
+        .maintenance_obligations
+        .retain(|r| &r.group_id != id);
+    account_dirty |= state.account.maintenance_obligations.len() != before_maintenance_obligations;
+
+    let before_group_evolutions = state.account.group_evolutions.len();
+    state
+        .account
+        .group_evolutions
+        .retain(|r| &r.group_id != id);
+    account_dirty |= state.account.group_evolutions.len() != before_group_evolutions;
+
+    let before_transport_fanouts = state.account.transport_fanouts.len();
+    state
+        .account
+        .transport_fanouts
+        .retain(|r| r.group_id.as_ref() != Some(id));
+    account_dirty |= state.account.transport_fanouts.len() != before_transport_fanouts;
+
+    let before_sibling_adds = state.account.sibling_adds.len();
+    state.account.sibling_adds.retain(|s| &s.group_id != id);
+    account_dirty |= state.account.sibling_adds.len() != before_sibling_adds;
+
+    if account_dirty {
         state.mark_account_dirty();
     }
 

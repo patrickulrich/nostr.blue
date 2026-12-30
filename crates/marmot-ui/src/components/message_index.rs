@@ -13,6 +13,202 @@ use nostrblue_protocol::marmot_types::{
     MarmotGroupSummary,
 };
 use nostrblue_protocol::messaging_types::sanitize_chat_preview;
+use serde::{Deserialize, Serialize};
+
+/// Exact NIP-32 label namespace used by `cgka_traits::reporting` for `kind 1985` report reviews.
+pub const REPORT_REVIEW_NAMESPACE: &str = "marmot.report-review.v1";
+
+/// Exact versioned JSON payload used by `cgka_traits::reporting` for `kind 4891` admin removals.
+pub const ADMIN_REMOVE_CONTENT_V1: &str = r#"{"v":1,"action":"remove"}"#;
+
+/// NIP-56 report categories matching `cgka_traits::reporting::ReportReason` byte-for-byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReportReason {
+    Nudity,
+    Malware,
+    Profanity,
+    Illegal,
+    Spam,
+    Impersonation,
+    Other,
+}
+
+impl ReportReason {
+    pub const ALL: &'static [Self] = &[
+        Self::Spam,
+        Self::Nudity,
+        Self::Profanity,
+        Self::Impersonation,
+        Self::Malware,
+        Self::Illegal,
+        Self::Other,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nudity => "nudity",
+            Self::Malware => "malware",
+            Self::Profanity => "profanity",
+            Self::Illegal => "illegal",
+            Self::Spam => "spam",
+            Self::Impersonation => "impersonation",
+            Self::Other => "other",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Nudity => "Nudity",
+            Self::Malware => "Malware",
+            Self::Profanity => "Profanity",
+            Self::Illegal => "Illegal",
+            Self::Spam => "Spam",
+            Self::Impersonation => "Impersonation",
+            Self::Other => "Other",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "nudity" => Self::Nudity,
+            "malware" => Self::Malware,
+            "profanity" => Self::Profanity,
+            "illegal" => Self::Illegal,
+            "spam" => Self::Spam,
+            "impersonation" => Self::Impersonation,
+            "other" => Self::Other,
+            _ => return None,
+        })
+    }
+}
+
+/// Strict 64-char lowercase hex validator matching `cgka_traits::reporting::event_id_is_valid`.
+pub fn event_id_is_valid(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReportReference<'a> {
+    pub target: &'a str,
+    pub author: &'a str,
+    pub reason: ReportReason,
+}
+
+fn one_tag<'a>(tags: &'a [Vec<String>], name: &str) -> Option<&'a [String]> {
+    let mut matching = tags
+        .iter()
+        .filter(|tag| tag.first().is_some_and(|v| v == name));
+    let tag = matching.next()?;
+    matching.next().is_none().then_some(tag.as_slice())
+}
+
+fn event_targets(tags: &[Vec<String>]) -> Option<Vec<String>> {
+    tags.iter()
+        .filter(|tag| tag.first().is_some_and(|t| t == "e"))
+        .map(|tag| tag.get(1).filter(|id| event_id_is_valid(id)).cloned())
+        .collect()
+}
+
+/// Parse a `kind 1984` group report matching `cgka_traits::reporting::parse_report`.
+pub fn parse_report<'a>(tags: &'a [Vec<String>], _content: &str) -> Option<ReportReference<'a>> {
+    let event = one_tag(tags, "e")?;
+    let target = event.get(1)?.as_str();
+    let author = one_tag(tags, "p")?.get(1)?.as_str();
+    let reason = ReportReason::parse(event.get(2)?)?;
+    (event_id_is_valid(target) && event_id_is_valid(author)).then_some(ReportReference {
+        target,
+        author,
+        reason,
+    })
+}
+
+/// Build wire tags for a `kind 1984` group report matching `cgka_traits::reporting`.
+pub fn build_report_tags(
+    target_event_id: &str,
+    target_author_pubkey: &str,
+    reason: ReportReason,
+) -> Vec<Vec<String>> {
+    vec![
+        vec![
+            "e".to_string(),
+            target_event_id.trim().to_ascii_lowercase(),
+            reason.as_str().to_string(),
+        ],
+        vec![
+            "p".to_string(),
+            target_author_pubkey.trim().to_ascii_lowercase(),
+        ],
+    ]
+}
+
+/// Parse a `kind 1985` report dismissal matching `cgka_traits::reporting::parse_dismissal`.
+pub fn parse_dismissal(tags: &[Vec<String>], _content: &str) -> Option<Vec<String>> {
+    let has_namespace = tags.iter().any(|tag| {
+        tag.first().is_some_and(|s| s == "L")
+            && tag.get(1).is_some_and(|s| s == REPORT_REVIEW_NAMESPACE)
+    });
+    let has_label = tags.iter().any(|tag| {
+        tag.first().is_some_and(|s| s == "l")
+            && tag.get(1).is_some_and(|s| s == "dismissed")
+            && tag.get(2).is_some_and(|s| s == REPORT_REVIEW_NAMESPACE)
+    });
+    if !has_namespace || !has_label {
+        return None;
+    }
+    let ids: Vec<String> = tags
+        .iter()
+        .filter(|tag| tag.first().is_some_and(|s| s == "e"))
+        .filter_map(|tag| tag.get(1).filter(|id| event_id_is_valid(id)).cloned())
+        .collect();
+    (!ids.is_empty()).then_some(ids)
+}
+
+/// Build wire tags for a `kind 1985` report dismissal matching `cgka_traits::reporting`.
+pub fn build_dismissal_tags(report_event_ids: &[&str]) -> Vec<Vec<String>> {
+    let mut tags = vec![
+        vec!["L".to_string(), REPORT_REVIEW_NAMESPACE.to_string()],
+        vec![
+            "l".to_string(),
+            "dismissed".to_string(),
+            REPORT_REVIEW_NAMESPACE.to_string(),
+        ],
+    ];
+    for id in report_event_ids {
+        let norm = id.trim().to_ascii_lowercase();
+        if !norm.is_empty() {
+            tags.push(vec!["e".to_string(), norm]);
+        }
+    }
+    tags
+}
+
+/// Parse a `kind 4891` admin removal matching `cgka_traits::reporting::parse_removal`.
+pub fn parse_removal(tags: &[Vec<String>], content: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Decision {
+        v: u8,
+        action: String,
+    }
+    let decision: Decision = serde_json::from_str(content).ok()?;
+    if decision.v != 1 || decision.action != "remove" {
+        return None;
+    }
+    let mut ids = event_targets(tags)?;
+    (ids.len() == 1).then(|| ids.remove(0))
+}
+
+/// Build wire tags for a `kind 4891` admin removal matching `cgka_traits::reporting`.
+pub fn build_admin_remove_tags(target_event_id: &str) -> Vec<Vec<String>> {
+    vec![vec![
+        "e".to_string(),
+        target_event_id.trim().to_ascii_lowercase(),
+    ]]
+}
 
 /// Who deleted a message — governs tombstone copy and authority verification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +248,7 @@ pub struct ReportEntry {
     pub report_event_id: String,
     pub target_event_id: String,
     pub reporter_pubkey_hex: String,
+    pub category: ReportReason,
     pub reason: String,
     pub created_at: u64,
 }
@@ -108,23 +305,16 @@ impl GroupMessageIndex {
             raw_valid.push(m);
         }
 
-        // Track dismissed report IDs from verified admin `kind 1985` labels.
+        // Track dismissed report IDs from verified admin `kind 1985` labels
+        // matching the exact `cgka_traits::reporting::parse_dismissal` schema.
         let mut dismissed_reports: HashSet<String> = HashSet::new();
         for m in &raw_valid {
-            if m.kind == KIND_INNER_REVIEW && m.moderation_grant == Some(true) {
-                let is_dismiss = m.tags.iter().any(|t| {
-                    t.first().map(String::as_str) == Some("l")
-                        && t.get(1)
-                            .is_some_and(|v| v.eq_ignore_ascii_case("dismissed"))
-                });
-                if is_dismiss {
-                    for t in &m.tags {
-                        if t.first().map(String::as_str) == Some("e")
-                            && let Some(rep_id) = t.get(1)
-                        {
-                            dismissed_reports.insert(rep_id.clone());
-                        }
-                    }
+            if m.kind == KIND_INNER_REVIEW
+                && m.moderation_grant == Some(true)
+                && let Some(ids) = parse_dismissal(&m.tags, &m.content)
+            {
+                for rep_id in ids {
+                    dismissed_reports.insert(rep_id);
                 }
             }
         }
@@ -201,20 +391,20 @@ impl GroupMessageIndex {
                     }
                 }
                 KIND_INNER_ADMIN_REMOVE => {
-                    // `kind 4891` admin removal verified against source-epoch `moderation_grant == Some(true)`.
-                    if m.moderation_grant == Some(true) {
-                        for target_id in all_tag_values(&m.tags, "e") {
-                            idx.deletions.insert(
-                                target_id,
-                                DeletionRecord {
-                                    source: DeletionSource::Admin,
-                                    actor_pubkey_hex: m.sender_pubkey_hex.clone(),
-                                    reason: (!m.content.trim().is_empty())
-                                        .then(|| m.content.trim().to_string()),
-                                    deleted_at: m.created_at,
-                                },
-                            );
-                        }
+                    // `kind 4891` admin removal verified against source-epoch `moderation_grant == Some(true)`
+                    // and strict `cgka_traits::reporting::parse_removal` wire validation.
+                    if m.moderation_grant == Some(true)
+                        && let Some(target_id) = parse_removal(&m.tags, &m.content)
+                    {
+                        idx.deletions.insert(
+                            target_id,
+                            DeletionRecord {
+                                source: DeletionSource::Admin,
+                                actor_pubkey_hex: m.sender_pubkey_hex.clone(),
+                                reason: None,
+                                deleted_at: m.created_at,
+                            },
+                        );
                     }
                 }
                 KIND_INNER_POLL_RESPONSE => {
@@ -237,24 +427,20 @@ impl GroupMessageIndex {
                     }
                 }
                 KIND_INNER_REPORT => {
-                    if !dismissed_reports.contains(&m.event_id)
-                        && let Some(target_id) = first_tag_value(&m.tags, "e")
+                    if !dismissed_reports.contains(&m.event_id.to_ascii_lowercase())
+                        && let Some(parsed) = parse_report(&m.tags, &m.content)
                     {
-                        let tag_reason = m.tags.iter().find_map(|t| {
-                            (t.first().map(String::as_str) == Some("e"))
-                                .then(|| t.get(2).cloned())
-                                .flatten()
-                                .filter(|s| !s.trim().is_empty())
-                        });
-                        let reason = if !m.content.trim().is_empty() {
-                            m.content.trim().to_string()
+                        let note = m.content.trim();
+                        let reason = if note.is_empty() {
+                            parsed.reason.label().to_string()
                         } else {
-                            tag_reason.unwrap_or_else(|| "Reported content".to_string())
+                            format!("{} — {note}", parsed.reason.label())
                         };
                         idx.active_reports.push(ReportEntry {
                             report_event_id: m.event_id.clone(),
-                            target_event_id: target_id,
+                            target_event_id: parsed.target.to_string(),
                             reporter_pubkey_hex: m.sender_pubkey_hex.clone(),
+                            category: parsed.reason,
                             reason,
                             created_at: m.created_at,
                         });
@@ -522,33 +708,17 @@ pub fn format_retention_label(secs: u64) -> &'static str {
 }
 
 /// Validate a `0x8007` group avatar URL against SSRF / non-HTTPS targets before rendering.
+///
+/// Delegates to the canonical [`nostrblue_core::utils::validation::is_public_media_url`]
+/// validator (HTTPS-only, no embedded credentials, rejects loopback, private,
+/// link-local, CGNAT, IPv4-mapped IPv6, NAT64, 6to4, Teredo, and local hostnames)
+/// and additionally rejects fragment-bearing URLs.
 pub fn is_safe_group_avatar_url(raw: &str) -> bool {
     let trimmed = raw.trim();
-    let Some(rest) = trimmed.strip_prefix("https://") else {
-        return false;
-    };
-    if rest.is_empty() || trimmed.contains('#') {
+    if trimmed.is_empty() || trimmed.contains('#') {
         return false;
     }
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return false;
-    }
-    let host = authority
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    !(host.is_empty()
-        || host == "localhost"
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
-        || host == "127.0.0.1"
-        || host == "::1"
-        || host.starts_with("10.")
-        || host.starts_with("192.168.")
-        || host.starts_with("169.254.")
-        || host.starts_with("0."))
+    nostrblue_core::utils::validation::is_public_media_url(trimmed)
 }
 
 /// Format a message JSON snapshot for the "View event data" inspector, masking
@@ -643,30 +813,224 @@ mod tests {
 
     #[test]
     fn admin_delete_requires_moderation_grant_and_scrubs_quotes() {
-        let orig = msg("m1", 9, "alice", "secret text", vec![], 10);
-        let mut fake_admin_del = msg("d_bad", 4891, "mallory", "spam", vec![vec!["e".into(), "m1".into()]], 20);
+        let orig_id = "11".repeat(32);
+        let del_bad_id = "22".repeat(32);
+        let del_malformed_id = "33".repeat(32);
+        let del_ok_id = "44".repeat(32);
+        let orig = msg(&orig_id, 9, &"aa".repeat(32), "secret text", vec![], 10);
+
+        let mut fake_admin_del = msg(
+            &del_bad_id,
+            KIND_INNER_ADMIN_REMOVE,
+            &"bb".repeat(32),
+            ADMIN_REMOVE_CONTENT_V1,
+            build_admin_remove_tags(&orig_id),
+            20,
+        );
         fake_admin_del.moderation_grant = Some(false);
         let idx_unauth = GroupMessageIndex::build(&[orig.clone(), fake_admin_del], 100);
-        assert!(!idx_unauth.deletions.contains_key("m1"));
-        assert_eq!(idx_unauth.safe_quote_preview("m1").1, "secret text");
+        assert!(!idx_unauth.deletions.contains_key(&orig_id));
+        assert_eq!(idx_unauth.safe_quote_preview(&orig_id).1, "secret text");
 
-        let mut real_admin_del = msg("d_ok", 4891, "admin", "spam", vec![vec!["e".into(), "m1".into()]], 25);
+        // Legacy non-JSON content must be rejected even with `moderation_grant == Some(true)`.
+        let mut legacy_admin_del = msg(
+            &del_malformed_id,
+            KIND_INNER_ADMIN_REMOVE,
+            &"cc".repeat(32),
+            "Removed by admin",
+            build_admin_remove_tags(&orig_id),
+            22,
+        );
+        legacy_admin_del.moderation_grant = Some(true);
+        let idx_legacy = GroupMessageIndex::build(&[orig.clone(), legacy_admin_del], 100);
+        assert!(!idx_legacy.deletions.contains_key(&orig_id));
+
+        let mut real_admin_del = msg(
+            &del_ok_id,
+            KIND_INNER_ADMIN_REMOVE,
+            &"cc".repeat(32),
+            ADMIN_REMOVE_CONTENT_V1,
+            build_admin_remove_tags(&orig_id),
+            25,
+        );
         real_admin_del.moderation_grant = Some(true);
         let idx_auth = GroupMessageIndex::build(&[orig, real_admin_del], 100);
         assert_eq!(
-            idx_auth.deletions.get("m1").map(|d| d.source),
+            idx_auth.deletions.get(&orig_id).map(|d| d.source),
             Some(DeletionSource::Admin)
         );
-        assert_eq!(idx_auth.safe_quote_preview("m1").1, "Message removed by admin");
-        assert!(idx_auth.visible.len() == 1);
+        assert_eq!(
+            idx_auth.safe_quote_preview(&orig_id).1,
+            "Message removed by admin"
+        );
+        assert_eq!(idx_auth.visible.len(), 1);
+    }
+
+    #[test]
+    fn kind_4891_removal_wire_round_trip_and_strict_validation() {
+        let target_id = "ab".repeat(32);
+        let tags = build_admin_remove_tags(&target_id);
+        assert_eq!(
+            parse_removal(&tags, ADMIN_REMOVE_CONTENT_V1),
+            Some(target_id.clone())
+        );
+
+        // Extension entries on `e` tag and unrelated tags remain tolerated per `cgka_traits`.
+        let ext_tags = vec![
+            vec!["e".into(), target_id.clone(), "extension".into()],
+            vec!["other".into(), "ignored".into()],
+        ];
+        assert_eq!(
+            parse_removal(&ext_tags, ADMIN_REMOVE_CONTENT_V1),
+            Some(target_id.clone())
+        );
+
+        for bad_content in [
+            "Removed by admin",
+            r#"{"v":1,"v":1,"action":"remove"}"#,
+            r#"{"v":1.0,"action":"remove"}"#,
+            r#"{"v":1,"action":"remove","extra":0}"#,
+            r#"{"v":2,"action":"remove"}"#,
+            r#"{"v":1,"action":"dismiss"}"#,
+        ] {
+            assert!(
+                parse_removal(&tags, bad_content).is_none(),
+                "content must be rejected: {bad_content}"
+            );
+        }
+
+        // Duplicate `e` tags or invalid/uppercase IDs must be rejected.
+        let dup_tags = vec![
+            vec!["e".into(), target_id.clone()],
+            vec!["e".into(), target_id.clone()],
+        ];
+        assert!(parse_removal(&dup_tags, ADMIN_REMOVE_CONTENT_V1).is_none());
+        let upper_tags = vec![vec!["e".into(), target_id.to_uppercase()]];
+        assert!(parse_removal(&upper_tags, ADMIN_REMOVE_CONTENT_V1).is_none());
+        assert!(parse_removal(&[vec!["e".into(), "short".into()]], ADMIN_REMOVE_CONTENT_V1).is_none());
+    }
+
+    #[test]
+    fn kind_1984_report_and_1985_dismissal_wire_round_trip() {
+        let target_id = "11".repeat(32);
+        let author_pk = "22".repeat(32);
+        let reporter_pk = "33".repeat(32);
+        let admin_pk = "44".repeat(32);
+        let orig = msg(&target_id, 9, &author_pk, "Reported message", vec![], 10);
+
+        for (i, &reason) in ReportReason::ALL.iter().enumerate() {
+            let report_id = format!("{:064x}", i + 1);
+            let rep_tags = build_report_tags(&target_id, &author_pk, reason);
+            let parsed = parse_report(&rep_tags, "extra note").expect("valid NIP-56 report");
+            assert_eq!(parsed.target, target_id);
+            assert_eq!(parsed.author, author_pk);
+            assert_eq!(parsed.reason, reason);
+
+            let report_msg = msg(
+                &report_id,
+                KIND_INNER_REPORT,
+                &reporter_pk,
+                "extra note",
+                rep_tags,
+                20,
+            );
+
+            // Legacy wrong namespace must NOT dismiss the report.
+            let mut wrong_ns_dismiss = msg(
+                &"55".repeat(32),
+                KIND_INNER_REVIEW,
+                &admin_pk,
+                "",
+                vec![
+                    vec!["L".into(), "marmot.moderation".into()],
+                    vec!["l".into(), "dismissed".into(), "marmot.moderation".into()],
+                    vec!["e".into(), report_id.clone()],
+                ],
+                25,
+            );
+            wrong_ns_dismiss.moderation_grant = Some(true);
+            assert!(parse_dismissal(&wrong_ns_dismiss.tags, "").is_none());
+            let idx_open = GroupMessageIndex::build(
+                &[orig.clone(), report_msg.clone(), wrong_ns_dismiss],
+                100,
+            );
+            assert_eq!(idx_open.active_reports.len(), 1);
+            assert_eq!(idx_open.active_reports[0].category, reason);
+
+            // Spec-compliant dismissal without `moderation_grant == Some(true)` must NOT dismiss.
+            let dismiss_tags = build_dismissal_tags(&[&report_id]);
+            assert_eq!(parse_dismissal(&dismiss_tags, ""), Some(vec![report_id.clone()]));
+            let mut unauth_dismiss = msg(
+                &"66".repeat(32),
+                KIND_INNER_REVIEW,
+                &reporter_pk,
+                "",
+                dismiss_tags.clone(),
+                30,
+            );
+            unauth_dismiss.moderation_grant = Some(false);
+            let idx_still_open = GroupMessageIndex::build(
+                &[orig.clone(), report_msg.clone(), unauth_dismiss],
+                100,
+            );
+            assert_eq!(idx_still_open.active_reports.len(), 1);
+
+            // Authorized spec-compliant dismissal clears the report.
+            let mut auth_dismiss = msg(
+                &"77".repeat(32),
+                KIND_INNER_REVIEW,
+                &admin_pk,
+                "",
+                dismiss_tags,
+                35,
+            );
+            auth_dismiss.moderation_grant = Some(true);
+            let idx_dismissed =
+                GroupMessageIndex::build(&[orig.clone(), report_msg, auth_dismiss], 100);
+            assert!(idx_dismissed.active_reports.is_empty());
+        }
     }
 
     #[test]
     fn safe_avatar_url_rejects_ssrf_and_http() {
-        assert!(is_safe_group_avatar_url("https://cdn.example.com/avatar.webp"));
-        assert!(!is_safe_group_avatar_url("http://cdn.example.com/avatar.webp"));
-        assert!(!is_safe_group_avatar_url("https://127.0.0.1/avatar.png"));
-        assert!(!is_safe_group_avatar_url("https://localhost/avatar.png"));
-        assert!(!is_safe_group_avatar_url("https://user:pass@cdn.example.com/a.png"));
+        assert!(is_safe_group_avatar_url(
+            "https://cdn.example.com/avatar.webp"
+        ));
+        assert!(is_safe_group_avatar_url(
+            "https://cdn.example.com:8443/avatar.webp"
+        ));
+        for rejected in [
+            "http://cdn.example.com/avatar.webp",
+            "javascript:alert(1)",
+            "data:image/png;base64,AA==",
+            "https://127.0.0.1/avatar.png",
+            "https://127.0.0.2/avatar.png",
+            "https://localhost/avatar.png",
+            "https://localhost./avatar.png",
+            "https://db.localhost/avatar.png",
+            "https://printer.local/avatar.png",
+            "https://svc.internal/avatar.png",
+            "https://10.0.0.1/avatar.png",
+            "https://172.16.0.1/avatar.png",
+            "https://192.168.1.1/avatar.png",
+            "https://169.254.169.254/latest/meta-data",
+            "https://100.64.0.1/avatar.png",
+            "https://0.0.0.0/avatar.png",
+            "https://[::1]/avatar.png",
+            "https://[fe80::1]/avatar.png",
+            "https://[fc00::1]/avatar.png",
+            "https://[::ffff:127.0.0.1]/avatar.png",
+            "https://[::ffff:10.0.0.1]/avatar.png",
+            "https://[64:ff9b::127.0.0.1]/avatar.png",
+            "https://[2002:7f00:0001::1]/avatar.png",
+            "https://[2001:0::1]/avatar.png",
+            "https://user:pass@cdn.example.com/a.png",
+            "https://cdn.example.com/a.png#frag",
+        ] {
+            assert!(
+                !is_safe_group_avatar_url(rejected),
+                "{rejected} must be rejected"
+            );
+        }
     }
 }

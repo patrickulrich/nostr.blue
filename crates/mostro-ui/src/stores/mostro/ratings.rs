@@ -23,30 +23,36 @@ use nostr::event::Event as NostrEvent;
 /// Kind for Mostro rating events.
 pub const RATING_EVENT_KIND: u16 = 38384;
 
-/// Parse a kind 38384 event into a `(pubkey_hex, Rating)` pair.
+/// Parse and authenticate a kind 38384 event into a `(pubkey_hex, Rating)` pair.
 ///
 /// Validates:
 /// - Kind is 38384.
-/// - Has `y=mostro` and `z=rating` tags (rejects non-Mostro apps).
-/// - Has a `d` tag whose value is the rated user's hex master pubkey.
+/// - Event author matches the expected Mostro daemon (`daemon_pk`).
+/// - Event ID and Schnorr signature verify (`event.verify().is_ok()`).
+/// - Has `["z", "rating"]` tag (`["y", "mostro"]` is optional because upstream
+///   `mostrod` omits the `y` tag on kind-38384 rating events — see
+///   `mostro/src/app/rate_user.rs` and `mostro-core/src/rating.rs`).
+/// - Has a non-empty `d` tag whose value is the rated user's hex pubkey.
 /// - Tags parse successfully into `mostro_core::prelude::Rating`.
 ///
-/// Returns `None` on any validation failure.
-pub fn parse_rating_event(event: &NostrEvent) -> Option<(String, Rating)> {
+/// Returns `None` on any validation or signature failure.
+pub fn parse_rating_event(event: &NostrEvent, daemon_pk: &PublicKey) -> Option<(String, Rating)> {
     if event.kind.as_u16() != RATING_EVENT_KIND {
         return None;
     }
+    if event.pubkey != *daemon_pk {
+        return None;
+    }
+    if event.verify().is_err() {
+        return None;
+    }
 
-    // Validate platform tags.
-    let has_y = event.tags.iter().any(|t| {
-        t.kind() == "y"
-            && t.as_slice().get(1).map(|s| s.as_str()) == Some("mostro")
-    });
+    // Validate the rating marker tag (`["y", "mostro"]` is optional).
     let has_z = event.tags.iter().any(|t| {
         t.kind() == "z"
             && t.as_slice().get(1).map(|s| s.as_str()) == Some("rating")
     });
-    if !has_y || !has_z {
+    if !has_z {
         return None;
     }
 
@@ -56,7 +62,10 @@ pub fn parse_rating_event(event: &NostrEvent) -> Option<(String, Rating)> {
         .tags
         .iter()
         .find(|t| t.kind() == "d")
-        .and_then(|t| t.as_slice().get(1).map(String::as_str).map(str::to_owned))?;
+        .and_then(|t| t.as_slice().get(1).map(String::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)?;
 
     // Parse rating from the event tags.
     let rating = Rating::from_tags(event.tags.clone()).ok()?;
@@ -282,5 +291,79 @@ mod tests {
         let f = rating_filter_batch(pk, &pks);
         assert!(f.kinds.is_some());
         assert!(!f.generic_tags.is_empty());
+    }
+
+    #[test]
+    fn test_parse_rating_event_accepts_real_daemon_tags_and_rejects_spoofed_or_invalid_sig() {
+        let daemon = Keys::generate();
+        let attacker = Keys::generate();
+        let rated_user_hex = Keys::generate().public_key().to_hex();
+
+        // Real upstream `mostrod` tag shape: `d` + `Rating::to_tags()` + `days`,
+        // WITHOUT `["y", "mostro"]`.
+        let rating = Rating::new(14, 4.75, 5, 3, 5).with_since(1_767_225_600);
+        let mut tags: Vec<Tag> = vec![Tag::identifier(rated_user_hex.clone())];
+        tags.extend(rating.to_tags());
+        tags.push(Tag::custom("days", vec!["42".to_string()]));
+
+        let real_event = EventBuilder::new(Kind::Custom(RATING_EVENT_KIND), "")
+            .tags(tags.clone())
+            .custom_created_at(Timestamp::from(1_770_000_000))
+            .finalize(&daemon)
+            .expect("sign real daemon rating event");
+
+        let (parsed_pk, parsed_rating) =
+            parse_rating_event(&real_event, &daemon.public_key()).expect("must accept real daemon event without y=mostro");
+        assert_eq!(parsed_pk, rated_user_hex);
+        assert_eq!(parsed_rating.total_reviews, 14);
+        assert!((parsed_rating.total_rating - 4.75).abs() < f64::EPSILON);
+        assert_eq!(parsed_rating.last_rating, 5);
+        assert_eq!(parsed_rating.min_rate, 3);
+        assert_eq!(parsed_rating.max_rate, 5);
+        assert_eq!(parsed_rating.since, Some(1_767_225_600));
+
+        // Optional `["y", "mostro"]` tag must also be accepted.
+        let mut tags_with_y = tags.clone();
+        tags_with_y.push(Tag::custom("y", vec!["mostro".to_string()]));
+        let event_with_y = EventBuilder::new(Kind::Custom(RATING_EVENT_KIND), "")
+            .tags(tags_with_y)
+            .custom_created_at(Timestamp::from(1_770_000_001))
+            .finalize(&daemon)
+            .expect("sign event with optional y tag");
+        assert!(parse_rating_event(&event_with_y, &daemon.public_key()).is_some());
+
+        // Spoofed author (validly signed by attacker, NOT daemon) must be rejected.
+        let spoofed = EventBuilder::new(Kind::Custom(RATING_EVENT_KIND), "")
+            .tags(tags.clone())
+            .custom_created_at(Timestamp::from(1_770_000_002))
+            .finalize(&attacker)
+            .expect("sign attacker event");
+        assert!(
+            parse_rating_event(&spoofed, &daemon.public_key()).is_none(),
+            "spoofed-author rating event must be rejected"
+        );
+
+        // Tampered event (matches daemon pubkey, invalid signature) must be rejected.
+        let mut tampered = real_event.clone();
+        tampered.content = "tampered".to_string();
+        assert!(
+            parse_rating_event(&tampered, &daemon.public_key()).is_none(),
+            "invalid-signature rating event must be rejected"
+        );
+
+        // Event missing `["z", "rating"]` must be rejected.
+        let no_z_tags: Vec<Tag> = tags
+            .into_iter()
+            .filter(|t| t.kind() != "z")
+            .collect();
+        let no_z_event = EventBuilder::new(Kind::Custom(RATING_EVENT_KIND), "")
+            .tags(no_z_tags)
+            .custom_created_at(Timestamp::from(1_770_000_003))
+            .finalize(&daemon)
+            .expect("sign no-z event");
+        assert!(
+            parse_rating_event(&no_z_event, &daemon.public_key()).is_none(),
+            "rating event missing z=rating must be rejected"
+        );
     }
 }

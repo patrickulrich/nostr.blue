@@ -155,6 +155,10 @@ pub struct MostroKeys {
     pub owner_pubkey_hex: Option<String>,
     /// When true, identity and trade keys are the same (privacy mode, no reputation).
     pub privacy_mode: bool,
+    /// Cached BIP-32 extended branch key at `m/44'/1237'/38383'/{identity_epoch}`
+    /// (zeroized on drop, redacted in `Debug`). Eliminates per-index BIP-39
+    /// PBKDF2-HMAC-SHA512 stalls when deriving trade keys `1..=N`.
+    pub trade_branch: wallet_keys::NostrHdBranchKey,
 }
 
 impl MostroKeys {
@@ -163,7 +167,8 @@ impl MostroKeys {
     ///
     /// Index `0` always maps to `identity_keys` (`m/44'/1237'/38383'/{epoch}/0`).
     /// Non-zero indices `1..=MAX_TRADE_INDEX` always derive the NIP-06 per-trade
-    /// key regardless of the current global `privacy_mode` toggle.
+    /// key from the cached BIP-32 branch key regardless of the current global
+    /// `privacy_mode` toggle.
     pub fn get_trade_key_by_index(&self, index: u32) -> Result<Keys, String> {
         if index == 0 {
             Ok(self.identity_keys.clone())
@@ -172,13 +177,7 @@ impl MostroKeys {
                 "Trade index {index} exceeds unhardened BIP-32 ceiling ({MAX_TRADE_INDEX})"
             ))
         } else {
-            wallet_keys::derive_nostr_hd_key(
-                &self.mnemonic,
-                None,
-                MOSTRO_ACCOUNT,
-                self.identity_epoch,
-                index,
-            )
+            self.trade_branch.derive_index(index)
         }
     }
 
@@ -415,15 +414,26 @@ fn generate() -> Result<MostroKeys, String> {
     materialize(&m)
 }
 
-/// Derive the full key set from a mnemonic string, reading the persisted
-/// per-account identity epoch, monotonic trade index floor, and privacy mode.
-fn materialize_with_epoch(mnemonic: &str, identity_epoch: u32) -> Result<MostroKeys, String> {
+/// Derive the full key set from a precomputed BIP-39 seed, reading the
+/// persisted per-account identity epoch, monotonic trade index floor, and
+/// privacy mode. Computes PBKDF2-HMAC-SHA512 at most once.
+fn materialize_with_seed(
+    mnemonic: &str,
+    seed: &wallet_keys::Bip39Seed,
+    identity_epoch: u32,
+) -> Result<MostroKeys, String> {
     let epoch = identity_epoch.min(MAX_IDENTITY_EPOCH);
-    let storage_keys = wallet_keys::derive_nostr_hd_key(mnemonic, None, MOSTRO_ACCOUNT, 0, 0)?;
+    let storage_branch = seed.derive_nostr_hd_branch(MOSTRO_ACCOUNT, 0)?;
+    let storage_keys = storage_branch.derive_index(0)?;
+    let trade_branch = if epoch == 0 {
+        storage_branch
+    } else {
+        seed.derive_nostr_hd_branch(MOSTRO_ACCOUNT, epoch)?
+    };
     let identity_keys = if epoch == 0 {
         storage_keys.clone()
     } else {
-        wallet_keys::derive_nostr_hd_key(mnemonic, None, MOSTRO_ACCOUNT, epoch, 0)?
+        trade_branch.derive_index(0)?
     };
     let id_hex = identity_keys.public_key().to_hex();
     let account_pk = active_account_scope();
@@ -479,12 +489,14 @@ fn materialize_with_epoch(mnemonic: &str, identity_epoch: u32) -> Result<MostroK
         identity_epoch: epoch,
         owner_pubkey_hex: account_pk,
         privacy_mode,
+        trade_branch,
     })
 }
 
 fn materialize(mnemonic: &str) -> Result<MostroKeys, String> {
     let epoch = read_persisted_identity_epoch();
-    materialize_with_epoch(mnemonic, epoch)
+    let seed = wallet_keys::Bip39Seed::from_mnemonic(mnemonic, None)?;
+    materialize_with_seed(mnemonic, &seed, epoch)
 }
 
 /// Active BIP-32 Mostro identity epoch (`0` = standard `m/44'/1237'/38383'/0/{index}`).
@@ -498,14 +510,58 @@ pub fn current_identity_epoch() -> u32 {
     read_persisted_identity_epoch()
 }
 
+/// Outcome of reconciling a remote `MostroPrefsBlob`'s `identity_epoch`
+/// against the local active epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EpochSyncOutcome {
+    /// Remote epoch matches local epoch — safe to merge trades/ledger normally.
+    Same,
+    /// Remote epoch is strictly newer (`remote > local`) — local epoch was
+    /// advanced and prior-epoch identity-bound session caches were cleared so
+    /// prior-epoch trades/ledger cannot resurrect into the newer epoch.
+    Advanced { from: u32, to: u32 },
+    /// Remote epoch is strictly older (`remote < local`) — rejected so a
+    /// lagging relay blob cannot regress the epoch or merge older-epoch data.
+    RejectedStale { local: u32, remote: u32 },
+    /// Advancing to the newer epoch failed (e.g. keys not initialized yet).
+    Failed { local: u32, remote: u32 },
+}
+
 /// Apply a synced `identity_epoch` from `MostroPrefsBlob` on another device.
-pub fn apply_epoch_from_blob(remote_epoch: u32) {
+///
+/// Rejects older epochs (`remote < local`) and wipes prior-epoch identity-bound
+/// session caches whenever advancing to a strictly newer epoch (`remote > local`).
+pub fn apply_epoch_from_blob(remote_epoch: u32) -> EpochSyncOutcome {
     let clamped = remote_epoch.min(MAX_IDENTITY_EPOCH);
-    if clamped == current_identity_epoch() {
-        return;
+    let local = current_identity_epoch();
+    if clamped == local {
+        return EpochSyncOutcome::Same;
     }
-    if let Err(e) = set_identity_epoch(clamped) {
-        log::warn!("mostro: failed to apply synced identity_epoch {clamped}: {e}");
+    if clamped < local {
+        log::info!(
+            "mostro: rejecting older-epoch MostroPrefsBlob (remote epoch {clamped} < local epoch {local})"
+        );
+        return EpochSyncOutcome::RejectedStale {
+            local,
+            remote: clamped,
+        };
+    }
+    match set_identity_epoch_inner(clamped, false) {
+        Ok(applied) => {
+            let account_pk = active_account_scope();
+            super::reset_identity_session_caches(account_pk.as_deref());
+            EpochSyncOutcome::Advanced {
+                from: local,
+                to: applied,
+            }
+        }
+        Err(e) => {
+            log::warn!("mostro: failed to apply synced identity_epoch {clamped}: {e}");
+            EpochSyncOutcome::Failed {
+                local,
+                remote: clamped,
+            }
+        }
     }
 }
 
@@ -513,6 +569,10 @@ pub fn apply_epoch_from_blob(remote_epoch: u32) {
 /// (`m/44'/1237'/38383'/{target_epoch}/{index}`) using the SAME mnemonic (never
 /// generating or altering the Unified 24-Word Funding Key).
 pub fn set_identity_epoch(target_epoch: u32) -> Result<u32, String> {
+    set_identity_epoch_inner(target_epoch, true)
+}
+
+fn set_identity_epoch_inner(target_epoch: u32, bump_keys_version: bool) -> Result<u32, String> {
     if target_epoch > MAX_IDENTITY_EPOCH {
         return Err(format!(
             "Identity epoch {target_epoch} exceeds BIP-32 unhardened ceiling ({MAX_IDENTITY_EPOCH})"
@@ -522,8 +582,8 @@ pub fn set_identity_epoch(target_epoch: u32) -> Result<u32, String> {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let mnemonic = stored_mnemonic().ok_or_else(|| "Mostro keys not initialized".to_string())?;
-    let new_id_keys =
-        wallet_keys::derive_nostr_hd_key(&mnemonic, None, MOSTRO_ACCOUNT, target_epoch, 0)?;
+    let seed = wallet_keys::Bip39Seed::from_mnemonic(&mnemonic, None)?;
+    let new_id_keys = seed.derive_nostr_hd_key(MOSTRO_ACCOUNT, target_epoch, 0)?;
     let new_id_hex = new_id_keys.public_key().to_hex();
     let account_pk = active_account_scope();
 
@@ -544,10 +604,12 @@ pub fn set_identity_epoch(target_epoch: u32) -> Result<u32, String> {
     storage::set(&active_trade_index_key(), &next_index)
         .map_err(|e| format!("failed to persist trade index for epoch {target_epoch}: {e}"))?;
 
-    let keys = materialize_with_epoch(&mnemonic, target_epoch)?;
+    let keys = materialize_with_seed(&mnemonic, &seed, target_epoch)?;
     if dioxus::core::Runtime::try_current().is_some() {
         *MOSTRO_KEYS.write() = MostroKeyState::Ready(keys);
-        bump_version();
+        if bump_keys_version {
+            bump_version();
+        }
     }
     Ok(target_epoch)
 }
@@ -642,8 +704,9 @@ pub fn import_mnemonic(words: &str) -> Result<(), String> {
     let _guard = trade_index_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    // Validate by attempting to derive on standard epoch 0 (`m/44'/1237'/38383'/0/0`).
-    let new_id_keys = wallet_keys::derive_nostr_hd_key(trimmed, None, MOSTRO_ACCOUNT, 0, 0)?;
+    // Validate by deriving seed & epoch-0 identity once (`m/44'/1237'/38383'/0/0`).
+    let seed = wallet_keys::Bip39Seed::from_mnemonic(trimmed, None)?;
+    let new_id_keys = seed.derive_nostr_hd_key(MOSTRO_ACCOUNT, 0, 0)?;
     let new_id_hex = new_id_keys.public_key().to_hex();
     let account_pk = active_account_scope();
 
@@ -666,7 +729,7 @@ pub fn import_mnemonic(words: &str) -> Result<(), String> {
         .map_err(|e| format!("failed to set trade index: {e}"))?;
 
     // Reload the keys to refresh the global state.
-    let keys = materialize_with_epoch(trimmed, 0)?;
+    let keys = materialize_with_seed(trimmed, &seed, 0)?;
     if dioxus::core::Runtime::try_current().is_some() {
         *MOSTRO_KEYS.write() = MostroKeyState::Ready(keys);
         // Bump so the app-shell watcher re-publishes the main blob with the new
@@ -718,7 +781,7 @@ pub fn clear_memory() {
     if dioxus::core::Runtime::try_current().is_some() {
         *MOSTRO_KEYS.write() = MostroKeyState::NotInitialized;
         *MOSTRO_PRIVACY_MODE.write() = false;
-        bump_version();
+        *MOSTRO_KEYS_VERSION.write() = 0;
     }
 }
 
@@ -868,11 +931,13 @@ pub fn restore_mnemonic(words: &str) -> Result<(), String> {
     let _guard = trade_index_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    // Validate by deriving (also guards against garbage in the blob).
-    let _ = wallet_keys::derive_nostr_hd_key(trimmed, None, MOSTRO_ACCOUNT, 0, 0)?;
+    // Validate by deriving seed & epoch-0 key once (also guards against garbage in the blob).
+    let seed = wallet_keys::Bip39Seed::from_mnemonic(trimmed, None)?;
+    let _ = seed.derive_nostr_hd_key(MOSTRO_ACCOUNT, 0, 0)?;
     crate::platform::secure_storage::set_secret(&active_mnemonic_key(), trimmed)
         .map_err(|e| format!("failed to persist restored mnemonic: {e}"))?;
-    let keys = materialize(trimmed)?;
+    let epoch = read_persisted_identity_epoch();
+    let keys = materialize_with_seed(trimmed, &seed, epoch)?;
     if dioxus::core::Runtime::try_current().is_some() {
         *MOSTRO_KEYS.write() = MostroKeyState::Ready(keys);
         bump_version();
@@ -949,6 +1014,8 @@ mod tests {
         let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
         let id = wallet_keys::derive_nostr_hd_key(words, None, MOSTRO_ACCOUNT, 0, 0).unwrap();
         let k3 = wallet_keys::derive_nostr_hd_key(words, None, MOSTRO_ACCOUNT, 0, 3).unwrap();
+        let trade_branch =
+            wallet_keys::NostrHdBranchKey::from_mnemonic(words, None, MOSTRO_ACCOUNT, 0).unwrap();
         let mut mk = MostroKeys {
             mnemonic: crate::utils::zeroize_string::ZeroizeString(words.to_string()),
             trade_index: 5,
@@ -957,6 +1024,7 @@ mod tests {
             identity_epoch: 0,
             owner_pubkey_hex: None,
             privacy_mode: true,
+            trade_branch,
         };
         // Index 0 returns identity key; explicit index >= 1 ALWAYS derives NIP-06
         // even when global privacy_mode is toggled on, so active normal-mode trades
@@ -1011,6 +1079,8 @@ mod tests {
         let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
         let id = wallet_keys::derive_nostr_hd_key(words, None, MOSTRO_ACCOUNT, 0, 0).unwrap();
         let k5 = wallet_keys::derive_nostr_hd_key(words, None, MOSTRO_ACCOUNT, 0, 5).unwrap();
+        let trade_branch =
+            wallet_keys::NostrHdBranchKey::from_mnemonic(words, None, MOSTRO_ACCOUNT, 0).unwrap();
         let mk = MostroKeys {
             mnemonic: crate::utils::zeroize_string::ZeroizeString(words.to_string()),
             trade_index: 5,
@@ -1019,6 +1089,7 @@ mod tests {
             identity_epoch: 0,
             owner_pubkey_hex: None,
             privacy_mode: false,
+            trade_branch,
         };
         let next = mk.get_trade_key_by_index(5).unwrap();
         assert_eq!(next.public_key().to_hex(), k5.public_key().to_hex());
@@ -1128,6 +1199,8 @@ mod tests {
         assert_ne!(storage_k.public_key(), epoch1_id.public_key());
         assert_ne!(epoch0_t1.public_key(), epoch1_t1.public_key());
 
+        let trade_branch =
+            wallet_keys::NostrHdBranchKey::from_mnemonic(words, None, MOSTRO_ACCOUNT, 1).unwrap();
         let mut mk = MostroKeys {
             mnemonic: crate::utils::zeroize_string::ZeroizeString(words.to_string()),
             trade_index: MAX_TRADE_INDEX,
@@ -1136,6 +1209,7 @@ mod tests {
             identity_epoch: 1,
             owner_pubkey_hex: None,
             privacy_mode: false,
+            trade_branch,
         };
         assert_eq!(mk.storage_keys.public_key(), storage_k.public_key());
         assert_eq!(

@@ -1484,6 +1484,58 @@ pub async fn download_blob(url: &str) -> Result<Vec<u8>, String> {
     download_blob_checked(url, None).await
 }
 
+/// Download a public Blossom blob WITHOUT ever attaching a BUD-11
+/// `Authorization: Nostr` header or triggering HTTP 402 payment/signer flows.
+///
+/// Enforces public-media URL validation, bounded response reading, optional
+/// Local Blossom Cache (`http://127.0.0.1:24242`) lookup, and SHA-256
+/// verification when `expected_sha256` is supplied. Non-2xx responses
+/// (including `402 Payment Required`) return an error immediately without
+/// prompting or exposing the user's Nostr identity to untrusted Blossom hosts.
+pub async fn download_public_blob_unauthenticated(
+    url: &str,
+    expected_sha256: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    if !crate::utils::validation::is_public_media_url(url) {
+        return Err("Refusing to download from a non-public URL".to_string());
+    }
+    let client = crate::platform::http::http_client().map_err(|e| format!("http client: {e}"))?;
+    // Matches MIP-04 & Mostro encrypted attachment ceiling (25 MiB plaintext + 12B nonce + 16B AEAD tag).
+    let max_bytes: usize = 25 * 1024 * 1024 + 28;
+
+    // Try Local Blossom Cache (`http://127.0.0.1:24242`) first when available.
+    if let Some(expected) = expected_sha256
+        && is_local_cache_available()
+        && let Some(local_url) = build_local_cache_url(expected, None, &[], &[])
+        && let Ok(resp) = client.get(&local_url).send().await
+        && resp.status().is_success()
+        && let Ok(bytes) =
+            crate::platform::http::read_response_bytes_bounded(resp, max_bytes).await
+        && calculate_sha256(&bytes).eq_ignore_ascii_case(expected)
+    {
+        return Ok(bytes);
+    }
+
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("download failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("download HTTP {}", resp.status()));
+    }
+    let bytes = crate::platform::http::read_response_bytes_bounded(resp, max_bytes).await?;
+    if let Some(expected) = expected_sha256 {
+        let actual = calculate_sha256(&bytes);
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(format!(
+                "Downloaded blob is not the requested one (expected {expected}, got {actual})"
+            ));
+        }
+    }
+    Ok(bytes)
+}
+
 /// Download a blob, trying Local Blossom Cache (`127.0.0.1:24242`) first when
 /// available, then falling back to the public HTTPS URL with SHA-256 verification.
 pub async fn download_blob_checked(

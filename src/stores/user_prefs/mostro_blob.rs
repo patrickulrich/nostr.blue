@@ -215,6 +215,13 @@ impl MostroPrefsBlob {
                         if merged.my_rating.is_none() && existing.my_rating.is_some() {
                             merged.my_rating = existing.my_rating;
                         }
+                        if merged.fixed_price_sats.is_none() && existing.fixed_price_sats.is_some()
+                        {
+                            merged.fixed_price_sats = existing.fixed_price_sats;
+                        }
+                        if merged.daemon_fee_rate.is_none() && existing.daemon_fee_rate.is_some() {
+                            merged.daemon_fee_rate = existing.daemon_fee_rate;
+                        }
                         merged.bond_payout_completed |= existing.bond_payout_completed;
                         by_order.insert(key, merged);
                     } else {
@@ -234,6 +241,12 @@ impl MostroPrefsBlob {
                         if kept.daemon_relays.is_empty() && !t.daemon_relays.is_empty() {
                             kept.daemon_relays = t.daemon_relays.clone();
                         }
+                        if kept.fixed_price_sats.is_none() && t.fixed_price_sats.is_some() {
+                            kept.fixed_price_sats = t.fixed_price_sats;
+                        }
+                        if kept.daemon_fee_rate.is_none() && t.daemon_fee_rate.is_some() {
+                            kept.daemon_fee_rate = t.daemon_fee_rate;
+                        }
                         kept.bond_payout_completed |= t.bond_payout_completed;
                         by_order.insert(key, kept);
                     }
@@ -247,6 +260,88 @@ impl MostroPrefsBlob {
         merged.sort_compact_by_key(|b| std::cmp::Reverse(b.updated_at));
         merged
     }
+
+    /// Pure merge of `remote` creation ledger entries into `local` (union by
+    /// `(daemon_pubkey, trade_index, role)` / `(daemon_pubkey, order_id, role)`,
+    /// preferring confirmed UUID entries, newest-first, capped at 200).
+    pub fn merge_creation_ledger(
+        local: &[CreationLedgerEntry],
+        remote: &[CreationLedgerEntry],
+    ) -> Vec<CreationLedgerEntry> {
+        let mut merged = local.to_vec();
+        for entry in remote {
+            let role = entry.role;
+            let idx = entry.trade_index;
+            if let Some(existing) = merged.iter_mut().find(|e| {
+                let same_daemon = e.daemon_pubkey.is_empty()
+                    || entry.daemon_pubkey.is_empty()
+                    || e.daemon_pubkey.eq_ignore_ascii_case(&entry.daemon_pubkey);
+                same_daemon
+                    && ((idx.is_some() && e.trade_index == idx && e.role == role)
+                        || (e.order_id == entry.order_id && e.role == role))
+            }) {
+                if entry.confirmed && !existing.confirmed {
+                    *existing = entry.clone();
+                }
+            } else {
+                merged.push(entry.clone());
+            }
+        }
+        merged.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
+        merged.truncate(200);
+        merged
+    }
+
+    /// Pure epoch-aware reconciliation of trades and creation ledger between
+    /// local state (`local_epoch`) and a remote blob (`remote_epoch`).
+    ///
+    /// - `remote_epoch < local_epoch`: rejects the stale-epoch blob.
+    /// - `remote_epoch > local_epoch`: discards ALL prior-epoch local trades &
+    ///   ledger so prior-epoch history can never resurrect into the newer epoch.
+    /// - `remote_epoch == local_epoch`: merges local and remote normally.
+    pub(crate) fn reconcile_for_epoch(
+        local_epoch: u32,
+        local_trades: &[Trade],
+        local_ledger: &[CreationLedgerEntry],
+        remote_epoch: u32,
+        remote_trades: &[Trade],
+        remote_ledger: &[CreationLedgerEntry],
+    ) -> EpochBlobMerge {
+        if remote_epoch < local_epoch {
+            return EpochBlobMerge::RejectedStale;
+        }
+        if remote_epoch > local_epoch {
+            let mut trades = remote_trades.to_vec();
+            trades.sort_compact_by_key(|b| std::cmp::Reverse(b.updated_at));
+            let ledger = Self::merge_creation_ledger(&[], remote_ledger);
+            return EpochBlobMerge::ReplacedForNewerEpoch { trades, ledger };
+        }
+        let trades = if remote_trades.is_empty() {
+            local_trades.to_vec()
+        } else {
+            Self::merge_trades(local_trades, remote_trades)
+        };
+        let ledger = if remote_ledger.is_empty() {
+            local_ledger.to_vec()
+        } else {
+            Self::merge_creation_ledger(local_ledger, remote_ledger)
+        };
+        EpochBlobMerge::MergedSameEpoch { trades, ledger }
+    }
+}
+
+/// Pure outcome of reconciling local vs remote `MostroPrefsBlob` epochs.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum EpochBlobMerge {
+    RejectedStale,
+    ReplacedForNewerEpoch {
+        trades: Vec<Trade>,
+        ledger: Vec<CreationLedgerEntry>,
+    },
+    MergedSameEpoch {
+        trades: Vec<Trade>,
+        ledger: Vec<CreationLedgerEntry>,
+    },
 }
 
 /// This blob's save queue (see [`super::save`]).
@@ -294,8 +389,22 @@ impl PrefsBlob for MostroPrefsBlob {
 
     /// Apply the Mostro blob to existing per-store GlobalSignals.
     fn apply(&self, source: BlobSource) {
+        use crate::stores::mostro::keys::EpochSyncOutcome;
+
         // Sync BIP-32 identity epoch before applying session caches.
-        crate::stores::mostro::keys::apply_epoch_from_blob(self.identity_epoch);
+        // Reject older-epoch blobs completely; when advancing to a newer epoch,
+        // `apply_epoch_from_blob` wipes prior-epoch caches first so prior-epoch
+        // trades/ledger/notifications can never resurrect into the new epoch.
+        let epoch_outcome = crate::stores::mostro::keys::apply_epoch_from_blob(self.identity_epoch);
+        if matches!(epoch_outcome, EpochSyncOutcome::RejectedStale { .. }) {
+            log::debug!(
+                "apply (mostro): ignored stale-epoch blob from {:?} (remote epoch={}, local epoch={})",
+                source,
+                self.identity_epoch,
+                crate::stores::mostro::keys::current_identity_epoch(),
+            );
+            return;
+        }
 
         // Settings (writes encrypted per-account cache + sanitized boot cache).
         crate::stores::ui::p2p_settings::apply_from_blob(self.settings.clone());
@@ -307,53 +416,71 @@ impl PrefsBlob for MostroPrefsBlob {
             crate::stores::mostro::node_config::apply_cleared_from_blob();
         }
 
-        // Trades — merge with any existing local trades and atomically sync
-        // `TRADES`, `TRADE_REGISTRY`, `TRADES_LIST_VERSION`, and local cache.
-        if !self.recent_trades.is_empty() {
-            let local = crate::stores::mostro::trade_store::TRADES.read().clone();
-            let merged = MostroPrefsBlob::merge_trades(&local, &self.recent_trades);
-            crate::stores::mostro::trade_store::replace_all_trades(merged);
+        // Never merge remote trades/ledger/notifications across mismatched epochs
+        // if switching to the newer epoch failed (e.g. keys locked/uninitialized).
+        if matches!(epoch_outcome, EpochSyncOutcome::Failed { .. }) {
+            log::warn!(
+                "apply (mostro): skipping session-data merge from {:?} after epoch sync failure (remote epoch={})",
+                source,
+                self.identity_epoch,
+            );
+            return;
         }
 
-        // Notifications — merge without re-marking dirty.
+        let (local_epoch, remote_epoch) = match epoch_outcome {
+            EpochSyncOutcome::Advanced { from, to } => (from, to),
+            EpochSyncOutcome::Same => (self.identity_epoch, self.identity_epoch),
+            EpochSyncOutcome::RejectedStale { .. } | EpochSyncOutcome::Failed { .. } => {
+                unreachable!()
+            }
+        };
+
+        let local_trades = if matches!(epoch_outcome, EpochSyncOutcome::Advanced { .. }) {
+            Vec::new()
+        } else {
+            crate::stores::mostro::trade_store::TRADES.peek().clone()
+        };
+        let local_ledger = if matches!(epoch_outcome, EpochSyncOutcome::Advanced { .. }) {
+            Vec::new()
+        } else {
+            crate::stores::mostro::creation_ledger::CREATION_LEDGER
+                .peek()
+                .clone()
+        };
+
+        match MostroPrefsBlob::reconcile_for_epoch(
+            local_epoch,
+            &local_trades,
+            &local_ledger,
+            remote_epoch,
+            &self.recent_trades,
+            &self.creation_ledger,
+        ) {
+            EpochBlobMerge::RejectedStale => return,
+            EpochBlobMerge::ReplacedForNewerEpoch { trades, ledger } => {
+                crate::stores::mostro::trade_store::replace_all_trades(trades);
+                *crate::stores::mostro::creation_ledger::CREATION_LEDGER.write() = ledger;
+            }
+            EpochBlobMerge::MergedSameEpoch { trades, ledger } => {
+                if !self.recent_trades.is_empty() {
+                    crate::stores::mostro::trade_store::replace_all_trades(trades);
+                }
+                if !self.creation_ledger.is_empty() {
+                    *crate::stores::mostro::creation_ledger::CREATION_LEDGER.write() = ledger;
+                }
+            }
+        }
+
+        // Notifications — on `Advanced`, prior-epoch notifications were wiped by
+        // `apply_epoch_from_blob`, so `merge_from_blob` only populates the new epoch's.
         if !self.notifications.is_empty() {
             crate::stores::mostro::notification_store::merge_from_blob(self.notifications.clone());
         }
 
-        // Creation ledger — merge remote entries into the local signal (union by
-        // (trade_index, role) / (order_id, role), keeping the newer). This
-        // restores the durable "orders I own" handle across devices.
-        if !self.creation_ledger.is_empty() {
-            let mut local =
-                crate::stores::mostro::creation_ledger::CREATION_LEDGER.read().clone();
-            for entry in &self.creation_ledger {
-                let role = entry.role;
-                let idx = entry.trade_index;
-                if let Some(existing) = local.iter_mut().find(|e| {
-                    let same_daemon = e.daemon_pubkey.is_empty()
-                        || entry.daemon_pubkey.is_empty()
-                        || e.daemon_pubkey.eq_ignore_ascii_case(&entry.daemon_pubkey);
-                    same_daemon
-                        && ((idx.is_some() && e.trade_index == idx && e.role == role)
-                            || (e.order_id == entry.order_id && e.role == role))
-                }) {
-                    // Keep the confirmed/UUID'd version if either side has it.
-                    if entry.confirmed && !existing.confirmed {
-                        *existing = entry.clone();
-                    }
-                } else {
-                    local.push(entry.clone());
-                }
-            }
-            // Re-sort newest-first + bound (mirror append() invariants).
-            local.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
-            local.truncate(200);
-            *crate::stores::mostro::creation_ledger::CREATION_LEDGER.write() = local;
-        }
-
         log::debug!(
-            "apply (mostro): applied from {:?} ({} trades, node_config={}, ledger={})",
+            "apply (mostro): applied from {:?} (epoch_outcome={:?}, {} trades, node_config={}, ledger={})",
             source,
+            epoch_outcome,
             self.recent_trades.len(),
             self.node_config.is_some(),
             self.creation_ledger.len()
@@ -477,5 +604,139 @@ mod tests {
             merged[0].status,
             crate::stores::mostro::trade_store::TradeStatus::WaitingBuyerInvoice
         );
+    }
+
+    #[test]
+    fn reconcile_for_epoch_discards_prior_epoch_on_advance_and_rejects_stale_epoch() {
+        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
+        let make_trade = |id: &str, updated_at: i64| {
+            let mut t = crate::stores::mostro::trade_store::Trade::new_pending(
+                id.to_string(),
+                "daemon".to_string(),
+                "maker".to_string(),
+                crate::stores::mostro::trade_store::TradeRole::Maker,
+                "sell".to_string(),
+                "100".to_string(),
+                "USD".to_string(),
+                Some(100_000),
+                0.0,
+                vec!["Wise".to_string()],
+                Some(1),
+            );
+            t.created_at = updated_at;
+            t.updated_at = updated_at;
+            t
+        };
+        let make_ledger = |id: &str, trade_index: u32, created_at: i64| CreationLedgerEntry {
+            order_id: id.to_string(),
+            role: crate::stores::mostro::trade_store::TradeRole::Maker,
+            kind: "sell".to_string(),
+            trade_index: Some(trade_index),
+            privacy_mode: false,
+            my_trade_pubkey: None,
+            daemon_pubkey: "daemon".to_string(),
+            created_at,
+            confirmed: true,
+        };
+
+        let old_trade = make_trade("epoch0-trade", 100);
+        let old_ledger = make_ledger("epoch0-trade", 1, 100);
+        let new_trade = make_trade("epoch1-trade", 200);
+        let new_ledger = make_ledger("epoch1-trade", 2, 200);
+
+        // Newer remote epoch (1 > 0) with empty remote trades/ledger must NOT
+        // resurrect local epoch-0 trades or ledger entries.
+        let adv_empty = MostroPrefsBlob::reconcile_for_epoch(
+            0,
+            std::slice::from_ref(&old_trade),
+            std::slice::from_ref(&old_ledger),
+            1,
+            &[],
+            &[],
+        );
+        assert_eq!(
+            adv_empty,
+            EpochBlobMerge::ReplacedForNewerEpoch {
+                trades: Vec::new(),
+                ledger: Vec::new(),
+            }
+        );
+
+        // Newer remote epoch (1 > 0) with epoch-1 data replaces local epoch-0 data completely.
+        let adv_non_empty = MostroPrefsBlob::reconcile_for_epoch(
+            0,
+            std::slice::from_ref(&old_trade),
+            std::slice::from_ref(&old_ledger),
+            1,
+            std::slice::from_ref(&new_trade),
+            std::slice::from_ref(&new_ledger),
+        );
+        assert_eq!(
+            adv_non_empty,
+            EpochBlobMerge::ReplacedForNewerEpoch {
+                trades: vec![new_trade.clone()],
+                ledger: vec![new_ledger.clone()],
+            }
+        );
+
+        // Older remote epoch (0 < 1) must be rejected completely.
+        let stale = MostroPrefsBlob::reconcile_for_epoch(
+            1,
+            std::slice::from_ref(&new_trade),
+            std::slice::from_ref(&new_ledger),
+            0,
+            std::slice::from_ref(&old_trade),
+            std::slice::from_ref(&old_ledger),
+        );
+        assert_eq!(stale, EpochBlobMerge::RejectedStale);
+
+        // Same epoch (1 == 1) merges both trades and ledger as before.
+        let same = MostroPrefsBlob::reconcile_for_epoch(
+            1,
+            std::slice::from_ref(&old_trade),
+            std::slice::from_ref(&old_ledger),
+            1,
+            std::slice::from_ref(&new_trade),
+            std::slice::from_ref(&new_ledger),
+        );
+        match same {
+            EpochBlobMerge::MergedSameEpoch { trades, ledger } => {
+                assert_eq!(trades.len(), 2);
+                assert_eq!(ledger.len(), 2);
+            }
+            other => panic!("expected MergedSameEpoch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn merge_trades_preserves_fixed_price_sats_and_daemon_fee_rate() {
+        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
+        let mut local = crate::stores::mostro::trade_store::Trade::new_pending(
+            "22222222-2222-2222-2222-222222222222".to_string(),
+            "daemon".to_string(),
+            "maker".to_string(),
+            crate::stores::mostro::trade_store::TradeRole::Taker,
+            "sell".to_string(),
+            "100".to_string(),
+            "USD".to_string(),
+            Some(100_000),
+            0.0,
+            vec!["Wise".to_string()],
+            Some(2),
+        );
+        local.updated_at = 100;
+        local.fixed_price_sats = Some(100_000);
+        local.daemon_fee_rate = Some(0.006);
+
+        let mut remote = local.clone();
+        remote.updated_at = 200;
+        remote.fixed_price_sats = None;
+        remote.daemon_fee_rate = None;
+
+        let merged = MostroPrefsBlob::merge_trades(&[local], &[remote]);
+        assert_eq!(merged[0].fixed_price_sats, Some(100_000));
+        assert_eq!(merged[0].daemon_fee_rate, Some(0.006));
     }
 }

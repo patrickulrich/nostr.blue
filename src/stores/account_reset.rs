@@ -722,6 +722,7 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("crates/mostro-ui/src/stores/mostro/dispute_store.rs", "DISPUTES", "crates/mostro-ui/src/stores/mostro/dispute_store.rs"),
     ("crates/mostro-ui/src/stores/mostro/health_store.rs", "DAEMON_HEALTH", "crates/mostro-ui/src/stores/mostro/health_store.rs"),
     ("crates/mostro-ui/src/stores/mostro/keys.rs", "MOSTRO_KEYS", "crates/mostro-ui/src/stores/mostro/keys.rs"),
+    ("crates/mostro-ui/src/stores/mostro/keys.rs", "MOSTRO_KEYS_VERSION", "crates/mostro-ui/src/stores/mostro/keys.rs"),
     ("crates/mostro-ui/src/stores/mostro/keys.rs", "MOSTRO_PRIVACY_MODE", "crates/mostro-ui/src/stores/mostro/keys.rs"),
     ("crates/mostro-ui/src/stores/mostro/mod.rs", "ACTIVE_TRADE_CHAT_CHANNEL", "crates/mostro-ui/src/stores/mostro/mod.rs"),
     ("crates/mostro-ui/src/stores/mostro/mod.rs", "ACTIVE_TRADE_VIEW_ID", "crates/mostro-ui/src/stores/mostro/mod.rs"),
@@ -1031,7 +1032,6 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("crates/core/src/stores/media/nip96_store.rs", "NIP96_UPLOAD_PROGRESS"),
     ("crates/core/src/stores/memory_trim.rs", "MEMORY_TRIM_GENERATION"),
     ("crates/mostro-ui/src/stores/mostro/deeplink.rs", "PENDING_DEEP_LINK"),
-    ("crates/mostro-ui/src/stores/mostro/keys.rs", "MOSTRO_KEYS_VERSION"),
     ("crates/core/src/stores/ndb/mod.rs", "NDB_LIVE_EVENTS"),
     ("stores/nsite/manifests.rs", "DISCOVERED_SITES"),
     ("stores/nsite/manifests.rs", "SITES_LOADING"),
@@ -1713,6 +1713,7 @@ mod tests {
     /// next account's ledger.
     #[cfg(feature = "mostro")]
     fn seed_mostro_memory() {
+        *mostro::keys::MOSTRO_KEYS_VERSION.write() = 7;
         *mostro::TRADE_UNREAD.write() = 3;
         *mostro::ACTIVE_TRADE_VIEW_ID.write() = Some("order-seed".to_string());
         *mostro::ACTIVE_TRADE_CHAT_CHANNEL.write() =
@@ -1901,6 +1902,7 @@ mod tests {
             && mostro::P2P_TERMS_VERSION_ACCEPTED.peek().is_none()
             && mostro::RESTORE_STATE.peek().stage == mostro::RestoreStage::Idle
             && mostro::pending_retry::PENDING_TRADE_RETRY.peek().is_none()
+            && *mostro::keys::MOSTRO_KEYS_VERSION.peek() == 0
     }
 
     fn seed_bookmarks() {

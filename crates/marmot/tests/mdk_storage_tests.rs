@@ -924,6 +924,17 @@ fn facade_marmot_pairing_sas_handshake_end_to_end() {
         !add_own_confirmed.effects.auto_app_messages.is_empty(),
         "confirming AddOwnAccountDevices must flush kind 461 SiblingWelcome into device group"
     );
+    assert_eq!(
+        add_own_confirmed.effects.auto_sibling_welcome_carriers.len(),
+        1,
+        "flushed sibling Welcome must emit correlation metadata for post-publish settlement"
+    );
+    let sw_carrier_ref = add_own_confirmed.effects.auto_sibling_welcome_carriers[0].clone();
+    assert_eq!(
+        sw_carrier_ref.carrier_hex.len(),
+        64,
+        "sibling Welcome carrier_hex must encode a 32-byte decoded event ID (64 hex chars), not 64 ASCII bytes"
+    );
     for (sw_ev, _) in add_own_confirmed.effects.auto_app_messages {
         let proc_461 = new_dev
             .process_group_event(&sw_ev)
@@ -933,6 +944,13 @@ fn facade_marmot_pairing_sas_handshake_end_to_end() {
             "kind 461 SiblingWelcome must not leak into chat messages"
         );
     }
+    let delivered_ops = existing_dev
+        .mark_sibling_welcome_delivered(&sw_carrier_ref.owed_id_hex, &sw_carrier_ref.carrier_hex)
+        .expect("mark sibling Welcome delivered after relay publish");
+    assert!(
+        !delivered_ops.is_empty(),
+        "marking sibling Welcome delivered must emit dirty partition ops"
+    );
     assert!(
         new_dev
             .list_groups()
@@ -1695,4 +1713,894 @@ fn phase5_pq_reinit_0x0001_to_0x0020_end_to_end() {
         }
         other => panic!("expected ApplicationMessage, got {other:?}"),
     }
+}
+
+fn ops_to_loaded_partitions(ops: &[StoragePartitionOp]) -> LoadedMarmotPartitions {
+    let mut loaded = LoadedMarmotPartitions::default();
+    for op in ops {
+        match op {
+            StoragePartitionOp::PutAccount { bytes_b64 } => {
+                loaded.account_b64 = Some(bytes_b64.clone());
+            }
+            StoragePartitionOp::PutGroup {
+                group_id_hex,
+                bytes_b64,
+            } => {
+                loaded
+                    .groups
+                    .push((group_id_hex.clone(), bytes_b64.clone()));
+            }
+            StoragePartitionOp::PutGroupAnchors {
+                group_id_hex,
+                bytes_b64,
+            } => {
+                loaded
+                    .group_anchors
+                    .push((group_id_hex.clone(), bytes_b64.clone()));
+            }
+            StoragePartitionOp::DeleteGroup { .. }
+            | StoragePartitionOp::DeleteGroupAnchors { .. } => {}
+        }
+    }
+    loaded
+}
+
+#[test]
+fn p1_61_delete_group_cascades_all_five_account_partition_tables() {
+    use cgka_traits::maintenance::{
+        DurableGroupEvolution, DurableTransportFanout, GroupEvolutionPhase, GroupEvolutionSemantic,
+        MaintenanceObligation, MaintenancePhase, MaintenanceTrigger,
+    };
+    use cgka_traits::storage::{MaintenanceStorage, OutboundFanoutStorage, SiblingAddStorage};
+    use cgka_traits::transport::{TransportEnvelope, TransportMessage, TransportSource, Timestamp};
+    use cgka_traits::transport_adapter::{
+        OutboundFanout, TransportEndpoint, TransportPublishRequest, TransportPublishTarget,
+    };
+
+    let storage = MarmotEngineStorage::new_empty();
+    let gid_del = GroupId::new(vec![0xD1; 32]);
+    let gid_keep = GroupId::new(vec![0xE2; 32]);
+    storage
+        .put_group_keeping_roster(&sample_group(gid_del.as_slice(), "Delete Me"))
+        .unwrap();
+    storage
+        .put_group_keeping_roster(&sample_group(gid_keep.as_slice(), "Keep Me"))
+        .unwrap();
+
+    let make_msg = |byte: u8, tg: Vec<u8>| TransportMessage {
+        id: MessageId::new(vec![byte; 32]),
+        payload: b"{}".to_vec(),
+        timestamp: Timestamp(T0),
+        causal_deps: Vec::new(),
+        source: TransportSource("nostr".to_string()),
+        envelope: TransportEnvelope::GroupMessage {
+            transport_group_id: tg,
+        },
+    };
+    let make_target = |gid: &GroupId, tg: Vec<u8>| TransportPublishTarget::Group {
+        group_id: gid.clone(),
+        transport_group_id: tg,
+        endpoints: vec![TransportEndpoint("wss://relay.example.com".to_string())],
+    };
+
+    // 1. outbound_fanouts
+    let tg_del = vec![0x11; 32];
+    let tg_keep = vec![0x22; 32];
+    let fanout_del = OutboundFanout::stage(
+        TransportPublishRequest {
+            account_id: MemberId::new(vec![0xAA; 32]),
+            message: make_msg(0x01, tg_del.clone()),
+            target: make_target(&gid_del, tg_del.clone()),
+            required_acks: 1,
+        },
+        None,
+        Some(gid_del.clone()),
+        T0 * 1_000,
+    )
+    .expect("stage del fanout");
+    let fanout_keep = OutboundFanout::stage(
+        TransportPublishRequest {
+            account_id: MemberId::new(vec![0xAA; 32]),
+            message: make_msg(0x02, tg_keep.clone()),
+            target: make_target(&gid_keep, tg_keep.clone()),
+            required_acks: 1,
+        },
+        None,
+        Some(gid_keep.clone()),
+        T0 * 1_000,
+    )
+    .expect("stage keep fanout");
+    storage.put_outbound_fanout(&fanout_del).unwrap();
+    storage.put_outbound_fanout(&fanout_keep).unwrap();
+
+    // 2. maintenance_obligations
+    let make_obl = |id_byte: u8, gid: &GroupId| MaintenanceObligation {
+        id: MessageId::new(vec![id_byte; 32]),
+        group_id: gid.clone(),
+        trigger: MaintenanceTrigger::Periodic,
+        phase: MaintenancePhase::Quiet,
+        created_at: Timestamp(T0),
+        operational_target_at: None,
+        overdue: false,
+        eose_deadline_at: None,
+        grace_until: None,
+        quiet_since: None,
+        own_leaf_baseline_hash: None,
+        sampled_jitter_ms: 0,
+        not_before: None,
+        attempt_count: 0,
+        semantic_rearm_count: 0,
+        last_failure_code: None,
+    };
+    storage
+        .put_maintenance_obligation(&make_obl(0x03, &gid_del))
+        .unwrap();
+    storage
+        .put_maintenance_obligation(&make_obl(0x04, &gid_keep))
+        .unwrap();
+
+    // 3. group_evolutions
+    let make_evo = |id_byte: u8, gid: &GroupId| DurableGroupEvolution {
+        id: MessageId::new(vec![id_byte; 32]),
+        group_id: gid.clone(),
+        source_epoch: EpochId(0),
+        target_epoch: EpochId(1),
+        phase: GroupEvolutionPhase::Prepared,
+        semantic: GroupEvolutionSemantic::Invite,
+        own_leaf_before_hash: None,
+        removal_members: Vec::new(),
+        signed_message_id: None,
+        pending_ref: None,
+    };
+    storage
+        .put_group_evolution(&make_evo(0x05, &gid_del))
+        .unwrap();
+    storage
+        .put_group_evolution(&make_evo(0x06, &gid_keep))
+        .unwrap();
+
+    // 4. transport_fanouts
+    let make_tf = |id_byte: u8, gid: &GroupId, tg: Vec<u8>| DurableTransportFanout {
+        id: MessageId::new(vec![id_byte; 32]),
+        group_id: Some(gid.clone()),
+        evolution_id: None,
+        exact_message: make_msg(id_byte, tg.clone()),
+        pow_message: None,
+        target: make_target(gid, tg),
+        targets: Vec::new(),
+        required_acks: 1,
+        evolution_confirmed: false,
+        possible_exposure: false,
+        created_at: Timestamp(T0),
+        bounded_until: None,
+    };
+    storage
+        .put_transport_fanout(&make_tf(0x07, &gid_del, tg_del))
+        .unwrap();
+    storage
+        .put_transport_fanout(&make_tf(0x08, &gid_keep, tg_keep))
+        .unwrap();
+
+    // 5. sibling_adds
+    storage
+        .record_sibling_adds(&gid_del, &[[0x91; 32]], T0)
+        .unwrap();
+    storage
+        .record_sibling_adds(&gid_keep, &[[0x92; 32]], T0)
+        .unwrap();
+
+    // Drain initial dirty flags so we assert delete_group marks AccountPartition dirty.
+    let _ = storage.take_dirty_partition_ops().unwrap();
+
+    storage.delete_group(&gid_del).unwrap();
+
+    let ops = storage.take_dirty_partition_ops().unwrap();
+    assert!(
+        ops.iter()
+            .any(|op| matches!(op, StoragePartitionOp::PutAccount { .. })),
+        "delete_group cascading account tables must mark AccountPartition dirty"
+    );
+    assert!(
+        ops.iter()
+            .any(|op| matches!(op, StoragePartitionOp::DeleteGroup { .. })),
+        "delete_group must emit DeleteGroup"
+    );
+    assert!(
+        ops.iter()
+            .any(|op| matches!(op, StoragePartitionOp::DeleteGroupAnchors { .. })),
+        "delete_group must emit DeleteGroupAnchors"
+    );
+
+    let fanouts = storage.list_outbound_fanouts().unwrap();
+    assert_eq!(fanouts.len(), 1);
+    assert_eq!(fanouts[0].group_id(), Some(&gid_keep));
+
+    let obls = storage.list_maintenance_obligations().unwrap();
+    assert_eq!(obls.len(), 1);
+    assert_eq!(obls[0].group_id, gid_keep);
+
+    let evos = storage.list_group_evolutions().unwrap();
+    assert_eq!(evos.len(), 1);
+    assert_eq!(evos[0].group_id, gid_keep);
+
+    let tfs = storage.list_transport_fanouts().unwrap();
+    assert_eq!(tfs.len(), 1);
+    assert_eq!(tfs[0].group_id.as_ref(), Some(&gid_keep));
+
+    let sibs = storage.sibling_adds().unwrap();
+    assert_eq!(sibs.len(), 1);
+    assert_eq!(sibs[0].group_id, gid_keep);
+}
+
+#[test]
+fn p1_62_legacy_anchor_migration_preserves_existing_and_marks_dirty() {
+    use cgka_traits::storage::GroupStateCheckpointRef;
+    use nostrblue_marmot::mdk_storage::partitions::{
+        GroupAnchorsPartition, GroupPartition, StoredGroupCheckpoint, StoredGroupSnapshot,
+        encode_partition,
+    };
+
+    let gid = GroupId::new(vec![0xC3; 32]);
+    let gid_hex = hex::encode(gid.as_slice());
+
+    let mut legacy_group = GroupPartition::default();
+    legacy_group.group = Some(sample_group(gid.as_slice(), "Legacy Migrated"));
+    legacy_group.snapshots.insert(
+        "shared".to_string(),
+        StoredGroupSnapshot {
+            group: sample_group(gid.as_slice(), "Legacy Old"),
+            convergence_policy: None,
+            validated_tree_marker: None,
+            openmls_group_values: Default::default(),
+            messages: None,
+            queued_outbound_intents: None,
+            pending_application_events: None,
+            fingerprint: [0x11; 32],
+        },
+    );
+    legacy_group.snapshots.insert(
+        "legacy-only".to_string(),
+        StoredGroupSnapshot {
+            group: sample_group(gid.as_slice(), "Legacy Only"),
+            convergence_policy: None,
+            validated_tree_marker: None,
+            openmls_group_values: Default::default(),
+            messages: None,
+            queued_outbound_intents: None,
+            pending_application_events: None,
+            fingerprint: [0x22; 32],
+        },
+    );
+    legacy_group.checkpoints.insert(
+        "cp-shared".to_string(),
+        StoredGroupCheckpoint {
+            meta: GroupStateCheckpointRef {
+                id: "cp-shared".to_string(),
+                resulting_epoch: EpochId(1),
+            },
+            group: sample_group(gid.as_slice(), "Legacy CP"),
+            validated_tree_marker: None,
+            openmls_group_values: Default::default(),
+        },
+    );
+    legacy_group.checkpoints.insert(
+        "cp-legacy".to_string(),
+        StoredGroupCheckpoint {
+            meta: GroupStateCheckpointRef {
+                id: "cp-legacy".to_string(),
+                resulting_epoch: EpochId(2),
+            },
+            group: sample_group(gid.as_slice(), "Legacy Only CP"),
+            validated_tree_marker: None,
+            openmls_group_values: Default::default(),
+        },
+    );
+
+    let mut existing_anchors = GroupAnchorsPartition::default();
+    existing_anchors.snapshots.insert(
+        "shared".to_string(),
+        StoredGroupSnapshot {
+            group: sample_group(gid.as_slice(), "Newer Split Anchor"),
+            convergence_policy: None,
+            validated_tree_marker: None,
+            openmls_group_values: Default::default(),
+            messages: None,
+            queued_outbound_intents: None,
+            pending_application_events: None,
+            fingerprint: [0x99; 32],
+        },
+    );
+    existing_anchors.checkpoints.insert(
+        "cp-shared".to_string(),
+        StoredGroupCheckpoint {
+            meta: GroupStateCheckpointRef {
+                id: "cp-shared".to_string(),
+                resulting_epoch: EpochId(99),
+            },
+            group: sample_group(gid.as_slice(), "Newer Split CP"),
+            validated_tree_marker: None,
+            openmls_group_values: Default::default(),
+        },
+    );
+
+    let loaded = LoadedMarmotPartitions {
+        account_b64: None,
+        groups: vec![(
+            gid_hex.clone(),
+            BASE64_STD.encode(encode_partition(&legacy_group).unwrap()),
+        )],
+        group_anchors: vec![(
+            gid_hex.clone(),
+            BASE64_STD.encode(encode_partition(&existing_anchors).unwrap()),
+        )],
+    };
+
+    let restored = MarmotEngineStorage::from_loaded_partitions(&loaded).unwrap();
+
+    // Existing split anchor MUST NOT be overwritten by legacy inline copy.
+    assert_eq!(
+        restored.group_snapshot_fingerprint(&gid, "shared").unwrap(),
+        Some([0x99; 32]),
+        "existing split snapshot must take precedence over legacy inline snapshot"
+    );
+    // Legacy-only snapshot MUST be migrated into split anchors.
+    assert_eq!(
+        restored
+            .group_snapshot_fingerprint(&gid, "legacy-only")
+            .unwrap(),
+        Some([0x22; 32]),
+        "legacy-only snapshot must migrate into group_anchors"
+    );
+    let cps = restored.list_group_state_checkpoints(&gid).unwrap();
+    assert_eq!(
+        cps.iter()
+            .find(|c| c.id == "cp-shared")
+            .map(|c| c.resulting_epoch),
+        Some(EpochId(99)),
+        "existing split checkpoint must not be overwritten"
+    );
+    assert_eq!(
+        cps.iter()
+            .find(|c| c.id == "cp-legacy")
+            .map(|c| c.resulting_epoch),
+        Some(EpochId(2)),
+        "legacy-only checkpoint must migrate into group_anchors"
+    );
+
+    // Dirty flags MUST be set for both GroupAnchors and Group so migration persists!
+    let dirty_ops = restored.take_dirty_partition_ops().unwrap();
+    assert!(
+        dirty_ops.iter().any(|op| matches!(
+            op,
+            StoragePartitionOp::PutGroupAnchors { group_id_hex, .. } if group_id_hex == &gid_hex
+        )),
+        "migrated group anchors must be marked dirty"
+    );
+    assert!(
+        dirty_ops.iter().any(|op| matches!(
+            op,
+            StoragePartitionOp::PutGroup { group_id_hex, .. } if group_id_hex == &gid_hex
+        )),
+        "legacy group partition stripped of inline anchors must be marked dirty"
+    );
+}
+
+#[test]
+fn p1_51_restore_dirty_from_ops_rearms_failed_commit_for_retry() {
+    let storage = MarmotEngineStorage::new_empty();
+    let gid = GroupId::new(vec![0x51; 32]);
+    let gid_hex = hex::encode(gid.as_slice());
+
+    let _ = storage.get_or_create_ml_dsa_seed().unwrap();
+    storage
+        .put_group_keeping_roster(&sample_group(gid.as_slice(), "Dirty Restore"))
+        .unwrap();
+    storage.create_group_state_snapshot(&gid, "snap-1").unwrap();
+
+    let drained = storage.take_dirty_partition_ops().unwrap();
+    assert!(
+        drained
+            .iter()
+            .any(|op| matches!(op, StoragePartitionOp::PutAccount { .. }))
+    );
+    assert!(
+        drained
+            .iter()
+            .any(|op| matches!(op, StoragePartitionOp::PutGroup { .. }))
+    );
+    assert!(
+        drained
+            .iter()
+            .any(|op| matches!(op, StoragePartitionOp::PutGroupAnchors { .. }))
+    );
+    assert!(
+        storage.take_dirty_partition_ops().unwrap().is_empty(),
+        "dirty set must be clear immediately after take_dirty_partition_ops"
+    );
+
+    // Simulate persistence failure: restore dirty flags from the uncommitted ops.
+    storage.restore_dirty_from_ops(&drained).unwrap();
+    let retried = storage.take_dirty_partition_ops().unwrap();
+    assert!(
+        retried
+            .iter()
+            .any(|op| matches!(op, StoragePartitionOp::PutAccount { .. }))
+    );
+    assert!(retried.iter().any(|op| matches!(
+        op,
+        StoragePartitionOp::PutGroup { group_id_hex, .. } if group_id_hex == &gid_hex
+    )));
+    assert!(retried.iter().any(|op| matches!(
+        op,
+        StoragePartitionOp::PutGroupAnchors { group_id_hex, .. } if group_id_hex == &gid_hex
+    )));
+
+    // Simulate a failed delete commit too.
+    storage.delete_group(&gid).unwrap();
+    let del_ops = storage.take_dirty_partition_ops().unwrap();
+    storage.restore_dirty_from_ops(&del_ops).unwrap();
+    let retried_del = storage.take_dirty_partition_ops().unwrap();
+    assert!(retried_del.iter().any(|op| matches!(
+        op,
+        StoragePartitionOp::DeleteGroup { group_id_hex } if group_id_hex == &gid_hex
+    )));
+    assert!(retried_del.iter().any(|op| matches!(
+        op,
+        StoragePartitionOp::DeleteGroupAnchors { group_id_hex } if group_id_hex == &gid_hex
+    )));
+}
+
+#[test]
+fn p1_50_reload_partitions_preserves_pairing_rejects_staged_and_propagates_errors() {
+    let keys = Keys::generate();
+    let (mut session, _) = init_ready_session(&keys, T0);
+    let (kps, _) = session.generate_key_packages(None, T0 + 1).unwrap();
+    let primary_kp = kps
+        .iter()
+        .find(|k| k.ciphersuite == CIPHERSUITE_CLASSICAL_0X0001)
+        .expect("primary KP");
+    let kp_ev = primary_kp
+        .clone()
+        .into_event_builder()
+        .unwrap()
+        .finalize(&keys)
+        .unwrap();
+
+    // 1. Active in-memory pairing state must survive cross-tab ReloadPartitions.
+    let (st, _, _, _) = session
+        .pairing_start_new_device(&kp_ev.id.to_hex(), &primary_kp.kp_ref_hex, T0 + 2)
+        .expect("start pairing");
+    assert_eq!(st.unwrap().phase, "awaiting_answer");
+
+    let valid_ops = session.storage().export_all_partition_ops().unwrap();
+    let loaded = ops_to_loaded_partitions(&valid_ops);
+    let reload_res = session
+        .reload_partitions(&loaded, T0 + 3)
+        .expect("reload with valid partitions");
+    assert!(reload_res.ready);
+
+    // Pairing cancel still finds and cancels the preserved in-memory pairing session.
+    let (_, cancel_kind, _, _) = session.pairing_cancel().expect("cancel preserved pairing");
+    assert!(
+        cancel_kind.is_some(),
+        "pairing_new must be preserved across ReloadPartitions"
+    );
+
+    // 2. Corrupt partitions return Err and leave live session intact.
+    let bad_loaded = LoadedMarmotPartitions {
+        account_b64: Some("!!!not-valid-base64!!!".to_string()),
+        groups: Vec::new(),
+        group_anchors: Vec::new(),
+    };
+    assert!(
+        session.reload_partitions(&bad_loaded, T0 + 4).is_err(),
+        "corrupt ReloadPartitions must propagate error"
+    );
+    assert!(
+        session.is_ready(),
+        "failed ReloadPartitions must leave live session intact"
+    );
+
+    // 3. Staged in-memory MLS commit (EpochState::PendingPublish) blocks destructive reload.
+    let created = session
+        .create_group(
+            "Reload Guard".into(),
+            "".into(),
+            vec!["wss://relay.example.com".into()],
+            vec![],
+            vec![],
+            vec![],
+            Some(CIPHERSUITE_CLASSICAL_0X0001),
+            None,
+            vec![],
+            T0 + 5,
+        )
+        .expect("create group");
+    let gid = created.summary.mls_group_id_hex.clone();
+    let staged = session
+        .stage_self_update(&gid, T0 + 6)
+        .expect("stage self update");
+    assert!(session.has_blocking_staged_state());
+
+    let post_stage_ops = session.storage().export_all_partition_ops().unwrap();
+    let post_stage_loaded = ops_to_loaded_partitions(&post_stage_ops);
+    assert!(
+        session
+            .reload_partitions(&post_stage_loaded, T0 + 7)
+            .is_err(),
+        "ReloadPartitions must refuse destructive reload while PendingPublish is active"
+    );
+
+    // Staged commit remains valid and confirms cleanly after refused reload!
+    let _ = session
+        .confirm_published(&gid, staged.pending_ref.expect("pending_ref"))
+        .expect("confirm staged commit after refused reload");
+    assert!(!session.has_blocking_staged_state());
+}
+
+#[test]
+fn p1_56_unsafe_group_avatar_urls_rejected_on_stage() {
+    let keys = Keys::generate();
+    let (mut session, _) = init_ready_session(&keys, T0);
+    let created = session
+        .create_group(
+            "Avatar Validation".into(),
+            "".into(),
+            vec!["wss://relay.example.com".into()],
+            vec![],
+            vec![],
+            vec![],
+            Some(CIPHERSUITE_CLASSICAL_0X0001),
+            None,
+            vec![],
+            T0 + 1,
+        )
+        .expect("create group");
+    let gid = created.summary.mls_group_id_hex;
+
+    for unsafe_url in [
+        "http://example.com/avatar.png",
+        "https://127.0.0.1/avatar.png",
+        "https://10.0.0.1/avatar.png",
+        "https://localhost/avatar.png",
+        "javascript:alert(1)",
+    ] {
+        let res = session.stage_update_group_metadata(
+            &gid,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(Some(unsafe_url.to_string())),
+            None,
+            None,
+            None,
+            false,
+            T0 + 2,
+        );
+        assert!(
+            res.is_err(),
+            "unsafe 0x8007 avatar URL `{unsafe_url}` must be rejected"
+        );
+    }
+
+    let ok_res = session.stage_update_group_metadata(
+        &gid,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(Some("https://cdn.example.com/avatar.png".to_string())),
+        None,
+        None,
+        None,
+        false,
+        T0 + 3,
+    );
+    assert!(
+        ok_res.is_ok(),
+        "public HTTPS 0x8007 avatar URL must be accepted: {ok_res:?}"
+    );
+}
+
+#[test]
+fn p1_58_pending_application_events_acknowledged_and_not_replayed_after_restart() {
+    let alice_keys = Keys::generate();
+    let bob_keys = Keys::generate();
+    let (mut alice, _) = init_ready_session(&alice_keys, T0);
+    let (mut bob, _) = init_ready_session(&bob_keys, T0);
+
+    let (bob_kps, _) = bob.generate_key_packages(None, T0 + 1).unwrap();
+    let bob_kp_events: Vec<Event> = bob_kps
+        .into_iter()
+        .map(|s| s.into_event_builder().unwrap().finalize(&bob_keys).unwrap())
+        .collect();
+
+    let created = alice
+        .create_group(
+            "Outbox Ack".into(),
+            "".into(),
+            vec!["wss://relay.example.com".into()],
+            vec![],
+            bob_kp_events,
+            vec![],
+            Some(CIPHERSUITE_CLASSICAL_0X0001),
+            None,
+            vec![],
+            T0 + 2,
+        )
+        .expect("alice creates group");
+    let gid = created.summary.mls_group_id_hex.clone();
+
+    let join_res = deliver_welcome_to_session(
+        &alice_keys,
+        &bob_keys,
+        &mut bob,
+        created.welcomes[0].clone(),
+        T0 + 3,
+    );
+    assert!(join_res.auto_joined_group.is_some());
+    if !join_res.effects.pending_app_event_ids.is_empty() {
+        let _ = bob
+            .acknowledge_pending_application_events(&join_res.effects.pending_app_event_ids)
+            .expect("ack join event");
+    }
+
+    let sent = alice
+        .encrypt_group_app_event(
+            &gid,
+            KIND_INNER_CHAT_RUMOR,
+            "hello durable outbox".into(),
+            vec![],
+            T0 + 4,
+            None,
+            None,
+            None,
+        )
+        .expect("alice sends message");
+    let proc = bob
+        .process_group_event(&sent.outer_event.expect("outer"))
+        .expect("bob ingests message");
+    assert!(
+        !proc.effects.pending_app_event_ids.is_empty(),
+        "MessageReceived must expose pending_app_event_ids for host acknowledgement"
+    );
+    assert!(
+        !bob.storage()
+            .list_pending_application_events()
+            .unwrap()
+            .is_empty(),
+        "pending_application_events must remain durable until host acknowledges"
+    );
+
+    let ack_ops = bob
+        .acknowledge_pending_application_events(&proc.effects.pending_app_event_ids)
+        .expect("acknowledge pending app events");
+    assert!(
+        !ack_ops.is_empty(),
+        "acknowledging pending_application_events must emit dirty partition ops"
+    );
+    assert!(
+        bob.storage()
+            .list_pending_application_events()
+            .unwrap()
+            .is_empty(),
+        "pending_application_events outbox must be empty after acknowledgement"
+    );
+
+    // Cold restart from exported partitions must NOT replay the acknowledged message!
+    let all_ops = bob.storage().export_all_partition_ops().unwrap();
+    let loaded = ops_to_loaded_partitions(&all_ops);
+    let (_, restarted_init) =
+        MdkAccountSession::init(&bob_keys.public_key().to_hex(), &loaded, T0 + 10)
+            .expect("cold restart bob");
+    assert!(restarted_init.ready);
+    assert!(
+        restarted_init.effects.messages.is_empty(),
+        "acknowledged messages must not replay after cold restart"
+    );
+    assert!(
+        restarted_init.effects.pending_app_event_ids.is_empty(),
+        "acknowledged pending_app_event_ids must stay empty after cold restart"
+    );
+}
+
+#[test]
+fn p1_63_outbound_welcomes_bind_list_outstanding_and_settle_on_delivery() {
+    let alice_keys = Keys::generate();
+    let bob_keys = Keys::generate();
+    let (mut alice, _) = init_ready_session(&alice_keys, T0);
+    let (mut bob, _) = init_ready_session(&bob_keys, T0);
+
+    let (bob_kps, _) = bob.generate_key_packages(None, T0 + 1).unwrap();
+    let bob_kp_events: Vec<Event> = bob_kps
+        .into_iter()
+        .map(|s| s.into_event_builder().unwrap().finalize(&bob_keys).unwrap())
+        .collect();
+
+    // 1. PQ (`0x0020`) founding Welcome is sealed & bound immediately by convert_outbound_welcomes.
+    let pq_group = alice
+        .create_group(
+            "PQ Custody".into(),
+            "".into(),
+            vec!["wss://relay.example.com".into()],
+            vec![],
+            bob_kp_events.clone(),
+            vec![],
+            Some(CIPHERSUITE_PQ_0X0020),
+            None,
+            vec![],
+            T0 + 2,
+        )
+        .expect("create PQ group");
+    let pq_wrap_id = match &pq_group.welcomes[0] {
+        MarmotOutboundWelcome::PreWrapped {
+            gift_wrap_event, ..
+        } => gift_wrap_event.id.to_hex(),
+        other => panic!("expected PQ PreWrapped Welcome, got {other:?}"),
+    };
+    let (outstanding_pq, _) = alice
+        .list_outstanding_sent_welcomes(T0 + 3)
+        .expect("list outstanding PQ welcomes");
+    assert!(
+        outstanding_pq
+            .iter()
+            .any(|w| w.welcome_id_hex == pq_wrap_id),
+        "bound PQ Welcome must appear in MDK outstanding_sent_welcomes"
+    );
+    let settle_pq_ops = alice
+        .mark_outbound_welcome_delivered(&pq_wrap_id)
+        .expect("mark PQ welcome delivered");
+    assert!(!settle_pq_ops.is_empty());
+    let (after_pq, _) = alice
+        .list_outstanding_sent_welcomes(T0 + 4)
+        .expect("list after PQ delivery");
+    assert!(
+        !after_pq.iter().any(|w| w.welcome_id_hex == pq_wrap_id),
+        "delivered PQ Welcome must no longer be outstanding"
+    );
+
+    // 2. Classical (`0x0001`) founding Welcome (MDK attaches 0x8014 X-Wing wrap to modern
+    //    KPs so it may arrive PreWrapped; if ClassicalRumor is returned, bind via
+    //    `bind_sealed_welcome`) settles cleanly through MDK custody.
+    let (bob_kps_2, _) = bob
+        .generate_key_packages(Some(CIPHERSUITE_CLASSICAL_0X0001), T0 + 5)
+        .unwrap();
+    let bob_kp_events_2: Vec<Event> = bob_kps_2
+        .into_iter()
+        .map(|s| s.into_event_builder().unwrap().finalize(&bob_keys).unwrap())
+        .collect();
+    let cl_group = alice
+        .create_group(
+            "Classical Custody".into(),
+            "".into(),
+            vec!["wss://relay.example.com".into()],
+            vec![],
+            bob_kp_events_2,
+            vec![],
+            Some(CIPHERSUITE_CLASSICAL_0X0001),
+            None,
+            vec![],
+            T0 + 6,
+        )
+        .expect("create Classical group");
+    let cl_wrap_id = match cl_group.welcomes[0].clone() {
+        MarmotOutboundWelcome::PreWrapped {
+            gift_wrap_event, ..
+        } => gift_wrap_event.id.to_hex(),
+        MarmotOutboundWelcome::ClassicalRumor {
+            local_id_hex,
+            rumor_444,
+            ..
+        } => {
+            let wrapped = nip59::GiftWrapBuilder::new(bob_keys.public_key(), rumor_444)
+                .finalize(&alice_keys)
+                .expect("wrap classical Welcome");
+            let bind_ops = alice
+                .bind_sealed_welcome(
+                    &local_id_hex,
+                    &bob_keys.public_key().to_hex(),
+                    &wrapped,
+                    None,
+                    T0 + 7,
+                )
+                .expect("bind sealed classical Welcome");
+            assert!(!bind_ops.is_empty());
+            wrapped.id.to_hex()
+        }
+    };
+
+    let (outstanding_cl, _) = alice
+        .list_outstanding_sent_welcomes(T0 + 8)
+        .expect("list outstanding classical welcomes");
+    assert!(
+        outstanding_cl
+            .iter()
+            .any(|w| w.welcome_id_hex == cl_wrap_id),
+        "bound classical Welcome must appear in MDK outstanding_sent_welcomes"
+    );
+    let _ = alice
+        .mark_outbound_welcome_delivered(&cl_wrap_id)
+        .expect("mark classical Welcome delivered");
+    let (after_cl, _) = alice
+        .list_outstanding_sent_welcomes(T0 + 9)
+        .expect("list after classical delivery");
+    assert!(
+        !after_cl.iter().any(|w| w.welcome_id_hex == cl_wrap_id),
+        "delivered classical Welcome must no longer be outstanding"
+    );
+}
+
+#[test]
+fn p1_66_pairing_new_cleared_on_peer_cancel_and_does_not_hijack_existing_device() {
+    let account_keys = Keys::generate();
+    let (mut dev_a, _) = init_ready_session(&account_keys, T0);
+    let (mut dev_b, _) = init_ready_session(&account_keys, T0);
+
+    let (a_kps, _) = dev_a.generate_key_packages(None, T0 + 1).unwrap();
+    let a_primary = a_kps
+        .iter()
+        .find(|k| k.ciphersuite == CIPHERSUITE_CLASSICAL_0X0001)
+        .expect("dev_a primary KP");
+    let a_kp_ev = a_primary
+        .clone()
+        .into_event_builder()
+        .unwrap()
+        .finalize(&account_keys)
+        .unwrap();
+
+    // 1. dev_a starts as NewDevice; dev_b receives request, answers (entering
+    //    `Answered`), and then cancels -> emits kind 456 Cancel.
+    let (_, req_kind, req_content, _) = dev_a
+        .pairing_start_new_device(&a_kp_ev.id.to_hex(), &a_primary.kp_ref_hex, T0 + 2)
+        .expect("dev_a starts pairing");
+    let _ = dev_b
+        .pairing_handle_message(req_kind.unwrap(), &req_content.unwrap(), T0 + 2, T0 + 3)
+        .expect("dev_b receives request");
+    let _ = dev_b
+        .pairing_answer_existing_device(
+            &a_kp_ev.id.to_hex(),
+            &a_primary.kp_ref_hex,
+            Some(a_kp_ev),
+            T0 + 3,
+        )
+        .expect("dev_b answers request");
+    let (_, cancel_kind, cancel_content, _) = dev_b.pairing_cancel().expect("dev_b cancels");
+
+    // 2. dev_a receives Cancel -> NewDeviceEvent::Ended MUST clear `self.pairing_new`!
+    let (ended_st, _, _, _) = dev_a
+        .pairing_handle_message(
+            cancel_kind.expect("cancel kind"),
+            &cancel_content.expect("cancel content"),
+            T0 + 4,
+            T0 + 4,
+        )
+        .expect("dev_a handles peer cancel");
+    assert_eq!(ended_st.unwrap().phase, "ended");
+
+    // 3. Now dev_b initiates a NEW PairingRequest (kind 452) and sends it to dev_a.
+    //    Because `dev_a.pairing_new` was cleared, dev_a's ExistingDevicePairing
+    //    MUST handle it instead of being hijacked by a stale `pairing_new`!
+    let (b_kps, _) = dev_b.generate_key_packages(None, T0 + 5).unwrap();
+    let b_primary = b_kps
+        .iter()
+        .find(|k| k.ciphersuite == CIPHERSUITE_CLASSICAL_0X0001)
+        .expect("dev_b primary KP");
+    let b_kp_ev = b_primary
+        .clone()
+        .into_event_builder()
+        .unwrap()
+        .finalize(&account_keys)
+        .unwrap();
+    let (_, req2_kind, req2_content, _) = dev_b
+        .pairing_start_new_device(&b_kp_ev.id.to_hex(), &b_primary.kp_ref_hex, T0 + 6)
+        .expect("dev_b starts fresh pairing");
+    let (handled_st, _, _, _) = dev_a
+        .pairing_handle_message(req2_kind.unwrap(), &req2_content.unwrap(), T0 + 6, T0 + 7)
+        .expect("dev_a handles subsequent PairingRequest as existing device");
+    let handled_st = handled_st.expect("dev_a must produce existing_device status");
+    assert_eq!(handled_st.role, "existing_device");
+    assert_eq!(handled_st.phase, "requested");
 }

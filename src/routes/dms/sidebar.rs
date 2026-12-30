@@ -338,13 +338,18 @@ fn render_row_avatar(row: &UnifiedChatRow) -> Element {
                 }
             }
         }
-        UnifiedChatAvatar::ImageUrl(url) => rsx! {
-            img {
-                src: "{url}",
-                alt: "{row.title}",
-                class: "w-11 h-11 rounded-full object-cover bg-muted shrink-0",
+        UnifiedChatAvatar::ImageUrl(url)
+            if crate::utils::validation::is_public_media_url(url.trim()) =>
+        {
+            let safe_url = url.trim();
+            rsx! {
+                img {
+                    src: "{safe_url}",
+                    alt: "{row.title}",
+                    class: "w-11 h-11 rounded-full object-cover bg-muted shrink-0",
+                }
             }
-        },
+        }
         UnifiedChatAvatar::EncryptedMarmotAvatar { .. } => rsx! {
             div { class: "w-11 h-11 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0 font-bold text-sm",
                 LockIcon { class: "w-5 h-5".to_string() }
@@ -360,6 +365,12 @@ fn render_row_avatar(row: &UnifiedChatRow) -> Element {
                 rsx! {
                     div { class: "w-11 h-11 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0",
                         LockIcon { class: "w-5 h-5".to_string() }
+                    }
+                }
+            } else if row.protocol == ChatFeedType::Nip29 {
+                rsx! {
+                    div { class: "w-11 h-11 rounded-full bg-sky-500/12 text-sky-500 flex items-center justify-center shrink-0",
+                        LayersIcon { class: "w-5 h-5".to_string() }
                     }
                 }
             } else if row.protocol == ChatFeedType::Nip28 {

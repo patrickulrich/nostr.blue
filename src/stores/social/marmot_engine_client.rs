@@ -30,6 +30,7 @@ mod imp {
     };
     use std::collections::HashMap;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
     use zeroize::Zeroizing;
 
@@ -39,6 +40,10 @@ mod imp {
     }
 
     static HOLDER: OnceLock<Mutex<NativeHolder>> = OnceLock::new();
+    /// Monotonic generation bumped inside `holder_lock()` whenever the active
+    /// native session/store is reset or purged so in-flight `spawn_blocking`
+    /// loads/commits cannot install stale account handles after logout.
+    static STORE_GEN: AtomicU64 = AtomicU64::new(0);
 
     fn holder_lock() -> &'static Mutex<NativeHolder> {
         HOLDER.get_or_init(|| {
@@ -111,8 +116,11 @@ mod imp {
 
     pub fn reset_sync() {
         if let Ok(mut guard) = holder_lock().lock() {
+            STORE_GEN.fetch_add(1, Ordering::SeqCst);
             guard.session = None;
             guard.store = None;
+        } else {
+            STORE_GEN.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -120,6 +128,8 @@ mod imp {
         pubkey_hex: &str,
     ) -> Result<(LoadedMarmotPartitions, HashMap<String, Vec<DecryptedMarmotMessage>>), String> {
         let pk = pubkey_hex.to_ascii_lowercase();
+        let start_store_gen = STORE_GEN.load(Ordering::SeqCst);
+        let start_session_gen = crate::stores::auth_store::session_generation();
         tokio::task::spawn_blocking(move || {
             let dek = load_or_create_db_dek(&pk)?;
             let path = db_file_path(&pk);
@@ -136,6 +146,15 @@ mod imp {
             let mut guard = holder_lock()
                 .lock()
                 .map_err(|_| "Marmot native holder lock poisoned".to_string())?;
+            if STORE_GEN.load(Ordering::SeqCst) != start_store_gen
+                || !crate::stores::auth_store::session_current(start_session_gen)
+            {
+                drop(store);
+                return Err(
+                    "Marmot account session changed while loading encrypted database; discarding stale store"
+                        .to_string(),
+                );
+            }
             guard.store = Some((pk, store));
             Ok((partitions, by_group))
         })
@@ -152,22 +171,61 @@ mod imp {
         }
         let pk = pubkey_hex.to_ascii_lowercase();
         let ops_owned = ops.to_vec();
+        let start_store_gen = STORE_GEN.load(Ordering::SeqCst);
+        let start_session_gen = crate::stores::auth_store::session_generation();
         tokio::task::spawn_blocking(move || {
             let mut guard = holder_lock()
                 .lock()
                 .map_err(|_| "Marmot native holder lock poisoned".to_string())?;
+            let restore_dirty = |holder: &NativeHolder| {
+                if let Some(session) = holder.session.as_ref()
+                    && session.identity_pubkey_hex().eq_ignore_ascii_case(&pk)
+                    && let Err(err) = session.storage().restore_dirty_from_ops(&ops_owned)
+                {
+                    log::warn!("Failed to restore Marmot dirty flags: {err}");
+                }
+            };
+            if STORE_GEN.load(Ordering::SeqCst) != start_store_gen
+                || !crate::stores::auth_store::session_current(start_session_gen)
+            {
+                restore_dirty(&guard);
+                return Err(
+                    "Marmot account session changed before committing encrypted partitions"
+                        .to_string(),
+                );
+            }
             let needs_open = guard
                 .store
                 .as_ref()
                 .is_none_or(|(stored_pk, _)| !stored_pk.eq_ignore_ascii_case(&pk));
             if needs_open {
-                let dek = load_or_create_db_dek(&pk)?;
-                let path = db_file_path(&pk);
-                let store = NativeMarmotStore::open(&path, &pk, *dek)?;
-                guard.store = Some((pk, store));
+                let open_res = (|| -> Result<NativeMarmotStore, String> {
+                    let dek = load_or_create_db_dek(&pk)?;
+                    let path = db_file_path(&pk);
+                    NativeMarmotStore::open(&path, &pk, *dek)
+                })();
+                match open_res {
+                    Ok(store) => {
+                        guard.store = Some((pk.clone(), store));
+                    }
+                    Err(err) => {
+                        restore_dirty(&guard);
+                        return Err(err);
+                    }
+                }
             }
             if let Some((_, store)) = guard.store.as_mut() {
-                store.apply_partition_ops(&ops_owned, crate::platform::timestamp::now_secs())?;
+                if let Err(err) =
+                    store.apply_partition_ops(&ops_owned, crate::platform::timestamp::now_secs())
+                {
+                    restore_dirty(&guard);
+                    return Err(err);
+                }
+            } else {
+                restore_dirty(&guard);
+                return Err(
+                    "Marmot native store unavailable while committing partitions".to_string(),
+                );
             }
             Ok(())
         })
@@ -195,10 +253,17 @@ mod imp {
                 .lock()
                 .map_err(|_| "Marmot native holder lock poisoned".to_string())?;
             let Some((stored_pk, store)) = guard.store.as_mut() else {
-                return Ok(());
+                return Err(format!(
+                    "Marmot native message store is not initialized for account {}",
+                    &pk[..pk.len().min(12)]
+                ));
             };
             if !stored_pk.eq_ignore_ascii_case(&pk) {
-                return Ok(());
+                return Err(format!(
+                    "Marmot native message store account mismatch (loaded {}, requested {})",
+                    &stored_pk[..stored_pk.len().min(12)],
+                    &pk[..pk.len().min(12)]
+                ));
             }
             if !upserts.is_empty() {
                 store.upsert_chat_messages(&upserts)?;
@@ -231,6 +296,7 @@ pub async fn purge_account_storage(pubkey_hex: &str) -> Result<(), String> {
         let pk = pubkey_hex.to_ascii_lowercase();
         tokio::task::spawn_blocking(move || {
             if let Ok(mut guard) = holder_lock().lock() {
+                STORE_GEN.fetch_add(1, Ordering::SeqCst);
                 if guard
                     .session
                     .as_ref()
@@ -245,6 +311,8 @@ pub async fn purge_account_storage(pubkey_hex: &str) -> Result<(), String> {
                 {
                     guard.store = None;
                 }
+            } else {
+                STORE_GEN.fetch_add(1, Ordering::SeqCst);
             }
             let db_path = db_file_path(&pk);
             let mut wal_os = db_path.as_os_str().to_os_string();
@@ -319,6 +387,7 @@ mod imp {
         static LOADED_WORKER_PUBKEY: RefCell<Option<String>> = const { RefCell::new(None) };
         static WORKER_READY: RefCell<bool> = const { RefCell::new(false) };
         static TAB_DIRTY_RELOAD: RefCell<bool> = const { RefCell::new(false) };
+        static TAB_DIRTY_EPOCH: RefCell<u64> = const { RefCell::new(0) };
         static BROADCAST: RefCell<Option<BroadcastState>> = const { RefCell::new(None) };
     }
 
@@ -390,6 +459,10 @@ mod imp {
                             .is_some_and(|cur| cur.eq_ignore_ascii_case(&pk))
                     });
                     if matches {
+                        TAB_DIRTY_EPOCH.with(|e| {
+                            let mut epoch = e.borrow_mut();
+                            *epoch = epoch.wrapping_add(1);
+                        });
                         TAB_DIRTY_RELOAD.with(|d| *d.borrow_mut() = true);
                     }
                 }
@@ -677,7 +750,19 @@ mod imp {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         let del_refs: Vec<&str> = owned_deletes.iter().map(String::as_str).collect();
-        secure_storage::set_blobs_batch(&put_refs, &del_refs).await?;
+        if let Err(err) = secure_storage::set_blobs_batch(&put_refs, &del_refs).await {
+            if LOADED_WORKER_PUBKEY.with(|c| {
+                c.borrow()
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(pubkey_hex))
+            }) {
+                let _ = call_raw(MarmotWorkerRequest::RestoreDirtyPartitionOps {
+                    ops: ops.to_vec(),
+                })
+                .await;
+            }
+            return Err(err);
+        }
         broadcast_dirty(pubkey_hex);
         Ok(())
     }
@@ -826,22 +911,71 @@ mod imp {
         }
 
         // Cross-tab dirty-partition sync: if another tab wrote to IndexedDB,
-        // reload partitions into the worker before mutating.
-        let needs_reload = !matches!(
+        // reload partitions into the worker before mutating, EXCEPT when the
+        // current request continues an in-flight staged MLS, pairing, or
+        // settlement operation (leaving `TAB_DIRTY_RELOAD` set so reload runs
+        // at the next safe boundary).
+        let allow_reload = !matches!(
             req,
             MarmotWorkerRequest::Init { .. }
                 | MarmotWorkerRequest::SupplySignedProofs { .. }
                 | MarmotWorkerRequest::ReloadPartitions { .. }
-        ) && TAB_DIRTY_RELOAD.with(|d| d.replace(false));
+                | MarmotWorkerRequest::CommitCreateGroupExternalTree { .. }
+                | MarmotWorkerRequest::AbortCreateGroupExternalTree { .. }
+                | MarmotWorkerRequest::AttachRatchetTreeLocatorsAndFinalizeInvite { .. }
+                | MarmotWorkerRequest::ConfirmPublished { .. }
+                | MarmotWorkerRequest::PublishFailed { .. }
+                | MarmotWorkerRequest::PairingStartNewDevice { .. }
+                | MarmotWorkerRequest::PairingHandleMessage { .. }
+                | MarmotWorkerRequest::PairingAnswerExistingDevice { .. }
+                | MarmotWorkerRequest::PairingConfirmSas { .. }
+                | MarmotWorkerRequest::PairingCancel
+                | MarmotWorkerRequest::PairingLinkDeviceCommit { .. }
+                | MarmotWorkerRequest::RestoreDirtyPartitionOps { .. }
+                | MarmotWorkerRequest::AcknowledgePendingApplicationEvents { .. }
+                | MarmotWorkerRequest::MarkSiblingWelcomeDelivered { .. }
+                | MarmotWorkerRequest::MarkSiblingWelcomeSendFailed { .. }
+                | MarmotWorkerRequest::BindSealedWelcome { .. }
+                | MarmotWorkerRequest::MarkOutboundWelcomeDelivered { .. }
+        );
+        let needs_reload = allow_reload && TAB_DIRTY_RELOAD.with(|d| *d.borrow());
         if needs_reload
             && let Some(pk) = LOADED_WORKER_PUBKEY.with(|c| c.borrow().clone())
-            && let Ok(loaded) = load_partitions_only(&pk).await
         {
-            let _ = call_raw(MarmotWorkerRequest::ReloadPartitions {
+            let dirty_epoch_before = TAB_DIRTY_EPOCH.with(|e| *e.borrow());
+            let loaded = load_partitions_only(&pk)
+                .await
+                .map_err(|e| format!("Cross-tab Marmot partition load failed: {e}"))?;
+            let reload_resp = call_raw(MarmotWorkerRequest::ReloadPartitions {
                 loaded,
                 now_secs: crate::platform::timestamp::now_secs(),
             })
-            .await;
+            .await
+            .map_err(|e| format!("Cross-tab Marmot ReloadPartitions failed: {e}"))?;
+            match reload_resp {
+                MarmotWorkerResponse::Init(init) => {
+                    WORKER_READY.with(|r| *r.borrow_mut() = init.ready);
+                    if !init.ready {
+                        return Err(
+                            "Cross-tab Marmot ReloadPartitions requires account identity proofs"
+                                .to_string(),
+                        );
+                    }
+                    if TAB_DIRTY_EPOCH.with(|e| *e.borrow()) == dirty_epoch_before {
+                        TAB_DIRTY_RELOAD.with(|d| *d.borrow_mut() = false);
+                    }
+                    commit_partition_ops(&pk, &init.partition_ops).await?;
+                    Box::pin(
+                        crate::stores::social::marmot_store::apply_reloaded_init_result(&pk, *init),
+                    )
+                    .await;
+                }
+                other => {
+                    return Err(format!(
+                        "Unexpected Marmot ReloadPartitions response: {other:?}"
+                    ));
+                }
+            }
         }
 
         let resp = call_raw(req).await?;
