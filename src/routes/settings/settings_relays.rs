@@ -544,14 +544,17 @@ pub fn SettingsRelays() -> Element {
                 });
             }
             let has_search_relays = !search.is_empty();
-            *relay::SEARCH_RELAYS.write() = search;
             relay::set_search_relays_user_configured(has_search_relays);
+            *relay::SEARCH_RELAYS.write() = search;
             *relay::BLOCKED_RELAYS.write() = blocked;
             *relay::INDEXER_RELAYS.write() = indexer;
             *relay::OUTBOX_RELAYS.write() = outbox;
+            let has_favorite_relays = !favorites.is_empty();
+            relay::set_favorite_relays_user_configured(has_favorite_relays);
             *relay::FAVORITE_RELAYS.write() = favorites;
             *relay::PROXY_RELAYS.write() = proxy;
             *relay::TRUSTED_RELAYS.write() = trusted;
+            crate::services::admission_policy::refresh_relay_mirrors();
             relay::persistence::persist_public_relay_lists();
             if let Ok(pk) = nostr_client::get_cached_pubkey() {
                 relay::persistence::persist_list_mirror(

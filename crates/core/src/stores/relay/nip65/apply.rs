@@ -450,9 +450,13 @@ pub(super) async fn apply_own_nip51_lists(events: Vec<nostr::event::Event>) {
                 written
             }
             10012 => {
+                let has_explicit = !urls.is_empty();
                 let written = write_own_list(&FAVORITE_RELAYS, urls, complete);
                 if FAVORITE_RELAYS.peek().is_empty() {
+                    set_favorite_relays_user_configured(false);
                     *FAVORITE_RELAYS.write() = default_favorite_relays();
+                } else if written && has_explicit {
+                    set_favorite_relays_user_configured(true);
                 }
                 written
             }
@@ -497,6 +501,7 @@ pub(super) async fn apply_own_nip51_lists(events: Vec<nostr::event::Event>) {
 /// exhausted while the (possibly wrong, default or dead) indexer set was in
 /// use (issue #374).
 pub(super) async fn finalize_own_lists_applied(client: Arc<Client>) {
+    crate::services::admission_policy::refresh_relay_mirrors();
     super::super::persistence::persist_public_relay_lists();
     reconcile_indexer_pool(client).await;
     crate::stores::profiles::reset_profile_exhaustion();

@@ -165,6 +165,19 @@ pub fn set_search_relays_user_configured(is_user_list: bool) {
     SEARCH_RELAYS_IS_USER_LIST.store(is_user_list, Ordering::SeqCst);
 }
 
+/// Whether `FAVORITE_RELAYS` currently reflects an explicit user-configured list
+/// (published kind-10012 event or saved Settings choice) rather than fallback
+/// defaults. Reset on logout in `account_reset.rs`.
+static FAVORITE_RELAYS_IS_USER_LIST: AtomicBool = AtomicBool::new(false);
+
+pub fn is_favorite_relays_user_configured() -> bool {
+    FAVORITE_RELAYS_IS_USER_LIST.load(Ordering::SeqCst)
+}
+
+pub fn set_favorite_relays_user_configured(is_user_list: bool) {
+    FAVORITE_RELAYS_IS_USER_LIST.store(is_user_list, Ordering::SeqCst);
+}
+
 /// True if `urls` matches the exact historical default search relay set
 /// (ignoring trailing slashes and order).
 pub fn is_legacy_default_search_relays(urls: &[String]) -> bool {

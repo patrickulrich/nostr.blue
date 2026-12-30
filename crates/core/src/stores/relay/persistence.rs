@@ -110,8 +110,10 @@ pub fn persist_public_relay_lists() {
     let _ = storage::set(&list_key(&pubkey, "blocked"), &blocked);
     let outbox = OUTBOX_RELAYS.peek().clone();
     let _ = storage::set(&list_key(&pubkey, "outbox"), &outbox);
-    let favorites = FAVORITE_RELAYS.peek().clone();
-    let _ = storage::set(&list_key(&pubkey, "favorites"), &favorites);
+    if super::nip65::is_favorite_relays_user_configured() {
+        let favorites = FAVORITE_RELAYS.peek().clone();
+        let _ = storage::set(&list_key(&pubkey, "favorites"), &favorites);
+    }
     let indexer = INDEXER_RELAYS.peek().clone();
     let _ = storage::set(&list_key(&pubkey, "indexer"), &indexer);
     let proxy = PROXY_RELAYS.peek().clone();
@@ -424,6 +426,7 @@ pub fn write_seeded_relay_lists_to_signals(seeded: &SeededRelays) -> bool {
         *OUTBOX_RELAYS.write() = seeded.outbox.clone();
     }
     if !seeded.favorites.is_empty() {
+        super::nip65::set_favorite_relays_user_configured(true);
         *FAVORITE_RELAYS.write() = seeded.favorites.clone();
     }
     if !seeded.indexer.is_empty() {

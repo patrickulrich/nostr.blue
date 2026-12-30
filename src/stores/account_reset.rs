@@ -472,6 +472,7 @@ fn reset_relay_list_signals() {
     // in place it would skip the next account's lists as stale.
     relay::nip65::reset_own_list_guard();
     relay::set_search_relays_user_configured(false);
+    relay::set_favorite_relays_user_configured(false);
 }
 
 /// Delete all persistent per-account decrypted caches and storage keys on

@@ -458,9 +458,13 @@ pub fn refresh_relay_mirrors() {
             approved.insert(relay_key(url));
             insert_purpose_by_priority(&mut configured_purposes, url, AuthRelayPurpose::UserRelay);
         }
+        let favorite_is_user_list =
+            crate::stores::relay::nip65::is_favorite_relays_user_configured();
         for url in favorite_relays.iter() {
-            approved.insert(relay_key(url));
-            insert_purpose_by_priority(&mut configured_purposes, url, AuthRelayPurpose::UserRelay);
+            if favorite_is_user_list {
+                approved.insert(relay_key(url));
+                insert_purpose_by_priority(&mut configured_purposes, url, AuthRelayPurpose::UserRelay);
+            }
         }
         for url in crate::stores::relay::nip65::DEFAULT_SEARCH_RELAYS {
             insert_purpose_by_priority(&mut configured_purposes, url, AuthRelayPurpose::Search);
@@ -899,6 +903,40 @@ mod tests {
             futures::executor::block_on(policy.admit_auth(&url("wss://hint.example"))).unwrap(),
             AdmitStatus::Success
         );
+    }
+
+    #[test]
+    fn default_favorite_relays_are_not_tier1_auth_approved_until_user_configured() {
+        use dioxus::prelude::*;
+
+        let _lock = mirror_lock();
+        fn noop() -> Element {
+            rsx! {}
+        }
+        let mut vdom = VirtualDom::new(noop);
+        vdom.rebuild_in_place();
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
+
+        *crate::stores::nostr_client::HAS_SIGNER.write() = true;
+        *crate::stores::relay::nip65::FAVORITE_RELAYS.write() =
+            vec!["wss://default-favorite.example".to_string()];
+        crate::stores::relay::nip65::set_favorite_relays_user_configured(false);
+        refresh_relay_mirrors();
+        assert!(
+            !is_tier1_auto_approved(&url("wss://default-favorite.example")),
+            "fallback default favorite relays must NOT be Tier-1 auto-approved for NIP-42 AUTH"
+        );
+
+        crate::stores::relay::nip65::set_favorite_relays_user_configured(true);
+        refresh_relay_mirrors();
+        assert!(
+            is_tier1_auto_approved(&url("wss://default-favorite.example")),
+            "explicitly user-configured kind-10012 favorite relays must be Tier-1 auto-approved"
+        );
+
+        // Clean up process-wide statics for subsequent tests.
+        crate::stores::relay::nip65::set_favorite_relays_user_configured(false);
+        seed_relays_for_tests(&[], &[]);
     }
 
     #[test]

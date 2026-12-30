@@ -100,17 +100,28 @@ test('manifest.json, .well-known/assetlinks.json, and sw.js expose valid deep-li
     expect.arrayContaining([{ protocol: 'web+nostr', url: '/open?uri=%s' }]),
   );
 
-  // 2. Android App Links assetlinks.json
+  // 2. Android App Links assetlinks.json (FOSS package required; Play Store optional)
   const assetLinksRes = await request.get('/.well-known/assetlinks.json');
   expect(assetLinksRes.status()).toBe(200);
   expect(assetLinksRes.headers()['content-type'] || '').toContain('application/json');
   const assetLinks = await assetLinksRes.json();
   expect(Array.isArray(assetLinks)).toBe(true);
+  expect(assetLinks.length).toBeGreaterThanOrEqual(1);
   const pkgs = assetLinks.map(
     (entry: { target?: { package_name?: string } }) => entry.target?.package_name,
   );
-  expect(pkgs).toContain('com.nostr.blue');
   expect(pkgs).toContain('com.nostr.blue.foss');
+  const sha256Re = /^([0-9A-F]{2}:){31}[0-9A-F]{2}$/;
+  for (const entry of assetLinks as Array<{
+    target?: { package_name?: string; sha256_cert_fingerprints?: string[] };
+  }>) {
+    const fps = entry.target?.sha256_cert_fingerprints ?? [];
+    expect(fps.length).toBeGreaterThanOrEqual(1);
+    for (const fp of fps) {
+      expect(fp).not.toContain('REPLACE_WITH_');
+      expect(fp).toMatch(sha256Re);
+    }
+  }
 
   // 3. SW share_target + /.well-known bypass + /__share__ isolation guards
   const swSource = fs.readFileSync(path.resolve(process.cwd(), 'public/sw.js'), 'utf8');

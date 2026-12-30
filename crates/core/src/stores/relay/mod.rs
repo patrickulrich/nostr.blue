@@ -58,7 +58,9 @@ pub use hints::make_naddr_with_hints;
 pub use nip65::{
     apply_local_relays_to_client, default_dm_relays,
     default_favorite_relays, default_indexer_relays, default_relays, default_search_relays,
-    is_search_relays_user_configured, set_search_relays_user_configured, get_read_relays, get_write_relays, init_local_relays_from_cache,
+    is_favorite_relays_user_configured, is_search_relays_user_configured,
+    set_favorite_relays_user_configured, set_search_relays_user_configured,
+    get_read_relays, get_write_relays, init_local_relays_from_cache,
     init_own_relay_lists, init_user_relay_lists, load_broadcast_relays,
     publish_blocked_relays, publish_broadcast_relays, publish_dm_relay_list, publish_favorite_relays,
     publish_indexer_relays, publish_outbox_relays, publish_proxy_relays, publish_relay_list,
