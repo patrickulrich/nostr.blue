@@ -11,12 +11,13 @@ OUT_DIR="$REPO_ROOT/public/btc-sdk"
 mkdir -p "$OUT_DIR"
 
 echo "==> Building nostrblue-btc-wasm (wasm32-unknown-unknown, release)..."
+export CC_wasm32_unknown_unknown="${CC_wasm32_unknown_unknown:-clang}"
 cargo build \
   --manifest-path "$BTC_WASM_DIR/Cargo.toml" \
   --target wasm32-unknown-unknown \
   --release
 
-WASM_IN="$BTC_WASM_DIR/target/wasm32-unknown-unknown/release/nostrblue_btc_wasm.wasm"
+WASM_IN="${CARGO_TARGET_DIR:-$BTC_WASM_DIR/target}/wasm32-unknown-unknown/release/nostrblue_btc_wasm.wasm"
 
 if command -v wasm-bindgen >/dev/null 2>&1; then
   echo "==> Running wasm-bindgen -> $OUT_DIR..."

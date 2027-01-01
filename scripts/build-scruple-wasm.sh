@@ -17,7 +17,7 @@ RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+simd128" \
     --target wasm32-unknown-unknown \
     --release
 
-WASM_IN="$SCRUPLE_WASM_DIR/target/wasm32-unknown-unknown/release/nostrblue_scruple_wasm.wasm"
+WASM_IN="${CARGO_TARGET_DIR:-$SCRUPLE_WASM_DIR/target}/wasm32-unknown-unknown/release/nostrblue_scruple_wasm.wasm"
 
 if command -v wasm-bindgen >/dev/null 2>&1; then
   echo "==> Running wasm-bindgen -> $OUT_DIR..."

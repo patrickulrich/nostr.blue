@@ -2,8 +2,9 @@
 # Unified local pre-commit validation script matching CI (.github/workflows/ci.yml).
 #
 # Usage:
-#   ./scripts/precommit.sh --fast   # Tier 0: assets, dx check, source_hygiene, variant audit, naming rule
-#   ./scripts/precommit.sh --full   # Tier 1 (default): full cross-target clippy + workspace/desktop/web/playstore tests
+#   ./scripts/precommit.sh --naming-only  # Naming rule audit only (used by CI)
+#   ./scripts/precommit.sh --fast         # Tier 0: assets, dx check, source_hygiene, variant audit, naming rule
+#   ./scripts/precommit.sh --full         # Tier 1 (default): full cross-target clippy + workspace/desktop/web/playstore tests
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -12,14 +13,24 @@ cd "$PROJECT_ROOT"
 
 MODE="${1:---full}"
 
+check_naming_rule() {
+    if git grep -niE "amethyst|mia ?luna|gc-alexandria|runstr" -- src crates android AGENTS.md README.md public/docs docs/ui-design-system.md docs/guide 2>/dev/null | grep -vi 'mialuna[.:]story'; then
+        echo "ERROR: Repository naming rule violation found above!" >&2
+        exit 1
+    fi
+}
+
+if [ "$MODE" = "--naming-only" ]; then
+    check_naming_rule
+    echo "=== Repository naming rule check PASSED ==="
+    exit 0
+fi
+
 echo "=== [1/4] Assets, Dioxus checks, naming & Android variant source audit ==="
 npm run build:assets
 dx check --platform web
 
-if git grep -niE "amethyst|mia ?luna|gc-alexandria|runstr" -- src crates android AGENTS.md README.md public/docs docs/ui-design-system.md docs/guide 2>/dev/null | grep -vi 'mialuna[.:]story'; then
-    echo "ERROR: Repository naming rule violation found above!" >&2
-    exit 1
-fi
+check_naming_rule
 ./scripts/verify-android-variants.sh --source-only
 ./scripts/verify-assetlinks.sh
 

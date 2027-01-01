@@ -5,16 +5,33 @@ on:
     # Cover `up/*` integration branches, `release/*` staging branches, and `main`.
     branches: [main, "up/*", "release/*"]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
+  # Keep RUST_VERSION synced with `dtolnay/rust-toolchain@<version>` below.
+  RUST_VERSION: '1.100.1'
+  DX_VERSION: '0.7.12'
+  WASM_BINDGEN_VERSION: '0.2.128'
+  BINARYEN_VERSION: 'version_127'
+  NODE_VERSION: '24'
 
 jobs:
   check:
     name: Check & Lint
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      - name: Free runner disk space
+        run: ./scripts/ci/free-disk-space.sh
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@1.100.1
@@ -22,28 +39,18 @@ jobs:
           targets: wasm32-unknown-unknown
           components: clippy
 
-      - name: Cache Cargo
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
 
-      - name: Install protobuf compiler (Spark gRPC codegen)
+      - name: Install protobuf compiler and clang
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler
+          sudo apt-get install -y protobuf-compiler clang
 
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
-          node-version: '24'
+          node-version: ${{ env.NODE_VERSION }}
           cache: 'npm'
 
       - name: Install npm dependencies
@@ -54,6 +61,15 @@ jobs:
           ALLOW_MISSING_WASM_SIDECARS: '1'
         run: npm run build:all
 
+      - name: Install Dioxus CLI
+        run: ./scripts/ci/install-dx.sh
+
+      - name: Dioxus check (web)
+        run: dx check --platform web
+
+      - name: Verify repository naming rule
+        run: ./scripts/precommit.sh --naming-only
+
       - name: Cargo check
         run: cargo check --workspace --target wasm32-unknown-unknown
 
@@ -62,26 +78,16 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: cargo check --workspace --release --target wasm32-unknown-unknown
 
-      - name: Clippy (lazy Scruple SDK WASM)
-        run: cargo clippy --manifest-path crates/scruple-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
-
-      - name: Clippy (lazy Spark SDK WASM)
-        run: cargo clippy --manifest-path crates/spark-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
-
-      - name: Clippy (lazy QR fallback WASM)
-        run: cargo clippy --manifest-path crates/qr-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
-
-      - name: Clippy (lazy Marmot OpenMLS WASM)
-        run: cargo clippy --manifest-path crates/marmot-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
-
-      - name: Clippy (lazy Bitcoin Cash WASM)
-        run: cargo clippy --manifest-path crates/bch-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
-
-      - name: Clippy (lazy Bitcoin L1 WASM)
-        run: cargo clippy --manifest-path crates/btc-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
-
-      - name: Clippy (lazy Cashu CDK WASM)
-        run: cargo clippy --manifest-path crates/cashu-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+      - name: Clippy (all 7 lazy WASM sidecars on scratch disk)
+        run: |
+          SCRATCH_DIR="$(./scripts/ci/scratch-dir.sh sidecar-clippy)"
+          trap 'rm -rf "$SCRATCH_DIR"' EXIT
+          export CARGO_TARGET_DIR="$SCRATCH_DIR"
+          export CC_wasm32_unknown_unknown=clang
+          for sidecar in scruple spark qr marmot bch btc cashu; do
+            echo "==> Clippy: crates/${sidecar}-wasm"
+            cargo clippy --manifest-path "crates/${sidecar}-wasm/Cargo.toml" --target wasm32-unknown-unknown -- -D warnings
+          done
 
       - name: Clippy
         run: cargo clippy --workspace --target wasm32-unknown-unknown -- -D warnings
@@ -115,32 +121,118 @@ jobs:
           echo "Verified changelog present: $CHANGELOG"
           ./scripts/verify-assetlinks.sh --strict
 
+      - name: Clean Dioxus target dir before cache save
+        if: always()
+        run: rm -rf target/dx
+
+  wasm-sidecars:
+    name: WASM Worker Sidecars
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      # Exact-key cache of the 7 built & wasm-opt-optimized `public/*-sdk/` outputs
+      # (~64 MiB raw / ~12.1 MiB compressed; 100% secret-free). No `restore-keys`
+      # fallback so any change to a sidecar or transitive dependency triggers a clean rebuild.
+      - name: Cache built WASM sidecars
+        id: sidecars-cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            public/bch-sdk/
+            public/btc-sdk/
+            public/cashu-sdk/
+            public/marmot-sdk/
+            public/qr-sdk/
+            public/scruple-sdk/
+            public/spark-sdk/
+          key: ${{ runner.os }}-wasm-sidecars-v1-${{ env.RUST_VERSION }}-${{ env.WASM_BINDGEN_VERSION }}-${{ env.BINARYEN_VERSION }}-${{ hashFiles('crates/*-wasm/**', 'crates/bch/**', 'crates/btc/**', 'crates/cashu-engine/**', 'crates/marmot/**', 'crates/scruple/**', 'crates/spark/**', 'crates/protocol/**', 'crates/openmls-sqlite-stub/**', 'vendor/nostr-blossom/**', 'scripts/build-*-wasm.sh') }}
+
+      - name: Free runner disk space
+        if: steps.sidecars-cache.outputs.cache-hit != 'true'
+        run: ./scripts/ci/free-disk-space.sh
+
+      - name: Setup Rust
+        if: steps.sidecars-cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry for sidecars
+        if: steps.sidecars-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-sidecar-registry-${{ hashFiles('crates/*-wasm/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-sidecar-registry-
+
+      - name: Install protobuf compiler and clang
+        if: steps.sidecars-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler clang
+
+      - name: Install wasm-bindgen and wasm-opt
+        if: steps.sidecars-cache.outputs.cache-hit != 'true'
+        run: ./scripts/ci/install-wasm-tools.sh
+
+      - name: Build all 7 lazy WASM worker sidecars on scratch disk
+        if: steps.sidecars-cache.outputs.cache-hit != 'true'
+        run: |
+          SCRATCH_DIR="$(./scripts/ci/scratch-dir.sh sidecar-target)"
+          trap 'rm -rf "$SCRATCH_DIR"' EXIT
+          export CARGO_TARGET_DIR="$SCRATCH_DIR"
+          export CC_wasm32_unknown_unknown=clang
+          ./scripts/build-scruple-wasm.sh
+          ./scripts/build-spark-wasm.sh
+          ./scripts/build-qr-wasm.sh
+          ./scripts/build-marmot-wasm.sh
+          ./scripts/build-bch-wasm.sh
+          ./scripts/build-btc-wasm.sh
+          ./scripts/build-cashu-wasm.sh
+
+      - name: Verify all 7 sidecar outputs exist
+        run: |
+          for sdk in bch btc cashu marmot qr scruple spark; do
+            if [ ! -s "public/${sdk}-sdk/version.json" ]; then
+              echo "ERROR: Missing public/${sdk}-sdk/version.json" >&2
+              exit 1
+            fi
+          done
+          ls -lh public/*-sdk/version.json
+
+      # Note: upload-artifact@v7 strips the shared `public/` LCA across paths;
+      # downstream jobs MUST download with `path: public`.
+      - name: Upload WASM sidecars artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: wasm-sidecars
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            public/bch-sdk/
+            public/btc-sdk/
+            public/cashu-sdk/
+            public/marmot-sdk/
+            public/qr-sdk/
+            public/scruple-sdk/
+            public/spark-sdk/
+
   wasm-conformance:
     name: Wasm IndexedDB Conformance
     runs-on: ubuntu-latest
-    # A cold-cache run (Cargo.lock churn) takes ~45m; fail loudly at a
-    # timeout instead of starving the runner into "lost communication".
-    timeout-minutes: 75
+    timeout-minutes: 45
     env:
       # Browser mode is required: the suite exercises IndexedDB, which only
       # exists in a real browser context (the runner's default Node.js
       # environment has no `window`). Headless is the runner's default.
       WASM_BINDGEN_USE_BROWSER: "1"
-      # The single rustc compiling nostrblue's TEST profile peaks at
-      # ~18.5 GB resident (re-measured after the 0.8.24 remediation added
-      # ~25k lines and ~300 tests; it was 17.2 GB when the swap below was
-      # first sized; codegen-units and debuginfo don't move it —
-      # front-end/monomorphization dominated). The 16 GB runner OOMs
-      # mid-crate and systemd-oomd SIGTERMs the runner ("runner has
-      # received a shutdown signal", exit 143 — reproduced three times,
-      # always ~3.5 min into that crate; at 18.5 GB the runner instead
-      # thrashes until GitHub reports "lost communication with the
-      # server"). The swap step below provides headroom and the test step
-      # below serializes the test binaries (CARGO_BUILD_JOBS=1) so the
-      # crate's big compiles never sum past the RAM. The slim profiles
-      # additionally keep the on-disk build small: with default dev
-      # debuginfo the test binary alone links at ~1.9 GB (measured), which
-      # independently exhausts the ~14 GB runner volume.
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
@@ -148,71 +240,27 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
-      # rustc's test-profile peak (~18.5 GB) exceeds the runner's 16 GB of
-      # RAM; the image's stock swapfile is not enough headroom for
-      # systemd-oomd's thresholds, so replace it (16 GB on /mnt, 8 GB
-      # fallback on /). It must be
-      # swapped off first — writing an active swapfile fails ETXTBSY
-      # ("Text file busy", observed on the ubuntu-24.04 image).
-      - name: Add swap for the test-profile rustc
-        run: |
-          echo "== swap before =="; swapon --show || true; free -h
-          # Free the image's stock swapfile first — writing an active
-          # swapfile fails ETXTBSY ("Text file busy", observed on the
-          # ubuntu-24.04 image).
-          sudo swapoff /swapfile 2>/dev/null || true
-          sudo rm -f /swapfile
-          # The test-profile rustc peaks at ~18.5 GB (measured after the
-          # 0.8.24 remediation; 17.2 GB when this was sized at 8G). Prefer
-          # /mnt — the runner's large scratch disk — so the swapfile stops
-          # competing with the cold-cache target/ build for the ~14 GB
-          # workspace volume, and paging hits a different disk than the
-          # build itself.
-          SWAP_FILE=/mnt/swapfile
-          SWAP_SIZE=16G
-          SWAP_COUNT=16384
-          AVAIL_GB=$(df --output=avail -BG /mnt 2>/dev/null | tail -1 | tr -dc '0-9')
-          if [ -z "$AVAIL_GB" ] || [ "$AVAIL_GB" -lt 20 ]; then
-            SWAP_FILE=/swapfile
-            SWAP_SIZE=8G
-            SWAP_COUNT=8192
-          fi
-          sudo fallocate -l "$SWAP_SIZE" "$SWAP_FILE" || sudo dd if=/dev/zero of="$SWAP_FILE" bs=1M count=$SWAP_COUNT
-          sudo chmod 600 "$SWAP_FILE"
-          sudo mkswap "$SWAP_FILE"
-          sudo swapon "$SWAP_FILE"
-          echo "== swap after =="; swapon --show; free -h
+      - name: Free runner disk space
+        run: ./scripts/ci/free-disk-space.sh
+
+      - name: Configure swap headroom
+        run: ./scripts/ci/setup-swap.sh
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: wasm32-unknown-unknown
 
-      - name: Cache Cargo
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-wasm-tests-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-wasm-tests-cargo-
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
 
       - name: Install protobuf compiler (Spark gRPC codegen)
         run: |
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler
 
-      # Prebuilt binary (matching the wasm-bindgen version in Cargo.lock) —
-      # cargo install takes several minutes longer.
-      - name: Install wasm-bindgen-cli
-        run: |
-          curl -sL https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.128/wasm-bindgen-0.2.128-x86_64-unknown-linux-musl.tar.gz | tar xz
-          sudo mv wasm-bindgen-0.2.128-x86_64-unknown-linux-musl/wasm-bindgen-test-runner /usr/local/bin/
-          sudo mv wasm-bindgen-0.2.128-x86_64-unknown-linux-musl/wasm-bindgen /usr/local/bin/
+      - name: Install wasm-bindgen and test runner
+        run: ./scripts/ci/install-wasm-tools.sh --with-test-runner --no-binaryen
 
       - name: Put chromedriver on PATH
         run: echo "$CHROMEWEBDRIVER" >> $GITHUB_PATH
@@ -227,23 +275,13 @@ jobs:
   native-checks:
     name: Native Checks
     runs-on: ubuntu-latest
-    # Five feature targets + the two host test suites; a cold-cache run
-    # with the serialized test-binary compiles is ~60-90m. Fail loudly at
-    # a timeout instead of starving the runner.
+    # Five feature targets + the workspace and host test suites; a cold-cache run
+    # with serialized test-binary compiles is ~60-90m. Fail loudly at a timeout
+    # instead of starving the runner.
     timeout-minutes: 120
     env:
-      # Same memory math as the wasm-conformance job: the single rustc
-      # compiling nostrblue's test profile peaks at ~15.3 GB resident
-      # (desktop; measured), over the 16 GB runner's RAM headroom — the
-      # OOM watchdog SIGTERMs the runner (exit 143) mid-crate without the
-      # swap step below. A fully-parallel `cargo test` would additionally
-      # run the lib rlib and lib test-binary compiles side by side
-      # (summed peak ~21.4 GB, measured), which page-thrashes the runner
-      # into "lost communication with the server" — the test steps below
-      # therefore serialize the test binaries (CARGO_BUILD_JOBS=1 after a
-      # parallel dep build). The slim profiles keep the six feature
-      # combos' artifacts inside the ~14 GB disk budget (default dev
-      # debuginfo links one test binary at ~1.9 GB).
+      # Same memory math as wasm-conformance: swap + slim profiles keep the six
+      # feature combos inside the 16 GiB RAM and ~14 GiB root volume ceilings.
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
@@ -251,40 +289,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
-      # rustc's test-profile peak (~18.5 GB) exceeds the runner's 16 GB of
-      # RAM; the image's stock swapfile is not enough headroom for
-      # systemd-oomd's thresholds, so replace it (16 GB on /mnt, 8 GB
-      # fallback on /). It must be
-      # swapped off first — writing an active swapfile fails ETXTBSY
-      # ("Text file busy", observed on the ubuntu-24.04 image).
-      - name: Add swap for the test-profile rustc
-        run: |
-          echo "== swap before =="; swapon --show || true; free -h
-          # Free the image's stock swapfile first — writing an active
-          # swapfile fails ETXTBSY ("Text file busy", observed on the
-          # ubuntu-24.04 image).
-          sudo swapoff /swapfile 2>/dev/null || true
-          sudo rm -f /swapfile
-          # The test-profile rustc peaks at ~18.5 GB (measured after the
-          # 0.8.24 remediation; 17.2 GB when this was sized at 8G). Prefer
-          # /mnt — the runner's large scratch disk — so the swapfile stops
-          # competing with the cold-cache target/ build for the ~14 GB
-          # workspace volume, and paging hits a different disk than the
-          # build itself.
-          SWAP_FILE=/mnt/swapfile
-          SWAP_SIZE=16G
-          SWAP_COUNT=16384
-          AVAIL_GB=$(df --output=avail -BG /mnt 2>/dev/null | tail -1 | tr -dc '0-9')
-          if [ -z "$AVAIL_GB" ] || [ "$AVAIL_GB" -lt 20 ]; then
-            SWAP_FILE=/swapfile
-            SWAP_SIZE=8G
-            SWAP_COUNT=8192
-          fi
-          sudo fallocate -l "$SWAP_SIZE" "$SWAP_FILE" || sudo dd if=/dev/zero of="$SWAP_FILE" bs=1M count=$SWAP_COUNT
-          sudo chmod 600 "$SWAP_FILE"
-          sudo mkswap "$SWAP_FILE"
-          sudo swapon "$SWAP_FILE"
-          echo "== swap after =="; swapon --show; free -h
+      - name: Free runner disk space
+        run: ./scripts/ci/free-disk-space.sh
+
+      - name: Configure swap headroom
+        run: ./scripts/ci/setup-swap.sh
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@1.100.1
@@ -292,23 +301,13 @@ jobs:
           targets: wasm32-unknown-unknown
           components: clippy
 
-      - name: Cache Cargo
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-native-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-native-cargo-
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
 
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
-          node-version: '24'
+          node-version: ${{ env.NODE_VERSION }}
           cache: 'npm'
 
       - name: Install npm dependencies
@@ -346,7 +345,7 @@ jobs:
             libgdk-pixbuf-2.0-dev
 
       - name: Install Dioxus CLI
-        run: cargo install dioxus-cli --version 0.7.12 --locked --force
+        run: ./scripts/ci/install-dx.sh
 
       - name: Dioxus check
         run: dx check --platform linux --no-default-features --features desktop
@@ -355,7 +354,7 @@ jobs:
         run: cargo check --no-default-features --features desktop
 
       # --all-targets lints the #[cfg(test)] code too. The wasm clippy
-      # steps below (and in the wasm job) intentionally stay WITHOUT
+      # steps below (and in the check job) intentionally stay WITHOUT
       # --all-targets: dependency test-targets (mio/notify family) do not
       # compile for wasm32 — 0 of those errors are in our source.
       - name: Clippy host
@@ -370,6 +369,7 @@ jobs:
           cargo clippy -p nostrblue-nests-audio --features native --all-targets -- -D warnings
           cargo clippy -p nostrblue-marmot --all-targets -- -D warnings
           cargo clippy -p nostrblue-chess --all-targets -- -D warnings
+          cargo clippy -p nostrblue-icons --all-targets -- -D warnings
           cargo clippy -p nostrblue-ui --all-targets -- -D warnings
           cargo clippy -p nostrblue-weather --no-default-features --features desktop --all-targets -- -D warnings
           cargo clippy -p nostrblue-spark --features native --all-targets -- -D warnings
@@ -406,6 +406,7 @@ jobs:
           cargo test -p nostrblue-nests-audio --features native
           cargo test -p nostrblue-marmot
           cargo test -p nostrblue-chess
+          cargo test -p nostrblue-icons
           cargo test -p nostrblue-ui
           cargo test -p nostrblue-weather --no-default-features --features desktop
           cargo test -p nostrblue-spark --features native
@@ -465,12 +466,25 @@ jobs:
           CARGO_BUILD_JOBS=2 cargo test --no-default-features --features playstore --no-run
           cargo test --no-default-features --features playstore
 
+      - name: Clean Dioxus target dir before cache save
+        if: always()
+        run: rm -rf target/dx
+
   android-build:
     name: Android APK Build
     runs-on: ubuntu-latest
+    timeout-minutes: 75
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      - name: Free runner disk space (keeping Android SDK)
+        run: ./scripts/ci/free-disk-space.sh --keep-android
+
+      # Both `build-android.sh` and `google-play.sh` default ANDROID_RUST_PROFILE=release
+      # (Fat LTO) even for debug APK/AAB builds — protect against OOM on 16 GiB runners.
+      - name: Configure swap headroom
+        run: ./scripts/ci/setup-swap.sh
 
       - name: Setup Java
         uses: actions/setup-java@v5
@@ -483,21 +497,11 @@ jobs:
         with:
           targets: aarch64-linux-android
 
-      - name: Cache Cargo
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-android-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-android-cargo-
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
 
       - name: Setup Gradle cache
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
@@ -520,7 +524,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
-          node-version: '24'
+          node-version: ${{ env.NODE_VERSION }}
           cache: 'npm'
 
       - name: Install npm dependencies
@@ -532,7 +536,7 @@ jobs:
         run: npm run build:all
 
       - name: Install Dioxus CLI
-        run: cargo install dioxus-cli --version 0.7.12 --locked --force
+        run: ./scripts/ci/install-dx.sh
 
       - name: Build Android FOSS APK (mobile)
         env:
@@ -554,6 +558,9 @@ jobs:
           grep -q "application-label:'nostr.blue'" apk-metadata.txt
           ./scripts/verify-android-variants.sh --source-only --apk "$APK"
 
+      - name: Clean intermediate Android dx build tree
+        run: rm -rf target/dx/nostrblue/release/android
+
       - name: Build Play Store dry-run AAB (playstore debug)
         run: |
           export GRADLE_USER_HOME="$GITHUB_WORKSPACE/.gradle-home"
@@ -571,61 +578,69 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: nostrblue-debug-apk
+          retention-days: 7
           path: nostrblue-debug.apk
+
+      # Must remove `target/dx` before `Swatinem/rust-cache` post-step runs so
+      # Gradle's `target/dx/.../android/app/build/` is never mistaken for a Cargo profile.
+      - name: Clean Dioxus target dir before cache save
+        if: always()
+        run: rm -rf target/dx
 
   web-e2e:
     name: Web E2E (Local Relay)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    needs: [wasm-sidecars]
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      - name: Free runner disk space
+        run: ./scripts/ci/free-disk-space.sh
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: wasm32-unknown-unknown
 
-      - name: Cache Cargo
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-e2e-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-e2e-cargo-
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
 
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
-          node-version: '24'
+          node-version: ${{ env.NODE_VERSION }}
           cache: 'npm'
 
       - name: Install npm dependencies
         run: npm ci
 
+      - name: Download prebuilt WASM worker sidecars
+        uses: actions/download-artifact@v8
+        with:
+          name: wasm-sidecars
+          path: public
+
+      - name: Verify downloaded WASM sidecars
+        run: |
+          for sdk in bch btc cashu marmot qr scruple spark; do
+            if [ ! -s "public/${sdk}-sdk/version.json" ]; then
+              echo "ERROR: Missing public/${sdk}-sdk/version.json after artifact download" >&2
+              exit 1
+            fi
+          done
+
       - name: Install Dioxus CLI
-        run: cargo install dioxus-cli --version 0.7.12 --locked --force
+        run: ./scripts/ci/install-dx.sh
 
       - name: Install desktop libs for e2e_relay example
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config cmake protobuf-compiler libglib2.0-dev libgtk-3-dev libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev libsoup-3.0-dev libayatana-appindicator3-dev libxdo-dev libasound2-dev libopus-dev libudev-dev libatk1.0-dev libcairo2-dev libpango1.0-dev libgdk-pixbuf-2.0-dev
-
-      # Prebuilt binary (matching the wasm-bindgen version in Cargo.lock) so
-      # `npm run e2e:build` builds all 6 lazy WASM worker sidecars required by
-      # Marmot, Cashu, and Scruple E2E specs.
-      - name: Install wasm-bindgen-cli
-        run: |
-          if ! wasm-bindgen --version 2>/dev/null | grep -q '0.2.128'; then
-            curl -fsSL https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.128/wasm-bindgen-0.2.128-x86_64-unknown-linux-musl.tar.gz | tar xz
-            sudo mv wasm-bindgen-0.2.128-x86_64-unknown-linux-musl/wasm-bindgen /usr/local/bin/
-            rm -rf wasm-bindgen-0.2.128-x86_64-unknown-linux-musl
-          fi
 
       - name: Build local E2E relay and web+e2e bundle
         run: |
@@ -640,62 +655,72 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: playwright-e2e-report
+          retention-days: 7
           path: |
             playwright-report/
             test-results/
 
+      - name: Clean Dioxus target dir before cache save
+        if: always()
+        run: rm -rf target/dx
+
   web-e2e-split:
     name: Web E2E (Split Bundle)
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    needs: [wasm-sidecars]
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      - name: Free runner disk space
+        run: ./scripts/ci/free-disk-space.sh
+
+      - name: Configure swap headroom
+        run: ./scripts/ci/setup-swap.sh
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: wasm32-unknown-unknown
 
-      - name: Cache Cargo
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-e2e-split-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-e2e-split-cargo-
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
 
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
-          node-version: '24'
+          node-version: ${{ env.NODE_VERSION }}
           cache: 'npm'
 
       - name: Install npm dependencies
         run: npm ci
 
+      - name: Download prebuilt WASM worker sidecars
+        uses: actions/download-artifact@v8
+        with:
+          name: wasm-sidecars
+          path: public
+
+      - name: Verify downloaded WASM sidecars
+        run: |
+          for sdk in bch btc cashu marmot qr scruple spark; do
+            if [ ! -s "public/${sdk}-sdk/version.json" ]; then
+              echo "ERROR: Missing public/${sdk}-sdk/version.json after artifact download" >&2
+              exit 1
+            fi
+          done
+
       - name: Install Dioxus CLI
-        run: cargo install dioxus-cli --version 0.7.12 --locked --force
+        run: ./scripts/ci/install-dx.sh
 
       - name: Install desktop libs for e2e_relay example
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config cmake protobuf-compiler libglib2.0-dev libgtk-3-dev libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev libsoup-3.0-dev libayatana-appindicator3-dev libxdo-dev libasound2-dev libopus-dev libudev-dev libatk1.0-dev libcairo2-dev libpango1.0-dev libgdk-pixbuf-2.0-dev
-
-      # Prebuilt binary (matching the wasm-bindgen version in Cargo.lock) so
-      # `npm run e2e:build:split` builds all 6 lazy WASM worker sidecars.
-      - name: Install wasm-bindgen-cli
-        run: |
-          if ! wasm-bindgen --version 2>/dev/null | grep -q '0.2.128'; then
-            curl -fsSL https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.128/wasm-bindgen-0.2.128-x86_64-unknown-linux-musl.tar.gz | tar xz
-            sudo mv wasm-bindgen-0.2.128-x86_64-unknown-linux-musl/wasm-bindgen /usr/local/bin/
-            rm -rf wasm-bindgen-0.2.128-x86_64-unknown-linux-musl
-          fi
 
       - name: Build local E2E relay and split web+e2e bundle
         run: |
@@ -713,70 +738,69 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: playwright-e2e-split-report
+          retention-days: 7
           path: |
             playwright-report/
             test-results/
 
+      - name: Clean Dioxus target dir before cache save
+        if: always()
+        run: rm -rf target/dx
+
   wasm-size:
     name: WASM Bundle Size Gate
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    needs: [wasm-sidecars]
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      - name: Free runner disk space
+        run: ./scripts/ci/free-disk-space.sh
+
+      - name: Configure swap headroom
+        run: ./scripts/ci/setup-swap.sh
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: wasm32-unknown-unknown
 
-      - name: Cache Cargo
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-wasm-size-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-wasm-size-cargo-
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
 
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
-          node-version: '24'
+          node-version: ${{ env.NODE_VERSION }}
           cache: 'npm'
 
       - name: Install npm dependencies
         run: npm ci
+
+      - name: Download prebuilt WASM worker sidecars
+        uses: actions/download-artifact@v8
+        with:
+          name: wasm-sidecars
+          path: public
+
+      - name: Verify downloaded WASM sidecars
+        run: |
+          for sdk in bch btc cashu marmot qr scruple spark; do
+            if [ ! -s "public/${sdk}-sdk/version.json" ]; then
+              echo "ERROR: Missing public/${sdk}-sdk/version.json after artifact download" >&2
+              exit 1
+            fi
+          done
 
       - name: Install protobuf compiler (Spark gRPC codegen)
         run: |
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler
 
-      - name: Build lazy WASM worker sidecars
-        run: |
-          if ! wasm-bindgen --version 2>/dev/null | grep -q '0.2.128'; then
-            curl -fsSL https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.128/wasm-bindgen-0.2.128-x86_64-unknown-linux-musl.tar.gz | tar xz
-            sudo mv wasm-bindgen-0.2.128-x86_64-unknown-linux-musl/wasm-bindgen /usr/local/bin/
-            rm -rf wasm-bindgen-0.2.128-x86_64-unknown-linux-musl
-          fi
-          npm run scruple-wasm:build
-          npm run spark-wasm:build
-          npm run qr-wasm:build
-          npm run marmot-wasm:build
-          npm run bch-wasm:build
-          npm run btc-wasm:build
-          npm run cashu-wasm:build
-
-      - name: Build CSS and JS assets
-        run: npm run build:all
-
       - name: Install Dioxus CLI
-        run: cargo install dioxus-cli --version 0.7.12 --locked --force
+        run: ./scripts/ci/install-dx.sh
 
       - name: Install twiggy (best-effort for symbol summary)
         run: |
@@ -792,17 +816,13 @@ jobs:
           fi
 
       - name: Build release WASM with Dioxus (progressive wasm-split)
-        # --debug-symbols=false: dx 0.7.11+ defaults it to true, which makes
-        # wasm-opt run with --debuginfo; binaryen then aborts parsing
-        # rustc's DWARF ("compile unit size was incorrect", SIGABRT) and dx
-        # silently ships the unoptimized wasm.
-        # -C link-arg=-O0: disables wasm-ld SHF_MERGE suffix-merging of .rodata
-        # literals/templates so wasm-split's unused-data zeroing never overwrites
-        # bytes shared with live main.wasm symbols (while keeping LLVM opt-level=z,
-        # LTO, and wasm-opt -Oz --memory-packing fully active).
-        run: RUSTFLAGS="-C link-arg=-O0 --remap-path-prefix=${PWD}=. --remap-path-prefix=${HOME}/.cargo/registry/src=cargo" dx build --release --wasm-split --features wasm_split --debug-symbols=false
+        run: ./scripts/build-web-split.sh
 
       - name: Enforce WASM gzip bundle size budget & vertical leakage gate
         # Budget is defined centrally in `scripts/wasm-budget.env` and enforced
         # identically by both CI (`wasm-size`) and Release (`deploy.yml`).
         run: WASM_REQUIRE_SPLIT=1 ./scripts/check-wasm-size.sh ./target/dx/nostrblue/release/web/public
+
+      - name: Clean Dioxus target dir before cache save
+        if: always()
+        run: rm -rf target/dx

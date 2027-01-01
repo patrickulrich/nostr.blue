@@ -4,7 +4,7 @@
   "description": "Nostr.blue Rust client",
   "scripts": {
     "dev": "npm run build:assets && dx serve -r --debug-symbols=false",
-    "build": "npm run build:assets && RUSTFLAGS=\"-C link-arg=-O0 --remap-path-prefix=${PWD}=. --remap-path-prefix=${HOME}/.cargo/registry/src=cargo\" dx build --release --wasm-split --features wasm_split --debug-symbols=false && node scripts/gen-sw-manifest.mjs target/dx/nostrblue/release/web",
+    "build": "./scripts/build-web-split.sh",
     "build:assets": "npm run tailwind:build && npm run git-worker:build && npm run scruple-worker:build && ./scripts/ensure-scruple-wasm.sh && npm run spark-worker:build && ./scripts/ensure-spark-wasm.sh && npm run qr-worker:build && ./scripts/ensure-qr-wasm.sh && npm run marmot-worker:build && ./scripts/ensure-marmot-wasm.sh && npm run bch-worker:build && ./scripts/ensure-bch-wasm.sh && npm run btc-worker:build && ./scripts/ensure-btc-wasm.sh && npm run cashu-worker:build && ./scripts/ensure-cashu-wasm.sh && npm run moq:build && npm run map:build",
     "tailwind:build": "tailwindcss -i tailwind.css -o public/tailwind.css --minify",
     "tailwind:watch": "tailwindcss -i tailwind.css -o public/tailwind.css --watch",
@@ -28,7 +28,7 @@
     "build:all": "npm run build:assets",
     "e2e:relay": "cargo build --example e2e_relay --no-default-features --features desktop",
     "e2e:build": "npm run build:assets && dx build --platform web --features e2e && node scripts/gen-sw-manifest.mjs target/dx/nostrblue/debug/web",
-    "e2e:build:split": "npm run build:assets && RUSTFLAGS=\"-C link-arg=-O0 --remap-path-prefix=${PWD}=. --remap-path-prefix=${HOME}/.cargo/registry/src=cargo\" dx build --release --wasm-split --features \"e2e wasm_split\" --debug-symbols=false && node scripts/gen-sw-manifest.mjs target/dx/nostrblue/release/web",
+    "e2e:build:split": "./scripts/build-web-split.sh --e2e",
     "e2e": "playwright test",
     "map:build": "node scripts/map-assets.mjs"
   },

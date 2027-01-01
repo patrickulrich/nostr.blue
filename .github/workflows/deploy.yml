@@ -16,7 +16,11 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  DX_VERSION: 0.7.12
+  # Keep RUST_VERSION synced with `dtolnay/rust-toolchain@<version>` below.
+  RUST_VERSION: '1.100.1'
+  DX_VERSION: '0.7.12'
+  WASM_BINDGEN_VERSION: '0.2.128'
+  BINARYEN_VERSION: 'version_127'
   NODE_VERSION: '24'
   RELEASE_NOTES: "Automated release from main."
 
@@ -24,6 +28,7 @@ jobs:
   metadata:
     name: Resolve Release Metadata
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
@@ -46,20 +51,23 @@ jobs:
     name: Build Web
     runs-on: ubuntu-latest
     needs: metadata
+    timeout-minutes: 75
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      - name: Free runner disk space
+        run: ./scripts/ci/free-disk-space.sh
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: wasm32-unknown-unknown
 
-      - name: Cache Cargo
+      - name: Cache Cargo registry
         uses: actions/cache@v5
         with:
           path: |
-            ~/.cargo/bin/
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
@@ -76,31 +84,35 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
-      - name: Install protobuf compiler (Spark gRPC codegen)
+      - name: Install protobuf compiler and clang
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler
+          sudo apt-get install -y protobuf-compiler clang
 
-      - name: Build lazy WASM worker sidecars
+      - name: Install wasm-bindgen and wasm-opt
+        run: ./scripts/ci/install-wasm-tools.sh
+
+      # Build all 7 sidecars on `/mnt` scratch and reclaim scratch space BEFORE
+      # allocating `/mnt/swapfile` for the main Fat LTO + wasm-split build.
+      - name: Build all 7 lazy WASM worker sidecars on scratch disk
         run: |
-          if ! wasm-bindgen --version 2>/dev/null | grep -q '0.2.128'; then
-            curl -fsSL https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.128/wasm-bindgen-0.2.128-x86_64-unknown-linux-musl.tar.gz | tar xz
-            sudo mv wasm-bindgen-0.2.128-x86_64-unknown-linux-musl/wasm-bindgen /usr/local/bin/
-            rm -rf wasm-bindgen-0.2.128-x86_64-unknown-linux-musl
-          fi
-          npm run scruple-wasm:build
-          npm run spark-wasm:build
-          npm run qr-wasm:build
-          npm run marmot-wasm:build
-          npm run bch-wasm:build
-          npm run btc-wasm:build
-          npm run cashu-wasm:build
+          SCRATCH_DIR="$(./scripts/ci/scratch-dir.sh sidecar-target)"
+          trap 'rm -rf "$SCRATCH_DIR"' EXIT
+          export CARGO_TARGET_DIR="$SCRATCH_DIR"
+          export CC_wasm32_unknown_unknown=clang
+          ./scripts/build-scruple-wasm.sh
+          ./scripts/build-spark-wasm.sh
+          ./scripts/build-qr-wasm.sh
+          ./scripts/build-marmot-wasm.sh
+          ./scripts/build-bch-wasm.sh
+          ./scripts/build-btc-wasm.sh
+          ./scripts/build-cashu-wasm.sh
 
-      - name: Build CSS and JS assets
-        run: npm run build:all
+      - name: Configure swap headroom
+        run: ./scripts/ci/setup-swap.sh
 
       - name: Install Dioxus CLI
-        run: cargo install dioxus-cli --version "$DX_VERSION" --locked --force
+        run: ./scripts/ci/install-dx.sh
 
       - name: Verify e2e feature is never enabled in production
         run: |
@@ -112,18 +124,7 @@ jobs:
       - name: Build with Dioxus (progressive wasm-split)
         env:
           BREEZ_API_KEY: ${{ secrets.BREEZ_API_KEY }}
-        # --debug-symbols=false: dx 0.7.11+ defaults it to true, which makes
-        # wasm-opt run with --debuginfo; binaryen then aborts parsing
-        # rustc's DWARF ("compile unit size was incorrect", SIGABRT) and dx
-        # silently ships the unoptimized wasm. With strip mode both the
-        # bundled binaryen v127 and newer versions succeed.
-        # -C link-arg=-O0: disables wasm-ld SHF_MERGE suffix-merging of .rodata
-        # literals/templates so wasm-split's unused-data zeroing never overwrites
-        # bytes shared with live main.wasm symbols.
-        run: RUSTFLAGS="-C link-arg=-O0 --remap-path-prefix=${PWD}=. --remap-path-prefix=${HOME}/.cargo/registry/src=cargo" dx build --release --wasm-split --features wasm_split --debug-symbols=false
-
-      - name: Generate Service Worker precache & retention manifest
-        run: node scripts/gen-sw-manifest.mjs ./target/dx/nostrblue/release/web
+        run: ./scripts/build-web-split.sh
 
       - name: Enforce WASM gzip bundle size budget & vertical leakage gate
         # Uses the shared budget in `scripts/wasm-budget.env` (matching ci.yml).
@@ -139,29 +140,37 @@ jobs:
           ./scripts/verify-assetlinks.sh --strict ./target/dx/nostrblue/release/web/public/.well-known/assetlinks.json
 
       - name: Setup Pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@v6
 
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: ./target/dx/nostrblue/release/web/public
 
   linux-build:
     name: Build Linux AppImage
+    # Intentionally pinned to ubuntu-24.04 (glibc 2.39) rather than floating
+    # ubuntu-latest so shipped AppImages keep broad Linux distro compatibility.
     runs-on: ubuntu-24.04
     needs: metadata
+    timeout-minutes: 75
     steps:
       - name: Checkout
         uses: actions/checkout@v6
 
+      - name: Free runner disk space
+        run: ./scripts/ci/free-disk-space.sh
+
+      - name: Configure swap headroom
+        run: ./scripts/ci/setup-swap.sh
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@1.100.1
 
-      - name: Cache Cargo
+      - name: Cache Cargo registry
         uses: actions/cache@v5
         with:
           path: |
-            ~/.cargo/bin/
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
@@ -218,7 +227,7 @@ jobs:
             "$FUSE_PKG"
 
       - name: Install Dioxus CLI
-        run: cargo install dioxus-cli --version "$DX_VERSION" --locked --force
+        run: ./scripts/ci/install-dx.sh
 
       - name: Build AppImage bundle
         env:
@@ -240,6 +249,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: linux-release
+          retention-days: 7
           path: release-assets/nostrblue-linux-x86_64.AppImage
 
   android-build:
@@ -247,9 +257,16 @@ jobs:
     runs-on: ubuntu-latest
     needs: metadata
     if: github.ref == 'refs/heads/main'
+    timeout-minutes: 90
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      - name: Free runner disk space (keeping Android SDK)
+        run: ./scripts/ci/free-disk-space.sh --keep-android
+
+      - name: Configure swap headroom
+        run: ./scripts/ci/setup-swap.sh
 
       - name: Setup Java
         uses: actions/setup-java@v5
@@ -262,11 +279,10 @@ jobs:
         with:
           targets: aarch64-linux-android
 
-      - name: Cache Cargo
+      - name: Cache Cargo registry
         uses: actions/cache@v5
         with:
           path: |
-            ~/.cargo/bin/
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
@@ -275,7 +291,7 @@ jobs:
             ${{ runner.os }}-release-android-cargo-
 
       - name: Setup Gradle cache
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
@@ -310,7 +326,7 @@ jobs:
         run: npm run build:all
 
       - name: Install Dioxus CLI
-        run: cargo install dioxus-cli --version "$DX_VERSION" --locked --force
+        run: ./scripts/ci/install-dx.sh
 
       - name: Decode Android keystore
         env:
@@ -347,6 +363,9 @@ jobs:
           grep -q "versionName='$VERSION'" apk-metadata.txt
           grep -q "application-label:'nostr.blue'" apk-metadata.txt
           ./scripts/verify-android-variants.sh --source-only --apk "$APK"
+
+      - name: Clean intermediate Android dx build tree
+        run: rm -rf target/dx/nostrblue/release/android
 
       - name: Build Play Store AAB
         env:
@@ -394,6 +413,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: android-release
+          retention-days: 7
           path: |
             release-assets/nostrblue-android-arm64-release.apk
             release-assets/nostrblue-android-play-store-release.aab
@@ -403,6 +423,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: [metadata, web-build, linux-build, android-build]
     if: github.ref == 'refs/heads/main'
+    timeout-minutes: 20
     permissions:
       contents: write
     steps:
@@ -486,10 +507,11 @@ jobs:
     runs-on: ubuntu-latest
     needs: publish-release
     if: github.ref == 'refs/heads/main'
+    timeout-minutes: 15
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
 
   publish-zapstore:
     name: Publish FOSS APK to Zapstore
@@ -499,6 +521,7 @@ jobs:
     # secret ZAPSTORE_SIGN_WITH after completing the one-time local `zsp` wizard
     # and committing `zapstore.yaml` for `com.nostr.blue.foss`.
     if: github.ref == 'refs/heads/main' && vars.ENABLE_ZAPSTORE_PUBLISH == 'true'
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -517,7 +540,7 @@ jobs:
           path: release-assets
 
       - name: Setup Go (for zsp)
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
           go-version: '1.24'
 

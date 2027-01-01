@@ -17,7 +17,7 @@ cargo build \
   --target wasm32-unknown-unknown \
   --release
 
-WASM_IN="$MARMOT_WASM_DIR/target/wasm32-unknown-unknown/release/nostrblue_marmot_wasm.wasm"
+WASM_IN="${CARGO_TARGET_DIR:-$MARMOT_WASM_DIR/target}/wasm32-unknown-unknown/release/nostrblue_marmot_wasm.wasm"
 
 if command -v wasm-bindgen >/dev/null 2>&1; then
   echo "==> Running wasm-bindgen -> $OUT_DIR..."

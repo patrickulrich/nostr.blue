@@ -16,7 +16,7 @@ cargo build \
   --target wasm32-unknown-unknown \
   --release
 
-WASM_IN="$BCH_WASM_DIR/target/wasm32-unknown-unknown/release/nostrblue_bch_wasm.wasm"
+WASM_IN="${CARGO_TARGET_DIR:-$BCH_WASM_DIR/target}/wasm32-unknown-unknown/release/nostrblue_bch_wasm.wasm"
 
 if command -v wasm-bindgen >/dev/null 2>&1; then
   echo "==> Running wasm-bindgen -> $OUT_DIR..."
