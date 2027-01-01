@@ -857,6 +857,7 @@ fn memory_trim(level: TrimLevel) {
     crate::stores::ui::search_results_cache::invalidate_all();
     match level {
         TrimLevel::Moderate => {
+            crate::components::rich_content::trim_rich_content_cache(128);
             #[cfg(feature = "cashu")]
             nostrblue_wallets_ui::stores::cashu::nutzap_signals::trim_nutzap_info_cache(500);
             #[cfg(feature = "scruple")]
@@ -872,6 +873,7 @@ fn memory_trim(level: TrimLevel) {
             nostrblue_core::stores::clink_store::trim_nip05_offer_cache(128);
         }
         TrimLevel::Critical => {
+            crate::components::rich_content::trim_rich_content_cache(0);
             #[cfg(feature = "cashu")]
             nostrblue_wallets_ui::stores::cashu::nutzap_signals::trim_nutzap_info_cache(0);
             #[cfg(feature = "scruple")]

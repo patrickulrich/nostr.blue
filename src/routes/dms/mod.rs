@@ -308,6 +308,13 @@ pub fn DMs() -> Element {
         }
     });
 
+    // Keep DM peer display names / avatars synchronized while `/dms` is mounted
+    // without running `sync_unified_inbox()` on unrelated Home profile fetches.
+    use_effect(move || {
+        let _ = *profiles::PROFILE_CACHE_VERSION.read();
+        crate::stores::social::unified_messages::sync_unified_inbox();
+    });
+
     // Consume one-shot `+ → Message` launcher intent.
     use_effect(move || {
         use crate::stores::back_navigation::{CreateModalIntent, PENDING_CREATE_MODAL};

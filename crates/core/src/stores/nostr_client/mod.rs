@@ -58,6 +58,7 @@ pub mod compat;
 pub mod edits;
 mod error;
 mod expiration_db;
+mod throttled_gossip;
 pub mod eose;
 pub mod ephemeral;
 pub mod facade;
@@ -874,7 +875,7 @@ async fn open_shared_gossip() -> Arc<dyn NostrGossip> {
         match nostr_gossip_sqlite::store::NostrGossipSqlite::open(&path).await {
             Ok(store) => {
                 log::info!("Gossip store: sqlite at {:?}", path);
-                return Arc::new(store);
+                return Arc::new(throttled_gossip::ThrottledGossip::new(store));
             }
             Err(e) => log::warn!("Gossip sqlite open failed ({e}); falling back to memory"),
         }
@@ -884,8 +885,10 @@ async fn open_shared_gossip() -> Arc<dyn NostrGossip> {
         use nostr_gossip_sqlite::store::NostrGossipSqlite;
         if let Some(vfs) = register_sqlite_vfs().await {
             let memory_fallback = || {
-                Arc::new(nostr_gossip_memory::store::NostrGossipMemory::bounded(
-                    NonZeroUsize::new(10_000).expect("10_000 is non-zero"),
+                Arc::new(throttled_gossip::ThrottledGossip::new(
+                    nostr_gossip_memory::store::NostrGossipMemory::bounded(
+                        NonZeroUsize::new(10_000).expect("10_000 is non-zero"),
+                    ),
                 )) as Arc<dyn NostrGossip>
             };
             // Same corruption ladder as the event DB in
@@ -925,11 +928,13 @@ async fn open_shared_gossip() -> Arc<dyn NostrGossip> {
                 };
             }
             log::info!("Gossip store: sqlite ({vfs})");
-            return Arc::new(store);
+            return Arc::new(throttled_gossip::ThrottledGossip::new(store));
         }
     }
-    Arc::new(nostr_gossip_memory::store::NostrGossipMemory::bounded(
-        NonZeroUsize::new(10_000).expect("10_000 is non-zero"),
+    Arc::new(throttled_gossip::ThrottledGossip::new(
+        nostr_gossip_memory::store::NostrGossipMemory::bounded(
+            NonZeroUsize::new(10_000).expect("10_000 is non-zero"),
+        ),
     ))
 }
 

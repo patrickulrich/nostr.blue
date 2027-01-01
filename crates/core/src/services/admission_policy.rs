@@ -103,23 +103,28 @@ pub fn max_serialized_bytes_for_kind(kind: Kind) -> usize {
 }
 
 /// Build SDK-level [`RelayLimits`] enforced *before* signature verification so
-/// oversized spam is dropped cheaply while legitimate large contact lists,
-/// NIP-51 lists, long-form articles, patches, and encrypted blobs pass.
+/// oversized wire frames and excessive tag arrays are dropped cheaply while
+/// legitimate large contact lists, NIP-51 lists, long-form articles, patches,
+/// and encrypted blobs pass.
+///
+/// `events.max_size` and `max_size_per_kind` are intentionally left unset:
+/// `nostr-sdk 0.45`'s `RelayInner::handle_event_msg` implements them by
+/// re-serializing every incoming event with `event.as_json().len()`. Tightening
+/// `messages.max_size` to `LARGE_SERIALIZED_BYTES` bounds raw WebSocket frames
+/// *before* JSON parsing, while `admit_event_size_limits` enforces per-kind
+/// byte caps without JSON allocation via `approximate_size(event)`.
 pub fn relay_limits() -> nostr_sdk::relay::RelayLimits {
     let mut events = nostr_sdk::relay::RelayEventLimits {
-        max_size: Some(MAX_SERIALIZED_BYTES as u32),
+        max_size: None,
         max_num_tags: Some(MAX_TAGS as u16),
         ..Default::default()
     };
-    events = events
-        .set_max_num_tags_per_kind(Kind::ContactList, Some(CONTACT_LIST_MAX_TAGS as u16))
-        .set_max_size_per_kind(Kind::ContactList, Some(LARGE_SERIALIZED_BYTES as u32));
+    events = events.set_max_num_tags_per_kind(Kind::ContactList, Some(CONTACT_LIST_MAX_TAGS as u16));
     for k in [
         13u16, 443, 445, 1_059, 1_617, 1_618, 1_987, 7_375, 17_375, 30_023, 30_024, 30_040,
         30_041, 30_078, 30_406, 30_443, 30_618, 30_817, 30_818, 31_234, 39_001, 39_002, 39_089,
     ] {
         let kind = Kind::from(k);
-        events = events.set_max_size_per_kind(kind, Some(LARGE_SERIALIZED_BYTES as u32));
         if is_large_list_kind(kind) {
             events = events.set_max_num_tags_per_kind(kind, Some(LARGE_LIST_MAX_TAGS as u16));
         }
@@ -130,12 +135,12 @@ pub fn relay_limits() -> nostr_sdk::relay::RelayLimits {
         .chain(30_392u16..=30_395)
     {
         let kind = Kind::from(k);
-        events = events
-            .set_max_size_per_kind(kind, Some(LARGE_SERIALIZED_BYTES as u32))
-            .set_max_num_tags_per_kind(kind, Some(LARGE_LIST_MAX_TAGS as u16));
+        events = events.set_max_num_tags_per_kind(kind, Some(LARGE_LIST_MAX_TAGS as u16));
     }
     nostr_sdk::relay::RelayLimits {
-        messages: nostr_sdk::relay::RelayMessageLimits::default(),
+        messages: nostr_sdk::relay::RelayMessageLimits {
+            max_size: Some(LARGE_SERIALIZED_BYTES as u32),
+        },
         events,
     }
 }
@@ -645,7 +650,10 @@ impl AdmitPolicy for NostrBlueAdmissionPolicy {
         _subscription_id: &'a SubscriptionId,
         event: &'a Event,
     ) -> Pin<Box<dyn Future<Output = Result<AdmitStatus, SdkError>> + Send + 'a>> {
-        Box::pin(async move { Ok(admit_event_size_limits(relay_url, event)) })
+        Box::pin(async move {
+            crate::platform::timer::yield_frame_budget_send().await;
+            Ok(admit_event_size_limits(relay_url, event))
+        })
     }
 
     fn admit_relay<'a>(
@@ -703,7 +711,10 @@ impl AdmitPolicy for EphemeralAdmissionPolicy {
         _subscription_id: &'a SubscriptionId,
         event: &'a Event,
     ) -> Pin<Box<dyn Future<Output = Result<AdmitStatus, SdkError>> + Send + 'a>> {
-        Box::pin(async move { Ok(admit_event_size_limits(relay_url, event)) })
+        Box::pin(async move {
+            crate::platform::timer::yield_frame_budget_send().await;
+            Ok(admit_event_size_limits(relay_url, event))
+        })
     }
 
     fn admit_relay<'a>(
@@ -888,14 +899,14 @@ mod tests {
             AdmitStatus::Success
         );
 
-        // SDK RelayLimits stays aligned with the admission policy.
+        // SDK RelayLimits stays aligned with the admission policy while avoiding
+        // per-event `event.as_json().len()` re-serialization.
         let limits = relay_limits();
+        assert_eq!(limits.messages.max_size, Some(LARGE_SERIALIZED_BYTES as u32));
         assert_eq!(limits.events.get_max_num_tags(&Kind::ContactList), Some(10_000));
         assert_eq!(limits.events.get_max_num_tags(&Kind::TextNote), Some(2_000));
-        assert_eq!(
-            limits.events.get_max_size(&Kind::LongFormTextNote),
-            Some(LARGE_SERIALIZED_BYTES as u32)
-        );
+        assert_eq!(limits.events.get_max_size(&Kind::LongFormTextNote), None);
+        assert_eq!(limits.events.get_max_size(&Kind::TextNote), None);
         assert_eq!(
             limits.events.get_max_num_tags(&Kind::from(30_392)),
             Some(LARGE_LIST_MAX_TAGS as u16)

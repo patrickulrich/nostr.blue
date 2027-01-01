@@ -135,6 +135,148 @@ impl HeightTable for LruCache<usize, f64> {
     }
 }
 
+/// Bounded per-index measured height LRU with an incrementally maintained
+/// running sum so `stabilized_average_measured_height` is O(1) per scroll rAF
+/// instead of scanning up to 2,048 entries every frame.
+struct HeightCache {
+    lru: LruCache<usize, f64>,
+    sum: f64,
+}
+
+impl HeightCache {
+    fn new() -> Self {
+        Self {
+            lru: new_height_lru(),
+            sum: 0.0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.lru.len()
+    }
+
+    #[cfg(any(feature = "web", test))]
+    fn peek(&self, index: usize) -> Option<f64> {
+        self.lru.peek(&index).copied()
+    }
+
+    fn insert(&mut self, index: usize, height: f64) {
+        if !(32.0..=4000.0).contains(&height) {
+            return;
+        }
+        if self.lru.len() == MAX_MEASURED_HEIGHT_KEYS
+            && !self.lru.contains(&index)
+            && let Some((_, evicted)) = self.lru.pop_lru()
+        {
+            self.sum = (self.sum - evicted).max(0.0);
+        }
+        if let Some(prev) = self.lru.put(index, height) {
+            self.sum = (self.sum - prev).max(0.0);
+        }
+        self.sum += height;
+    }
+
+    #[cfg(any(feature = "web", test))]
+    fn average(&self) -> Option<f64> {
+        let len = self.lru.len();
+        if len == 0 {
+            None
+        } else {
+            Some(self.sum / len as f64)
+        }
+    }
+
+    fn clear(&mut self) {
+        self.lru.clear();
+        self.sum = 0.0;
+    }
+
+    fn shift_on_prepend(&mut self, prepended: usize, new_total: usize) {
+        if self.lru.is_empty() || prepended == 0 {
+            return;
+        }
+        shift_measured_heights_lru_on_prepend(&mut self.lru, prepended, new_total);
+        self.sum = self.lru.iter().map(|(_, &h)| h).sum();
+    }
+}
+
+impl HeightTable for HeightCache {
+    fn height_at(&self, index: usize) -> Option<f64> {
+        self.lru.peek(&index).copied()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WindowComputeKey {
+    total_items: usize,
+    heights_rev: u64,
+    scroll_y_bits: u64,
+    viewport_h_bits: u64,
+    measured_h_bits: u64,
+}
+
+#[derive(Clone, Copy)]
+struct WindowComputeArgs {
+    total_items: usize,
+    heights_rev: u64,
+    scroll_y: f64,
+    viewport_h: f64,
+    measured_h: f64,
+    cfg: WindowConfig,
+}
+
+/// Shared single-pass window calculator invoked by both 1-hop memos
+/// (`range_memo` and `slice_memo`) so synchronous shrink clamping stays 1-hop
+/// while `compute_scroll_window_with_heights` and `last_start` hysteresis run
+/// only once per state change.
+fn resolve_cached_window_slice(
+    args: WindowComputeArgs,
+    last_start: &Cell<usize>,
+    heights: &HeightCache,
+    cache: &RefCell<Option<(WindowComputeKey, WindowSlice)>>,
+) -> WindowSlice {
+    if args.total_items <= args.cfg.activation_threshold {
+        last_start.set(0);
+        *cache.borrow_mut() = None;
+        return WindowSlice {
+            start: 0,
+            end: args.total_items,
+            top_spacer_px: 0.0,
+            bottom_spacer_px: 0.0,
+        };
+    }
+    let key = WindowComputeKey {
+        total_items: args.total_items,
+        heights_rev: args.heights_rev,
+        scroll_y_bits: args.scroll_y.to_bits(),
+        viewport_h_bits: args.viewport_h.to_bits(),
+        measured_h_bits: args.measured_h.to_bits(),
+    };
+    if let Some((cached_key, cached_slice)) = *cache.borrow()
+        && cached_key == key
+    {
+        return cached_slice;
+    }
+    let effective_cfg = WindowConfig {
+        estimated_item_height_px: args.measured_h.clamp(60.0, 1200.0),
+        ..args.cfg
+    };
+    let prev = last_start.get();
+    let slice = compute_scroll_window_with_heights(
+        args.total_items,
+        args.scroll_y,
+        args.viewport_h,
+        prev,
+        effective_cfg,
+        heights,
+    );
+    if slice.start != prev {
+        last_start.set(slice.start);
+    }
+    *cache.borrow_mut() = Some((key, slice));
+    slice
+}
+
 /// Prefix-sum sliding-window calculation using per-index measured item heights
 /// (falling back to `cfg.estimated_item_height_px` for unmeasured indices).
 pub fn compute_scroll_window_with_heights<H: HeightTable>(
@@ -237,6 +379,7 @@ fn new_height_lru() -> LruCache<usize, f64> {
     LruCache::new(NonZeroUsize::new(MAX_MEASURED_HEIGHT_KEYS).expect("non-zero LRU capacity"))
 }
 
+#[cfg(test)]
 fn insert_measured_height_lru(cache: &mut LruCache<usize, f64>, index: usize, height: f64) {
     if !(32.0..=4000.0).contains(&height) {
         return;
@@ -298,7 +441,7 @@ pub fn above_viewport_height_delta(
 
 #[cfg(feature = "web")]
 fn stabilized_average_measured_height(
-    cache: &LruCache<usize, f64>,
+    cache: &HeightCache,
     locked_slot: &Cell<Option<f64>>,
     fallback: f64,
 ) -> f64 {
@@ -307,8 +450,10 @@ fn stabilized_average_measured_height(
         locked_slot.set(None);
         return fallback;
     }
-    let sum: f64 = cache.iter().map(|(_, &h)| h).sum();
-    let raw_avg = sum / count as f64;
+    let Some(raw_avg) = cache.average() else {
+        locked_slot.set(None);
+        return fallback;
+    };
     let (stable, next_locked) =
         stabilize_average_height(count, raw_avg, locked_slot.get(), fallback);
     locked_slot.set(next_locked);
@@ -409,12 +554,24 @@ pub fn compute_chat_tail_window(total: usize, visible_limit: usize) -> (Range<us
 }
 
 #[cfg(feature = "web")]
+static NEXT_WEB_RO_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(feature = "web")]
+struct WebScrollListeners {
+    _scroll: crate::platform::dom::EventListener,
+    _resize: crate::platform::dom::EventListener,
+    _raf_closure: Rc<wasm_bindgen::closure::Closure<dyn FnMut()>>,
+}
+
+#[cfg(feature = "web")]
 fn read_scroll_position_web(
     window: &web_sys::Window,
     container_id: Option<&str>,
     fallback: f64,
-    measured_heights: &Rc<RefCell<LruCache<usize, f64>>>,
+    measured_heights: &Rc<RefCell<HeightCache>>,
     locked_avg: &Cell<Option<f64>>,
+    cached_container_top: &Cell<Option<f64>>,
+    force_refresh_top: bool,
 ) -> (f64, f64, f64) {
     let raw_y = window.scroll_y().unwrap_or(0.0).max(0.0);
     let vh = window
@@ -423,11 +580,20 @@ fn read_scroll_position_web(
         .and_then(|v| v.as_f64())
         .unwrap_or(900.0)
         .max(100.0);
-    let local_y = if let Some(cid) = container_id
-        && let Some(doc) = window.document()
-        && let Some(container) = doc.get_element_by_id(cid)
-    {
-        let container_top = container.get_bounding_client_rect().top() + raw_y;
+    let local_y = if let Some(cid) = container_id {
+        let container_top = if !force_refresh_top && raw_y > 1.0
+            && let Some(cached) = cached_container_top.get()
+        {
+            cached
+        } else if let Some(doc) = window.document()
+            && let Some(container) = doc.get_element_by_id(cid)
+        {
+            let measured = container.get_bounding_client_rect().top() + raw_y;
+            cached_container_top.set(Some(measured));
+            measured
+        } else {
+            cached_container_top.get().unwrap_or(0.0)
+        };
         (raw_y - container_top).max(0.0)
     } else {
         raw_y
@@ -439,34 +605,31 @@ fn read_scroll_position_web(
 #[cfg(feature = "web")]
 fn observe_new_mounted_items_web(
     observer: &crate::platform::dom::ElementResizeObserver,
-    observed_els: &RefCell<Vec<web_sys::Element>>,
+    ro_gen: u64,
     container_id: Option<&str>,
 ) {
     let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
         return;
     };
+    let gen_str = ro_gen.to_string();
+    let selector = format!(".nb-virtual-item:not([data-nb-ro=\"{gen_str}\"])");
     let scoped_container = container_id.and_then(|id| doc.get_element_by_id(id));
     let nodes_result = if let Some(ref container) = scoped_container {
-        container.query_selector_all(".nb-virtual-item")
+        container.query_selector_all(&selector)
     } else {
-        doc.query_selector_all(".nb-virtual-item")
+        doc.query_selector_all(&selector)
     };
     let Ok(nodes) = nodes_result else {
         return;
     };
-    // Prune detached elements instead of calling `observer.disconnect()` on
-    // every slice shift, avoiding spurious ResizeObserver bursts on unchanged cards.
-    let mut tracked = observed_els.borrow_mut();
-    tracked.retain(|el| el.is_connected());
     let len = nodes.length().min(140);
     for i in 0..len {
         if let Some(el) = nodes
             .item(i)
             .and_then(|n| wasm_bindgen::JsCast::dyn_into::<web_sys::Element>(n).ok())
-            && !tracked.iter().any(|existing| existing == &el)
         {
+            let _ = el.set_attribute("data-nb-ro", &gen_str);
             observer.observe(&el);
-            tracked.push(el);
         }
     }
 }
@@ -697,9 +860,13 @@ fn use_windowed_list_core(
     let last_start: Rc<Cell<usize>> = use_hook(|| Rc::new(Cell::new(0usize)));
     let prev_head: Rc<RefCell<(usize, Option<String>)>> =
         use_hook(|| Rc::new(RefCell::new((total_items, head_item_key.clone()))));
-    let measured_heights: Rc<RefCell<LruCache<usize, f64>>> =
-        use_hook(|| Rc::new(RefCell::new(new_height_lru())));
+    let measured_heights: Rc<RefCell<HeightCache>> =
+        use_hook(|| Rc::new(RefCell::new(HeightCache::new())));
     let locked_avg_height: Rc<Cell<Option<f64>>> = use_hook(|| Rc::new(Cell::new(None)));
+    let cached_window: Rc<RefCell<Option<(WindowComputeKey, WindowSlice)>>> =
+        use_hook(|| Rc::new(RefCell::new(None)));
+    #[cfg(feature = "web")]
+    let cached_container_top: Rc<Cell<Option<f64>>> = use_hook(|| Rc::new(Cell::new(None)));
     #[cfg_attr(all(not(feature = "web"), test), allow(unused_variables))]
     let needs_measure = total_items > EARLY_MEASURE_THRESHOLD;
     #[cfg(feature = "web")]
@@ -710,24 +877,18 @@ fn use_windowed_list_core(
     });
 
     #[cfg(feature = "web")]
-    let mut window_listeners: Signal<
-        Option<(
-            crate::platform::dom::EventListener,
-            crate::platform::dom::EventListener,
-        )>,
-    > = use_signal(|| None);
+    let mut window_listeners: Signal<Option<WebScrollListeners>> = use_signal(|| None);
     #[cfg(feature = "web")]
     let resize_observer: Rc<RefCell<Option<crate::platform::dom::ElementResizeObserver>>> =
         use_hook(|| Rc::new(RefCell::new(None)));
     #[cfg(feature = "web")]
-    let observed_els: Rc<RefCell<Vec<web_sys::Element>>> =
-        use_hook(|| Rc::new(RefCell::new(Vec::new())));
+    let ro_gen: Rc<Cell<u64>> = use_hook(|| Rc::new(Cell::new(0)));
 
     #[cfg(feature = "web")]
     {
         let heights_for_ro_effect = Rc::clone(&measured_heights);
         let ro_for_effect = Rc::clone(&resize_observer);
-        let observed_for_ro = Rc::clone(&observed_els);
+        let ro_gen_for_effect = Rc::clone(&ro_gen);
         let last_start_for_ro = Rc::clone(&last_start);
         let mounted: Rc<Cell<bool>> = use_hook(|| Rc::new(Cell::new(true)));
         let mounted_for_ro_effect = Rc::clone(&mounted);
@@ -737,12 +898,14 @@ fn use_windowed_list_core(
         use_effect(use_reactive(&needs_measure, move |active: bool| {
             if !active {
                 *ro_for_effect.borrow_mut() = None;
-                observed_for_ro.borrow_mut().clear();
+                ro_gen_for_effect.set(0);
                 return;
             }
             if ro_for_effect.borrow().is_some() {
                 return;
             }
+            let next_gen = NEXT_WEB_RO_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ro_gen_for_effect.set(next_gen);
             let heights_for_ro = Rc::clone(&heights_for_ro_effect);
             let mounted_for_ro = Rc::clone(&mounted_for_ro_effect);
             let start_for_ro = Rc::clone(&last_start_for_ro);
@@ -766,15 +929,19 @@ fn use_windowed_list_core(
                                 .get_attribute("data-virtual-index")
                                 .and_then(|v| v.parse::<usize>().ok())
                             {
-                                let prev = cache.peek(&idx).copied();
-                                insert_measured_height_lru(&mut cache, idx, height);
+                                let prev = cache.peek(idx);
+                                cache.insert(idx, height);
                                 if prev.is_none_or(|p| (p - height).abs() >= 4.0) {
                                     any_significant = true;
                                 }
-                                // Compensate height shifts strictly above the
-                                // visible viewport so scrolling up or late
-                                // image/quote loads never jump visible cards.
-                                if scroll_y > 0.0 && el.get_bounding_client_rect().bottom() <= 0.0 {
+                                // Only query `getBoundingClientRect()` (which forces
+                                // layout) when an *already-measured* card changed
+                                // height by >= 2px while scrolled down — skipping
+                                // reflows on initial card mounts and sub-2px jitter.
+                                if scroll_y > 0.0
+                                    && prev.is_some_and(|p| (height - p).abs() >= 2.0)
+                                    && el.get_bounding_client_rect().bottom() <= 0.0
+                                {
                                     let first_vis = current_start.max(idx.saturating_add(1));
                                     above_delta_sum += above_viewport_height_delta(
                                         idx,
@@ -797,13 +964,14 @@ fn use_windowed_list_core(
                     }
                 })
             {
-                observe_new_mounted_items_web(&observer, &observed_for_ro, cid_for_ro.as_deref());
+                observe_new_mounted_items_web(&observer, next_gen, cid_for_ro.as_deref());
                 *ro_for_effect.borrow_mut() = Some(observer);
             }
         }));
 
         let heights_for_effect = Rc::clone(&measured_heights);
         let locked_for_effect = Rc::clone(&locked_avg_height);
+        let container_top_for_effect = Rc::clone(&cached_container_top);
         let raf_id: Rc<Cell<Option<i32>>> = use_hook(|| Rc::new(Cell::new(None)));
         let raf_for_effect = Rc::clone(&raf_id);
         let mounted_for_effect = Rc::clone(&mounted);
@@ -825,73 +993,100 @@ fn use_windowed_list_core(
                 fallback_h,
                 &heights_for_effect,
                 &locked_for_effect,
+                &container_top_for_effect,
+                true,
             ));
             let raf_pending = Rc::new(Cell::new(false));
-            let make_handler = || {
+            let needs_top_refresh = Rc::new(Cell::new(false));
+
+            // Single reusable rAF closure owned alongside the listeners: zero
+            // per-frame JS closure allocations and zero leaks on cancel.
+            let raf_closure: Rc<wasm_bindgen::closure::Closure<dyn FnMut()>> = {
+                let raf_flag = Rc::clone(&raf_pending);
+                let top_refresh_flag = Rc::clone(&needs_top_refresh);
+                let win_raf = window.clone();
+                let heights_raf = Rc::clone(&heights_for_effect);
+                let locked_raf = Rc::clone(&locked_for_effect);
+                let container_top_raf = Rc::clone(&container_top_for_effect);
+                let raf_slot = Rc::clone(&raf_for_effect);
+                let mounted_raf = Rc::clone(&mounted_for_effect);
+                let cid_raf = cid_for_effect.clone();
+                Rc::new(wasm_bindgen::closure::Closure::new(move || {
+                    raf_flag.set(false);
+                    raf_slot.set(None);
+                    if !mounted_raf.get() {
+                        return;
+                    }
+                    let force_top = top_refresh_flag.replace(false);
+                    let (next_y, next_vh, next_avg) = read_scroll_position_web(
+                        &win_raf,
+                        cid_raf.as_deref(),
+                        fallback_h,
+                        &heights_raf,
+                        &locked_raf,
+                        &container_top_raf,
+                        force_top,
+                    );
+                    let Ok(cur) = scroll_state.try_peek() else {
+                        return;
+                    };
+                    let (cur_y, cur_vh, cur_avg) = *cur;
+                    drop(cur);
+                    let step = cur_avg.max(60.0) * 0.5;
+                    if ((next_y - cur_y).abs() >= step
+                        || (next_y <= 1.0 && cur_y > 1.0)
+                        || (next_vh - cur_vh).abs() >= 64.0)
+                        && let Ok(mut w) = scroll_state.try_write()
+                    {
+                        *w = (next_y, next_vh, next_avg);
+                    }
+                }))
+            };
+
+            let make_handler = |is_resize: bool| {
                 let win_clone = window.clone();
                 let raf_pending = Rc::clone(&raf_pending);
-                let heights_for_cb = Rc::clone(&heights_for_effect);
-                let locked_for_cb = Rc::clone(&locked_for_effect);
+                let needs_top_refresh = Rc::clone(&needs_top_refresh);
                 let raf_handle = Rc::clone(&raf_for_effect);
-                let mounted_cb = Rc::clone(&mounted_for_effect);
-                let cid_cb = cid_for_effect.clone();
+                let raf_cb = Rc::clone(&raf_closure);
                 move |_: &web_sys::Event| {
+                    if is_resize {
+                        needs_top_refresh.set(true);
+                    } else {
+                        crate::platform::timer::mark_scroll_activity();
+                    }
                     if raf_pending.replace(true) {
                         return;
                     }
-                    let raf_flag = Rc::clone(&raf_pending);
-                    let win_raf = win_clone.clone();
-                    let heights_raf = Rc::clone(&heights_for_cb);
-                    let locked_raf = Rc::clone(&locked_for_cb);
-                    let raf_slot = Rc::clone(&raf_handle);
-                    let mounted_raf = Rc::clone(&mounted_cb);
-                    let cid_raf = cid_cb.clone();
-                    let cb = wasm_bindgen::closure::Closure::once_into_js(move || {
-                        raf_flag.set(false);
-                        raf_slot.set(None);
-                        if !mounted_raf.get() {
-                            return;
-                        }
-                        let (next_y, next_vh, next_avg) = read_scroll_position_web(
-                            &win_raf,
-                            cid_raf.as_deref(),
-                            fallback_h,
-                            &heights_raf,
-                            &locked_raf,
-                        );
-                        let Ok(cur) = scroll_state.try_peek() else {
-                            return;
-                        };
-                        let (cur_y, cur_vh, cur_avg) = *cur;
-                        drop(cur);
-                        let step = cur_avg.max(60.0) * 0.5;
-                        if ((next_y - cur_y).abs() >= step
-                            || (next_y <= 1.0 && cur_y > 1.0)
-                            || (next_vh - cur_vh).abs() >= 64.0)
-                            && let Ok(mut w) = scroll_state.try_write()
-                        {
-                            *w = (next_y, next_vh, next_avg);
-                        }
-                    });
-                    if let Ok(id) =
-                        win_clone.request_animation_frame(wasm_bindgen::JsCast::unchecked_ref(&cb))
+                    if let Ok(id) = win_clone
+                        .request_animation_frame(wasm_bindgen::JsCast::unchecked_ref(raf_cb.as_ref().as_ref()))
                     {
                         raf_handle.set(Some(id));
+                    } else {
+                        raf_pending.set(false);
                     }
                 }
             };
-            let scroll_listener =
-                crate::platform::dom::EventListener::new(&window, "scroll", make_handler());
-            let resize_listener =
-                crate::platform::dom::EventListener::new(&window, "resize", make_handler());
-            window_listeners.set(Some((scroll_listener, resize_listener)));
+            let scroll_listener = crate::platform::dom::EventListener::new_passive(
+                &window,
+                "scroll",
+                make_handler(false),
+            );
+            let resize_listener = crate::platform::dom::EventListener::new_passive(
+                &window,
+                "resize",
+                make_handler(true),
+            );
+            window_listeners.set(Some(WebScrollListeners {
+                _scroll: scroll_listener,
+                _resize: resize_listener,
+                _raf_closure: raf_closure,
+            }));
         }));
         let ro_for_drop = Rc::clone(&resize_observer);
-        let observed_for_drop = Rc::clone(&observed_els);
         use_drop(move || {
             mounted.set(false);
             *ro_for_drop.borrow_mut() = None;
-            observed_for_drop.borrow_mut().clear();
             if let Some(id) = raf_id.take()
                 && let Some(window) = web_sys::window()
             {
@@ -936,7 +1131,7 @@ fn use_windowed_list_core(
                     let sample_count = {
                         let mut cache = heights_task.borrow_mut();
                         for (idx, h) in metrics.items {
-                            insert_measured_height_lru(&mut cache, idx, h);
+                            cache.insert(idx, h);
                         }
                         cache.len()
                     };
@@ -970,6 +1165,9 @@ fn use_windowed_list_core(
     let last_start_for_effect = Rc::clone(&last_start);
     let heights_for_prepend = Rc::clone(&measured_heights);
     let locked_for_reset = Rc::clone(&locked_avg_height);
+    let cached_window_for_reset = Rc::clone(&cached_window);
+    #[cfg(feature = "web")]
+    let container_top_for_reset = Rc::clone(&cached_container_top);
     use_effect(use_reactive!(|total_items, head_item_key| {
         let mut prev = prev_head_for_effect.borrow_mut();
         let transition = classify_head_transition(
@@ -990,6 +1188,9 @@ fn use_windowed_list_core(
                 heights_for_prepend.borrow_mut().clear();
                 locked_for_reset.set(None);
                 last_start_for_effect.set(0);
+                *cached_window_for_reset.borrow_mut() = None;
+                #[cfg(feature = "web")]
+                container_top_for_reset.set(None);
                 let (_, vh, _) = *scroll_state.peek();
                 scroll_state.set((0.0, vh, cfg.estimated_item_height_px));
                 heights_guard.bump();
@@ -1003,11 +1204,10 @@ fn use_windowed_list_core(
                 }
             }
             ListHeadTransition::Prepended(prepended) => {
-                shift_measured_heights_lru_on_prepend(
-                    &mut heights_for_prepend.borrow_mut(),
-                    prepended,
-                    total_items,
-                );
+                heights_for_prepend
+                    .borrow_mut()
+                    .shift_on_prepend(prepended, total_items);
+                *cached_window_for_reset.borrow_mut() = None;
                 let prev_start = last_start_for_effect.get();
                 if prev_start > 0 {
                     let anchored = adjust_start_on_prepend(prev_start, prepended, total_items);
@@ -1038,66 +1238,50 @@ fn use_windowed_list_core(
     //    same render (unlike a chained 2-hop memo).
     // 2. When only spacer heights change while `start..end` stays identical,
     //    `Memo<Range<usize>>`'s equality check skips notifying `FeedListBody`.
+    // 3. Shares `cached_window` with `slice_memo` so `compute_scroll_window_with_heights`
+    //    and `last_start` hysteresis execute once instead of twice.
     let last_start_for_range = Rc::clone(&last_start);
     let heights_for_range = Rc::clone(&measured_heights);
+    let cached_for_range = Rc::clone(&cached_window);
     let range_memo = use_memo(use_reactive!(|total_items| {
-        let _heights_rev = heights_guard.track();
-        if total_items <= cfg.activation_threshold {
-            last_start_for_range.set(0);
-            return 0..total_items;
-        }
+        let heights_rev = heights_guard.track();
         let (scroll_y, viewport_h, measured_h) = *scroll_state.read();
-        let effective_cfg = WindowConfig {
-            estimated_item_height_px: measured_h.clamp(60.0, 1200.0),
-            ..cfg
-        };
-        let prev = last_start_for_range.get();
-        let slice = compute_scroll_window_with_heights(
-            total_items,
-            scroll_y,
-            viewport_h,
-            prev,
-            effective_cfg,
-            &*heights_for_range.borrow(),
-        );
-        if slice.start != prev {
-            last_start_for_range.set(slice.start);
-        }
-        slice.range()
+        resolve_cached_window_slice(
+            WindowComputeArgs {
+                total_items,
+                heights_rev,
+                scroll_y,
+                viewport_h,
+                measured_h,
+                cfg,
+            },
+            &last_start_for_range,
+            &heights_for_range.borrow(),
+            &cached_for_range,
+        )
+        .range()
     }));
 
     // Direct 1-hop `slice_memo` for spacer leaves and `use_windowed_list_scoped`.
     let last_start_for_memo = Rc::clone(&last_start);
     let heights_for_memo = Rc::clone(&measured_heights);
+    let cached_for_memo = Rc::clone(&cached_window);
     let slice_memo = use_memo(use_reactive!(|total_items| {
-        let _heights_rev = heights_guard.track();
-        if total_items <= cfg.activation_threshold {
-            last_start_for_memo.set(0);
-            return WindowSlice {
-                start: 0,
-                end: total_items,
-                top_spacer_px: 0.0,
-                bottom_spacer_px: 0.0,
-            };
-        }
+        let heights_rev = heights_guard.track();
         let (scroll_y, viewport_h, measured_h) = *scroll_state.read();
-        let effective_cfg = WindowConfig {
-            estimated_item_height_px: measured_h.clamp(60.0, 1200.0),
-            ..cfg
-        };
-        let prev = last_start_for_memo.get();
-        let slice = compute_scroll_window_with_heights(
-            total_items,
-            scroll_y,
-            viewport_h,
-            prev,
-            effective_cfg,
-            &*heights_for_memo.borrow(),
-        );
-        if slice.start != prev {
-            last_start_for_memo.set(slice.start);
-        }
-        slice
+        resolve_cached_window_slice(
+            WindowComputeArgs {
+                total_items,
+                heights_rev,
+                scroll_y,
+                viewport_h,
+                measured_h,
+                cfg,
+            },
+            &last_start_for_memo,
+            &heights_for_memo.borrow(),
+            &cached_for_memo,
+        )
     }));
 
     // Incrementally observe newly mounted `.nb-virtual-item` elements whenever
@@ -1105,16 +1289,15 @@ fn use_windowed_list_core(
     #[cfg(feature = "web")]
     {
         let ro_for_rebind = Rc::clone(&resize_observer);
-        let observed_for_rebind = Rc::clone(&observed_els);
+        let ro_gen_for_rebind = Rc::clone(&ro_gen);
         let cid_for_rebind = container_id;
         use_effect(move || {
             let _r = range_memo.read();
-            if needs_measure && let Some(ref observer) = *ro_for_rebind.borrow() {
-                observe_new_mounted_items_web(
-                    observer,
-                    &observed_for_rebind,
-                    cid_for_rebind.as_deref(),
-                );
+            let generation = ro_gen_for_rebind.get();
+            if generation != 0
+                && let Some(ref observer) = *ro_for_rebind.borrow()
+            {
+                observe_new_mounted_items_web(observer, generation, cid_for_rebind.as_deref());
             }
         });
     }
@@ -1361,5 +1544,59 @@ mod tests {
             let ranges = r.borrow();
             assert_eq!(ranges.as_slice(), &[0..34, 0..25]);
         });
+    }
+
+    #[test]
+    fn height_cache_maintains_exact_incremental_average() {
+        let mut cache = HeightCache::new();
+        assert_eq!(cache.average(), None);
+        cache.insert(0, 100.0);
+        cache.insert(1, 200.0);
+        cache.insert(2, 300.0);
+        assert_eq!(cache.average(), Some(200.0));
+
+        // Updating an existing index replaces its prior contribution.
+        cache.insert(1, 500.0);
+        assert_eq!(cache.average(), Some(300.0));
+
+        // Out-of-range heights are ignored.
+        cache.insert(3, 10.0);
+        cache.insert(4, 9999.0);
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.average(), Some(300.0));
+
+        // Prepending shifts indices and drops out-of-bounds tail entries.
+        cache.shift_on_prepend(2, 4);
+        assert_eq!(cache.peek(2), Some(100.0));
+        assert_eq!(cache.peek(3), Some(500.0));
+        assert_eq!(cache.peek(4), None);
+        assert_eq!(cache.average(), Some(300.0));
+
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.average(), None);
+    }
+
+    #[test]
+    fn single_pass_window_cache_returns_identical_slice_for_both_memos() {
+        let heights = HeightCache::new();
+        let last_start = Cell::new(0usize);
+        let cache = RefCell::new(None);
+        let cfg = WindowConfig::HOME_FEED;
+
+        let args = WindowComputeArgs {
+            total_items: 200,
+            heights_rev: 1,
+            scroll_y: 5_600.0,
+            viewport_h: 900.0,
+            measured_h: 280.0,
+            cfg,
+        };
+        let first = resolve_cached_window_slice(args, &last_start, &heights, &cache);
+        let saved_start = last_start.get();
+        let second = resolve_cached_window_slice(args, &last_start, &heights, &cache);
+        assert_eq!(first, second);
+        assert_eq!(last_start.get(), saved_start);
+        assert!(first.start > 0);
     }
 }

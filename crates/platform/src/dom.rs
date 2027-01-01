@@ -252,6 +252,35 @@ impl EventListener {
         }
     }
 
+    /// Attach a passive (`{ passive: true }`) repeating DOM event listener to
+    /// `target`. Required for high-frequency `scroll`/`touch*`/`wheel` listeners
+    /// so the browser compositor never blocks waiting for `preventDefault()`.
+    pub fn new_passive<F>(
+        target: &web_sys::EventTarget,
+        event_type: &'static str,
+        mut callback: F,
+    ) -> Self
+    where
+        F: FnMut(&web_sys::Event) + 'static,
+    {
+        use wasm_bindgen::JsCast;
+        let closure = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::Event)>::new(
+            move |event: web_sys::Event| callback(&event),
+        );
+        let opts = web_sys::AddEventListenerOptions::new();
+        opts.set_passive(true);
+        let _ = target.add_event_listener_with_callback_and_add_event_listener_options(
+            event_type,
+            closure.as_ref().unchecked_ref(),
+            &opts,
+        );
+        Self {
+            target: target.clone(),
+            event_type,
+            callback: closure,
+        }
+    }
+
     /// Attach a one-shot DOM event listener to `target`.
     pub fn once<F>(target: &web_sys::EventTarget, event_type: &'static str, callback: F) -> Self
     where

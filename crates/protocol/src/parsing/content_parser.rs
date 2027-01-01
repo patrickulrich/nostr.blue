@@ -174,6 +174,34 @@ fn extract_imeta_mimes(tags: &[Tag]) -> std::collections::HashMap<String, String
     map
 }
 
+/// Zero-allocation case-insensitive ASCII substring check used to short-circuit
+/// case-insensitive regex scans (`NOSTR_URI_PATTERN`, `BARE_BECH32_PATTERN`,
+/// `CLINK_OFFER_PATTERN`) on plain notes.
+#[inline]
+fn contains_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let n = needle_lower.len();
+    if n == 0 {
+        return true;
+    }
+    if haystack.len() < n {
+        return false;
+    }
+    let first = needle_lower[0];
+    let first_upper = first.to_ascii_uppercase();
+    let last_start = haystack.len() - n;
+    let mut i = 0;
+    while i <= last_start {
+        let b = haystack[i];
+        if (b == first || b == first_upper)
+            && haystack[i..i + n].eq_ignore_ascii_case(needle_lower)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Parse note content into structured tokens, also appending standalone NIP-18
 /// `q` tag quotes (events or coordinates referenced via `["q", ...]` tags that
 /// are not already linked inline in `content`).
@@ -181,239 +209,299 @@ pub fn parse_content(content: &str, tags: &[Tag]) -> Vec<ContentToken> {
     let mut tokens = Vec::new();
     let mut last_end = 0;
     let mut matches: Vec<(usize, usize, ContentToken)> = Vec::new();
-    let imeta_mimes = extract_imeta_mimes(tags);
-    for mat in URL_PATTERN.find_iter(content) {
-        let raw_url = mat.as_str();
-        let url = clean_url_trailing_punctuation(raw_url).to_string();
-        let actual_end = mat.start() + url.len();
-        let imeta_mime = imeta_mimes.get(&url).map(String::as_str);
-        let token = if is_image_url(&url) || imeta_mime.is_some_and(|m| m.starts_with("image/")) {
-            ContentToken::Image(url)
-        } else if let Some(video_id) = extract_youtube_id(&url) {
-            ContentToken::YouTube(video_id)
-        } else if is_video_url(&url) || imeta_mime.is_some_and(|m| m.starts_with("video/")) {
-            ContentToken::Video(url)
-        } else if let Some(track_id) = extract_wavlake_track_id(&url) {
-            ContentToken::WavlakeTrack(track_id)
-        } else if let Some(album_id) = extract_wavlake_album_id(&url) {
-            ContentToken::WavlakeAlbum(album_id)
-        } else if let Some(artist_id) = extract_wavlake_artist_id(&url) {
-            ContentToken::WavlakeArtist(artist_id)
-        } else if let Some(playlist_id) = extract_wavlake_playlist_id(&url) {
-            ContentToken::WavlakePlaylist(playlist_id)
-        } else if let Some(tweet_id) = extract_twitter_tweet_id(&url) {
-            ContentToken::TwitterTweet(tweet_id)
-        } else if let Some(clip_slug) = extract_twitch_clip(&url) {
-            ContentToken::TwitchClip(clip_slug)
-        } else if let Some(vod_id) = extract_twitch_vod(&url) {
-            ContentToken::TwitchVod(vod_id)
-        } else if let Some(channel) = extract_twitch_channel(&url) {
-            ContentToken::TwitchStream(channel)
-        } else if let Some(channel) = extract_kick_channel(&url) {
-            ContentToken::KickStream(channel)
-        } else if let Some(spotify_token) = extract_spotify(&url) {
-            spotify_token
-        } else if let Some(soundcloud_url) = extract_soundcloud(&url) {
-            ContentToken::SoundCloud(soundcloud_url)
-        } else if let Some(apple_token) = extract_apple_music(&url) {
-            apple_token
-        } else if let Some((username, mix)) = extract_mixcloud(&url) {
-            ContentToken::MixCloud(username, mix)
-        } else if let Some(embed_url) = extract_rumble(&url) {
-            ContentToken::Rumble(embed_url)
-        } else if let Some(embed_url) = extract_tidal(&url) {
-            ContentToken::Tidal(embed_url)
-        } else if let Some(naddr) = extract_zapstream(&url) {
-            ContentToken::ZapStream(naddr)
-        } else if let Some(naddr) = extract_zapcooking(&url) {
-            ContentToken::ZapCookingRecipe(naddr)
-        } else if let Some(nostr_blue_token) = extract_nostr_blue(&url) {
-            nostr_blue_token
-        } else {
-            ContentToken::Link(url)
-        };
-        matches.push((mat.start(), actual_end, token));
+    let bytes = content.as_bytes();
+    let has_colon = bytes.contains(&b':');
+    let has_hash = bytes.contains(&b'#');
+    let has_one = bytes.contains(&b'1');
+    let has_dollar = bytes.contains(&b'$');
+
+    if has_colon && content.contains("://") {
+        let imeta_mimes = extract_imeta_mimes(tags);
+        for mat in URL_PATTERN.find_iter(content) {
+            let raw_url = mat.as_str();
+            let url = clean_url_trailing_punctuation(raw_url).to_string();
+            let actual_end = mat.start() + url.len();
+            let imeta_mime = imeta_mimes.get(&url).map(String::as_str);
+            let token = if is_image_url(&url) || imeta_mime.is_some_and(|m| m.starts_with("image/"))
+            {
+                ContentToken::Image(url)
+            } else if let Some(video_id) = extract_youtube_id(&url) {
+                ContentToken::YouTube(video_id)
+            } else if is_video_url(&url) || imeta_mime.is_some_and(|m| m.starts_with("video/")) {
+                ContentToken::Video(url)
+            } else if let Some(track_id) = extract_wavlake_track_id(&url) {
+                ContentToken::WavlakeTrack(track_id)
+            } else if let Some(album_id) = extract_wavlake_album_id(&url) {
+                ContentToken::WavlakeAlbum(album_id)
+            } else if let Some(artist_id) = extract_wavlake_artist_id(&url) {
+                ContentToken::WavlakeArtist(artist_id)
+            } else if let Some(playlist_id) = extract_wavlake_playlist_id(&url) {
+                ContentToken::WavlakePlaylist(playlist_id)
+            } else if let Some(tweet_id) = extract_twitter_tweet_id(&url) {
+                ContentToken::TwitterTweet(tweet_id)
+            } else if let Some(clip_slug) = extract_twitch_clip(&url) {
+                ContentToken::TwitchClip(clip_slug)
+            } else if let Some(vod_id) = extract_twitch_vod(&url) {
+                ContentToken::TwitchVod(vod_id)
+            } else if let Some(channel) = extract_twitch_channel(&url) {
+                ContentToken::TwitchStream(channel)
+            } else if let Some(channel) = extract_kick_channel(&url) {
+                ContentToken::KickStream(channel)
+            } else if let Some(spotify_token) = extract_spotify(&url) {
+                spotify_token
+            } else if let Some(soundcloud_url) = extract_soundcloud(&url) {
+                ContentToken::SoundCloud(soundcloud_url)
+            } else if let Some(apple_token) = extract_apple_music(&url) {
+                apple_token
+            } else if let Some((username, mix)) = extract_mixcloud(&url) {
+                ContentToken::MixCloud(username, mix)
+            } else if let Some(embed_url) = extract_rumble(&url) {
+                ContentToken::Rumble(embed_url)
+            } else if let Some(embed_url) = extract_tidal(&url) {
+                ContentToken::Tidal(embed_url)
+            } else if let Some(naddr) = extract_zapstream(&url) {
+                ContentToken::ZapStream(naddr)
+            } else if let Some(naddr) = extract_zapcooking(&url) {
+                ContentToken::ZapCookingRecipe(naddr)
+            } else if let Some(nostr_blue_token) = extract_nostr_blue(&url) {
+                nostr_blue_token
+            } else {
+                ContentToken::Link(url)
+            };
+            matches.push((mat.start(), actual_end, token));
+        }
     }
-    for mat in NOSTR_URI_PATTERN.find_iter(content) {
-        let uri = mat.as_str();
-        let identifier = if uri.len() > 6 && uri[..6].eq_ignore_ascii_case("nostr:") {
-            &uri[6..]
-        } else {
-            uri
-        };
-        let identifier_lower = identifier.to_lowercase();
-        let content_token = if let Ok(nip19) = Nip19::from_bech32(&identifier_lower) {
-            match nip19 {
-                Nip19::Pubkey(_) | Nip19::Profile(_) => {
-                    Some(ContentToken::Mention(uri.to_string()))
+    if has_colon && has_one && contains_ascii_icase(bytes, b"nostr:") {
+        for mat in NOSTR_URI_PATTERN.find_iter(content) {
+            let uri = mat.as_str();
+            let identifier = if uri.len() > 6 && uri[..6].eq_ignore_ascii_case("nostr:") {
+                &uri[6..]
+            } else {
+                uri
+            };
+            let identifier_lower = identifier.to_lowercase();
+            let content_token = if let Ok(nip19) = Nip19::from_bech32(&identifier_lower) {
+                match nip19 {
+                    Nip19::Pubkey(_) | Nip19::Profile(_) => {
+                        Some(ContentToken::Mention(uri.to_string()))
+                    }
+                    Nip19::EventId(_) | Nip19::Event(_) | Nip19::Coordinate(_) => {
+                        Some(ContentToken::EventMention(uri.to_string()))
+                    }
+                    Nip19::Secret(_) | Nip19::EncryptedSecret(_) => None,
                 }
-                Nip19::EventId(_) | Nip19::Event(_) | Nip19::Coordinate(_) => {
-                    Some(ContentToken::EventMention(uri.to_string()))
-                }
-                Nip19::Secret(_) | Nip19::EncryptedSecret(_) => None,
+            } else if identifier_lower.starts_with("npub1")
+                || identifier_lower.starts_with("nprofile1")
+            {
+                Some(ContentToken::Mention(uri.to_string()))
+            } else if identifier_lower.starts_with("note1")
+                || identifier_lower.starts_with("nevent1")
+                || identifier_lower.starts_with("naddr1")
+            {
+                Some(ContentToken::EventMention(uri.to_string()))
+            } else {
+                None
+            };
+            if let Some(token) = content_token {
+                matches.push((mat.start(), mat.end(), token));
             }
-        } else if identifier_lower.starts_with("npub1") || identifier_lower.starts_with("nprofile1")
-        {
-            Some(ContentToken::Mention(uri.to_string()))
-        } else if identifier_lower.starts_with("note1")
-            || identifier_lower.starts_with("nevent1")
-            || identifier_lower.starts_with("naddr1")
-        {
-            Some(ContentToken::EventMention(uri.to_string()))
-        } else {
-            None
-        };
-        if let Some(token) = content_token {
-            matches.push((mat.start(), mat.end(), token));
         }
     }
-    for mat in BARE_BECH32_PATTERN.find_iter(content) {
-        let bech32_str = mat.as_str();
-        let lower = bech32_str.to_lowercase();
-        let content_token = if let Ok(nip19) = Nip19::from_bech32(&lower) {
-            match nip19 {
-                Nip19::Pubkey(_) | Nip19::Profile(_) => {
-                    Some(ContentToken::Mention(bech32_str.to_string()))
+    if has_one
+        && (contains_ascii_icase(bytes, b"npub1")
+            || contains_ascii_icase(bytes, b"nprofile1")
+            || contains_ascii_icase(bytes, b"note1")
+            || contains_ascii_icase(bytes, b"nevent1")
+            || contains_ascii_icase(bytes, b"naddr1"))
+    {
+        for mat in BARE_BECH32_PATTERN.find_iter(content) {
+            let bech32_str = mat.as_str();
+            let lower = bech32_str.to_lowercase();
+            let content_token = if let Ok(nip19) = Nip19::from_bech32(&lower) {
+                match nip19 {
+                    Nip19::Pubkey(_) | Nip19::Profile(_) => {
+                        Some(ContentToken::Mention(bech32_str.to_string()))
+                    }
+                    Nip19::EventId(_) | Nip19::Event(_) | Nip19::Coordinate(_) => {
+                        Some(ContentToken::EventMention(bech32_str.to_string()))
+                    }
+                    Nip19::Secret(_) | Nip19::EncryptedSecret(_) => None,
                 }
-                Nip19::EventId(_) | Nip19::Event(_) | Nip19::Coordinate(_) => {
-                    Some(ContentToken::EventMention(bech32_str.to_string()))
-                }
-                Nip19::Secret(_) | Nip19::EncryptedSecret(_) => None,
+            } else if lower.starts_with("npub1") || lower.starts_with("nprofile1") {
+                Some(ContentToken::Mention(bech32_str.to_string()))
+            } else if lower.starts_with("note1")
+                || lower.starts_with("nevent1")
+                || lower.starts_with("naddr1")
+            {
+                Some(ContentToken::EventMention(bech32_str.to_string()))
+            } else {
+                None
+            };
+            if let Some(token) = content_token {
+                matches.push((mat.start(), mat.end(), token));
             }
-        } else if lower.starts_with("npub1") || lower.starts_with("nprofile1") {
-            Some(ContentToken::Mention(bech32_str.to_string()))
-        } else if lower.starts_with("note1")
-            || lower.starts_with("nevent1")
-            || lower.starts_with("naddr1")
-        {
-            Some(ContentToken::EventMention(bech32_str.to_string()))
-        } else {
-            None
-        };
-        if let Some(token) = content_token {
-            matches.push((mat.start(), mat.end(), token));
         }
     }
-    for mat in HASHTAG_PATTERN.find_iter(content) {
-        let leading_ok = content[..mat.start()]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_alphanumeric() && c != '&' && c != '_' && c != '#');
-        if !leading_ok {
-            continue;
+    if has_hash {
+        for mat in HASHTAG_PATTERN.find_iter(content) {
+            let leading_ok = content[..mat.start()]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric() && c != '&' && c != '_' && c != '#');
+            if !leading_ok {
+                continue;
+            }
+            let hashtag = mat.as_str()[1..].to_string();
+            matches.push((mat.start(), mat.end(), ContentToken::Hashtag(hashtag)));
         }
-        let hashtag = mat.as_str()[1..].to_string();
-        matches.push((mat.start(), mat.end(), ContentToken::Hashtag(hashtag)));
     }
     #[cfg(feature = "cashu")]
-    for mat in CASHU_PATTERN.find_iter(content) {
-        let token_str = mat.as_str().to_string();
-        matches.push((mat.start(), mat.end(), ContentToken::CashuToken(token_str)));
+    if content.contains("cashu") {
+        for mat in CASHU_PATTERN.find_iter(content) {
+            let token_str = mat.as_str().to_string();
+            matches.push((mat.start(), mat.end(), ContentToken::CashuToken(token_str)));
+        }
     }
-    for mat in SCRUPLE_TOKEN_PATTERN.find_iter(content) {
-        let token_str = mat.as_str().to_string();
-        matches.push((mat.start(), mat.end(), ContentToken::ScrupleToken(token_str)));
+    if content.contains("scashA") {
+        for mat in SCRUPLE_TOKEN_PATTERN.find_iter(content) {
+            let token_str = mat.as_str().to_string();
+            matches.push((mat.start(), mat.end(), ContentToken::ScrupleToken(token_str)));
+        }
     }
-    for mat in CLINK_OFFER_PATTERN.find_iter(content) {
-        let raw_offer = mat.as_str();
-        if crate::nips::clink::ClinkPointerParser::parse_offer(raw_offer).is_some() {
+    if has_one && contains_ascii_icase(bytes, b"noffer1") {
+        for mat in CLINK_OFFER_PATTERN.find_iter(content) {
+            let raw_offer = mat.as_str();
+            if crate::nips::clink::ClinkPointerParser::parse_offer(raw_offer).is_some() {
+                matches.push((
+                    mat.start(),
+                    mat.end(),
+                    ContentToken::ClinkOffer(raw_offer.to_string()),
+                ));
+            }
+        }
+    }
+    if has_colon {
+        if content.contains("isbn:") {
+            for mat in ISBN_PATTERN.find_iter(content) {
+                let isbn = mat
+                    .as_str()
+                    .strip_prefix("isbn:")
+                    .unwrap_or(mat.as_str())
+                    .to_string();
+                matches.push((mat.start(), mat.end(), ContentToken::Isbn(isbn)));
+            }
+        }
+        if content.contains("doi:") {
+            for mat in DOI_PATTERN.find_iter(content) {
+                let doi = mat
+                    .as_str()
+                    .strip_prefix("doi:")
+                    .unwrap_or(mat.as_str())
+                    .to_string();
+                matches.push((mat.start(), mat.end(), ContentToken::Doi(doi)));
+            }
+        }
+        if content.contains("isan:") {
+            for mat in ISAN_PATTERN.find_iter(content) {
+                let isan = mat
+                    .as_str()
+                    .strip_prefix("isan:")
+                    .unwrap_or(mat.as_str())
+                    .to_string();
+                matches.push((mat.start(), mat.end(), ContentToken::Isan(isan)));
+            }
+        }
+        if content.contains("podcast:") {
+            if content.contains("podcast:guid:") {
+                for mat in PODCAST_FEED_PATTERN.find_iter(content) {
+                    let guid = mat
+                        .as_str()
+                        .strip_prefix("podcast:guid:")
+                        .unwrap_or(mat.as_str())
+                        .to_string();
+                    matches.push((mat.start(), mat.end(), ContentToken::PodcastFeed(guid)));
+                }
+            }
+            if content.contains("podcast:item:guid:") {
+                for mat in PODCAST_EPISODE_PATTERN.find_iter(content) {
+                    let guid = mat
+                        .as_str()
+                        .strip_prefix("podcast:item:guid:")
+                        .unwrap_or(mat.as_str())
+                        .to_string();
+                    matches.push((mat.start(), mat.end(), ContentToken::PodcastEpisode(guid)));
+                }
+            }
+        }
+        if content.contains("bitcoin:") {
+            if content.contains("bitcoin:tx:") {
+                for mat in BITCOIN_TX_PATTERN.find_iter(content) {
+                    let txid = mat
+                        .as_str()
+                        .strip_prefix("bitcoin:tx:")
+                        .unwrap_or(mat.as_str())
+                        .to_string();
+                    matches.push((mat.start(), mat.end(), ContentToken::BitcoinTx(txid)));
+                }
+            }
+            if content.contains("bitcoin:address:") {
+                for mat in BITCOIN_ADDRESS_PATTERN.find_iter(content) {
+                    let address = mat
+                        .as_str()
+                        .strip_prefix("bitcoin:address:")
+                        .unwrap_or(mat.as_str())
+                        .to_string();
+                    matches.push((
+                        mat.start(),
+                        mat.end(),
+                        ContentToken::BitcoinAddress(address),
+                    ));
+                }
+            }
+        }
+        if content.contains("geo:") {
+            for mat in GEOHASH_PATTERN.find_iter(content) {
+                let geohash = mat
+                    .as_str()
+                    .strip_prefix("geo:")
+                    .unwrap_or(mat.as_str())
+                    .to_string();
+                matches.push((mat.start(), mat.end(), ContentToken::Geohash(geohash)));
+            }
+        }
+        if content.contains("blossom:") {
+            for mat in BLOSSOM_URI_PATTERN.find_iter(content) {
+                // Trim trailing punctuation that was captured by the greedy query
+                // matcher (same heuristic as plain URLs: "…sz=117475." etc.).
+                let candidate = clean_url_trailing_punctuation(mat.as_str());
+                // Strict re-validation via the vendored BUD-10 parser: falls back to
+                // plain text when the match isn't a well-formed URI (bad params, bad
+                // `as` pubkey, non-positive `sz`, …).
+                if let Ok(uri) = candidate.parse::<nostr_blossom::bud10::BlossomUri>() {
+                    matches.push((
+                        mat.start(),
+                        mat.start() + candidate.len(),
+                        ContentToken::BlossomUri(uri),
+                    ));
+                }
+            }
+        }
+    }
+    if has_dollar {
+        for span in crate::parsing::latex::extract_math_spans(content) {
             matches.push((
-                mat.start(),
-                mat.end(),
-                ContentToken::ClinkOffer(raw_offer.to_string()),
+                span.start,
+                span.end,
+                ContentToken::Math {
+                    tex: span.tex,
+                    display: span.display,
+                },
             ));
         }
     }
-    for mat in ISBN_PATTERN.find_iter(content) {
-        let isbn = mat
-            .as_str()
-            .strip_prefix("isbn:")
-            .unwrap_or(mat.as_str())
-            .to_string();
-        matches.push((mat.start(), mat.end(), ContentToken::Isbn(isbn)));
+    if matches.len() > 1 {
+        matches.sort_compact_by_key(|m| m.0);
     }
-    for mat in DOI_PATTERN.find_iter(content) {
-        let doi = mat
-            .as_str()
-            .strip_prefix("doi:")
-            .unwrap_or(mat.as_str())
-            .to_string();
-        matches.push((mat.start(), mat.end(), ContentToken::Doi(doi)));
-    }
-    for mat in ISAN_PATTERN.find_iter(content) {
-        let isan = mat
-            .as_str()
-            .strip_prefix("isan:")
-            .unwrap_or(mat.as_str())
-            .to_string();
-        matches.push((mat.start(), mat.end(), ContentToken::Isan(isan)));
-    }
-    for mat in PODCAST_FEED_PATTERN.find_iter(content) {
-        let guid = mat
-            .as_str()
-            .strip_prefix("podcast:guid:")
-            .unwrap_or(mat.as_str())
-            .to_string();
-        matches.push((mat.start(), mat.end(), ContentToken::PodcastFeed(guid)));
-    }
-    for mat in PODCAST_EPISODE_PATTERN.find_iter(content) {
-        let guid = mat
-            .as_str()
-            .strip_prefix("podcast:item:guid:")
-            .unwrap_or(mat.as_str())
-            .to_string();
-        matches.push((mat.start(), mat.end(), ContentToken::PodcastEpisode(guid)));
-    }
-    for mat in BITCOIN_TX_PATTERN.find_iter(content) {
-        let txid = mat
-            .as_str()
-            .strip_prefix("bitcoin:tx:")
-            .unwrap_or(mat.as_str())
-            .to_string();
-        matches.push((mat.start(), mat.end(), ContentToken::BitcoinTx(txid)));
-    }
-    for mat in BITCOIN_ADDRESS_PATTERN.find_iter(content) {
-        let address = mat
-            .as_str()
-            .strip_prefix("bitcoin:address:")
-            .unwrap_or(mat.as_str())
-            .to_string();
-        matches.push((
-            mat.start(),
-            mat.end(),
-            ContentToken::BitcoinAddress(address),
-        ));
-    }
-    for mat in GEOHASH_PATTERN.find_iter(content) {
-        let geohash = mat
-            .as_str()
-            .strip_prefix("geo:")
-            .unwrap_or(mat.as_str())
-            .to_string();
-        matches.push((mat.start(), mat.end(), ContentToken::Geohash(geohash)));
-    }
-    for mat in BLOSSOM_URI_PATTERN.find_iter(content) {
-        // Trim trailing punctuation that was captured by the greedy query
-        // matcher (same heuristic as plain URLs: "…sz=117475." etc.).
-        let candidate = clean_url_trailing_punctuation(mat.as_str());
-        // Strict re-validation via the vendored BUD-10 parser: falls back to
-        // plain text when the match isn't a well-formed URI (bad params, bad
-        // `as` pubkey, non-positive `sz`, …).
-        if let Ok(uri) = candidate.parse::<nostr_blossom::bud10::BlossomUri>() {
-            matches.push((mat.start(), mat.start() + candidate.len(), ContentToken::BlossomUri(uri)));
-        }
-    }
-    for span in crate::parsing::latex::extract_math_spans(content) {
-        matches.push((
-            span.start,
-            span.end,
-            ContentToken::Math {
-                tex: span.tex,
-                display: span.display,
-            },
-        ));
-    }
-    matches.sort_compact_by_key(|m| m.0);
     for (start, end, token) in matches {
         if start < last_end {
             continue;
@@ -1779,5 +1867,25 @@ mod tests {
                 .any(|t| matches!(t, ContentToken::Math { .. })),
             "currency text must not emit math tokens: {currency_tokens:?}"
         );
+    }
+
+    #[test]
+    fn fast_path_guards_preserve_case_insensitive_and_special_tokens() {
+        // Plain text without any sigils returns a single Text token.
+        assert_eq!(
+            parse_content("Good morning everyone!", &[]),
+            vec![ContentToken::Text("Good morning everyone!".to_string())]
+        );
+
+        // Uppercase/mixed-case NOSTR: URI and bare bech32 still parse.
+        let pk = Keys::generate().public_key();
+        let npub_upper = pk.to_bech32().unwrap().to_uppercase();
+        let mixed = format!("Hey NOSTR:{npub_upper} check #Nostr geo:u4pruydqqvj isbn:978-0-13-110362-7 doi:10.1000/182");
+        let tokens = parse_content(&mixed, &[]);
+        assert!(tokens.iter().any(|t| matches!(t, ContentToken::Mention(_))));
+        assert!(tokens.iter().any(|t| matches!(t, ContentToken::Hashtag(h) if h == "Nostr")));
+        assert!(tokens.iter().any(|t| matches!(t, ContentToken::Geohash(g) if g == "u4pruydqqvj")));
+        assert!(tokens.iter().any(|t| matches!(t, ContentToken::Isbn(i) if i == "978-0-13-110362-7")));
+        assert!(tokens.iter().any(|t| matches!(t, ContentToken::Doi(d) if d == "10.1000/182")));
     }
 }

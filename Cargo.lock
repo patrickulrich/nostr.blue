@@ -7831,6 +7831,7 @@ dependencies = [
  "nostr-browser-signer",
  "nostr-connect",
  "nostr-database",
+ "nostr-gossip",
  "nostr-gossip-memory",
  "nostr-gossip-sqlite",
  "nostr-memory",

@@ -213,7 +213,17 @@ pub fn ResilientImage(props: ResilientImageProps) -> Element {
     };
 
     let current_src = active_src.read().clone();
-    let is_loaded = *loaded.read();
+    // Only subscribe to / mutate `loaded` when a placeholder fade-out exists.
+    // Avatars (`placeholder_bg: None, reserve_aspect: false`) skip the reactive
+    // subscription and `loaded.set(true)` write so image loads never trigger
+    // redundant synchronous VDOM re-renders during scrolling.
+    let needs_load_state = placeholder_bg.is_some();
+    let needs_aspect_record = props.reserve_aspect;
+    let is_loaded = if needs_load_state {
+        *loaded.read()
+    } else {
+        true
+    };
     let is_failed = *failed.read();
     let consent_state = read_auth_consent.read().clone();
     let signer_host_state = read_auth_signer_host.read().clone();
@@ -395,7 +405,9 @@ pub fn ResilientImage(props: ResilientImageProps) -> Element {
                 loading: "{props.loading}",
                 decoding: "async",
                 onload: move |_evt| {
-                    loaded.set(true);
+                    if needs_load_state {
+                        loaded.set(true);
+                    }
                     let is_ephemeral = src_for_load.starts_with("blob:")
                         || src_for_load.starts_with("data:");
                     if !is_ephemeral
@@ -405,7 +417,7 @@ pub fn ResilientImage(props: ResilientImageProps) -> Element {
                         blossom_uri::record_hit(sha, &src_for_load);
                     }
                     #[cfg(feature = "web")]
-                    {
+                    if needs_aspect_record {
                         // Work around upstream dioxus-web 0.7.10 bug in `events/load.rs`:
                         // `HasImageData::as_any` returns `&web_sys::Event`, whereas
                         // `WebEventExt::try_as_web_event` tries to downcast to
@@ -437,7 +449,7 @@ pub fn ResilientImage(props: ResilientImageProps) -> Element {
                         }
                     }
                     #[cfg(not(feature = "web"))]
-                    if needs_native_dim {
+                    if needs_aspect_record && needs_native_dim {
                         let dom_id = img_dom_id_for_load.clone();
                         let url_key = url_for_load.clone();
                         let req = stale.bump();

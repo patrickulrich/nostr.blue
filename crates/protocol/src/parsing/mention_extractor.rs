@@ -4,10 +4,12 @@ use nostr::prelude::*;
 /// Parses the content for `nostr:npub1...` and `nostr:nprofile1...` mentions
 /// and returns a list of unique public keys that should be added as `p` tags
 pub fn extract_mentioned_pubkeys(content: &str) -> Vec<PublicKey> {
+    if !content.contains("nostr:") {
+        return Vec::new();
+    }
     let mut pubkeys = Vec::new();
-    let parser = NostrParser::new();
-    let tokens: Vec<_> = parser.parse(content).collect();
-    for token in tokens {
+    let opts = NostrParserOptions::disable_all().nostr_uris(true);
+    for token in NostrParser::new().parse(content).opts(opts) {
         if let Token::Nostr(nip21) = token {
             match nip21 {
                 Nip21::Pubkey(pubkey) => {
@@ -77,5 +79,15 @@ mod tests {
         assert_eq!(tags.len(), 2);
         assert_eq!(tags[0].kind(), "p");
         assert_eq!(tags[1].kind(), "p");
+    }
+
+    #[test]
+    fn test_extract_mentions_ignores_urls_and_hashtags() {
+        let pk = PublicKey::from_slice(&[7u8; 32]).unwrap();
+        let npub = pk.to_bech32().unwrap();
+        let content = format!(
+            "Look at https://example.com/path?a=1 #bitcoin and nostr:{npub}!"
+        );
+        assert_eq!(extract_mentioned_pubkeys(&content), vec![pk]);
     }
 }

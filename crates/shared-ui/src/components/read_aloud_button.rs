@@ -67,9 +67,25 @@ pub fn prepare_text_for_speech(title: Option<&str>, body: &str) -> String {
     }
 }
 
+/// Fast, zero-regex render check that determines whether `title` or `text`
+/// likely contains speakable words, deferring the 5-regex `prepare_text_for_speech`
+/// pipeline until the user actually clicks Read Aloud.
+fn has_likely_speakable_text(title: Option<&str>, text: &str) -> bool {
+    if title.is_some_and(|t| t.chars().any(char::is_alphanumeric)) {
+        return true;
+    }
+    text.split_whitespace().any(|word| {
+        !word.starts_with("http://")
+            && !word.starts_with("https://")
+            && !word.starts_with("nostr:")
+            && !word.starts_with('#')
+            && word.chars().any(char::is_alphanumeric)
+    })
+}
+
 /// Play/Stop Read-Aloud TTS toggle button.
 ///
-/// Automatically hides itself on platforms where `platform::tts::is_supported()`
+/// Automatically hides itself on platforms where `platform::tts::is_supported_sync()`
 /// returns `false` (e.g. Desktop). Stops any utterance it owns on unmount via
 /// `spawn_forever_catch_unwind`.
 #[component]
@@ -86,21 +102,16 @@ pub fn ReadAloudButton(
     #[props(default)]
     class: Option<String>,
 ) -> Element {
-    let mut supported = use_signal(|| Option::<bool>::None);
+    // Platform capability is constant for the lifetime of the session, so
+    // returning early here respects Rules of Hooks while allocating zero hooks
+    // on unsupported platforms (e.g. Desktop).
+    if !tts::is_supported_sync() {
+        return rsx! {};
+    }
+
     let mut is_speaking = use_signal(|| false);
     let mut owned_utterance = use_signal(|| Option::<u64>::None);
-    let support_guard = use_stale_guard();
     let speak_guard = use_stale_guard();
-
-    use_effect(move || {
-        let stamp = support_guard.bump();
-        spawn(async move {
-            let ok = tts::is_supported().await;
-            if !support_guard.is_stale(stamp) {
-                supported.set(Some(ok));
-            }
-        });
-    });
 
     use_drop(move || {
         if *is_speaking.peek()
@@ -113,12 +124,7 @@ pub fn ReadAloudButton(
         }
     });
 
-    if *supported.read() != Some(true) {
-        return rsx! {};
-    }
-
-    let prepared = prepare_text_for_speech(title.as_deref(), &text);
-    if prepared.is_empty() {
+    if !has_likely_speakable_text(title.as_deref(), &text) {
         return rsx! {};
     }
 
@@ -139,7 +145,8 @@ pub fn ReadAloudButton(
         _ => base_cls.to_string(),
     };
 
-    let speech_payload = prepared.clone();
+    let title_for_click = title;
+    let text_for_click = text;
     let on_toggle = move |e: MouseEvent| {
         e.stop_propagation();
         if *is_speaking.peek() {
@@ -149,11 +156,14 @@ pub fn ReadAloudButton(
             tts::stop();
             return;
         }
+        let payload = prepare_text_for_speech(title_for_click.as_deref(), &text_for_click);
+        if payload.is_empty() {
+            return;
+        }
         let stamp = speak_guard.bump();
         let utterance_id = ACTIVE_TTS_UTTERANCE.fetch_add(1, Ordering::Relaxed) + 1;
         owned_utterance.set(Some(utterance_id));
         is_speaking.set(true);
-        let payload = speech_payload.clone();
         spawn(async move {
             let _ = tts::speak_and_wait(&payload).await;
             if !speak_guard.is_stale(stamp) {
@@ -190,7 +200,18 @@ pub fn ReadAloudButton(
 
 #[cfg(test)]
 mod tests {
-    use super::prepare_text_for_speech;
+    use super::{has_likely_speakable_text, prepare_text_for_speech};
+
+    #[test]
+    fn fast_speakable_check_skips_link_and_hashtag_only_notes() {
+        assert!(!has_likely_speakable_text(None, "   "));
+        assert!(!has_likely_speakable_text(
+            None,
+            "https://example.com/pic.jpg #nostr nostr:npub1qqqqqqqq"
+        ));
+        assert!(has_likely_speakable_text(Some("Photo"), "https://example.com/pic.jpg"));
+        assert!(has_likely_speakable_text(None, "https://example.com/pic.jpg Nice view!"));
+    }
 
     #[test]
     fn strips_urls_bech32_code_blocks_and_wikilinks() {

@@ -117,6 +117,7 @@ dioxus-stores = { workspace = true }
 nostr = { workspace = true, features = ["std", "nip04", "nip44", "nip59", "nip47", "nip49", "nip98", "os-rng"] }
 nostr-sdk = { workspace = true }
 nostr-database = { version = "0.45.2", default-features = false }
+nostr-gossip = "0.45.1"
 nostr-blossom = { workspace = true }
 nostr-connect = "0.45.4"
 nostr-gossip-memory = "0.45.1"

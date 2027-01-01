@@ -254,8 +254,28 @@ const VIDEO_COORDINATOR_JS: &str = r#"
     }
   }
 
+  let scrollAttached = false;
+
+  function ensureScrollListener() {
+    if (!scrollAttached) {
+      scrollAttached = true;
+      window.addEventListener("scroll", schedulePick, { passive: true });
+    }
+  }
+
+  function maybeDetachScrollListener() {
+    if (scrollAttached && observed.size === 0) {
+      scrollAttached = false;
+      window.removeEventListener("scroll", schedulePick);
+    }
+  }
+
   function pickCenterVideo() {
     rafPending = false;
+    if (observed.size === 0) {
+      maybeDetachScrollListener();
+      return;
+    }
     if (document.hidden || audioFocusTaken) {
       pauseAll();
       return;
@@ -309,9 +329,16 @@ const VIDEO_COORDINATOR_JS: &str = r#"
         programmaticPause(el);
       }
     }
+    if (observed.size === 0) {
+      maybeDetachScrollListener();
+    }
   }
 
   function schedulePick() {
+    if (observed.size === 0) {
+      maybeDetachScrollListener();
+      return;
+    }
     if (!rafPending) {
       rafPending = true;
       requestAnimationFrame(pickCenterVideo);
@@ -354,9 +381,8 @@ const VIDEO_COORDINATOR_JS: &str = r#"
 
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) pauseAll();
-    else schedulePick();
+    else if (observed.size > 0) schedulePick();
   });
-  window.addEventListener("scroll", schedulePick, { passive: true });
 
   window.__nbVideoCoordinator = {
     register(id) {
@@ -398,6 +424,7 @@ const VIDEO_COORDINATOR_JS: &str = r#"
           hydrateVideo(el);
         }
       }
+      ensureScrollListener();
       schedulePick();
     },
     unregister(id) {
@@ -409,6 +436,7 @@ const VIDEO_COORDINATOR_JS: &str = r#"
         releaseVideo(el);
       }
       observed.delete(id);
+      maybeDetachScrollListener();
     },
     pauseAll(takenAudioFocus) {
       if (takenAudioFocus) audioFocusTaken = true;
@@ -422,6 +450,9 @@ const VIDEO_COORDINATOR_JS: &str = r#"
 })();
 "#;
 
+static VIDEO_COORDINATOR_INJECTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Register a mounted inline `<video id="...">` with the single shared
 /// viewport-center coordinator (works on Web WASM, Desktop, and Android WebView).
 pub fn register_inline_video(dom_id: &str) {
@@ -429,9 +460,15 @@ pub fn register_inline_video(dom_id: &str) {
         return;
     }
     let id_json = serde_json::to_string(dom_id).unwrap_or_else(|_| "\"\"".to_string());
-    let script = format!(
-        "{VIDEO_COORDINATOR_JS}\nif (window.__nbVideoCoordinator) {{ window.__nbVideoCoordinator.register({id_json}); }}"
-    );
+    let script = if !VIDEO_COORDINATOR_INJECTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        format!(
+            "{VIDEO_COORDINATOR_JS}\nif (window.__nbVideoCoordinator) {{ window.__nbVideoCoordinator.register({id_json}); }}"
+        )
+    } else {
+        format!(
+            "if (window.__nbVideoCoordinator) {{ window.__nbVideoCoordinator.register({id_json}); }}"
+        )
+    };
     let _ = document::eval(&script);
 }
 

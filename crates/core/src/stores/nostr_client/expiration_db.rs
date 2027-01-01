@@ -652,6 +652,37 @@ impl<D: NostrDatabase> PolicySqliteDatabase<D> {
         true
     }
 
+    /// Returns `true` when `event_id` is in the non-expiring cache, is a
+    /// regular (non-replaceable, non-addressable) event whose row cannot be
+    /// silently replaced by a different `EventId`, and is not suppressed by
+    /// active NIP-09 / NIP-62 tombstones. Safe to satisfy `check_id` without
+    /// hitting SQLite.
+    #[inline]
+    fn is_cached_non_expiring_regular(&self, event_id: &EventId) -> bool {
+        let meta = self
+            .non_expiring_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .peek(event_id)
+            .cloned();
+        let Some(meta) = meta else {
+            return false;
+        };
+        if meta.coord.is_some() {
+            return false;
+        }
+        let suppressed = self
+            .policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_meta_suppressed(event_id, &meta);
+        if suppressed {
+            self.invalidate_non_expiring(event_id);
+            return false;
+        }
+        true
+    }
+
     #[inline]
     fn remember_non_expiring(&self, event: &Event) {
         if event.tags.expiration().is_none() {
@@ -817,6 +848,7 @@ impl<D: NostrDatabase + 'static> NostrDatabase for PolicySqliteDatabase<D> {
                 }
                 return Ok(SaveEventStatus::Rejected(reason));
             }
+            crate::platform::timer::yield_frame_budget_send().await;
             let status = self.inner.save_event(event).await?;
             if status.is_success() {
                 let is_self = Self::is_self_author(&event.pubkey);
@@ -846,6 +878,14 @@ impl<D: NostrDatabase + 'static> NostrDatabase for PolicySqliteDatabase<D> {
         event_id: &'a EventId,
     ) -> Pin<Box<dyn Future<Output = Result<DatabaseEventStatus, DbError>> + Send + 'a>> {
         Box::pin(async move {
+            // Fast path: regular (non-replaceable, non-addressable) non-expiring
+            // events already verified in this session cannot be silently replaced
+            // by another EventId, and deletion/vanish/delete/wipe paths invalidate
+            // or suppress them. Avoids a synchronous main-thread SQLite transaction
+            // on WASM for every multi-relay duplicate event.
+            if self.is_cached_non_expiring_regular(event_id) {
+                return Ok(DatabaseEventStatus::Saved);
+            }
             let status = self.inner.check_id(event_id).await?;
             if status != DatabaseEventStatus::Saved {
                 return Ok(status);
@@ -921,6 +961,7 @@ impl<D: NostrDatabase + 'static> NostrDatabase for PolicySqliteDatabase<D> {
         filter: Filter,
     ) -> Pin<Box<dyn Future<Output = Result<BTreeSet<Event>, DbError>> + Send + '_>> {
         Box::pin(async move {
+            crate::platform::timer::yield_frame_budget_send().await;
             let now_secs = Self::now_secs();
             let Some(limit) = filter.limit else {
                 let mut events = self.inner.query(filter).await?;
@@ -1448,5 +1489,116 @@ mod tests {
             );
         }
         assert!(st.is_deleted_by(&older_tid, &alice.public_key()));
+    }
+
+    #[tokio::test]
+    async fn check_id_fast_path_skips_inner_for_regular_non_expiring_events_only() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug, Default)]
+        struct CountingInnerDb {
+            inner: UnfilteredStubDb,
+            check_id_calls: AtomicUsize,
+        }
+
+        impl NostrDatabase for CountingInnerDb {
+            fn backend(&self) -> &'static str {
+                "counting-stub"
+            }
+            fn features(&self) -> Features {
+                self.inner.features()
+            }
+            fn save_event<'a>(
+                &'a self,
+                event: &'a Event,
+            ) -> Pin<Box<dyn Future<Output = Result<SaveEventStatus, DbError>> + Send + 'a>> {
+                self.inner.save_event(event)
+            }
+            fn check_id<'a>(
+                &'a self,
+                event_id: &'a EventId,
+            ) -> Pin<Box<dyn Future<Output = Result<DatabaseEventStatus, DbError>> + Send + 'a>> {
+                self.check_id_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.check_id(event_id)
+            }
+            fn event_by_id<'a>(
+                &'a self,
+                event_id: &'a EventId,
+            ) -> Pin<Box<dyn Future<Output = Result<Option<Event>, DbError>> + Send + 'a>> {
+                self.inner.event_by_id(event_id)
+            }
+            fn negentropy_items(
+                &self,
+                filter: Filter,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<(EventId, Timestamp)>, DbError>> + Send + '_>>
+            {
+                self.inner.negentropy_items(filter)
+            }
+            fn count(
+                &self,
+                filter: Filter,
+            ) -> Pin<Box<dyn Future<Output = Result<usize, DbError>> + Send + '_>> {
+                self.inner.count(filter)
+            }
+            fn query(
+                &self,
+                filter: Filter,
+            ) -> Pin<Box<dyn Future<Output = Result<BTreeSet<Event>, DbError>> + Send + '_>> {
+                self.inner.query(filter)
+            }
+            fn delete(
+                &self,
+                filter: Filter,
+            ) -> Pin<Box<dyn Future<Output = Result<(), DbError>> + Send + '_>> {
+                self.inner.delete(filter)
+            }
+            fn wipe(&self) -> Pin<Box<dyn Future<Output = Result<(), DbError>> + Send + '_>> {
+                self.inner.wipe()
+            }
+        }
+
+        let db = PolicySqliteDatabase::new(CountingInnerDb::default());
+        let alice = Keys::generate();
+
+        // 1. Regular non-expiring kind:1 note: cached in-memory so repeat check_id skips inner DB.
+        let note = EventBuilder::new(Kind::TextNote, "regular note")
+            .finalize(&alice)
+            .unwrap();
+        db.save_event(&note).await.unwrap();
+        assert_eq!(
+            db.check_id(&note.id).await.unwrap(),
+            DatabaseEventStatus::Saved
+        );
+        assert_eq!(
+            db.inner.check_id_calls.load(Ordering::SeqCst),
+            0,
+            "regular non-expiring event must hit in-memory check_id fast path"
+        );
+
+        // 2. Replaceable kind:0 event: must still consult inner DB so replacement semantics stay exact.
+        let profile = EventBuilder::new(Kind::Metadata, "{}")
+            .finalize(&alice)
+            .unwrap();
+        db.save_event(&profile).await.unwrap();
+        assert_eq!(
+            db.check_id(&profile.id).await.unwrap(),
+            DatabaseEventStatus::Saved
+        );
+        assert_eq!(
+            db.inner.check_id_calls.load(Ordering::SeqCst),
+            1,
+            "replaceable event must bypass regular-only check_id fast path"
+        );
+
+        // 3. Deleting the regular note invalidates the cache immediately.
+        let del = EventBuilder::new(Kind::EventDeletion, "rm")
+            .tag(Tag::event(note.id))
+            .finalize(&alice)
+            .unwrap();
+        db.save_event(&del).await.unwrap();
+        assert_ne!(
+            db.check_id(&note.id).await.unwrap(),
+            DatabaseEventStatus::Saved
+        );
     }
 }

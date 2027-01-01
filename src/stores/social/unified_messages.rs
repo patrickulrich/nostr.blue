@@ -745,6 +745,11 @@ pub fn sync_unified_inbox() {
 
 /// Subscribe to all reactive inbox sources (called inside `LayoutBackgroundWatchers`
 /// so `sync_unified_inbox()` stays live without re-rendering `Layout`).
+///
+/// Intentionally does *not* subscribe to global `PROFILE_CACHE_VERSION`: on
+/// non-DM routes (like Home), every prefetched author profile bumps that
+/// counter, and unread badges / ordering never depend on profile names.
+/// The `/dms` view subscribes to `PROFILE_CACHE_VERSION` locally while mounted.
 pub fn track_unified_inbox_sources() {
     let _ = *dms::CONVERSATIONS_REVISION.read();
     let _ = dms::DM_PREFS.read();
@@ -755,7 +760,6 @@ pub fn track_unified_inbox_sources() {
     let _ = *crate::stores::social::spaces_inbox_bridge::SPACES_INBOX_REVISION.read();
     let _ = auth_store::AUTH_STATE.read().pubkey.as_deref();
     let _ = *wot_store::WOT_VERSION.read();
-    let _ = *profiles::PROFILE_CACHE_VERSION.read();
 }
 
 /// Clear the unified inbox projection signals on logout / account switch.

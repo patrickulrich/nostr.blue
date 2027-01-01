@@ -42,7 +42,86 @@ use dioxus::prelude::*;
 use nostr::event::Tag;
 use nostr::nips::nip30::Nip30Tag;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::num::NonZeroUsize;
+use std::sync::{Arc, LazyLock, Mutex};
+
+const PARSED_RICH_CONTENT_CACHE_CAPACITY: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct RichContentCacheKey {
+    hash_a: u64,
+    hash_b: u64,
+    content_len: usize,
+    tags_len: usize,
+    collapsible: bool,
+}
+
+impl RichContentCacheKey {
+    fn compute(content: &str, tags: &[Tag], collapsible: bool) -> Self {
+        let mut h1 = DefaultHasher::new();
+        content.hash(&mut h1);
+        for tag in tags {
+            for item in tag.as_slice() {
+                item.hash(&mut h1);
+                0xffu8.hash(&mut h1);
+            }
+            0xfeu8.hash(&mut h1);
+        }
+        collapsible.hash(&mut h1);
+        let hash_a = h1.finish();
+
+        // Independent 64-bit FNV-1a pass over content + tag items so key
+        // collisions are practically impossible without duplicating Strings.
+        let mut hash_b: u64 = 0xcbf29ce484222325;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x100000001b3);
+            }
+        };
+        mix(&mut hash_b, content.as_bytes());
+        mix(&mut hash_b, &[0xff]);
+        for tag in tags {
+            for item in tag.as_slice() {
+                mix(&mut hash_b, item.as_bytes());
+                mix(&mut hash_b, &[0xfe]);
+            }
+            mix(&mut hash_b, &[0xfd]);
+        }
+        mix(&mut hash_b, &[u8::from(collapsible)]);
+
+        Self {
+            hash_a,
+            hash_b,
+            content_len: content.len(),
+            tags_len: tags.len(),
+            collapsible,
+        }
+    }
+}
+
+static PARSED_RICH_CONTENT_CACHE: LazyLock<
+    Mutex<lru::LruCache<RichContentCacheKey, Arc<ParsedRichContent>>>,
+> = LazyLock::new(|| {
+    Mutex::new(lru::LruCache::new(
+        NonZeroUsize::new(PARSED_RICH_CONTENT_CACHE_CAPACITY).expect("capacity > 0"),
+    ))
+});
+
+/// Trim or clear the parsed rich-content cache under memory pressure.
+pub fn trim_rich_content_cache(max_entries: usize) {
+    let mut cache = PARSED_RICH_CONTENT_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if max_entries == 0 {
+        cache.clear();
+    } else {
+        while cache.len() > max_entries {
+            cache.pop_lru();
+        }
+    }
+}
 
 #[derive(Clone, PartialEq)]
 struct ParsedRichContent {
@@ -50,6 +129,93 @@ struct ParsedRichContent {
     emoji_map: HashMap<String, String>,
     imeta_map: HashMap<String, ImetaEntry>,
     is_long_content: bool,
+}
+
+fn get_or_parse_rich_content(
+    content: &str,
+    tags: &[Tag],
+    collapsible: bool,
+) -> Arc<ParsedRichContent> {
+    let key = RichContentCacheKey::compute(content, tags, collapsible);
+    {
+        let mut cache = PARSED_RICH_CONTENT_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = cache.get(&key) {
+            return Arc::clone(hit);
+        }
+    }
+    let tokens = parse_content(content, tags);
+    let emoji_map = custom_emoji_map(tags);
+    let imeta_map = media::parse_imeta_map(tags);
+    let is_long_content = if collapsible {
+        let char_count = content.chars().count();
+        let media_count = tokens
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t,
+                    ContentToken::Image(_)
+                        | ContentToken::Video(_)
+                        | ContentToken::BlossomUri(_)
+                        | ContentToken::WavlakeTrack(_)
+                        | ContentToken::WavlakeAlbum(_)
+                        | ContentToken::TwitterTweet(_)
+                        | ContentToken::TwitchStream(_)
+                        | ContentToken::TwitchClip(_)
+                        | ContentToken::TwitchVod(_)
+                        | ContentToken::KickStream(_)
+                        | ContentToken::ZapStream(_)
+                        | ContentToken::EventMention(_)
+                        | ContentToken::CashuToken(_)
+                        | ContentToken::ScrupleToken(_)
+                        | ContentToken::ClinkOffer(_)
+                        | ContentToken::NostrBlueLiveStream(_)
+                        | ContentToken::NostrBlueVideo(_)
+                        | ContentToken::NostrBluePhoto(_)
+                        | ContentToken::NostrBluePodcastShow(_)
+                        | ContentToken::NostrBluePodcastEpisode(_)
+                        | ContentToken::NostrBlueArticle(_)
+                        | ContentToken::NostrBlueRecipe(_)
+                        | ContentToken::NostrBlueWiki(_)
+                        | ContentToken::NostrBluePublication(_)
+                        | ContentToken::NostrBlueNip(_)
+                        | ContentToken::NostrBluePinboard(_)
+                        | ContentToken::NostrBlueProduct(_)
+                        | ContentToken::NostrBlueCodeRepo(_)
+                        | ContentToken::NostrBlueVoice(_)
+                        | ContentToken::NostrBlueMusicPlaylist(_)
+                        | ContentToken::NostrBlueRadioStation(_)
+                        | ContentToken::NostrBlueNote(_)
+                        | ContentToken::NostrBlueProfile(_)
+                        | ContentToken::NostrBlueCalendarEvent(_)
+                        | ContentToken::NostrBlueBadge(_)
+                        | ContentToken::NostrBlueChannel(_)
+                        | ContentToken::NostrBlueRssPodcastEpisode(_, _)
+                        | ContentToken::NostrBlueRssPodcastShow(_)
+                        | ContentToken::NostrBlueRssMusicAlbum(_)
+                        | ContentToken::NostrBlueTrack(_)
+                        | ContentToken::NostrBlueAlbum(_)
+                        | ContentToken::NostrBlueArtist(_)
+                        | ContentToken::NostrBlueMap(_)
+                )
+            })
+            .count();
+        char_count > 800 || (media_count > 0 && char_count > 200)
+    } else {
+        false
+    };
+    let parsed = Arc::new(ParsedRichContent {
+        tokens,
+        emoji_map,
+        imeta_map,
+        is_long_content,
+    });
+    PARSED_RICH_CONTENT_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(key, Arc::clone(&parsed));
+    parsed
 }
 
 #[component]
@@ -62,76 +228,8 @@ pub fn RichContent(
     #[props(default = 0)] quote_depth: u8,
     #[props(default)] ancestor_event_ids: Vec<String>,
 ) -> Element {
-    let parsed_memo = use_memo(use_reactive!(|content, tags, collapsible| {
-        let tokens = parse_content(&content, &tags);
-        let emoji_map = custom_emoji_map(&tags);
-        let imeta_map = media::parse_imeta_map(&tags);
-        let is_long_content = if collapsible {
-            let char_count = content.chars().count();
-            let media_count = tokens
-                .iter()
-                .filter(|t| {
-                    matches!(
-                        t,
-                        ContentToken::Image(_)
-                            | ContentToken::Video(_)
-                            | ContentToken::BlossomUri(_)
-                            | ContentToken::WavlakeTrack(_)
-                            | ContentToken::WavlakeAlbum(_)
-                            | ContentToken::TwitterTweet(_)
-                            | ContentToken::TwitchStream(_)
-                            | ContentToken::TwitchClip(_)
-                            | ContentToken::TwitchVod(_)
-                            | ContentToken::KickStream(_)
-                            | ContentToken::ZapStream(_)
-                            | ContentToken::EventMention(_)
-                            | ContentToken::CashuToken(_)
-                            | ContentToken::ScrupleToken(_)
-                            | ContentToken::ClinkOffer(_)
-                            | ContentToken::NostrBlueLiveStream(_)
-                            | ContentToken::NostrBlueVideo(_)
-                            | ContentToken::NostrBluePhoto(_)
-                            | ContentToken::NostrBluePodcastShow(_)
-                            | ContentToken::NostrBluePodcastEpisode(_)
-                            | ContentToken::NostrBlueArticle(_)
-                            | ContentToken::NostrBlueRecipe(_)
-                            | ContentToken::NostrBlueWiki(_)
-                            | ContentToken::NostrBluePublication(_)
-                            | ContentToken::NostrBlueNip(_)
-                            | ContentToken::NostrBluePinboard(_)
-                            | ContentToken::NostrBlueProduct(_)
-                            | ContentToken::NostrBlueCodeRepo(_)
-                            | ContentToken::NostrBlueVoice(_)
-                            | ContentToken::NostrBlueMusicPlaylist(_)
-                            | ContentToken::NostrBlueRadioStation(_)
-                            | ContentToken::NostrBlueNote(_)
-                            | ContentToken::NostrBlueProfile(_)
-                            | ContentToken::NostrBlueCalendarEvent(_)
-                            | ContentToken::NostrBlueBadge(_)
-                            | ContentToken::NostrBlueChannel(_)
-                            | ContentToken::NostrBlueRssPodcastEpisode(_, _)
-                            | ContentToken::NostrBlueRssPodcastShow(_)
-                            | ContentToken::NostrBlueRssMusicAlbum(_)
-                            | ContentToken::NostrBlueTrack(_)
-                            | ContentToken::NostrBlueAlbum(_)
-                            | ContentToken::NostrBlueArtist(_)
-                            | ContentToken::NostrBlueMap(_)
-                    )
-                })
-                .count();
-            char_count > 800 || (media_count > 0 && char_count > 200)
-        } else {
-            false
-        };
-        Rc::new(ParsedRichContent {
-            tokens,
-            emoji_map,
-            imeta_map,
-            is_long_content,
-        })
-    }));
     let mut is_expanded = use_signal(|| false);
-    let parsed = parsed_memo.read();
+    let parsed = get_or_parse_rich_content(&content, &tags, collapsible);
     let groups = group_tokens(&parsed.tokens, interactive_media);
     let render_ctx = TokenRenderCtx {
         emoji_map: &parsed.emoji_map,

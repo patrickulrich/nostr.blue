@@ -126,8 +126,7 @@ pub fn Home(list: String) -> Element {
     let mut prefetch_in_flight = use_signal(|| false);
     let mut pending_reveal_after_prefetch = use_signal(|| false);
     let mut initial_epoch_ready = use_signal(|| false);
-    #[cfg_attr(not(feature = "web"), allow(unused_mut))]
-    let mut scroll_y_sig = use_signal(|| 0.0f64);
+    let scroll_y_sig = use_signal(|| 0.0f64);
     let mut oldest_timestamp = use_signal(|| None::<u64>);
     let mut backward_cursor = use_signal(BackwardPageCursor::new);
     let mut relay_cursors = use_signal(RelayCursorSet::new);
@@ -206,9 +205,10 @@ pub fn Home(list: String) -> Element {
             .collect::<Vec<_>>()
     });
 
-    // Shared viewport-aware engagement observer (IntersectionObserver + MutationObserver)
+    // Shared viewport-aware engagement observer (IntersectionObserver + MutationObserver),
+    // scoped to `#home-feed-container` so shell/sidebar/modal DOM mutations never wake it.
     let engagement_observer = crate::hooks::use_viewport_engagement::use_viewport_engagement_observer(
-        None,
+        Some("home-feed-container".to_string()),
         pending_count_flush,
         count_flush_nonce,
     );
@@ -656,30 +656,10 @@ pub fn Home(list: String) -> Element {
         });
     }
 
-    // Passive event-driven scroll position tracking (zero idle polling;
-    // updates even when scrolling back to y == 0.0).
+    // Scroll position tracking: on Web, `feed_epoch::current_scroll_y` and
+    // `use_drop` read `web_sys::window().scroll_y()` directly on demand, so no
+    // high-frequency JS->WASM scroll listener is needed here.
     let last_scroll_y: Rc<Cell<f64>> = use_hook(|| Rc::new(Cell::new(0.0)));
-    #[cfg(feature = "web")]
-    {
-        let mut scroll_listener: Signal<Option<EventListener>> = use_signal(|| None);
-        let sy = Rc::clone(&last_scroll_y);
-        use_effect(move || {
-            if let Some(window) = web_sys::window() {
-                let y0 = window.scroll_y().unwrap_or(0.0);
-                sy.set(y0);
-                scroll_y_sig.set(y0);
-                let win_clone = window.clone();
-                let sy_clone = Rc::clone(&sy);
-                let mut sy_sig_clone = scroll_y_sig;
-                let listener = EventListener::new(&window, "scroll", move |_| {
-                    let y = win_clone.scroll_y().unwrap_or(0.0);
-                    sy_clone.set(y);
-                    sy_sig_clone.set(y);
-                });
-                scroll_listener.set(Some(listener));
-            }
-        });
-    }
     #[cfg(not(feature = "web"))]
     {
         let sy = Rc::clone(&last_scroll_y);
@@ -1171,6 +1151,7 @@ pub fn Home(list: String) -> Element {
                 crate::components::HomeLiveNowRail {}
             }
             div {
+                id: "home-feed-container",
                 if !client_initialized {
                     ClientInitializing {}
                 } else if feed_state.read().is_pending() || feed_state.read().is_loading() {

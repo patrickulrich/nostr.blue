@@ -118,6 +118,7 @@ web-sys = { workspace = true, optional = true, features = [
     "Url",
     "Event",
     "EventTarget",
+    "AddEventListenerOptions",
     "IdbFactory",
     "IdbDatabase",
     "IdbOpenDbRequest",

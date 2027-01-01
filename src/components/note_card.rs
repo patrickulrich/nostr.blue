@@ -2295,9 +2295,7 @@ fn NoteActionBar(
                     crate::stores::bolt12_store::peek_cached_bolt12_offers(&author_pk_zap)
                         .is_some_and(|offers| !offers.is_empty());
                 #[cfg(feature = "btc")]
-                let has_nip_bc_onchain =
-                    nostrblue_protocol::nips::nip_bc::derive_nostr_taproot_address(&author_pk_zap)
-                        .is_ok();
+                let has_nip_bc_onchain = event.pubkey.xonly().is_ok();
                 #[cfg(not(feature = "btc"))]
                 let has_nip_bc_onchain = false;
                 #[cfg(feature = "cashu")]

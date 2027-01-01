@@ -52,14 +52,28 @@ pub fn strip_markdown_for_speech(input: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Whether spoken TTS output is supported on the current platform/browser.
-pub async fn is_supported() -> bool {
-    #[cfg(feature = "web")]
+/// Synchronously check whether spoken TTS output is supported on the current
+/// platform/browser (cached after the first check on Web WASM — zero `eval`).
+pub fn is_supported_sync() -> bool {
+    #[cfg(all(feature = "web", target_arch = "wasm32"))]
     {
-        match dioxus::document::eval("return 'speechSynthesis' in window;").await {
-            Ok(v) => v.as_bool().unwrap_or(false),
-            Err(_) => false,
-        }
+        use std::sync::OnceLock;
+        static SUPPORTED: OnceLock<bool> = OnceLock::new();
+        *SUPPORTED.get_or_init(|| {
+            web_sys::window()
+                .and_then(|win| {
+                    js_sys::Reflect::has(
+                        win.as_ref(),
+                        &wasm_bindgen::JsValue::from_str("speechSynthesis"),
+                    )
+                    .ok()
+                })
+                .unwrap_or(false)
+        })
+    }
+    #[cfg(all(feature = "web", not(target_arch = "wasm32")))]
+    {
+        false
     }
     #[cfg(feature = "mobile_platform")]
     {
@@ -69,6 +83,11 @@ pub async fn is_supported() -> bool {
     {
         false
     }
+}
+
+/// Whether spoken TTS output is supported on the current platform/browser.
+pub async fn is_supported() -> bool {
+    is_supported_sync()
 }
 
 /// Speak `text` aloud (flushing any active utterance).
