@@ -463,6 +463,47 @@ pub async fn update_pr_status(pr_id: EventId, status: IssueStatus) -> Result<Eve
     update_pr_status_with_commit(pr_id, status, None).await
 }
 
+/// Build a NIP-34 PR status event (Kind 1630-1633) with `"root"` marker, `a`, `p`,
+/// optional `r` (earliest unique commit), `k`, and optional `merge-commit`.
+pub(crate) fn build_pr_status_event_builder(
+    pr_id: EventId,
+    status: IssueStatus,
+    repo_coord: Option<&Coordinate>,
+    pr_author: Option<PublicKey>,
+    pr_kind: Option<u16>,
+    euc: Option<&str>,
+    merge_commit: Option<&str>,
+) -> EventBuilder {
+    use nostr::nips::nip34::Nip34Tag;
+    let mut builder = EventBuilder::new(status.to_kind(), "").tag(Tag::custom(
+        "e",
+        [pr_id.to_hex(), String::new(), "root".to_string()],
+    ));
+    if let Some(coord) = repo_coord {
+        builder = builder
+            .tag(Tag::coordinate(coord.clone(), None))
+            .tag(Tag::public_key(coord.public_key));
+    }
+    if let Some(author_pk) = pr_author {
+        builder = builder.tag(Tag::public_key(author_pk));
+    }
+    if let Some(kind_num) = pr_kind {
+        builder = builder.tag(Tag::custom("k", [kind_num.to_string()]));
+    }
+    if let Some(euc_val) = euc.map(str::trim).filter(|s| !s.is_empty()) {
+        let euc_tag = std::str::FromStr::from_str(euc_val)
+            .map(|sha1| Tag::from(Nip34Tag::Reference(sha1)))
+            .unwrap_or_else(|_| Tag::custom("r", [euc_val.to_string()]));
+        builder = builder.tag(euc_tag);
+    }
+    if status == IssueStatus::Applied
+        && let Some(mc) = merge_commit.map(str::trim).filter(|s| !s.is_empty())
+    {
+        builder = builder.tag(Tag::custom("merge-commit", [mc]));
+    }
+    builder.tag(Tag::custom("alt", [format!("PR status: {}", status.label())]))
+}
+
 /// Update PR status with an optional `merge-commit` SHA-1 (for `IssueStatus::Applied`).
 pub async fn update_pr_status_with_commit(
     pr_id: EventId,
@@ -472,28 +513,29 @@ pub async fn update_pr_status_with_commit(
     let pr_hex = pr_id.to_hex();
     let cached = get_cached_pr(&pr_hex);
     let (repo_coord, relays) = pr_repo_context(&pr_hex);
+    let pr_author = cached
+        .as_ref()
+        .and_then(|pr| PublicKey::from_hex(&pr.pubkey).ok());
+    let pr_kind = cached.as_ref().map(|pr| pr.kind);
+    let euc = repo_coord.as_ref().and_then(|coord| {
+        let coord_key = format!(
+            "{}:{}:{}",
+            coord.kind.as_u16(),
+            coord.public_key.to_hex(),
+            coord.identifier
+        );
+        get_cached_repo(&coord_key).and_then(|repo| repo.euc)
+    });
 
-    let mut builder = EventBuilder::new(status.to_kind(), "").tag(Tag::custom(
-        "e",
-        [pr_hex, String::new(), "root".to_string()],
-    ));
-    if let Some(ref coord) = repo_coord {
-        builder = builder
-            .tag(Tag::coordinate(coord.clone(), None))
-            .tag(Tag::public_key(coord.public_key));
-    }
-    if let Some(ref pr) = cached {
-        if let Ok(author_pk) = PublicKey::from_hex(&pr.pubkey) {
-            builder = builder.tag(Tag::public_key(author_pk));
-        }
-        builder = builder.tag(Tag::custom("k", [pr.kind.to_string()]));
-    }
-    if status == IssueStatus::Applied
-        && let Some(mc) = merge_commit.map(str::trim).filter(|s| !s.is_empty())
-    {
-        builder = builder.tag(Tag::custom("merge-commit", [mc]));
-    }
-    builder = builder.tag(Tag::custom("alt", [format!("PR status: {}", status.label())]));
+    let builder = build_pr_status_event_builder(
+        pr_id,
+        status,
+        repo_coord.as_ref(),
+        pr_author,
+        pr_kind,
+        euc.as_deref(),
+        merge_commit,
+    );
 
     let event = publish_code_event(builder, &relays, QueueEventType::GitHosting).await?;
     update_pr_statuses(std::slice::from_ref(&event));
@@ -940,5 +982,50 @@ mod tests {
             .collect();
         assert!(!rev_t_values.contains(&"root"));
         assert!(rev_t_values.contains(&"root-revision"));
+    }
+
+    #[test]
+    fn build_pr_status_event_builder_includes_euc_r_tag_across_1630_to_1633() {
+        let owner = Keys::generate();
+        let author = Keys::generate();
+        let coord =
+            Coordinate::new(Kind::GitRepoAnnouncement, owner.public_key()).identifier("demo");
+        let pr_ev = EventBuilder::new(Kind::GitPullRequest, "summary")
+            .finalize(&author)
+            .unwrap();
+        let euc = "abcdef0123456789abcdef0123456789abcdef01";
+        let merge_sha = "1111111111111111111111111111111111111111";
+
+        for status in [
+            IssueStatus::Open,
+            IssueStatus::Applied,
+            IssueStatus::Closed,
+            IssueStatus::Draft,
+        ] {
+            let signed = build_pr_status_event_builder(
+                pr_ev.id,
+                status,
+                Some(&coord),
+                Some(author.public_key()),
+                Some(Kind::GitPullRequest.as_u16()),
+                Some(euc),
+                Some(merge_sha),
+            )
+            .finalize(&owner)
+            .unwrap();
+            assert_eq!(signed.kind, status.to_kind());
+            let tags: Vec<Vec<String>> = signed
+                .tags
+                .iter()
+                .map(|t| t.as_slice().to_vec())
+                .collect();
+            assert!(tags.iter().any(|t| t.first().map(String::as_str) == Some("r")
+                && t.get(1).map(String::as_str) == Some(euc)));
+            let has_merge_commit = tags.iter().any(|t| {
+                t.first().map(String::as_str) == Some("merge-commit")
+                    && t.get(1).map(String::as_str) == Some(merge_sha)
+            });
+            assert_eq!(has_merge_commit, status == IssueStatus::Applied);
+        }
     }
 }

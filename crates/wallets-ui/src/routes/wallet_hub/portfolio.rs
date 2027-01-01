@@ -142,9 +142,35 @@ pub fn PortfolioOverview(
     };
     let clink_active = clink_store::active_debit_entry_tracked();
 
+    #[cfg(feature = "btc")]
+    let (btc_onchain_ready, btc_onchain_syncing, btc_onchain_sats) = {
+        use crate::stores::btc::{BtcOnChainStoreStateStoreExt, BTC_ONCHAIN_WALLET};
+        let st = BTC_ONCHAIN_WALLET.resolve();
+        let ready = *st.initialized().read();
+        let syncing = *st.syncing().read();
+        let funding_sats = if ready {
+            st.funding_confirmed_sats()
+                .read()
+                .saturating_add(*st.funding_unconfirmed_sats().read())
+        } else {
+            cached.btc_onchain_funding_sats().read().unwrap_or(0)
+        };
+        let nipbc_sats = if ready {
+            st.nipbc_confirmed_sats()
+                .read()
+                .saturating_add(*st.nipbc_unconfirmed_sats().read())
+        } else {
+            cached.btc_onchain_nipbc_sats().read().unwrap_or(0)
+        };
+        (ready, syncing, funding_sats.saturating_add(nipbc_sats))
+    };
+    #[cfg(not(feature = "btc"))]
+    let (btc_onchain_ready, btc_onchain_syncing, btc_onchain_sats) = (false, false, 0u64);
+
     let total_btc_sats = spark_sats
         .saturating_add(cashu_sats)
-        .saturating_add(nwc_sats);
+        .saturating_add(nwc_sats)
+        .saturating_add(btc_onchain_sats);
 
     #[cfg(feature = "bch")]
     let (bch_ready, bch_loading, bch_sats) = {
@@ -186,7 +212,8 @@ pub fn PortfolioOverview(
     #[cfg(not(feature = "scruple"))]
     let (scruple_ready, scruple_loading, scruple_ecash, scruple_l1) = (false, false, 0u64, 0u64);
     let total_scruple_grains = scruple_ecash.saturating_add(scruple_l1);
-    let any_syncing = spark_loading || cashu_loading || bch_loading || scruple_loading;
+    let any_syncing =
+        spark_loading || cashu_loading || btc_onchain_syncing || bch_loading || scruple_loading;
 
     // ── Strictly FX-priced total (BTC + BCH only) ──
     let btc_fiat_val = btc_price::sats_to_fiat(total_btc_sats, &currency);
@@ -240,6 +267,19 @@ pub fn PortfolioOverview(
 
     // ── Unified Attention Strip (hidden when empty) ──
     let mut alerts: Vec<AttentionItem> = Vec::new();
+    #[cfg(feature = "btc")]
+    {
+        use crate::stores::btc::{BtcOnChainStoreStateStoreExt, BTC_ONCHAIN_WALLET};
+        let st = BTC_ONCHAIN_WALLET.resolve();
+        if st.ambiguous_txid().read().is_some() {
+            alerts.push(AttentionItem {
+                key: "btc-onchain-ambiguous".to_string(),
+                message: "An on-chain Bitcoin broadcast status is ambiguous; open On-Chain BTC to reconcile spend locks.".to_string(),
+                target_asset: WalletAssetTab::Bitcoin,
+                target_sub: Some(BitcoinSubWallet::OnChain),
+            });
+        }
+    }
     #[cfg(feature = "spark")]
     {
         use crate::stores::spark::{SparkWalletStoreStoreExt, SPARK_WALLET};
@@ -495,10 +535,12 @@ pub fn PortfolioOverview(
             section { class: "space-y-3",
                 h2 { class: "text-sm font-bold tracking-tight text-foreground", "Your Currencies" }
 
-                // Bitcoin Grouped Card (Spark + Cashu + NWC + CLINK)
+                // Bitcoin Grouped Card (On-Chain + Spark + Cashu + NWC + CLINK)
                 if !hide_empty
                     || total_btc_sats > 0
                     || !cashu_other_units.is_empty()
+                    || btc_onchain_ready
+                    || btc_onchain_syncing
                     || spark_ready
                     || spark_loading
                     || cashu_ready
@@ -517,7 +559,13 @@ pub fn PortfolioOverview(
                                 }
                                 div { class: "min-w-0",
                                     div { class: "text-sm font-bold text-foreground", "Bitcoin (BTC)" }
-                                    div { class: "text-xs text-muted-foreground", "Spark · Cashu · NWC · CLINK" }
+                                    div { class: "text-xs text-muted-foreground",
+                                        if cfg!(feature = "btc") {
+                                            "On-Chain · Spark · Cashu · NWC · CLINK"
+                                        } else {
+                                            "Spark · Cashu · NWC · CLINK"
+                                        }
+                                    }
                                 }
                             }
                             div { class: "flex items-center gap-2 shrink-0",
@@ -537,6 +585,40 @@ pub fn PortfolioOverview(
 
                         // Compact BTC sub-provider rows
                         div { class: "border-t border-border/60 bg-muted/20 divide-y divide-border/50 text-xs",
+                                {
+                                    #[cfg(feature = "btc")]
+                                    {
+                                        if !hide_empty
+                                            || btc_onchain_sats > 0
+                                            || btc_onchain_ready
+                                            || btc_onchain_syncing
+                                        {
+                                            rsx! {
+                                                button {
+                                                    r#type: "button",
+                                                    class: "w-full px-4 py-2 flex items-center justify-between hover:bg-accent/40 transition cursor-pointer",
+                                                    onclick: move |_| on_select_asset.call((WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::OnChain))),
+                                                    span { class: "text-muted-foreground", "↳ On-Chain (SegWit + NIP-BC)" }
+                                                    span { class: "font-mono font-medium tabular-nums text-foreground",
+                                                        if hide_balances {
+                                                            "••••"
+                                                        } else if btc_onchain_syncing && btc_onchain_sats == 0 {
+                                                            "Syncing…"
+                                                        } else {
+                                                            "{format_sats_exact(btc_onchain_sats)}"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            rsx! {}
+                                        }
+                                    }
+                                    #[cfg(not(feature = "btc"))]
+                                    {
+                                        rsx! {}
+                                    }
+                                }
                                 {
                                     #[cfg(feature = "spark")]
                                     {

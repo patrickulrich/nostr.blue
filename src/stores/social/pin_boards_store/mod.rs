@@ -398,6 +398,11 @@ fn is_video_url(url: &str) -> bool {
         || url.contains("youtu.be")
         || url.contains("vimeo.com")
 }
+fn sanitize_pinboard_image_url(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_string())
+        .filter(|s| crate::utils::validation::is_public_media_url(s))
+}
+
 /// Parse a pinboard event (Kind 30067)
 pub fn parse_pinboard_event(
     event: &NostrEvent,
@@ -428,7 +433,7 @@ pub fn parse_pinboard_event(
     };
     let title = first_tag_value(&event.tags, "title").unwrap_or_else(|| d_tag.clone());
     let description = first_tag_value(&event.tags, "description");
-    let image = first_tag_value(&event.tags, "image");
+    let image = sanitize_pinboard_image_url(first_tag_value(&event.tags, "image"));
     let tags = all_tag_values(&event.tags, "t");
     let kind_hints = parse_board_kind_hints(event);
     let attachments = parse_board_attachments(event);
@@ -517,7 +522,7 @@ pub fn parse_pin_event(event: &NostrEvent) -> Option<Pin> {
         return None;
     };
     let title = first_tag_value(&event.tags, "title");
-    let image = first_tag_value(&event.tags, "image");
+    let image = sanitize_pinboard_image_url(first_tag_value(&event.tags, "image"));
     let geo = parse_pin_geo_hint(event);
     let tags = all_tag_values(&event.tags, "t");
     // Spec requires a d tag on pins; tolerate legacy pins without one.
@@ -547,7 +552,7 @@ pub fn parse_pin_event(event: &NostrEvent) -> Option<Pin> {
 pub(crate) fn extract_event_metadata(event: &NostrEvent, kind: u16) -> PinMetadata {
     let tags = &event.tags;
     let title = first_tag_value(tags, "title");
-    let image = first_tag_value(tags, "image");
+    let image = sanitize_pinboard_image_url(first_tag_value(tags, "image"));
     let summary = first_tag_value(tags, "summary");
     let hashtags: Vec<String> = tags.hashtags().map(str::to_string).collect();
     let inferred = infer_content_type_for_kind(kind, &hashtags);
@@ -797,5 +802,64 @@ mod tests {
             extract_event_metadata(&event, 1).content_type,
             Some(PinContentType::Note)
         );
+    }
+
+    #[test]
+    fn test_parse_pinboard_and_pin_reject_unsafe_or_non_public_image_urls() {
+        let valid_url = "https://cdn.example.com/boards/tokyo.jpg";
+        let valid_board_ev = EventBuilder::new(Kind::Custom(KIND_PINBOARD), "")
+            .tags(vec![
+                Tag::identifier("tokyo"),
+                Tag::custom("title", vec!["Tokyo Trip"]),
+                Tag::custom("image", vec![format!("  {valid_url}  ")]),
+            ])
+            .finalize(&test_keys())
+            .unwrap();
+        let valid_board = parse_pinboard_event(&valid_board_ev, None).expect("board should parse");
+        assert_eq!(valid_board.image.as_deref(), Some(valid_url));
+
+        for rejected in [
+            "file:///etc/passwd",
+            "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'/>",
+            "javascript:alert(1)",
+            "blob:https://example.com/abc",
+            "http://cdn.example.com/plain.jpg",
+            "https://localhost/cover.jpg",
+            "https://127.0.0.1/cover.jpg",
+            "https://[::1]/cover.jpg",
+            "https://192.168.1.10/cover.jpg",
+            "https://user:pass@cdn.example.com/cover.jpg",
+        ] {
+            let board_ev = EventBuilder::new(Kind::Custom(KIND_PINBOARD), "")
+                .tags(vec![
+                    Tag::identifier("trip"),
+                    Tag::custom("title", vec!["Trip"]),
+                    Tag::custom("image", vec![rejected]),
+                ])
+                .finalize(&test_keys())
+                .unwrap();
+            let board = parse_pinboard_event(&board_ev, None).expect("board should parse");
+            assert_eq!(
+                board.image, None,
+                "pinboard image {rejected:?} must be dropped"
+            );
+
+            let pin_ev = EventBuilder::new(Kind::Custom(KIND_PIN), "Pin")
+                .tags(vec![
+                    Tag::identifier(hex_id('e')),
+                    Tag::custom('e', vec![hex_id('f')]),
+                    Tag::custom("image", vec![rejected]),
+                ])
+                .finalize(&test_keys())
+                .unwrap();
+            let pin = parse_pin_event(&pin_ev).expect("pin should parse");
+            assert_eq!(pin.image, None, "pin image {rejected:?} must be dropped");
+
+            let meta = extract_event_metadata(&board_ev, KIND_PINBOARD);
+            assert_eq!(
+                meta.image, None,
+                "extracted metadata image {rejected:?} must be dropped"
+            );
+        }
     }
 }

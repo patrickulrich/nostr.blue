@@ -15,12 +15,13 @@
 use super::catalog::SettingsCategory;
 use super::shell::SettingsShell;
 use crate::components::icons::{
-    AlertTriangleIcon, CheckCircleIcon, GlobeIcon, LockIcon, MailIcon, RadioIcon, RefreshIcon,
-    SearchIcon, ShieldIcon, TrashIcon, XCircleIcon, XIcon,
+    AlertTriangleIcon, CheckCircleIcon, GlobeIcon, LockIcon, MailIcon, PlayIcon, RadioIcon,
+    RefreshIcon, SearchIcon, ShieldIcon, TrashIcon, XCircleIcon, XIcon,
 };
 use crate::components::{
     RelayDisplayName, RelayUrlInput, SettingsSectionCard, SettingsStatusPill, SettingsTone,
 };
+use crate::routes::relay_detail::RelayCheckupPanel;
 use crate::routes::settings::relay_explainers::{section_hint, RelaySectionKind, SectionExplainer};
 use crate::routes::Route;
 use crate::stores::relay::auth_coordinator::{self, PersistedAuthDecision};
@@ -28,6 +29,7 @@ use crate::stores::{auth_store, nostr_client, relay};
 use crate::utils::format_bytes;
 use crate::utils::relay::{build_known_relay_set, normalize_known_relay_url};
 use dioxus::prelude::*;
+use nostrblue_ui::{Modal, ModalAnchor, ModalBody, ModalFooter, ModalSize};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,11 +144,27 @@ fn RelayStatusLine(
 }
 
 #[component]
+fn RunCheckupButton(url: String, mut checkup_relay_url: Signal<Option<String>>) -> Element {
+    rsx! {
+        button {
+            r#type: "button",
+            title: "Run 3-client relay health checkup",
+            aria_label: "Run Checkup",
+            class: "inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-border/70 bg-background hover:bg-accent text-muted-foreground hover:text-foreground text-[11px] font-medium transition cursor-pointer shrink-0",
+            onclick: move |_| checkup_relay_url.set(Some(url.clone())),
+            PlayIcon { class: "w-3 h-3".to_string() }
+            span { class: "hidden sm:inline", "Checkup" }
+        }
+    }
+}
+
+#[component]
 pub fn SettingsRelays() -> Element {
     let auth = auth_store::AUTH_STATE.read();
     let mut active_tab = use_signal(|| RelayTab::Core);
     let mut auth_decisions_tick = use_signal(|| 0u32);
     let mut pool_refresh_tick = use_signal(|| 0u32);
+    let mut checkup_relay_url = use_signal(|| None::<String>);
 
     let mut general_relays = use_signal(|| {
         relay::USER_RELAY_METADATA
@@ -731,6 +749,7 @@ pub fn SettingsRelays() -> Element {
                                                 }
                                             }
                                             div { class: "flex items-center gap-1.5 shrink-0",
+                                                RunCheckupButton { url: url.clone(), checkup_relay_url }
                                                 button {
                                                     r#type: "button",
                                                     title: "Toggle Read (Inbox)",
@@ -825,12 +844,15 @@ pub fn SettingsRelays() -> Element {
                                                     RelayDisplayName { url: url_clone.clone() }
                                                 }
                                             }
-                                            button {
-                                                r#type: "button",
-                                                aria_label: "Remove DM relay",
-                                                class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
-                                                onclick: move |_| remove_dm_relay(index),
-                                                XIcon { class: "w-3.5 h-3.5".to_string() }
+                                            div { class: "flex items-center gap-1.5 shrink-0",
+                                                RunCheckupButton { url: url_clone.clone(), checkup_relay_url }
+                                                button {
+                                                    r#type: "button",
+                                                    aria_label: "Remove DM relay",
+                                                    class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
+                                                    onclick: move |_| remove_dm_relay(index),
+                                                    XIcon { class: "w-3.5 h-3.5".to_string() }
+                                                }
                                             }
                                         }
                                         RelayStatusLine { stats }
@@ -930,12 +952,15 @@ pub fn SettingsRelays() -> Element {
                                                     RelayDisplayName { url: url_clone.clone() }
                                                 }
                                             }
-                                            button {
-                                                r#type: "button",
-                                                aria_label: "Remove search relay",
-                                                class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
-                                                onclick: move |_| remove_search_relay(index),
-                                                XIcon { class: "w-3.5 h-3.5".to_string() }
+                                            div { class: "flex items-center gap-1.5 shrink-0",
+                                                RunCheckupButton { url: url_clone.clone(), checkup_relay_url }
+                                                button {
+                                                    r#type: "button",
+                                                    aria_label: "Remove search relay",
+                                                    class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
+                                                    onclick: move |_| remove_search_relay(index),
+                                                    XIcon { class: "w-3.5 h-3.5".to_string() }
+                                                }
                                             }
                                         }
                                         RelayStatusLine { stats }
@@ -994,12 +1019,15 @@ pub fn SettingsRelays() -> Element {
                                                     RelayDisplayName { url: url_clone.clone() }
                                                 }
                                             }
-                                            button {
-                                                r#type: "button",
-                                                aria_label: "Remove indexer relay",
-                                                class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
-                                                onclick: move |_| remove_indexer_relay(index),
-                                                XIcon { class: "w-3.5 h-3.5".to_string() }
+                                            div { class: "flex items-center gap-1.5 shrink-0",
+                                                RunCheckupButton { url: url_clone.clone(), checkup_relay_url }
+                                                button {
+                                                    r#type: "button",
+                                                    aria_label: "Remove indexer relay",
+                                                    class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
+                                                    onclick: move |_| remove_indexer_relay(index),
+                                                    XIcon { class: "w-3.5 h-3.5".to_string() }
+                                                }
                                             }
                                         }
                                         RelayStatusLine { stats }
@@ -1058,12 +1086,15 @@ pub fn SettingsRelays() -> Element {
                                                     RelayDisplayName { url: url_clone.clone() }
                                                 }
                                             }
-                                            button {
-                                                r#type: "button",
-                                                aria_label: "Remove favorite relay",
-                                                class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
-                                                onclick: move |_| remove_favorite_relay(index),
-                                                XIcon { class: "w-3.5 h-3.5".to_string() }
+                                            div { class: "flex items-center gap-1.5 shrink-0",
+                                                RunCheckupButton { url: url_clone.clone(), checkup_relay_url }
+                                                button {
+                                                    r#type: "button",
+                                                    aria_label: "Remove favorite relay",
+                                                    class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
+                                                    onclick: move |_| remove_favorite_relay(index),
+                                                    XIcon { class: "w-3.5 h-3.5".to_string() }
+                                                }
                                             }
                                         }
                                         RelayStatusLine { stats }
@@ -1116,14 +1147,17 @@ pub fn SettingsRelays() -> Element {
                                         class: "p-3 rounded-xl bg-muted/35 border border-border/60 flex items-center justify-between gap-2",
                                         div { class: "flex items-center gap-2 min-w-0 flex-1",
                                             LockIcon { class: "w-4 h-4 text-violet-500 shrink-0".to_string() }
-                                            RelayDisplayName { url: url_clone }
+                                            RelayDisplayName { url: url_clone.clone() }
                                         }
-                                        button {
-                                            r#type: "button",
-                                            aria_label: "Remove outbox relay",
-                                            class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
-                                            onclick: move |_| remove_outbox_relay(index),
-                                            XIcon { class: "w-3.5 h-3.5".to_string() }
+                                        div { class: "flex items-center gap-1.5 shrink-0",
+                                            RunCheckupButton { url: url_clone, checkup_relay_url }
+                                            button {
+                                                r#type: "button",
+                                                aria_label: "Remove outbox relay",
+                                                class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
+                                                onclick: move |_| remove_outbox_relay(index),
+                                                XIcon { class: "w-3.5 h-3.5".to_string() }
+                                            }
                                         }
                                     }
                                 }
@@ -1171,14 +1205,17 @@ pub fn SettingsRelays() -> Element {
                                         class: "p-3 rounded-xl bg-muted/35 border border-border/60 flex items-center justify-between gap-2",
                                         div { class: "flex items-center gap-2 min-w-0 flex-1",
                                             ShieldIcon { class: "w-4 h-4 text-amber-500 shrink-0".to_string() }
-                                            RelayDisplayName { url: url_clone }
+                                            RelayDisplayName { url: url_clone.clone() }
                                         }
-                                        button {
-                                            r#type: "button",
-                                            aria_label: "Remove proxy relay",
-                                            class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
-                                            onclick: move |_| remove_proxy_relay(index),
-                                            XIcon { class: "w-3.5 h-3.5".to_string() }
+                                        div { class: "flex items-center gap-1.5 shrink-0",
+                                            RunCheckupButton { url: url_clone, checkup_relay_url }
+                                            button {
+                                                r#type: "button",
+                                                aria_label: "Remove proxy relay",
+                                                class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
+                                                onclick: move |_| remove_proxy_relay(index),
+                                                XIcon { class: "w-3.5 h-3.5".to_string() }
+                                            }
                                         }
                                     }
                                 }
@@ -1226,14 +1263,17 @@ pub fn SettingsRelays() -> Element {
                                         class: "p-3 rounded-xl bg-muted/35 border border-border/60 flex items-center justify-between gap-2",
                                         div { class: "flex items-center gap-2 min-w-0 flex-1",
                                             LockIcon { class: "w-4 h-4 text-emerald-500 shrink-0".to_string() }
-                                            RelayDisplayName { url: url_clone }
+                                            RelayDisplayName { url: url_clone.clone() }
                                         }
-                                        button {
-                                            r#type: "button",
-                                            aria_label: "Remove trusted relay",
-                                            class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
-                                            onclick: move |_| remove_trusted_relay(index),
-                                            XIcon { class: "w-3.5 h-3.5".to_string() }
+                                        div { class: "flex items-center gap-1.5 shrink-0",
+                                            RunCheckupButton { url: url_clone, checkup_relay_url }
+                                            button {
+                                                r#type: "button",
+                                                aria_label: "Remove trusted relay",
+                                                class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
+                                                onclick: move |_| remove_trusted_relay(index),
+                                                XIcon { class: "w-3.5 h-3.5".to_string() }
+                                            }
                                         }
                                     }
                                 }
@@ -1303,12 +1343,15 @@ pub fn SettingsRelays() -> Element {
                                                     RelayDisplayName { url: url_clone.clone() }
                                                 }
                                             }
-                                            button {
-                                                r#type: "button",
-                                                aria_label: "Remove broadcast relay",
-                                                class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
-                                                onclick: move |_| remove_broadcast_relay(index),
-                                                XIcon { class: "w-3.5 h-3.5".to_string() }
+                                            div { class: "flex items-center gap-1.5 shrink-0",
+                                                RunCheckupButton { url: url_clone.clone(), checkup_relay_url }
+                                                button {
+                                                    r#type: "button",
+                                                    aria_label: "Remove broadcast relay",
+                                                    class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
+                                                    onclick: move |_| remove_broadcast_relay(index),
+                                                    XIcon { class: "w-3.5 h-3.5".to_string() }
+                                                }
                                             }
                                         }
                                         RelayStatusLine { stats }
@@ -1444,12 +1487,15 @@ pub fn SettingsRelays() -> Element {
                                                     RelayDisplayName { url: url_clone.clone() }
                                                 }
                                             }
-                                            button {
-                                                r#type: "button",
-                                                aria_label: "Remove local relay",
-                                                class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
-                                                onclick: move |_| remove_local_relay(index),
-                                                XIcon { class: "w-3.5 h-3.5".to_string() }
+                                            div { class: "flex items-center gap-1.5 shrink-0",
+                                                RunCheckupButton { url: url_clone.clone(), checkup_relay_url }
+                                                button {
+                                                    r#type: "button",
+                                                    aria_label: "Remove local relay",
+                                                    class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
+                                                    onclick: move |_| remove_local_relay(index),
+                                                    XIcon { class: "w-3.5 h-3.5".to_string() }
+                                                }
                                             }
                                         }
                                         RelayStatusLine { stats }
@@ -1618,7 +1664,7 @@ pub fn SettingsRelays() -> Element {
                                                     RelayDisplayName { url: relay_info.url.clone() }
                                                 }
                                             }
-                                            div { class: "flex items-center gap-1 text-[11px] font-semibold shrink-0",
+                                            div { class: "flex items-center gap-1.5 text-[11px] font-semibold shrink-0",
                                                 if relay_info.has_read {
                                                     span { class: "px-1.5 py-0.5 rounded-md bg-emerald-500/12 text-emerald-700 dark:text-emerald-300", "R" }
                                                 }
@@ -1627,6 +1673,10 @@ pub fn SettingsRelays() -> Element {
                                                 }
                                                 if relay_info.is_gossip {
                                                     span { class: "px-1.5 py-0.5 rounded-md bg-violet-500/12 text-violet-700 dark:text-violet-300", "G" }
+                                                }
+                                                RunCheckupButton {
+                                                    url: relay_info.url.clone(),
+                                                    checkup_relay_url,
                                                 }
                                             }
                                         }
@@ -1687,6 +1737,44 @@ pub fn SettingsRelays() -> Element {
                                 onclick: publish_relay_lists,
                                 if *publishing.read() { "Publishing..." } else { "Publish Relay Lists" }
                             }
+                        }
+                    }
+                }
+            }
+
+            if let Some(target_url) = checkup_relay_url.read().clone() {
+                Modal {
+                    open: true,
+                    title: Some("Relay Health Checkup".to_string()),
+                    size: Some(ModalSize::Xl),
+                    anchor: ModalAnchor::Top,
+                    class: Some("rounded-2xl".to_string()),
+                    on_close: move |_| checkup_relay_url.set(None),
+                    ModalBody {
+                        div { class: "space-y-3",
+                            div { class: "flex items-center justify-between gap-2 flex-wrap text-xs text-muted-foreground",
+                                span { class: "font-mono break-all text-foreground", "{target_url}" }
+                                if can_open_relay_detail(&target_url) {
+                                    Link {
+                                        to: relay_detail_route(&target_url),
+                                        class: "text-blue-600 dark:text-blue-400 hover:underline font-medium shrink-0",
+                                        onclick: move |_| checkup_relay_url.set(None),
+                                        "Open full relay page →"
+                                    }
+                                }
+                            }
+                            RelayCheckupPanel {
+                                relay_url: target_url.clone(),
+                                auto_run: true,
+                            }
+                        }
+                    }
+                    ModalFooter {
+                        button {
+                            r#type: "button",
+                            class: "px-3.5 py-1.5 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer",
+                            onclick: move |_| checkup_relay_url.set(None),
+                            "Close"
                         }
                     }
                 }

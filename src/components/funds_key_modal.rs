@@ -18,7 +18,11 @@ pub fn FundsKeyModal() -> Element {
         return rsx! {};
     }
     rsx! {
-        FundsKeyModalInner {}
+        crate::components::PrivacyLockGate {
+            scope: crate::stores::privacy_lock::LockScope::KeyBackup,
+            label: Some("Key Backup".to_string()),
+            FundsKeyModalInner {}
+        }
     }
 }
 

@@ -852,13 +852,20 @@ fn apply_status_with_options(
     allow_payment_failed_recovery: bool,
     allow_invoice_updated_recovery: bool,
 ) -> Trade {
-    if !is_status_transition_allowed_for_trade_with_options(
+    let is_cashu_escrow = trade
+        .cashu_mint_url
+        .as_deref()
+        .is_some_and(|u| !u.trim().is_empty());
+    if !is_status_transition_allowed_for_trade_with_flags(
         trade.role,
         &trade.kind,
         &trade.status,
         &new_status,
-        allow_payment_failed_recovery,
-        allow_invoice_updated_recovery,
+        StatusTransitionOptions {
+            allow_payment_failed_recovery,
+            allow_invoice_updated_recovery,
+            is_cashu_escrow,
+        },
     ) {
         return trade.clone();
     }
@@ -914,13 +921,29 @@ pub fn is_status_transition_allowed_for_trade_with_recovery(
     )
 }
 
+/// Optional context flags governing protocol-specific recovery transitions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StatusTransitionOptions {
+    /// Permit `Settled | Success → PaymentFailed` (strictly for post-retry DM
+    /// `Action::AddInvoice`).
+    pub allow_payment_failed_recovery: bool,
+    /// Permit `PaymentFailed → Settled` (strictly for `Action::InvoiceUpdated`
+    /// or multi-device sync where the newer snapshot is `Settled` with cleared
+    /// `payment_failed_*`).
+    pub allow_invoice_updated_recovery: bool,
+    /// Trade uses Cashu 2-of-3 escrow (`cashu_mint_url.is_some()`), where
+    /// Track B/D admits `Settled → Dispute` until escrow spend finalizes `Success`.
+    pub is_cashu_escrow: bool,
+}
+
 /// Full kind- and role-aware state-machine transition guard.
 ///
 /// Explicitly enforces non-linear invariants that rank-only ordering gets wrong:
 /// - `Dispute` can NEVER regress to `FiatSent`, `Active`, `CancelPending`, or waiting states.
 /// - `PaymentFailed` can ONLY move to `Settled` via explicit `Action::InvoiceUpdated`
 ///   (`allow_invoice_updated_recovery = true`), or to terminal resolution states.
-/// - `Settled` can NEVER regress to `Dispute` or `CancelPending`.
+/// - `Settled` can NEVER regress to `CancelPending`, and can only move to `Dispute`
+///   on Cashu 2-of-3 escrow trades (`is_cashu_escrow = true`, Track B/D).
 /// - Empty `order_kind` allows either waiting-phase order until Stage 2 populates kind.
 pub fn is_status_transition_allowed_for_trade_with_options(
     role: TradeRole,
@@ -930,18 +953,47 @@ pub fn is_status_transition_allowed_for_trade_with_options(
     allow_payment_failed_recovery: bool,
     allow_invoice_updated_recovery: bool,
 ) -> bool {
+    is_status_transition_allowed_for_trade_with_flags(
+        role,
+        order_kind,
+        current,
+        new_status,
+        StatusTransitionOptions {
+            allow_payment_failed_recovery,
+            allow_invoice_updated_recovery,
+            is_cashu_escrow: false,
+        },
+    )
+}
+
+/// Full kind-, role-, and rail-aware state-machine transition guard.
+pub fn is_status_transition_allowed_for_trade_with_flags(
+    role: TradeRole,
+    order_kind: &str,
+    current: &TradeStatus,
+    new_status: &TradeStatus,
+    opts: StatusTransitionOptions,
+) -> bool {
     if current == new_status {
         return true;
     }
-    if allow_payment_failed_recovery
+    if opts.allow_payment_failed_recovery
         && matches!(current, TradeStatus::Settled | TradeStatus::Success)
         && matches!(new_status, TradeStatus::PaymentFailed)
     {
         return true;
     }
-    if allow_invoice_updated_recovery
+    if opts.allow_invoice_updated_recovery
         && matches!(current, TradeStatus::PaymentFailed)
         && matches!(new_status, TradeStatus::Settled)
+    {
+        return true;
+    }
+    // Cashu Track B/D: in 2-of-3 Cashu escrow mode, a party may open a dispute
+    // from `Settled` (`SettledHoldInvoice`) before the escrow proofs are spent.
+    if opts.is_cashu_escrow
+        && matches!(current, TradeStatus::Settled)
+        && matches!(new_status, TradeStatus::Dispute)
     {
         return true;
     }
@@ -995,8 +1047,8 @@ pub fn is_status_transition_allowed_for_trade_with_options(
                 | TradeStatus::Expired
         );
     }
-    // Never allow out-of-order `Dispute` or `CancelPending` DMs to regress
-    // a trade that has already reached `Settled`.
+    // Never allow out-of-order `Dispute` (non-Cashu) or `CancelPending` DMs to
+    // regress a trade that has already reached `Settled`.
     if matches!(current, TradeStatus::Settled)
         && matches!(new_status, TradeStatus::Dispute | TradeStatus::CancelPending)
     {
@@ -2236,5 +2288,40 @@ pub mod tests {
             decrypt_trades_cache_with_keys(&legacy_ct, &storage_keys, Some(&epoch1_identity))
                 .expect("legacy identity fallback");
         assert_eq!(recovered, sample);
+    }
+
+    #[test]
+    fn test_cashu_track_bd_settled_to_dispute_allowed_only_for_cashu_escrow() {
+        assert!(is_status_transition_allowed_for_trade_with_flags(
+            TradeRole::Taker,
+            "sell",
+            &TradeStatus::Settled,
+            &TradeStatus::Dispute,
+            StatusTransitionOptions {
+                allow_payment_failed_recovery: false,
+                allow_invoice_updated_recovery: false,
+                is_cashu_escrow: true,
+            },
+        ));
+        assert!(!is_status_transition_allowed_for_trade_with_flags(
+            TradeRole::Taker,
+            "sell",
+            &TradeStatus::Settled,
+            &TradeStatus::Dispute,
+            StatusTransitionOptions {
+                allow_payment_failed_recovery: false,
+                allow_invoice_updated_recovery: false,
+                is_cashu_escrow: false,
+            },
+        ));
+
+        let mut cashu_trade = default_test_trade(TradeStatus::Settled);
+        cashu_trade.cashu_mint_url = Some("https://mint.example.com".to_string());
+        let disputed_cashu = apply_status(&cashu_trade, TradeStatus::Dispute);
+        assert_eq!(disputed_cashu.status, TradeStatus::Dispute);
+
+        let ln_trade = default_test_trade(TradeStatus::Settled);
+        let unchanged_ln = apply_status(&ln_trade, TradeStatus::Dispute);
+        assert_eq!(unchanged_ln.status, TradeStatus::Settled);
     }
 }

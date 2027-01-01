@@ -28,10 +28,6 @@ fn expect_ok(result: String) -> Result<(), String> {
     }
 }
 
-pub fn start_nest_notification(title: &str) -> Result<(), String> {
-    expect_ok(call_nest_method("startNestNotification", Some(title))?)
-}
-
 /// Start or update `NestForegroundService` with the active room title, deep-link
 /// `naddr`, and microphone publishing / mute state (upgrades to
 /// `FOREGROUND_SERVICE_TYPE_MICROPHONE | MEDIA_PLAYBACK` when publishing).

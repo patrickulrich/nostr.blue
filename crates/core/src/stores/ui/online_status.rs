@@ -115,6 +115,7 @@ pub async fn setup_online_status() {
                         crate::stores::publish_queue::processor::notify_queue();
                     }
                 } else {
+                    crate::stores::privacy_lock::lock_on_background_if_enabled();
                     // Grace period (30s) before pausing background feed work.
                     let timed_out = {
                         let grace = crate::platform::timer::sleep_ms(30_000).fuse();

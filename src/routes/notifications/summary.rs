@@ -106,6 +106,8 @@ pub fn compute_activity_summary(
         .collect();
 
     let mut summary = ActivitySummary::default();
+    let mut seen_bolt12_hashes = std::collections::HashSet::<String>::new();
+    let mut seen_onchain_txids = std::collections::HashSet::<String>::new();
 
     for notif in items {
         let ts = get_timestamp(notif);
@@ -164,6 +166,48 @@ pub fn compute_activity_summary(
                     if let Some(i) = bucket_idx {
                         buckets[i].zap_count += 1;
                         buckets[i].zap_sats = buckets[i].zap_sats.saturating_add(sats);
+                    }
+                }
+            }
+            NotificationType::Bolt12Zap(ev) => {
+                if let Ok(verified) = nostrblue_protocol::nips::nip_b1::verify_bolt12_zap_event(ev) {
+                    let recipient_ok = my_pubkey.is_none_or(|pk| {
+                        verified.recipient_pubkey.eq_ignore_ascii_case(&pk.to_hex())
+                    });
+                    if recipient_ok
+                        && seen_bolt12_hashes
+                            .insert(verified.payment_hash_hex.to_ascii_lowercase())
+                    {
+                        let sats = verified.amount_msats / 1_000;
+                        if in_period {
+                            summary.zap_count += 1;
+                            summary.zap_sats = summary.zap_sats.saturating_add(sats);
+                        }
+                        if let Some(i) = bucket_idx {
+                            buckets[i].zap_count += 1;
+                            buckets[i].zap_sats = buckets[i].zap_sats.saturating_add(sats);
+                        }
+                    }
+                }
+            }
+            NotificationType::OnchainZap(ev) => {
+                if let Some(verified) =
+                    crate::services::aggregation::OnchainZapVerifier::peek_verified(ev)
+                    && let Some(sats) = verified.status.confirmed_sats()
+                {
+                    let recipient_ok = my_pubkey.is_none_or(|pk| {
+                        verified.recipient_pubkey.eq_ignore_ascii_case(&pk.to_hex())
+                    });
+                    if recipient_ok && seen_onchain_txids.insert(verified.txid.to_ascii_lowercase())
+                    {
+                        if in_period {
+                            summary.zap_count += 1;
+                            summary.zap_sats = summary.zap_sats.saturating_add(sats);
+                        }
+                        if let Some(i) = bucket_idx {
+                            buckets[i].zap_count += 1;
+                            buckets[i].zap_sats = buckets[i].zap_sats.saturating_add(sats);
+                        }
                     }
                 }
             }

@@ -26,6 +26,20 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+/// Maximum future clock skew permitted when reading or writing persisted
+/// per-`(group, relay)` sync cursors (matching MDK's 5-minute skew ceiling).
+pub const MAX_SYNC_CURSOR_FUTURE_SKEW_SECS: u64 = 300;
+
+/// Clamp a sync cursor timestamp to `now_secs + MAX_SYNC_CURSOR_FUTURE_SKEW_SECS`.
+/// When `now_secs == 0` (unspecified clock), returns `ts` unchanged.
+pub fn clamp_sync_cursor_timestamp(ts: u64, now_secs: u64) -> u64 {
+    if now_secs == 0 {
+        ts
+    } else {
+        ts.min(now_secs.saturating_add(MAX_SYNC_CURSOR_FUTURE_SKEW_SECS))
+    }
+}
+
 struct TxFrame {
     saved_account: Option<AccountPartition>,
     saved_groups: BTreeMap<Vec<u8>, Option<GroupPartition>>,
@@ -231,12 +245,14 @@ impl InnerState {
         let Some(frame) = self.tx_stack.pop() else {
             return;
         };
+        // Unconditionally invalidate cached MLS write & peel generations on every
+        // rollback so callers never observe a stale generation across a failed tx.
+        self.mls_write_gen = self.mls_write_gen.wrapping_add(1).max(1);
+        self.past_peel_gen = self.past_peel_gen.wrapping_add(1).max(1);
         let mut invalidated_groups = Vec::new();
         if let Some(account) = frame.saved_account {
             self.account = account;
-            self.mls_write_gen = self.mls_write_gen.wrapping_add(1).max(1);
             self.global_mls_reset_gen = self.global_mls_reset_gen.wrapping_add(1).max(1);
-            self.past_peel_gen = self.past_peel_gen.wrapping_add(1).max(1);
             self.cached_account_openmls = None;
         }
         for (gid, prev) in frame.saved_groups {
@@ -259,7 +275,6 @@ impl InnerState {
                     self.group_anchors.remove(&gid);
                 }
             }
-            self.past_peel_gen = self.past_peel_gen.wrapping_add(1).max(1);
         }
         self.dirty_account = frame.saved_dirty_account;
         self.dirty_groups = frame.saved_dirty_groups;
@@ -280,6 +295,7 @@ impl InnerState {
 #[derive(Clone)]
 pub struct MarmotEngineStorage {
     inner: Arc<Mutex<InnerState>>,
+    unusable: Arc<Mutex<Option<String>>>,
     pub(crate) mls: PartitionedOpenMlsStorage,
 }
 
@@ -292,12 +308,65 @@ impl Default for MarmotEngineStorage {
 impl MarmotEngineStorage {
     pub fn new_empty() -> Self {
         let inner = Arc::new(Mutex::new(InnerState::default()));
-        let mls = PartitionedOpenMlsStorage::new_shared(inner.clone());
-        Self { inner, mls }
+        let unusable = Arc::new(Mutex::new(None));
+        let mls = PartitionedOpenMlsStorage::new_shared(inner.clone(), unusable.clone());
+        Self {
+            inner,
+            unusable,
+            mls,
+        }
+    }
+
+    /// Return the current monotonic `export_seq` counter for this storage handle.
+    pub fn current_export_seq(&self) -> u64 {
+        self.lock().map(|s| s.export_seq).unwrap_or(0)
+    }
+
+    /// Returns `true` if a failed/poisoned rollback permanently latched this
+    /// storage instance unusable.
+    pub fn is_unusable(&self) -> bool {
+        self.unusable
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    fn check_usable(&self) -> StorageResult<()> {
+        if let Some(reason) = self
+            .unusable
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            return Err(StorageError::Backend(format!(
+                "marmot storage marked unusable: {reason}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn latch_unusable(&self, reason: String) {
+        let mut slot = self.unusable.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(reason);
+        }
     }
 
     pub fn from_loaded_partitions(loaded: &LoadedMarmotPartitions) -> StorageResult<Self> {
-        let mut state = InnerState::default();
+        Self::from_loaded_partitions_with_seq(loaded, 0)
+    }
+
+    /// Restore partitions while preserving a monotonic floor `min_export_seq`
+    /// across cross-tab `ReloadPartitions` so newly drained ops can never carry
+    /// a sequence <= already-committed sequences.
+    pub fn from_loaded_partitions_with_seq(
+        loaded: &LoadedMarmotPartitions,
+        min_export_seq: u64,
+    ) -> StorageResult<Self> {
+        let mut state = InnerState {
+            export_seq: min_export_seq,
+            ..InnerState::default()
+        };
         if let Some(acct_b64) = loaded.account_b64.as_deref()
             && !acct_b64.is_empty()
         {
@@ -374,11 +443,17 @@ impl MarmotEngineStorage {
         }
         state.account.next_message_insert_order = min_next_order;
         let inner = Arc::new(Mutex::new(state));
-        let mls = PartitionedOpenMlsStorage::new_shared(inner.clone());
-        Ok(Self { inner, mls })
+        let unusable = Arc::new(Mutex::new(None));
+        let mls = PartitionedOpenMlsStorage::new_shared(inner.clone(), unusable.clone());
+        Ok(Self {
+            inner,
+            unusable,
+            mls,
+        })
     }
 
     pub(crate) fn lock(&self) -> StorageResult<MutexGuard<'_, InnerState>> {
+        self.check_usable()?;
         self.inner
             .lock()
             .map_err(|_| StorageError::Backend("marmot storage mutex poisoned".into()))
@@ -497,12 +572,28 @@ impl MarmotEngineStorage {
     }
 
     pub fn get_group_sync_cursors(&self) -> StorageResult<Vec<(String, String, u64)>> {
+        self.get_group_sync_cursors_clamped(0)
+    }
+
+    /// Return persisted per-`(mls_group_id_hex, relay_url)` sync cursors,
+    /// clamping each value to `now_secs + MAX_SYNC_CURSOR_FUTURE_SKEW_SECS`
+    /// when `now_secs > 0` so future-skewed cursors can never skip real events.
+    pub fn get_group_sync_cursors_clamped(
+        &self,
+        now_secs: u64,
+    ) -> StorageResult<Vec<(String, String, u64)>> {
         let state = self.lock()?;
         Ok(state
             .account
             .group_sync_cursors
             .iter()
-            .map(|((gid, relay), ts)| (gid.clone(), relay.clone(), *ts))
+            .map(|((gid, relay), ts)| {
+                (
+                    gid.clone(),
+                    relay.clone(),
+                    clamp_sync_cursor_timestamp(*ts, now_secs),
+                )
+            })
             .collect())
     }
 
@@ -511,12 +602,44 @@ impl MarmotEngineStorage {
         &self,
         updates: &[(String, String, u64)],
     ) -> StorageResult<bool> {
-        if updates.is_empty() {
-            return Ok(false);
-        }
+        self.update_group_sync_cursors_clamped(updates, 0)
+    }
+
+    /// Advance per-`(mls_group_id_hex, relay_url)` sync cursors clamped to
+    /// `now_secs + MAX_SYNC_CURSOR_FUTURE_SKEW_SECS` (when `now_secs > 0`),
+    /// healing any pre-existing persisted cursor above that ceiling back down.
+    pub fn update_group_sync_cursors_clamped(
+        &self,
+        updates: &[(String, String, u64)],
+        now_secs: u64,
+    ) -> StorageResult<bool> {
         let mut state = self.lock()?;
         state.ensure_writable()?;
+        let ceiling = if now_secs > 0 {
+            now_secs.saturating_add(MAX_SYNC_CURSOR_FUTURE_SKEW_SECS)
+        } else {
+            u64::MAX
+        };
         let mut changed = false;
+
+        // First heal any pre-existing future-skewed persisted cursors.
+        if now_secs > 0 {
+            let poisoned_keys: Vec<(String, String)> = state
+                .account
+                .group_sync_cursors
+                .iter()
+                .filter(|&(_, &v)| v > ceiling)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in poisoned_keys {
+                if !changed {
+                    state.save_account_for_tx();
+                    changed = true;
+                }
+                state.account.group_sync_cursors.insert(key, ceiling);
+            }
+        }
+
         for (gid, relay, ts) in updates {
             let key = (
                 gid.trim().to_ascii_lowercase(),
@@ -525,13 +648,16 @@ impl MarmotEngineStorage {
             if key.0.is_empty() || key.1.is_empty() || *ts == 0 {
                 continue;
             }
+            let clamped_incoming = (*ts).min(ceiling);
             let current = state.account.group_sync_cursors.get(&key).copied().unwrap_or(0);
-            if *ts > current {
+            let clamped_current = current.min(ceiling);
+            let next = clamped_current.max(clamped_incoming);
+            if next != current {
                 if !changed {
                     state.save_account_for_tx();
                     changed = true;
                 }
-                state.account.group_sync_cursors.insert(key, *ts);
+                state.account.group_sync_cursors.insert(key, next);
             }
         }
         if changed {
@@ -868,16 +994,20 @@ impl MarmotEngineStorage {
     ) -> StorageResult<Option<Vec<cgka_traits::engine::OutboundWelcome>>> {
         let mut state = self.lock()?;
         state.ensure_writable()?;
-        let Some(welcomes) = state
+        if !state
             .account
             .staged_external_invite_welcomes
-            .remove(&pending_ref)
-        else {
+            .contains_key(&pending_ref)
+        {
             return Ok(None);
-        };
+        }
         state.save_account_for_tx();
+        let welcomes = state
+            .account
+            .staged_external_invite_welcomes
+            .remove(&pending_ref);
         state.mark_account_dirty();
-        Ok(Some(welcomes))
+        Ok(welcomes)
     }
 
     pub fn remove_staged_external_invite_welcomes(&self, pending_ref: u64) -> StorageResult<()> {
@@ -1129,6 +1259,158 @@ impl MarmotEngineStorage {
             });
         }
         account.peer_pq_key_pins.retain(|_, pins| !pins.is_empty());
+    }
+
+    /// Check selected outbound peer KeyPackages against `0x8011` pins (mirroring
+    /// MDK `storage-sqlite::check_key_package_pq_keys`):
+    /// - First-contact peers carrying `0x8011` are pinned across all their keys
+    ///   in this selection before evaluating conflicts.
+    /// - A KeyPackage whose key is outside its account's pinned set, or that
+    ///   lacks `0x8011` while pinned, is refused (`accepted[i] == false`).
+    /// - Refused keys raise `PeerPqKeyAlertSource::KeyPackage` alerts; a missing
+    ///   `0x8011` raises an alert only when the account has no accepted package.
+    /// - Returns `(accepted_per_package, visible_alerts_changed)`.
+    pub fn check_key_package_pq_keys(
+        &self,
+        packages: &[(String, Option<[u8; 32]>)],
+        now_secs: u64,
+    ) -> StorageResult<(Vec<bool>, bool)> {
+        use nostrblue_protocol::marmot_types::PeerPqKeyAlertSource;
+        const PEER_PQ_KEY_ALERT_CAP: usize = 1024;
+
+        if packages.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+
+        let mut state = self.lock()?;
+        state.ensure_writable()?;
+        state.save_account_for_tx();
+
+        // Pin first contact across all packages in this batch before checking.
+        let mut newly_seen_accounts: BTreeMap<String, BTreeSet<[u8; 32]>> = BTreeMap::new();
+        for (account, hash) in packages {
+            let acc = account.trim().to_ascii_lowercase();
+            let entry = newly_seen_accounts.entry(acc).or_default();
+            if let Some(h) = hash {
+                entry.insert(*h);
+            }
+        }
+        let mut account_dirty = false;
+        for (acc, hashes) in &newly_seen_accounts {
+            if !hashes.is_empty()
+                && state
+                    .account
+                    .peer_pq_key_pins
+                    .get(acc)
+                    .is_none_or(|pins| pins.is_empty())
+            {
+                let pin_list = state.account.peer_pq_key_pins.entry(acc.clone()).or_default();
+                for h in hashes {
+                    pin_list.push(partitions::StoredPeerPqPin {
+                        pq_key_hash: *h,
+                        pinned_at: now_secs,
+                        superseded: false,
+                    });
+                }
+                account_dirty = true;
+            }
+        }
+
+        let accepted: Vec<bool> = packages
+            .iter()
+            .map(|(account, hash)| {
+                let acc = account.trim().to_ascii_lowercase();
+                let Some(pins) = state.account.peer_pq_key_pins.get(&acc) else {
+                    return true;
+                };
+                if pins.is_empty() {
+                    return true;
+                }
+                match hash {
+                    Some(h) => pins.iter().any(|p| p.pq_key_hash == *h),
+                    None => false,
+                }
+            })
+            .collect();
+
+        let usable: BTreeSet<String> = packages
+            .iter()
+            .zip(&accepted)
+            .filter(|(_, ok)| **ok)
+            .map(|((account, _), _)| account.trim().to_ascii_lowercase())
+            .collect();
+
+        let mut alerted: BTreeSet<String> = BTreeSet::new();
+        let mut visible_changed = false;
+
+        for ((account, hash), ok) in packages.iter().zip(&accepted) {
+            let acc = account.trim().to_ascii_lowercase();
+            if !*ok && (hash.is_some() || !usable.contains(&acc)) {
+                alerted.insert(acc.clone());
+                let exists = state.account.peer_pq_key_alerts.iter().any(|a| {
+                    a.account_id_hex == acc
+                        && a.group_id_hex.is_none()
+                        && a.observed_pq_key_hash == *hash
+                });
+                if !exists {
+                    let pinned_latest = state
+                        .account
+                        .peer_pq_key_pins
+                        .get(&acc)
+                        .and_then(|v| v.last())
+                        .map(|p| p.pq_key_hash);
+                    state.account.peer_pq_key_alerts.push(
+                        partitions::StoredPeerPqKeyAlert {
+                            account_id_hex: acc,
+                            observed_pq_key_hash: *hash,
+                            pinned_pq_key_hash: pinned_latest,
+                            group_id_hex: None,
+                            leaf_index: None,
+                            source: PeerPqKeyAlertSource::KeyPackage,
+                            first_seen_at: now_secs,
+                            dismissed: false,
+                        },
+                    );
+                    visible_changed = true;
+                    account_dirty = true;
+                }
+            }
+        }
+
+        for acc in newly_seen_accounts.keys() {
+            let clear_all = !alerted.contains(acc);
+            if !clear_all && !usable.contains(acc) {
+                continue;
+            }
+            let before_len = state.account.peer_pq_key_alerts.len();
+            state.account.peer_pq_key_alerts.retain(|a| {
+                let matches = a.account_id_hex == *acc
+                    && a.group_id_hex.is_none()
+                    && (clear_all || a.observed_pq_key_hash.is_none());
+                if matches && !a.dismissed {
+                    visible_changed = true;
+                }
+                !matches
+            });
+            if state.account.peer_pq_key_alerts.len() != before_len {
+                account_dirty = true;
+            }
+        }
+
+        if state.account.peer_pq_key_alerts.len() > PEER_PQ_KEY_ALERT_CAP {
+            state
+                .account
+                .peer_pq_key_alerts
+                .sort_by_key(|a| (!a.dismissed, a.first_seen_at));
+            let excess = state.account.peer_pq_key_alerts.len() - PEER_PQ_KEY_ALERT_CAP;
+            state.account.peer_pq_key_alerts.drain(0..excess);
+            account_dirty = true;
+        }
+
+        if account_dirty {
+            state.mark_account_dirty();
+        }
+        Ok((accepted, visible_changed))
     }
 
     /// Read-only conflict check against pinned peer `0x8011` keys, used to
@@ -1486,15 +1768,30 @@ impl MarmotEngineStorage {
                 }
                 Ok(value)
             }
-            Ok(Err(err)) => {
-                if let Ok(mut state) = self.lock() {
+            Ok(Err(err)) => match self.inner.lock() {
+                Ok(mut state) => {
                     state.rollback_tx_frame();
+                    Err(err)
                 }
-                Err(err)
-            }
+                Err(_) => {
+                    self.latch_unusable(
+                        "transaction rollback failed after callback error: storage mutex poisoned"
+                            .to_string(),
+                    );
+                    Err(E::from(StorageError::Backend(
+                        "marmot storage marked unusable: rollback failed on poisoned mutex".into(),
+                    )))
+                }
+            },
             Err(panic_payload) => {
-                if let Ok(mut state) = self.lock() {
-                    state.rollback_tx_frame();
+                match self.inner.lock() {
+                    Ok(mut state) => state.rollback_tx_frame(),
+                    Err(_) => {
+                        self.latch_unusable(
+                            "transaction rollback failed after panic: storage mutex poisoned"
+                                .to_string(),
+                        );
+                    }
                 }
                 resume_unwind(panic_payload);
             }
@@ -1783,5 +2080,39 @@ impl StorageProvider for MarmotEngineStorage {
 
     fn backend(&self) -> Backend {
         Backend::Sqlite
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_atomic_latches_unusable_when_rollback_encounters_poisoned_mutex() {
+        let storage = MarmotEngineStorage::new_empty();
+        let inner_clone = storage.inner.clone();
+
+        let err = storage.with_transaction(|s| -> StorageResult<()> {
+            // Poison `inner` from another thread before returning Err so
+            // `run_atomic`'s rollback encounters `Err(PoisonError)`.
+            let _ = std::thread::spawn(move || {
+                let _guard = inner_clone.lock().unwrap();
+                panic!("intentional poison during tx");
+            })
+            .join();
+            let _ = s;
+            Err(StorageError::Backend("trigger rollback".into()))
+        });
+
+        assert!(err.is_err());
+        assert!(
+            storage.is_unusable(),
+            "storage must latch unusable when transaction rollback fails on poisoned mutex"
+        );
+        let follow_up = storage.lock();
+        assert!(
+            matches!(follow_up, Err(StorageError::Backend(ref msg)) if msg.contains("marked unusable")),
+            "all subsequent storage operations must fail with unusable latch error"
+        );
     }
 }

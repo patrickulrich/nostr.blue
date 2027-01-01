@@ -34,6 +34,13 @@ pub struct Nip03OtsRecord {
     pub ots_bytes: Vec<u8>,
 }
 
+/// Pending OpenTimestamps calendar commitment ready for `/timestamp/<hex>` upgrade polling.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OtsPendingCommitment {
+    pub calendar_url: String,
+    pub commitment: Vec<u8>,
+}
+
 /// Result of walking a binary `.ots` proof tree starting from a target event's 32-byte digest.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct OtsProofEvaluation {
@@ -41,6 +48,8 @@ pub struct OtsProofEvaluation {
     pub bitcoin_commitments: Vec<(u64, [u8; 32])>,
     /// Calendar server URIs for pending (not yet upgraded) commitments.
     pub pending_calendars: Vec<String>,
+    /// Pending calendar commitments `(calendar_url, commitment_digest_bytes)` for upgrade polling.
+    pub pending_commitments: Vec<OtsPendingCommitment>,
 }
 
 /// Errors encountered while decoding or verifying an OpenTimestamps proof.
@@ -57,6 +66,7 @@ pub enum OtsError {
     MerkleRootMismatch,
     BlockHashMismatch,
     InvalidProofOfWork,
+    NotYetConfirmed,
 }
 
 impl std::fmt::Display for OtsError {
@@ -73,6 +83,7 @@ impl std::fmt::Display for OtsError {
             Self::MerkleRootMismatch => f.write_str("Computed OTS root does not match Bitcoin block Merkle root"),
             Self::BlockHashMismatch => f.write_str("Bitcoin block header hash does not match expected block hash"),
             Self::InvalidProofOfWork => f.write_str("Bitcoin block header does not satisfy compact nBits PoW target"),
+            Self::NotYetConfirmed => f.write_str("Calendar response does not yet contain a Bitcoin block attestation"),
         }
     }
 }
@@ -138,14 +149,132 @@ pub fn evaluate_ots_proof(
     }
     let mut eval = OtsProofEvaluation::default();
     let mut op_count = 0usize;
+    let mut path_ops = Vec::new();
+    let mut paths = PathRecorder::default();
     walk_timestamp(
         &mut reader,
         expected_event_id.to_vec(),
         &mut eval,
         &mut op_count,
         0,
+        &mut path_ops,
+        &mut paths,
     )?;
     Ok(eval)
+}
+
+/// Upgrade a pending `.ots` proof using the raw timestamp operations returned by
+/// `GET <calendar_url>/timestamp/<hex(commitment)>`, emitting a clean NIP-03
+/// compliant binary `.ots` file containing **only** a single confirmed Bitcoin
+/// block attestation and zero pending calendar references.
+pub fn upgrade_ots_proof_with_calendar_response(
+    pending_ots: &[u8],
+    expected_event_id: &[u8; 32],
+    calendar_url: &str,
+    commitment: &[u8],
+    upgraded_tail_ops: &[u8],
+) -> Result<Vec<u8>, OtsError> {
+    let mut reader = SliceReader::new(pending_ots);
+    let magic = reader.read_exact(OTS_HEADER_MAGIC.len())?;
+    if magic != OTS_HEADER_MAGIC {
+        return Err(OtsError::InvalidMagic);
+    }
+    let version = reader.read_varuint()?;
+    if version != 1 {
+        return Err(OtsError::UnsupportedVersion(version));
+    }
+    let hash_op = reader.read_u8()?;
+    if hash_op != 0x08 {
+        return Err(OtsError::UnsupportedDigestOp(hash_op));
+    }
+    let file_digest = reader.read_exact(32)?;
+    if file_digest != expected_event_id {
+        return Err(OtsError::DigestMismatch);
+    }
+    let mut pending_eval = OtsProofEvaluation::default();
+    let mut op_count = 0usize;
+    let mut prefix_buf = Vec::new();
+    let mut pending_paths = PathRecorder::default();
+    walk_timestamp(
+        &mut reader,
+        expected_event_id.to_vec(),
+        &mut pending_eval,
+        &mut op_count,
+        0,
+        &mut prefix_buf,
+        &mut pending_paths,
+    )?;
+
+    let target_cal = calendar_url.trim().trim_end_matches('/');
+    let prefix_ops = pending_paths
+        .pending_paths
+        .into_iter()
+        .find(|(uri, commit, _)| {
+            uri.trim().trim_end_matches('/').eq_ignore_ascii_case(target_cal)
+                && commit.as_slice() == commitment
+        })
+        .map(|(_, _, ops)| ops)
+        .ok_or(OtsError::DigestMismatch)?;
+
+    let mut tail_reader = SliceReader::new(upgraded_tail_ops);
+    let mut tail_eval = OtsProofEvaluation::default();
+    let mut tail_ops_count = 0usize;
+    let mut tail_buf = Vec::new();
+    let mut tail_paths = PathRecorder::default();
+    walk_timestamp(
+        &mut tail_reader,
+        commitment.to_vec(),
+        &mut tail_eval,
+        &mut tail_ops_count,
+        0,
+        &mut tail_buf,
+        &mut tail_paths,
+    )?;
+
+    let (block_height, tail_ops) = tail_paths
+        .bitcoin_paths
+        .into_iter()
+        .next()
+        .ok_or(OtsError::NotYetConfirmed)?;
+
+    let mut btc_payload = Vec::new();
+    write_varuint(&mut btc_payload, block_height);
+
+    let mut single_path_ops =
+        Vec::with_capacity(prefix_ops.len() + tail_ops.len() + 16 + btc_payload.len());
+    single_path_ops.extend_from_slice(&prefix_ops);
+    single_path_ops.extend_from_slice(&tail_ops);
+    single_path_ops.push(0x00);
+    single_path_ops.extend_from_slice(&ATTESTATION_BITCOIN_TAG);
+    write_varuint(&mut single_path_ops, btc_payload.len() as u64);
+    single_path_ops.extend_from_slice(&btc_payload);
+
+    let upgraded = wrap_calendar_response_as_ots(expected_event_id, &single_path_ops);
+    let check = evaluate_ots_proof(&upgraded, expected_event_id)?;
+    if check.bitcoin_commitments.is_empty() || !check.pending_calendars.is_empty() {
+        return Err(OtsError::NotYetConfirmed);
+    }
+    Ok(upgraded)
+}
+
+fn write_varuint(buf: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let mut byte = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            byte |= 0x80;
+        }
+        buf.push(byte);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+#[derive(Default)]
+struct PathRecorder {
+    pending_paths: Vec<(String, Vec<u8>, Vec<u8>)>,
+    bitcoin_paths: Vec<(u64, Vec<u8>)>,
 }
 
 /// Decode Bitcoin compact `nBits` into a 32-byte big-endian Proof-of-Work target.
@@ -249,6 +378,8 @@ fn walk_timestamp(
     eval: &mut OtsProofEvaluation,
     op_count: &mut usize,
     fork_depth: usize,
+    path_ops: &mut Vec<u8>,
+    paths: &mut PathRecorder,
 ) -> Result<(), OtsError> {
     if fork_depth > MAX_FORK_DEPTH {
         return Err(OtsError::LimitExceeded("max fork depth"));
@@ -268,7 +399,16 @@ fn walk_timestamp(
                 return Err(OtsError::LimitExceeded("max operation count"));
             }
             // Fork: read one branch recursively (incrementing fork depth), then loop for next sibling.
-            walk_timestamp(reader, msg.clone(), eval, op_count, fork_depth + 1)?;
+            let mut branch_ops = path_ops.clone();
+            walk_timestamp(
+                reader,
+                msg.clone(),
+                eval,
+                op_count,
+                fork_depth + 1,
+                &mut branch_ops,
+                paths,
+            )?;
             tag = reader.read_u8()?;
         }
 
@@ -279,10 +419,8 @@ fn walk_timestamp(
             }
             // Attestation leaf
             let att_tag = reader.read_exact(8)?;
-            let payload_len = reader.read_varuint()? as usize;
-            if payload_len > MAX_MSG_LEN {
-                return Err(OtsError::LimitExceeded("attestation payload too large"));
-            }
+            let payload_len =
+                reader.read_bounded_len(MAX_MSG_LEN, "attestation payload too large")?;
             let payload = reader.read_exact(payload_len)?;
             let mut att_reader = SliceReader::new(payload);
             if att_tag == ATTESTATION_BITCOIN_TAG {
@@ -299,18 +437,35 @@ fn walk_timestamp(
                         .any(|&(h, r)| h == block_height && r == root)
                     {
                         eval.bitcoin_commitments.push((block_height, root));
+                        paths.bitcoin_paths.push((block_height, path_ops.clone()));
                     }
                 }
             } else if att_tag == ATTESTATION_PENDING_TAG {
-                let uri_len = att_reader.read_varuint()? as usize;
-                if uri_len <= MAX_MSG_LEN
-                    && let Ok(uri_bytes) = att_reader.read_exact(uri_len)
+                let uri_len =
+                    att_reader.read_bounded_len(MAX_MSG_LEN, "pending calendar uri too large")?;
+                if let Ok(uri_bytes) = att_reader.read_exact(uri_len)
                     && let Ok(uri) = std::str::from_utf8(uri_bytes)
                     && crate::validation::is_valid_http_url(uri)
-                    && eval.pending_calendars.len() < MAX_PENDING_CALENDARS
-                    && !eval.pending_calendars.iter().any(|u| u == uri)
                 {
-                    eval.pending_calendars.push(uri.to_string());
+                    if eval.pending_calendars.len() < MAX_PENDING_CALENDARS
+                        && !eval.pending_calendars.iter().any(|u| u == uri)
+                    {
+                        eval.pending_calendars.push(uri.to_string());
+                    }
+                    if eval.pending_commitments.len() < MAX_PENDING_CALENDARS
+                        && !eval
+                            .pending_commitments
+                            .iter()
+                            .any(|c| c.calendar_url == uri && c.commitment == msg)
+                    {
+                        eval.pending_commitments.push(OtsPendingCommitment {
+                            calendar_url: uri.to_string(),
+                            commitment: msg.clone(),
+                        });
+                        paths
+                            .pending_paths
+                            .push((uri.to_string(), msg.clone(), path_ops.clone()));
+                    }
                 }
             }
             return Ok(());
@@ -321,6 +476,7 @@ fn walk_timestamp(
             return Err(OtsError::LimitExceeded("max operation count"));
         }
 
+        let op_start = reader.pos - 1;
         msg = match tag {
             // Append
             0xf0 => {
@@ -365,6 +521,7 @@ fn walk_timestamp(
             0x08 => sha256::Hash::hash(&msg).to_byte_array().to_vec(),
             other => return Err(OtsError::UnsupportedOpcode(other)),
         };
+        path_ops.extend_from_slice(&reader.data[op_start..reader.pos]);
     }
 }
 
@@ -412,11 +569,16 @@ impl<'a> SliceReader<'a> {
         }
     }
 
-    fn read_varbytes(&mut self) -> Result<&'a [u8], OtsError> {
-        let len = self.read_varuint()? as usize;
-        if len > MAX_MSG_LEN {
-            return Err(OtsError::LimitExceeded("varbytes length"));
+    fn read_bounded_len(&mut self, max: usize, label: &'static str) -> Result<usize, OtsError> {
+        let raw = self.read_varuint()?;
+        if raw > max as u64 {
+            return Err(OtsError::LimitExceeded(label));
         }
+        usize::try_from(raw).map_err(|_| OtsError::LimitExceeded(label))
+    }
+
+    fn read_varbytes(&mut self) -> Result<&'a [u8], OtsError> {
+        let len = self.read_bounded_len(MAX_MSG_LEN, "varbytes length")?;
         self.read_exact(len)
     }
 }
@@ -424,20 +586,6 @@ impl<'a> SliceReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn write_varuint(buf: &mut Vec<u8>, mut v: u64) {
-        loop {
-            let mut byte = (v & 0x7f) as u8;
-            v >>= 7;
-            if v != 0 {
-                byte |= 0x80;
-            }
-            buf.push(byte);
-            if v == 0 {
-                break;
-            }
-        }
-    }
 
     #[test]
     fn verifies_synthetic_ots_proof_against_80_byte_bitcoin_header() {
@@ -543,6 +691,137 @@ mod tests {
         assert_eq!(
             evaluate_ots_proof(&ots_file, &wrong_id),
             Err(OtsError::DigestMismatch)
+        );
+    }
+
+    #[test]
+    fn rejects_64bit_varuint_lengths_exceeding_u32_max_without_truncation() {
+        let event_id = [0x11u8; 32];
+        // Value 0x1_0000_0010 would silently truncate to 16 on 32-bit wasm32 if cast via `as usize`.
+        let huge_len: u64 = 0x1_0000_0010;
+
+        // 1. Attestation payload length > MAX_MSG_LEN (and > u32::MAX)
+        let mut att_ops = Vec::new();
+        att_ops.push(0x00);
+        att_ops.extend_from_slice(&ATTESTATION_BITCOIN_TAG);
+        write_varuint(&mut att_ops, huge_len);
+        att_ops.extend_from_slice(&[0u8; 16]);
+        let att_ots = wrap_calendar_response_as_ots(&event_id, &att_ops);
+        assert!(matches!(
+            evaluate_ots_proof(&att_ots, &event_id),
+            Err(OtsError::LimitExceeded(_))
+        ));
+
+        // 2. Pending calendar URI length > MAX_MSG_LEN (and > u32::MAX)
+        let mut uri_payload = Vec::new();
+        write_varuint(&mut uri_payload, huge_len);
+        uri_payload.extend_from_slice(b"https://a.test!!");
+        let mut uri_ops = Vec::new();
+        uri_ops.push(0x00);
+        uri_ops.extend_from_slice(&ATTESTATION_PENDING_TAG);
+        write_varuint(&mut uri_ops, uri_payload.len() as u64);
+        uri_ops.extend_from_slice(&uri_payload);
+        let uri_ots = wrap_calendar_response_as_ots(&event_id, &uri_ops);
+        assert!(matches!(
+            evaluate_ots_proof(&uri_ots, &event_id),
+            Err(OtsError::LimitExceeded(_))
+        ));
+
+        // 3. Append (0xf0) and Prepend (0xf1) varbytes length > MAX_MSG_LEN (and > u32::MAX)
+        for op in [0xf0u8, 0xf1u8] {
+            let mut vb_ops = Vec::new();
+            vb_ops.push(op);
+            write_varuint(&mut vb_ops, huge_len);
+            vb_ops.extend_from_slice(&[0xaa; 16]);
+            let vb_ots = wrap_calendar_response_as_ots(&event_id, &vb_ops);
+            assert!(
+                matches!(
+                    evaluate_ots_proof(&vb_ots, &event_id),
+                    Err(OtsError::LimitExceeded(_))
+                ),
+                "op 0x{op:02x} must reject 64-bit length overflow"
+            );
+        }
+    }
+
+    #[test]
+    fn upgrades_pending_calendar_proof_into_single_confirmed_bitcoin_ots() {
+        let event_id = [0x33u8; 32];
+        let cal_url = "https://a.pool.opentimestamps.org";
+        let salt1 = b"cal-nonce";
+        let salt2 = b"btc-merkle-sibling";
+
+        // Commitment = SHA256(event_id || salt1)
+        let mut step1 = event_id.to_vec();
+        step1.extend_from_slice(salt1);
+        let commitment: [u8; 32] = sha256::Hash::hash(&step1).to_byte_array();
+
+        // Final Merkle root = SHA256(salt2 || commitment)
+        let mut step2 = salt2.to_vec();
+        step2.extend_from_slice(&commitment);
+        let expected_root: [u8; 32] = sha256::Hash::hash(&step2).to_byte_array();
+
+        // Pending proof returned by POST /digest
+        let mut pending_ops = Vec::new();
+        pending_ops.push(0xf0); // Append salt1
+        write_varuint(&mut pending_ops, salt1.len() as u64);
+        pending_ops.extend_from_slice(salt1);
+        pending_ops.push(0x08); // SHA-256
+        pending_ops.push(0x00);
+        pending_ops.extend_from_slice(&ATTESTATION_PENDING_TAG);
+        let mut pending_payload = Vec::new();
+        write_varuint(&mut pending_payload, cal_url.len() as u64);
+        pending_payload.extend_from_slice(cal_url.as_bytes());
+        write_varuint(&mut pending_ops, pending_payload.len() as u64);
+        pending_ops.extend_from_slice(&pending_payload);
+
+        let pending_ots = wrap_calendar_response_as_ots(&event_id, &pending_ops);
+        let eval_pending = evaluate_ots_proof(&pending_ots, &event_id).expect("valid pending proof");
+        assert!(eval_pending.bitcoin_commitments.is_empty());
+        assert_eq!(eval_pending.pending_commitments.len(), 1);
+        assert_eq!(eval_pending.pending_commitments[0].calendar_url, cal_url);
+        assert_eq!(
+            eval_pending.pending_commitments[0].commitment.as_slice(),
+            &commitment
+        );
+
+        // Calendar response returned by GET /timestamp/<hex(commitment)>
+        // Include a fork with an extra pending branch to confirm upgrade strips pending branches.
+        let mut tail_ops = Vec::new();
+        tail_ops.push(0xf1); // Prepend salt2
+        write_varuint(&mut tail_ops, salt2.len() as u64);
+        tail_ops.extend_from_slice(salt2);
+        tail_ops.push(0x08); // SHA-256
+        tail_ops.push(0xff); // Fork
+        // Branch 1: stray pending attestation
+        tail_ops.push(0x00);
+        tail_ops.extend_from_slice(&ATTESTATION_PENDING_TAG);
+        write_varuint(&mut tail_ops, pending_payload.len() as u64);
+        tail_ops.extend_from_slice(&pending_payload);
+        // Branch 2: confirmed Bitcoin block 860_000
+        tail_ops.push(0x00);
+        tail_ops.extend_from_slice(&ATTESTATION_BITCOIN_TAG);
+        let mut btc_payload = Vec::new();
+        write_varuint(&mut btc_payload, 860_000);
+        write_varuint(&mut tail_ops, btc_payload.len() as u64);
+        tail_ops.extend_from_slice(&btc_payload);
+
+        let upgraded_ots = upgrade_ots_proof_with_calendar_response(
+            &pending_ots,
+            &event_id,
+            cal_url,
+            &commitment,
+            &tail_ops,
+        )
+        .expect("upgrades pending proof");
+
+        let eval_upgraded =
+            evaluate_ots_proof(&upgraded_ots, &event_id).expect("valid upgraded proof");
+        assert!(eval_upgraded.pending_calendars.is_empty());
+        assert!(eval_upgraded.pending_commitments.is_empty());
+        assert_eq!(
+            eval_upgraded.bitcoin_commitments,
+            vec![(860_000, expected_root)]
         );
     }
 }

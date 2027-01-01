@@ -293,7 +293,7 @@ fn update_local_state_after_swap(
             created_at: now_secs(),
         });
         let new_balance =
-            super::signals::atomic_token_replace(preserved_tokens, event_ids_to_delete)?;
+            super::internal::replace_mint_tokens_atomically(preserved_tokens, event_ids_to_delete)?;
         super::proofs::rebuild_proof_event_map();
         register_proofs_in_event_map(new_event_id, output_proofs);
         log::info!(
@@ -302,7 +302,7 @@ fn update_local_state_after_swap(
         );
     } else {
         let new_balance =
-            super::signals::atomic_token_replace(preserved_tokens, event_ids_to_delete)?;
+            super::internal::replace_mint_tokens_atomically(preserved_tokens, event_ids_to_delete)?;
         super::proofs::rebuild_proof_event_map();
         log::info!(
             "Local state updated after swap (0 unspent remaining). Balance: {} sats",

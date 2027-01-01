@@ -507,8 +507,9 @@ pub async fn claim_deposit(
             ClaimDeferredReason::MaxFeeExceeded {
                 required_fee_sats,
                 max_fee_sats,
-            } => Err(SparkError::Sdk(format!(
-                "Claim deferred: required fee ({required_fee_sats} sats) exceeds ceiling ({max_fee_sats} sats)"
+            } => Err(SparkError::Sdk(crate::models::format_claim_deferred_max_fee(
+                required_fee_sats,
+                max_fee_sats,
             ))),
             ClaimDeferredReason::NoEarlyClaimAvailable => Ok(
                 "Waiting for additional confirmations before automatic maturity claim.".to_string(),

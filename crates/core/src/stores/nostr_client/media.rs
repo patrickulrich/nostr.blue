@@ -4,7 +4,9 @@
 use super::fetching::get_client;
 use super::signals::HAS_SIGNER;
 use super::types::{detect_mime_type, detect_video_mime_type, PublishResult};
-use crate::utils::video_kinds::{VIDEO_HORIZONTAL_ADDR, VIDEO_VERTICAL_ADDR};
+use crate::utils::video_kinds::{
+    VideoSegment, VIDEO_HORIZONTAL, VIDEO_HORIZONTAL_ADDR, VIDEO_VERTICAL, VIDEO_VERTICAL_ADDR,
+};
 use dioxus::prelude::ReadableExt;
 use nostr_sdk::prelude::*;
 /// Extract root event information from a reply event (NIP-10/NIP-22)
@@ -115,6 +117,11 @@ pub struct PicturePublishParams {
     pub geohash: Option<String>,
     /// Optional tagged people (`p` tags, 64-char hex pubkeys).
     pub tagged_pubkeys: Vec<String>,
+    /// Optional per-image `annotate-user` coordinate pins keyed by image URL.
+    pub image_annotations:
+        std::collections::HashMap<String, Vec<crate::utils::nip68::PhotoUserAnnotation>>,
+    /// Optional media host service identifier (emitted as `service <name>` in `imeta`).
+    pub image_service: Option<String>,
     pub options: super::publish_options::PublishOptions,
 }
 
@@ -149,9 +156,11 @@ pub async fn publish_picture_moment(
     if let Some(ref title) = trimmed_title {
         tags.push(Tag::custom("title", vec![title.clone()]));
     }
-    let (cleaned_urls, media_tags) = build_picture_moment_media_tags(
+    let (cleaned_urls, media_tags) = build_picture_moment_media_tags_with_extras(
         &params.image_urls,
         crate::stores::media::imeta::peek_imeta_fields_for,
+        &params.image_annotations,
+        params.image_service.as_deref(),
     )?;
     tags.extend(media_tags);
     if let Some(loc) = params
@@ -168,6 +177,13 @@ pub async fn publish_picture_moment(
     for pk_hex in &params.tagged_pubkeys {
         if let Ok(pk) = PublicKey::parse(pk_hex) {
             tags.push(Tag::public_key(pk));
+        }
+    }
+    for anns in params.image_annotations.values() {
+        for ann in anns {
+            if let Ok(pk) = PublicKey::parse(&ann.pubkey) {
+                tags.push(Tag::public_key(pk));
+            }
         }
     }
     for hashtag in super::publish_options::normalize_hashtags(params.hashtags.clone()) {
@@ -459,63 +475,79 @@ fn story_title(caption: &str) -> String {
     }
     "Story".to_string()
 }
-/// Publish a video post as addressable event (Kind 34235 for landscape, Kind 34236 for portrait)
-/// with full [`PublishOptions`] support (NIP-36 CW, NIP-70 protected, NIP-57 zap splits, promote-to-feed).
-pub async fn publish_video_with_options(
-    title: String,
-    description: String,
-    video_url: String,
-    thumbnail_url: String,
-    hashtags: Vec<String>,
-    is_portrait: bool,
-    options: super::publish_options::PublishOptions,
-) -> std::result::Result<PublishResult, String> {
-    let _client = get_client().ok_or("Client not initialized")?;
-    if !*HAS_SIGNER.read() {
-        return Err("No signer attached. Cannot publish events.".to_string());
-    }
-    let video_url = video_url.trim();
-    if video_url.is_empty() {
-        return Err("Video URL is required".to_string());
-    }
-    nostr::types::url::Url::parse(video_url).map_err(|e| format!("Invalid video URL: {}", e))?;
-    let thumbnail_url = thumbnail_url.trim();
-    if !thumbnail_url.is_empty() {
-        nostr::types::url::Url::parse(thumbnail_url).map_err(|e| format!("Invalid thumbnail URL: {}", e))?;
-    }
-    if title.trim().is_empty() {
-        return Err("Title is required".to_string());
-    }
-    let kind = if is_portrait {
-        VIDEO_VERTICAL_ADDR
+/// Format a positive video duration as a clean float string for NIP-71 `imeta`
+/// `duration <secs>` (always retaining at least one decimal place, e.g. `"6.0"`, `"14.5"`).
+fn format_video_imeta_duration(secs: f64) -> String {
+    let rounded = (secs * 1000.0).round() / 1000.0;
+    let formatted = format!("{rounded:.3}");
+    let trimmed = formatted.trim_end_matches('0');
+    if trimmed.ends_with('.') {
+        format!("{trimmed}0")
     } else {
-        VIDEO_HORIZONTAL_ADDR
-    };
-    log::info!("Publishing addressable video (kind {}): {}", kind, title);
+        trimmed.to_string()
+    }
+}
+
+/// Build the kind, optional `d`-tag identifier, and full tag list for a NIP-71
+/// video publish. Pure helper so regular (`21`/`22`) vs addressable (`34235`/`34236`),
+/// float `imeta` duration, NIP-31 `alt`, and `segment` chapters are directly unit-testable.
+#[allow(clippy::too_many_arguments)]
+fn build_video_publish_tags(
+    title: &str,
+    description: &str,
+    video_url: &str,
+    thumbnail_url: &str,
+    hashtags: &[String],
+    is_portrait: bool,
+    addressable: bool,
+    segments: &[VideoSegment],
+    options: &super::publish_options::PublishOptions,
+    registered_duration: Option<f64>,
+    registered_imeta_fields: Option<Vec<String>>,
+    published_secs: u64,
+    timestamp_ms: u64,
+) -> (u16, Option<String>, Vec<nostr::event::Tag>) {
     use nostr::event::Tag;
 
-    let timestamp_ms = crate::platform::timestamp::now_millis();
-    let published_secs = crate::platform::timestamp::now_secs();
-    let slug = crate::utils::slugify(&title);
-    let identifier = format!("{}-{}", slug, timestamp_ms);
+    let kind = match (is_portrait, addressable) {
+        (true, false) => VIDEO_VERTICAL,
+        (false, false) => VIDEO_HORIZONTAL,
+        (true, true) => VIDEO_VERTICAL_ADDR,
+        (false, true) => VIDEO_HORIZONTAL_ADDR,
+    };
 
-    let mut tags = vec![
-        Tag::identifier(identifier.clone()),
-        Tag::custom("title", vec![title.clone()]),
-        Tag::custom("published_at", vec![published_secs.to_string()]),
-    ];
+    let mut tags: Vec<Tag> = Vec::new();
+    let identifier = if addressable {
+        let slug = crate::utils::slugify(title);
+        let id = format!("{slug}-{timestamp_ms}");
+        tags.push(Tag::identifier(id.clone()));
+        Some(id)
+    } else {
+        None
+    };
 
-    let registered_meta = crate::stores::media::imeta::peek_attachment(video_url);
-    if let Some(dur) = registered_meta
-        .as_ref()
-        .and_then(|m| m.duration)
-        .filter(|d| d.is_finite() && *d > 0.0)
-    {
+    tags.push(Tag::custom("title", vec![title.to_string()]));
+    tags.push(Tag::custom("published_at", vec![published_secs.to_string()]));
+
+    let valid_duration = registered_duration.filter(|d| d.is_finite() && *d > 0.0);
+    if let Some(dur) = valid_duration {
         tags.push(Tag::custom("duration", vec![format!("{}", dur.round() as u64)]));
     }
 
-    let mut imeta_fields = crate::stores::media::imeta::peek_imeta_fields_for(video_url)
-        .unwrap_or_else(|| vec![format!("url {}", video_url)]);
+    // NIP-31 human-readable `alt` summary tag for clients that do not render NIP-71 kinds.
+    let alt_prefix = if is_portrait { "Short video" } else { "Video" };
+    let alt_summary = {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            alt_prefix.to_string()
+        } else {
+            format!("{alt_prefix}: {trimmed}")
+        }
+    };
+    tags.push(Tag::custom("alt", vec![alt_summary]));
+
+    let mut imeta_fields =
+        registered_imeta_fields.unwrap_or_else(|| vec![format!("url {}", video_url)]);
     let has_field = |fields: &[String], key: &str| {
         let prefix = format!("{key} ");
         fields.iter().any(|f| f.starts_with(&prefix))
@@ -542,27 +574,108 @@ pub async fn publish_video_with_options(
         }
     };
     if !has_field(&imeta_fields, "m")
-        && let Some(mime) = video_mime {
-            imeta_fields.push(format!("m {}", mime));
-        }
+        && let Some(mime) = video_mime
+    {
+        imeta_fields.push(format!("m {}", mime));
+    }
     if !has_field(&imeta_fields, "x")
-        && let Some(hash) = nostr_blossom::bud03::extract_sha256(video_url) {
-            imeta_fields.push(format!("x {}", hash));
-        }
+        && let Some(hash) = nostr_blossom::bud03::extract_sha256(video_url)
+    {
+        imeta_fields.push(format!("x {}", hash));
+    }
+    if let Some(dur) = valid_duration {
+        imeta_fields.retain(|f| !f.starts_with("duration "));
+        imeta_fields.push(format!("duration {}", format_video_imeta_duration(dur)));
+    }
     // Reconcile cover thumbnail with user's final `thumbnail_url` choice.
     imeta_fields.retain(|f| !f.starts_with("image "));
     if !thumbnail_url.is_empty() {
         imeta_fields.push(format!("image {}", thumbnail_url));
     }
     tags.push(Tag::custom("imeta", imeta_fields));
-    for hashtag in super::publish_options::normalize_hashtags(hashtags.clone()) {
+
+    for seg in segments {
+        if seg.start_secs.is_finite()
+            && seg.end_secs.is_finite()
+            && seg.start_secs >= 0.0
+            && seg.end_secs >= seg.start_secs
+            && !seg.title.trim().is_empty()
+        {
+            tags.push(seg.to_tag());
+        }
+    }
+
+    for hashtag in super::publish_options::normalize_hashtags(hashtags.to_vec()) {
         tags.push(Tag::hashtag(hashtag));
     }
-    tags.extend(super::publish_options::extract_text_enrichment_tags(&description));
+    tags.extend(super::publish_options::extract_text_enrichment_tags(
+        description,
+    ));
     tags.extend(options.to_nostr_tags());
     super::publish_options::dedupe_p_tags(&mut tags);
-    let content = description;
-    let builder = nostr::event::EventBuilder::new(nostr::event::Kind::from(kind), content).tags(tags);
+
+    (kind, identifier, tags)
+}
+
+/// Publish a NIP-71 video post: regular Kind `21` (landscape) / Kind `22` (portrait)
+/// by default, or opt-in addressable Kind `34235` / `34236` when `addressable` is `true`,
+/// with float `duration` in `imeta`, NIP-31 `alt`, optional `segment` chapters, and full
+/// [`PublishOptions`] support (NIP-36 CW, NIP-70 protected, NIP-57 zap splits, promote-to-feed).
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_video_with_options(
+    title: String,
+    description: String,
+    video_url: String,
+    thumbnail_url: String,
+    hashtags: Vec<String>,
+    is_portrait: bool,
+    addressable: bool,
+    segments: Vec<VideoSegment>,
+    options: super::publish_options::PublishOptions,
+) -> std::result::Result<PublishResult, String> {
+    let _client = get_client().ok_or("Client not initialized")?;
+    if !*HAS_SIGNER.read() {
+        return Err("No signer attached. Cannot publish events.".to_string());
+    }
+    let video_url = video_url.trim();
+    if video_url.is_empty() {
+        return Err("Video URL is required".to_string());
+    }
+    nostr::types::url::Url::parse(video_url).map_err(|e| format!("Invalid video URL: {}", e))?;
+    let thumbnail_url = thumbnail_url.trim();
+    if !thumbnail_url.is_empty() {
+        nostr::types::url::Url::parse(thumbnail_url)
+            .map_err(|e| format!("Invalid thumbnail URL: {}", e))?;
+    }
+    if title.trim().is_empty() {
+        return Err("Title is required".to_string());
+    }
+
+    let timestamp_ms = crate::platform::timestamp::now_millis();
+    let published_secs = crate::platform::timestamp::now_secs();
+    let registered_meta = crate::stores::media::imeta::peek_attachment(video_url);
+    let registered_duration = registered_meta.as_ref().and_then(|m| m.duration);
+    let registered_imeta = crate::stores::media::imeta::peek_imeta_fields_for(video_url);
+
+    let (kind, identifier, tags) = build_video_publish_tags(
+        &title,
+        &description,
+        video_url,
+        thumbnail_url,
+        &hashtags,
+        is_portrait,
+        addressable,
+        &segments,
+        &options,
+        registered_duration,
+        registered_imeta,
+        published_secs,
+        timestamp_ms,
+    );
+    log::info!("Publishing NIP-71 video (kind {}): {}", kind, title);
+
+    let builder =
+        nostr::event::EventBuilder::new(nostr::event::Kind::from(kind), description).tags(tags);
     let (queue_id, event) = crate::stores::publish_queue::enqueue_builder_tracked(
         builder,
         crate::stores::publish_queue::types::QueueEventType::Media,
@@ -572,12 +685,23 @@ pub async fn publish_video_with_options(
     crate::stores::media::imeta::clear_attachments_except(video_url);
     let event_id = event.id.to_hex();
     if options.promote_to_feed {
-        let coord = nostr::nips::nip01::Coordinate::new(nostr::event::Kind::from(kind), event.pubkey)
-            .identifier(identifier.clone());
-        if let Ok(naddr) = nostr::nips::nip19::Nip19Coordinate::new(coord, Vec::<RelayUrl>::new()).to_bech32() {
+        let bech_opt = if let Some(ref d_id) = identifier {
+            let coord =
+                nostr::nips::nip01::Coordinate::new(nostr::event::Kind::from(kind), event.pubkey)
+                    .identifier(d_id.clone());
+            nostr::nips::nip19::Nip19Coordinate::new(coord, Vec::<RelayUrl>::new())
+                .to_bech32()
+                .ok()
+        } else {
+            nostr::nips::nip19::Nip19Event::new(event.id)
+                .author(event.pubkey)
+                .to_bech32()
+                .ok()
+        };
+        if let Some(bech) = bech_opt {
             let _ = super::publish_options::promote_event_to_feed(
                 &title,
-                &naddr,
+                &bech,
                 &hashtags,
                 options.content_warning.clone(),
             )
@@ -585,7 +709,17 @@ pub async fn publish_video_with_options(
         }
     }
     let result = PublishResult::queued_with_event(queue_id, event);
-    log::info!("Video '{}' queued: {} (d-tag: {})", title, event_id, identifier);
+    if let Some(ref d_id) = identifier {
+        log::info!(
+            "Video '{}' queued: {} (kind {}, d-tag: {})",
+            title,
+            event_id,
+            kind,
+            d_id
+        );
+    } else {
+        log::info!("Video '{}' queued: {} (kind {})", title, event_id, kind);
+    }
     Ok(result)
 }
 /// Publish a voice message (Kind 1222) with optional Nostr metadata
@@ -775,9 +909,26 @@ fn is_valid_http_media_url(candidate: &str) -> bool {
 ///
 /// Refuses invalid/non-HTTP(S) URLs, `imeta` tags lacking a valid `url` field,
 /// and bare NIP-92 `imeta` tags that carry only a `url` with no metadata.
+#[cfg(test)]
 fn build_picture_moment_media_tags<F>(
     image_urls: &[String],
     lookup_imeta: F,
+) -> std::result::Result<(Vec<String>, Vec<nostr::event::Tag>), String>
+where
+    F: Fn(&str) -> Option<Vec<String>>,
+{
+    let empty_anns = std::collections::HashMap::new();
+    build_picture_moment_media_tags_with_extras(image_urls, lookup_imeta, &empty_anns, None)
+}
+
+fn build_picture_moment_media_tags_with_extras<F>(
+    image_urls: &[String],
+    lookup_imeta: F,
+    image_annotations: &std::collections::HashMap<
+        String,
+        Vec<crate::utils::nip68::PhotoUserAnnotation>,
+    >,
+    image_service: Option<&str>,
 ) -> std::result::Result<(Vec<String>, Vec<nostr::event::Tag>), String>
 where
     F: Fn(&str) -> Option<Vec<String>>,
@@ -788,6 +939,7 @@ where
     let mut tags: Vec<Tag> = Vec::new();
     let mut seen_mimes: Vec<String> = Vec::new();
     let mut seen_hashes: Vec<String> = Vec::new();
+    let clean_service = image_service.map(str::trim).filter(|s| !s.is_empty());
 
     for raw_url in image_urls {
         let url = raw_url.trim();
@@ -827,6 +979,21 @@ where
             && let Some(hash) = nostr_blossom::bud03::extract_sha256(url)
         {
             imeta_fields.push(format!("x {}", hash));
+        }
+        if field_value(&imeta_fields, "service").is_none()
+            && let Some(svc) = clean_service
+        {
+            imeta_fields.push(format!("service {}", svc));
+        }
+        if let Some(anns) = image_annotations.get(url) {
+            for ann in anns {
+                if let Some(encoded) = ann.to_imeta_value() {
+                    let field = format!("annotate-user {}", encoded);
+                    if !imeta_fields.contains(&field) {
+                        imeta_fields.push(field);
+                    }
+                }
+            }
         }
 
         let has_metadata_field = imeta_fields.iter().any(|f| {
@@ -914,6 +1081,197 @@ mod picture_moment_tag_tests {
 
         let bad_scheme = vec!["javascript:alert(1)".to_string()];
         assert!(build_picture_moment_media_tags(&bad_scheme, |_| None).is_err());
+    }
+
+    #[test]
+    fn emits_annotate_user_size_and_service_in_picture_imeta() {
+        use super::build_picture_moment_media_tags_with_extras;
+        use crate::utils::nip68::PhotoUserAnnotation;
+        let url = "https://cdn.example/portrait.jpg".to_string();
+        let pk = "11".repeat(32);
+        let mut anns = std::collections::HashMap::new();
+        anns.insert(
+            url.clone(),
+            vec![PhotoUserAnnotation {
+                pubkey: pk.clone(),
+                x: 0.4,
+                y: 0.6,
+            }],
+        );
+        let (_, tags) = build_picture_moment_media_tags_with_extras(
+            std::slice::from_ref(&url),
+            |u| {
+                Some(vec![
+                    format!("url {u}"),
+                    "m image/jpeg".to_string(),
+                    "size 204800".to_string(),
+                ])
+            },
+            &anns,
+            Some("blossom"),
+        )
+        .expect("valid tags");
+        let imeta = tags
+            .iter()
+            .find(|t| t.kind() == "imeta")
+            .expect("imeta tag")
+            .as_slice();
+        assert!(imeta.iter().any(|f| f == "size 204800"));
+        assert!(imeta.iter().any(|f| f == "service blossom"));
+        assert!(imeta
+            .iter()
+            .any(|f| f == &format!("annotate-user {pk}:0.4:0.6")));
+    }
+
+    #[test]
+    fn video_publish_tags_default_to_regular_kinds_and_support_addressable_and_chapters() {
+        use dioxus::prelude::*;
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
+        use super::build_video_publish_tags;
+        use crate::stores::nostr_client::PublishOptions;
+        use crate::utils::video_kinds::{
+            VideoSegment, VIDEO_HORIZONTAL, VIDEO_HORIZONTAL_ADDR, VIDEO_VERTICAL,
+            VIDEO_VERTICAL_ADDR,
+        };
+
+        let segs = vec![
+            VideoSegment {
+                start_secs: 0.0,
+                end_secs: 30.0,
+                title: "Intro".to_string(),
+                thumbnail: None,
+            },
+            VideoSegment {
+                start_secs: 30.0,
+                end_secs: 95.5,
+                title: "Demo".to_string(),
+                thumbnail: Some("https://cdn.example/ch2.jpg".to_string()),
+            },
+        ];
+
+        // Default regular landscape (kind 21): no `d` tag, float duration in imeta, NIP-31 alt, chapters.
+        let (kind, id, tags) = build_video_publish_tags(
+            "Nostr Demo",
+            "Walkthrough",
+            "https://cdn.example/demo.mp4",
+            "https://cdn.example/thumb.jpg",
+            &["nostr".to_string()],
+            false,
+            false,
+            &segs,
+            &PublishOptions::default(),
+            Some(95.5),
+            None,
+            1_750_000_000,
+            1_750_000_000_123,
+        );
+        assert_eq!(kind, VIDEO_HORIZONTAL);
+        assert!(id.is_none());
+        assert!(!tags.iter().any(|t| t.kind() == "d"));
+        assert_eq!(
+            tags.iter().find(|t| t.kind() == "duration").and_then(|t| t.content()),
+            Some("96")
+        );
+        assert_eq!(
+            tags.iter().find(|t| t.kind() == "alt").and_then(|t| t.content()),
+            Some("Video: Nostr Demo")
+        );
+        let imeta = tags
+            .iter()
+            .find(|t| t.kind() == "imeta")
+            .expect("imeta")
+            .as_slice();
+        assert!(imeta.iter().any(|f| f == "duration 95.5"));
+        let seg_tags: Vec<&[String]> = tags
+            .iter()
+            .filter(|t| t.kind() == "segment")
+            .map(|t| t.as_slice())
+            .collect();
+        assert_eq!(seg_tags.len(), 2);
+        assert_eq!(seg_tags[0], &["segment", "00:00:00.000", "00:00:30.000", "Intro"]);
+        assert_eq!(
+            seg_tags[1],
+            &[
+                "segment",
+                "00:00:30.000",
+                "00:01:35.500",
+                "Demo",
+                "https://cdn.example/ch2.jpg",
+            ]
+        );
+
+        // Default regular short/vertical (kind 22)
+        let (short_kind, short_id, short_tags) = build_video_publish_tags(
+            "Quick Clip",
+            "",
+            "https://cdn.example/short.mp4",
+            "",
+            &[],
+            true,
+            false,
+            &[],
+            &PublishOptions::default(),
+            Some(6.0),
+            None,
+            1_750_000_000,
+            1_750_000_000_456,
+        );
+        assert_eq!(short_kind, VIDEO_VERTICAL);
+        assert!(short_id.is_none());
+        assert!(!short_tags.iter().any(|t| t.kind() == "d"));
+        assert_eq!(
+            short_tags.iter().find(|t| t.kind() == "alt").and_then(|t| t.content()),
+            Some("Short video: Quick Clip")
+        );
+        let short_imeta = short_tags
+            .iter()
+            .find(|t| t.kind() == "imeta")
+            .expect("imeta")
+            .as_slice();
+        assert!(short_imeta.iter().any(|f| f == "duration 6.0"));
+
+        // Opt-in addressable (kind 34235 / 34236) includes `d` tag.
+        let (addr_h_kind, addr_h_id, addr_h_tags) = build_video_publish_tags(
+            "Editable Talk",
+            "",
+            "https://cdn.example/talk.mp4",
+            "",
+            &[],
+            false,
+            true,
+            &[],
+            &PublishOptions::default(),
+            None,
+            None,
+            1_750_000_000,
+            1_750_000_000_789,
+        );
+        assert_eq!(addr_h_kind, VIDEO_HORIZONTAL_ADDR);
+        assert!(addr_h_id.is_some());
+        assert!(addr_h_tags.iter().any(|t| t.kind() == "d"));
+
+        let (addr_v_kind, addr_v_id, addr_v_tags) = build_video_publish_tags(
+            "Editable Short",
+            "",
+            "https://cdn.example/clip.mp4",
+            "",
+            &[],
+            true,
+            true,
+            &[],
+            &PublishOptions::default(),
+            None,
+            None,
+            1_750_000_000,
+            1_750_000_000_999,
+        );
+        assert_eq!(addr_v_kind, VIDEO_VERTICAL_ADDR);
+        assert!(addr_v_id.is_some());
+        assert!(addr_v_tags.iter().any(|t| t.kind() == "d"));
+        });
     }
 }
 

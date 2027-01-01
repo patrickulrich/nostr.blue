@@ -87,13 +87,13 @@ pub async fn open_payment_uri(uri: &str) -> Result<(), String> {
     #[cfg(feature = "web")]
     {
         let window = web_sys::window().ok_or_else(|| "No window".to_string())?;
-        let opened = window
+        // Per the WHATWG HTML Living Standard, `window.open(..., "noopener,noreferrer")`
+        // always returns `null` (`Ok(None)` in `web-sys`) even when the browser launches
+        // the URI handler or opens a tab; treat `Ok(_)` as handed off and only fail on `Err`.
+        window
             .open_with_url_and_target_and_features(uri, "_blank", "noopener,noreferrer")
-            .map_err(|e| format!("Failed to open payment URI: {e:?}"))?;
-        if opened.is_none() {
-            return Err("no_handler".to_string());
-        }
-        Ok(())
+            .map(|_| ())
+            .map_err(|e| format!("Failed to open payment URI: {e:?}"))
     }
 
     #[cfg(feature = "desktop")]

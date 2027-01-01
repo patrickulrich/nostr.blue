@@ -806,13 +806,16 @@ pub async fn remove_group_from_user_list(
 }
 
 pub async fn add_group_relay_server(relay_url: &str) -> std::result::Result<String, String> {
+    let session_gen = crate::stores::auth_store::session_generation();
     let trimmed = relay_url.trim();
     if !trimmed.starts_with("wss://") && !trimmed.starts_with("ws://") {
         return Err("Relay URL must start with wss:// or ws://".to_string());
     }
     let normalized = normalize_group_relay_url(trimmed);
     let id = publish_groups_list(ListMutation::add(Tag::custom("r", [normalized.clone()]))).await?;
-    if dioxus::core::Runtime::try_current().is_some() {
+    if crate::stores::auth_store::session_current(session_gen)
+        && dioxus::core::Runtime::try_current().is_some()
+    {
         let mut servers = USER_GROUP_RELAYS.write();
         if !servers
             .iter()

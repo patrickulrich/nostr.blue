@@ -66,6 +66,7 @@ fn build_quran_track(
             ayah: ayah.number_in_surah,
         },
         is_podcast: true,
+        stop_at_end: true,
     }
 }
 
@@ -95,7 +96,6 @@ fn play_quran_surah_from_ayah(
         .collect();
     let target = queue[idx].clone();
     if let Some(port) = lifecycle::playback_port() {
-        port.set_stop_at_end(true);
         if idx == 0 {
             port.play_or_toggle(target, Some(queue), Some(0));
         } else {

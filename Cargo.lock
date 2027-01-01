@@ -834,8 +834,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "90dbd31c98227229239363921e60fcf5e558e43ec69094d46fc4996f08d1d5bc"
 dependencies = [
  "bitcoin_hashes 0.14.101",
- "rand 0.7.3",
- "rand_core 0.5.1",
+ "rand 0.8.8",
+ "rand_core 0.6.4",
  "serde",
  "unicode-normalization",
  "zeroize",
@@ -1074,7 +1074,7 @@ dependencies = [
  "platform-utils",
  "prost",
  "regex-lite",
- "reqwest",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "spark",
@@ -1362,6 +1362,7 @@ dependencies = [
  "getrandom 0.4.4",
  "js-sys",
  "regex",
+ "reqwest 0.13.5",
  "rustls",
  "rustls-webpki",
  "serde",
@@ -2855,7 +2856,7 @@ dependencies = [
  "js-sys",
  "mime",
  "pin-project",
- "reqwest",
+ "reqwest 0.12.28",
  "rustversion",
  "send_wrapper",
  "serde",
@@ -3171,7 +3172,7 @@ version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab8ecd87370524b461f8557c119c405552c396ed91fc0a8eec68679eab26f94a"
 dependencies = [
- "libloading 0.7.4",
+ "libloading 0.8.9",
 ]
 
 [[package]]
@@ -7357,7 +7358,7 @@ dependencies = [
  "log",
  "nostr",
  "opaquerr",
- "reqwest",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "wasm-bindgen",
@@ -7570,7 +7571,7 @@ dependencies = [
  "qrcode",
  "rand 0.8.8",
  "regex",
- "reqwest",
+ "reqwest 0.12.28",
  "rqrr",
  "rschess",
  "rusqlite",
@@ -7617,7 +7618,7 @@ dependencies = [
  "nostrblue-shared-ui",
  "nostrblue-ui",
  "regex",
- "reqwest",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tokio",
@@ -7655,7 +7656,7 @@ dependencies = [
  "nwc",
  "rand 0.8.8",
  "regex",
- "reqwest",
+ "reqwest 0.12.28",
  "rusqlite",
  "serde",
  "serde_json",
@@ -7692,6 +7693,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "nostrblue-btc"
+version = "0.8.24"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bech32 0.12.0",
+ "bip39",
+ "bitcoin",
+ "blake3",
+ "chacha20poly1305 0.10.1",
+ "getrandom 0.2.17",
+ "getrandom 0.4.4",
+ "hex",
+ "rand 0.8.8",
+ "reqwest 0.12.28",
+ "secp256k1 0.30.0",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "thiserror 2.0.20",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "nostrblue-cashu-engine"
 version = "0.8.24"
 dependencies = [
@@ -7700,6 +7726,7 @@ dependencies = [
  "bitcoin",
  "cdk",
  "cdk-common",
+ "cdk-http-client",
  "cdk-redb",
  "futures",
  "getrandom 0.2.17",
@@ -7761,7 +7788,7 @@ dependencies = [
  "nostrblue-shared-ui",
  "nostrblue-ui",
  "regex",
- "reqwest",
+ "reqwest 0.12.28",
  "serde",
  "serde-wasm-bindgen",
  "serde_json",
@@ -7818,7 +7845,7 @@ dependencies = [
  "nwc",
  "rand 0.8.8",
  "regex",
- "reqwest",
+ "reqwest 0.12.28",
  "rusqlite",
  "secp256k1 0.30.0",
  "serde",
@@ -7863,7 +7890,7 @@ dependencies = [
  "nostrblue-shared-ui",
  "nostrblue-ui",
  "rand 0.8.8",
- "reqwest",
+ "reqwest 0.12.28",
  "rusqlite",
  "serde",
  "serde_json",
@@ -7954,7 +7981,7 @@ dependencies = [
  "openmls",
  "openmls_basic_credential",
  "openmls_traits",
- "reqwest",
+ "reqwest 0.12.28",
  "rmp-serde",
  "rusqlite",
  "serde",
@@ -8100,7 +8127,7 @@ dependencies = [
  "nostr-sdk",
  "nostrblue-protocol",
  "notify-rust",
- "reqwest",
+ "reqwest 0.12.28",
  "rfd",
  "scrypt",
  "serde",
@@ -8140,6 +8167,7 @@ dependencies = [
  "nostr",
  "nostr-blossom",
  "pulldown-cmark",
+ "pulldown-latex",
  "rand 0.8.8",
  "regex",
  "secp256k1 0.30.0",
@@ -8195,7 +8223,7 @@ dependencies = [
  "nostrblue-protocol",
  "quick-xml 0.42.0",
  "rand 0.8.8",
- "reqwest",
+ "reqwest 0.12.28",
  "rusqlite",
  "scrypt",
  "serde",
@@ -8391,6 +8419,7 @@ dependencies = [
  "nostr-blossom",
  "nostr-sdk",
  "nostrblue-bch",
+ "nostrblue-btc",
  "nostrblue-cashu-engine",
  "nostrblue-core",
  "nostrblue-icons",
@@ -8402,7 +8431,7 @@ dependencies = [
  "nostrblue-ui",
  "qrcode",
  "rand 0.8.8",
- "reqwest",
+ "reqwest 0.12.28",
  "secp256k1 0.30.0",
  "serde",
  "serde_json",
@@ -9406,7 +9435,7 @@ dependencies = [
  "hyper-util",
  "macros",
  "mime",
- "reqwest",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
@@ -9832,6 +9861,15 @@ name = "pulldown-cmark-escape"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "007d8adb5ddab6f8e3f491ac63566a7d5002cc7ed73901f72057943fa71ae1ae"
+
+[[package]]
+name = "pulldown-latex"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1cf850381ae0dbb131f36e31d6090f55363d079ab3e518ad0323b9cb6a96d115"
+dependencies = [
+ "bumpalo",
+]
 
 [[package]]
 name = "pulp"
@@ -10360,6 +10398,43 @@ dependencies = [
  "wasm-streams",
  "web-sys",
  "webpki-roots 1.0.11",
+]
+
+[[package]]
+name = "reqwest"
+version = "0.13.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "futures-core",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "js-sys",
+ "log",
+ "percent-encoding",
+ "pin-project-lite",
+ "rustls",
+ "rustls-pki-types",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sync_wrapper",
+ "tokio",
+ "tokio-rustls",
+ "tower 0.5.3",
+ "tower-http",
+ "tower-service",
+ "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]
@@ -11828,7 +11903,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",

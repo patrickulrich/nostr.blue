@@ -1189,7 +1189,7 @@ pub fn persist_provider_state(
     pending_provider_save_snapshot.set(Some(next_state.clone()));
     pending_provider_save_min_event_id.set(
         PROVIDER_STATE_SAVE_EVENT
-            .read()
+            .peek()
             .as_ref()
             .map(|event| event.event_id)
             .unwrap_or(0),
@@ -1208,7 +1208,7 @@ pub fn persist_selected_model(
     pending_provider_save_min_event_id: Signal<u64>,
     pending_provider_save_action: Signal<PendingProviderSaveAction>,
 ) {
-    let mut next_state = provider_state.read().clone();
+    let mut next_state = provider_state.peek().clone();
     next_state
         .selected_model_by_provider
         .insert(provider_id, model_id);

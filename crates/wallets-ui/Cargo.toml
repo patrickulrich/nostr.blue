@@ -8,7 +8,7 @@ description = "Self-custodial multi-asset wallet UI, stores, and payment rails (
 license = "MIT"
 
 [features]
-default = ["web", "cashu", "scruple", "bch", "spark"]
+default = ["web", "cashu", "scruple", "bch", "btc", "spark"]
 cashu = [
     "nostr/nip60",
     "nostrblue-protocol/cashu",
@@ -36,6 +36,14 @@ bch_native = [
     "dep:nostrblue-bch",
     "dep:tokio-tungstenite",
     "dep:tokio-socks",
+]
+btc = [
+    "nostrblue-core/btc",
+    "nostrblue-shared-ui/btc",
+]
+btc_native = [
+    "btc",
+    "dep:nostrblue-btc",
 ]
 spark = [
     "dep:nostrblue-spark",
@@ -104,6 +112,7 @@ nostrblue-ui = { path = "../ui" }
 
 nostrblue-scruple = { path = "../scruple", default-features = false, optional = true }
 nostrblue-bch = { path = "../bch", optional = true }
+nostrblue-btc = { path = "../btc", optional = true }
 nostrblue-spark = { path = "../spark", optional = true }
 nostrblue-cashu-engine = { path = "../cashu-engine", default-features = false, features = ["native"], optional = true }
 

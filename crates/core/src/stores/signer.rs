@@ -502,6 +502,117 @@ pub fn get_signer() -> Option<SignerType> {
     CURRENT_SIGNER.read().clone()
 }
 
+/// Capability level for signing BIP-174 PSBTs (e.g. NIP-BC Taproot spends/sweeps)
+/// with the active Nostr identity signer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PsbtSigningCapability {
+    /// Active signer holds local `Keys` (`nsec`) and can sign Taproot inputs directly.
+    LocalKey,
+    /// Active signer is a NIP-55 external Android signer supporting `sign_psbt`.
+    ExternalNip55,
+    /// Active signer (NIP-07 browser extension, NIP-46 remote signer, or read-only/unauthenticated)
+    /// does not expose local key material or NIP-55 PSBT signing; export the unsigned PSBT instead.
+    WatchOnly,
+}
+
+fn psbt_signing_capability_for(signer: Option<&SignerType>) -> PsbtSigningCapability {
+    match signer {
+        Some(SignerType::Keys(_)) => PsbtSigningCapability::LocalKey,
+        #[cfg(feature = "mobile_platform")]
+        Some(SignerType::AndroidSigner(_)) => PsbtSigningCapability::ExternalNip55,
+        #[cfg(target_family = "wasm")]
+        Some(SignerType::BrowserExtension(_)) => PsbtSigningCapability::WatchOnly,
+        Some(SignerType::NostrConnect(_)) | None => PsbtSigningCapability::WatchOnly,
+    }
+}
+
+/// Determine how the currently active Nostr signer can sign NIP-BC Taproot PSBTs.
+pub fn psbt_signing_capability() -> PsbtSigningCapability {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return PsbtSigningCapability::WatchOnly;
+    }
+    let signer = get_signer();
+    psbt_signing_capability_for(signer.as_ref())
+}
+
+#[cfg(feature = "btc")]
+fn export_local_nostr_secret_key_from_signer(
+    signer: Option<&SignerType>,
+) -> Result<zeroize::Zeroizing<[u8; 32]>, String> {
+    match signer {
+        Some(SignerType::Keys(keys)) => Ok(zeroize::Zeroizing::new(
+            keys.secret_key().to_secret_bytes(),
+        )),
+        #[cfg(feature = "mobile_platform")]
+        Some(SignerType::AndroidSigner(_)) => Err(
+            "Active signer is a NIP-55 external Android signer; use external PSBT signing instead of local key export"
+                .to_string(),
+        ),
+        #[cfg(target_family = "wasm")]
+        Some(SignerType::BrowserExtension(_)) => Err(
+            "Active signer is a NIP-07 browser extension (watch-only for NIP-BC); export the unsigned PSBT instead"
+                .to_string(),
+        ),
+        Some(SignerType::NostrConnect(_)) => Err(
+            "Active signer is a NIP-46 remote signer (watch-only for NIP-BC); export the unsigned PSBT instead"
+                .to_string(),
+        ),
+        None => Err("No active local Nostr signer available for NIP-BC signing".to_string()),
+    }
+}
+
+/// Export the active local Nostr secret key (`nsec`) wrapped in [`zeroize::Zeroizing`]
+/// strictly for local NIP-BC BIP-341 Taproot (`bc1p...`) signing/sweeping.
+///
+/// Succeeds ONLY when the active signer holds local `Keys`; returns an explicit error
+/// for external signers (NIP-07, NIP-46, NIP-55) and read-only/unauthenticated sessions
+/// so raw secret key bytes are never exposed outside local-key signing.
+#[cfg(feature = "btc")]
+pub fn export_local_nostr_secret_key_for_nipbc() -> Result<zeroize::Zeroizing<[u8; 32]>, String> {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return Err("No active local Nostr signer available for NIP-BC signing".to_string());
+    }
+    let signer_guard = CURRENT_SIGNER.peek();
+    export_local_nostr_secret_key_from_signer(signer_guard.as_ref())
+}
+
+/// Sign a BIP-174 PSBT via an external signer (NIP-55 external Android signer).
+///
+/// On non-Android builds or when the active signer is not a NIP-55 external Android
+/// signer, returns an explicit error instructing the caller to export the unsigned PSBT
+/// instead.
+pub async fn sign_psbt_via_external_signer(psbt: &str) -> Result<String, String> {
+    #[cfg(feature = "mobile_platform")]
+    {
+        if dioxus::core::Runtime::try_current().is_none() {
+            return Err(
+                "External PSBT signing is unavailable without an active NIP-55 external Android signer session; export the unsigned PSBT instead"
+                    .to_string(),
+            );
+        }
+        // Clone the `Arc<Nip55Signer>` and release the signal borrow before awaiting IPC.
+        let android_signer = match CURRENT_SIGNER.peek().as_ref() {
+            Some(SignerType::AndroidSigner(signer)) => Some(signer.clone()),
+            _ => None,
+        };
+        if let Some(signer) = android_signer {
+            return signer.sign_psbt(psbt).await.map_err(|e| e.to_string());
+        }
+        Err(
+            "External PSBT signing requires an active NIP-55 external Android signer; export the unsigned PSBT instead"
+                .to_string(),
+        )
+    }
+    #[cfg(not(feature = "mobile_platform"))]
+    {
+        let _ = psbt;
+        Err(
+            "External PSBT signing is only supported with a NIP-55 external Android signer; export the unsigned PSBT instead"
+                .to_string(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -719,5 +830,68 @@ mod tests {
             unwrap_gift_wrap(&sender.inner, &self_wrap).await.unwrap().rumor.content,
             "group hello"
         );
+    }
+
+    #[test]
+    fn psbt_signing_capability_classifies_signer_variants() {
+        assert_eq!(
+            psbt_signing_capability_for(None),
+            PsbtSigningCapability::WatchOnly
+        );
+        assert_eq!(
+            psbt_signing_capability(),
+            PsbtSigningCapability::WatchOnly
+        );
+
+        let keys = Keys::generate();
+        assert_eq!(
+            psbt_signing_capability_for(Some(&SignerType::Keys(keys))),
+            PsbtSigningCapability::LocalKey
+        );
+
+        #[cfg(feature = "mobile_platform")]
+        {
+            let nip55 = Arc::new(Nip55Signer::new(
+                Keys::generate().public_key(),
+                Nip55Signer::default_package().to_string(),
+            ));
+            assert_eq!(
+                psbt_signing_capability_for(Some(&SignerType::AndroidSigner(nip55))),
+                PsbtSigningCapability::ExternalNip55
+            );
+        }
+    }
+
+    #[cfg(feature = "btc")]
+    #[test]
+    fn export_local_nostr_secret_key_for_nipbc_only_allows_local_keys() {
+        let keys = Keys::generate();
+        let expected = keys.secret_key().to_secret_bytes();
+        let exported = export_local_nostr_secret_key_from_signer(Some(&SignerType::Keys(keys)))
+            .expect("local Keys must export secret bytes for NIP-BC");
+        assert_eq!(*exported, expected);
+
+        assert!(export_local_nostr_secret_key_from_signer(None).is_err());
+        assert!(export_local_nostr_secret_key_for_nipbc().is_err());
+
+        #[cfg(feature = "mobile_platform")]
+        {
+            let nip55 = Arc::new(Nip55Signer::new(
+                Keys::generate().public_key(),
+                Nip55Signer::default_package().to_string(),
+            ));
+            let err =
+                export_local_nostr_secret_key_from_signer(Some(&SignerType::AndroidSigner(nip55)))
+                    .expect_err("NIP-55 external Android signer must never export local nsec");
+            assert!(err.contains("NIP-55"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sign_psbt_via_external_signer_errors_when_unavailable() {
+        let err = sign_psbt_via_external_signer("cHNidP8=")
+            .await
+            .expect_err("external PSBT signing must error without an active NIP-55 session");
+        assert!(err.contains("unsigned PSBT"), "{err}");
     }
 }

@@ -699,7 +699,8 @@ pub async fn load_interlinear_chapter(
 
 /// Load cached STEPBible Lexicon entry for a Strong's number (e.g. `G3056`, `H0430`).
 pub async fn load_lexicon_entry(strongs: &str) -> Result<LexiconEntry, String> {
-    let key = bible_api::normalize_strongs_id(strongs).unwrap_or_else(|| strongs.to_string());
+    let key = bible_api::normalize_strongs_id(strongs)
+        .ok_or_else(|| format!("Invalid Strong's identifier: {strongs}"))?;
     if let Some(hit) = LEXICON_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())

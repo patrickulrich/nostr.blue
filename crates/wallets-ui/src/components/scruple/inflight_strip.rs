@@ -6,6 +6,10 @@ use nostrblue_protocol::scruple_uri::explorer_tx_url;
 use nostrblue_protocol::scruple_types::{MeltState, MintQuoteState, OutgoingTokenStatus};
 use nostrblue_ui::ConfirmModal;
 
+use super::spending_tab::{
+    classify_outgoing_token, evaluate_htlc_refund_clock, HtlcRefundClockState,
+    OutgoingTokenActionKind,
+};
 use super::{format_scruple_unit, truncate_mid};
 use crate::components::copy_button::CopyButton;
 use crate::components::icons::{
@@ -20,6 +24,7 @@ pub fn ScrupleInFlightStrip() -> Element {
     let pending_mints = store.pending_mint_quotes().read().clone();
     let pending_melts = store.pending_melts().read().clone();
     let outgoing = store.outgoing_tokens().read().clone();
+    let feds = store.federations().read().clone();
 
     let visible_mints: Vec<_> = pending_mints
         .into_iter()
@@ -31,6 +36,7 @@ pub fn ScrupleInFlightStrip() -> Element {
         .collect();
 
     let mut busy_id = use_signal(|| Option::<String>::None);
+    let mut clock_syncing = use_signal(|| false);
     let mut feedback = use_signal(|| Option::<Result<String, String>>::None);
     let mut abandon_quote_id = use_signal(|| Option::<String>::None);
 
@@ -72,12 +78,22 @@ pub fn ScrupleInFlightStrip() -> Element {
                     let is_blocked = mq.blocked_failure.is_some();
                     let is_unpaid_unfunded =
                         mq.state == MintQuoteState::Unpaid && mq.locally_paid_txid.is_none();
+                    const COINBASE_MATURITY_CONFS: u64 = 24;
                     let req_confs = mq.required_confirmations.max(1);
-                    let pct = ((mq.confirmations.min(req_confs) * 100) / req_confs).min(100);
+                    let awaiting_coinbase_maturity = mq.state == MintQuoteState::SeenMempool
+                        && mq.confirmations >= req_confs
+                        && mq.confirmations < COINBASE_MATURITY_CONFS;
+                    let target_confs = if awaiting_coinbase_maturity {
+                        COINBASE_MATURITY_CONFS
+                    } else {
+                        req_confs
+                    };
+                    let pct = ((mq.confirmations.min(target_confs) * 100) / target_confs).min(100);
                     let txid_opt = mq.l1_txid.clone().or_else(|| mq.locally_paid_txid.clone());
                     let status_label = match mq.state {
                         MintQuoteState::Unpaid if mq.locally_paid_txid.is_some() => "Broadcast · waiting for mint",
                         MintQuoteState::Unpaid => "Awaiting L1 deposit",
+                        MintQuoteState::SeenMempool if awaiting_coinbase_maturity => "Coinbase maturity (24 blocks)",
                         MintQuoteState::SeenMempool => "Confirming on L1",
                         MintQuoteState::Paid => "Ready to claim",
                         MintQuoteState::Expired => "Expired (late-deposit watch)",
@@ -183,17 +199,34 @@ pub fn ScrupleInFlightStrip() -> Element {
                                 }
                             }
 
-                            // Confirmation progress bar
+                            // Confirmation progress bar (including 24-block coinbase maturity notice)
                             if matches!(mq.state, MintQuoteState::SeenMempool | MintQuoteState::Paid) {
                                 div { class: "space-y-1",
                                     div { class: "flex items-center justify-between text-[11px] text-muted-foreground tabular-nums",
-                                        span { "Confirmations" }
-                                        span { "{mq.confirmations} / {req_confs}" }
+                                        span {
+                                            if awaiting_coinbase_maturity {
+                                                "Coinbase Maturity"
+                                            } else {
+                                                "Confirmations"
+                                            }
+                                        }
+                                        span {
+                                            if awaiting_coinbase_maturity {
+                                                "{mq.confirmations} / 24 (coinbase maturity)"
+                                            } else {
+                                                "{mq.confirmations} / {req_confs}"
+                                            }
+                                        }
                                     }
                                     div { class: "h-1.5 rounded-full bg-muted overflow-hidden",
                                         div {
                                             class: "h-full rounded-full bg-teal-500 transition-all",
                                             style: "width: {pct}%;",
+                                        }
+                                    }
+                                    if awaiting_coinbase_maturity {
+                                        p { class: "text-[11px] text-amber-700 dark:text-amber-300",
+                                            "Coinbase mining deposits require 24 L1 confirmations to mature before eCash can be credited."
                                         }
                                     }
                                 }
@@ -298,46 +331,212 @@ pub fn ScrupleInFlightStrip() -> Element {
                 }
             }
 
-            // ── Unclaimed Outgoing Bearer Tokens (Quick Reclaim) ──
+            // ── Unclaimed Outgoing Bearer, HTLC & P2PK Tokens ──
             for tok in unclaimed_outgoing.iter().take(3) {
                 {
                     let tid = tok.id.clone();
                     let is_busy = busy_id.read().as_deref() == Some(tid.as_str());
+                    let action_kind = classify_outgoing_token(tok);
+                    let fed_epoch_ts = feds
+                        .iter()
+                        .find(|f| f.federation_id.eq_ignore_ascii_case(&tok.fed_id))
+                        .map(|f| f.synced_epoch_timestamp)
+                        .filter(|&ts| ts > 0);
+                    let refund_clock =
+                        evaluate_htlc_refund_clock(fed_epoch_ts, tok.locktime.unwrap_or(0));
+                    let refund_status_text = match refund_clock {
+                        HtlcRefundClockState::Open => "Expired · Refund path open".to_string(),
+                        HtlcRefundClockState::NeedsClockSync => {
+                            "Mint clock unknown — sync to check".to_string()
+                        }
+                        HtlcRefundClockState::Locked { remaining_mins } => {
+                            format!("Locked · Refund opens in ~{remaining_mins}m")
+                        }
+                        HtlcRefundClockState::NoExpiry => "No expiry".to_string(),
+                    };
+                    let htlc_btn_label = if is_busy {
+                        "Refunding…".to_string()
+                    } else {
+                        match refund_clock {
+                            HtlcRefundClockState::Open => "Refund Expired HTLC".to_string(),
+                            HtlcRefundClockState::NeedsClockSync => "Clock Unknown".to_string(),
+                            HtlcRefundClockState::Locked { remaining_mins } => {
+                                format!("Locked ({remaining_mins}m)")
+                            }
+                            HtlcRefundClockState::NoExpiry => "No Expiry".to_string(),
+                        }
+                    };
+                    let p2pk_btn_label = if is_busy {
+                        "Reclaiming…".to_string()
+                    } else {
+                        match refund_clock {
+                            HtlcRefundClockState::Open => "Reclaim Expired P2PK".to_string(),
+                            HtlcRefundClockState::NeedsClockSync => "Clock Unknown".to_string(),
+                            HtlcRefundClockState::Locked { remaining_mins } => {
+                                format!("Locked ({remaining_mins}m)")
+                            }
+                            HtlcRefundClockState::NoExpiry => "No Expiry".to_string(),
+                        }
+                    };
+                    let title_label = match action_kind {
+                        OutgoingTokenActionKind::Bearer => "Waiting to Be Claimed",
+                        OutgoingTokenActionKind::Htlc => "HTLC Atomic Lock",
+                        OutgoingTokenActionKind::P2pkRefundable
+                        | OutgoingTokenActionKind::P2pkIrrevocable => "P2PK Locked Token",
+                    };
                     rsx! {
                         div {
                             key: "out-{tid}",
                             class: "rounded-xl border border-border/80 bg-muted/20 p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs",
                             div { class: "space-y-0.5 min-w-0",
-                                div { class: "flex items-center gap-2",
-                                    span { class: "font-semibold text-foreground", "Waiting to Be Claimed" }
+                                div { class: "flex items-center gap-2 flex-wrap",
+                                    span { class: "font-semibold text-foreground", "{title_label}" }
                                     span { class: "font-mono font-bold text-foreground tabular-nums",
                                         "{format_scruple_unit(tok.amount_grains, unit)}"
+                                    }
+                                }
+                                if matches!(
+                                    action_kind,
+                                    OutgoingTokenActionKind::Htlc
+                                        | OutgoingTokenActionKind::P2pkRefundable
+                                ) {
+                                    p { class: "text-[11px] font-mono text-muted-foreground",
+                                        "{refund_status_text}"
                                     }
                                 }
                                 if !tok.memo.trim().is_empty() {
                                     p { class: "text-[11px] text-muted-foreground truncate", "{tok.memo}" }
                                 }
                             }
-                            button {
-                                r#type: "button",
-                                disabled: is_busy,
-                                class: "px-2.5 py-1 rounded-lg border border-border bg-background hover:bg-accent text-[11px] font-semibold text-foreground cursor-pointer disabled:opacity-50",
-                                onclick: move |_| {
-                                    let id = tid.clone();
-                                    busy_id.set(Some(id.clone()));
-                                    feedback.set(None);
-                                    spawn(async move {
-                                        match scruple::reclaim_outgoing_token(&id).await {
-                                            Ok(note) => feedback.set(Some(Ok(format!(
-                                                "Reclaimed {} back to Spending!",
-                                                format_scruple_unit(note.amount, unit)
-                                            )))),
-                                            Err(e) => feedback.set(Some(Err(e))),
+                            div { class: "flex items-center gap-1.5 flex-wrap",
+                                match action_kind {
+                                    OutgoingTokenActionKind::Bearer => rsx! {
+                                        button {
+                                            r#type: "button",
+                                            disabled: is_busy,
+                                            class: "px-2.5 py-1 rounded-lg border border-border bg-background hover:bg-accent text-[11px] font-semibold text-foreground cursor-pointer disabled:opacity-50",
+                                            onclick: move |_| {
+                                                let id = tid.clone();
+                                                busy_id.set(Some(id.clone()));
+                                                feedback.set(None);
+                                                spawn(async move {
+                                                    match scruple::reclaim_outgoing_token(&id).await {
+                                                        Ok(note) => feedback.set(Some(Ok(format!(
+                                                            "Reclaimed {} back to Spending!",
+                                                            format_scruple_unit(note.amount, unit)
+                                                        )))),
+                                                        Err(e) => feedback.set(Some(Err(e))),
+                                                    }
+                                                    busy_id.set(None);
+                                                });
+                                            },
+                                            if is_busy { "Reclaiming…" } else { "Cancel & Reclaim" }
                                         }
-                                        busy_id.set(None);
-                                    });
-                                },
-                                if is_busy { "Reclaiming…" } else { "Cancel & Reclaim" }
+                                    },
+                                    OutgoingTokenActionKind::Htlc => rsx! {
+                                        if matches!(
+                                            refund_clock,
+                                            HtlcRefundClockState::NeedsClockSync
+                                                | HtlcRefundClockState::Locked { .. }
+                                        ) {
+                                            button {
+                                                r#type: "button",
+                                                disabled: *clock_syncing.read(),
+                                                class: "inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-border bg-background hover:bg-accent text-[11px] font-medium text-foreground cursor-pointer disabled:opacity-50",
+                                                onclick: move |_| {
+                                                    clock_syncing.set(true);
+                                                    feedback.set(None);
+                                                    spawn(async move {
+                                                        if let Err(e) = scruple::sync_all().await {
+                                                            feedback.set(Some(Err(e)));
+                                                        }
+                                                        clock_syncing.set(false);
+                                                    });
+                                                },
+                                                RefreshIcon { class: "w-3 h-3".to_string() }
+                                                if *clock_syncing.read() { "Syncing…" } else { "Sync Mint Clock" }
+                                            }
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            disabled: is_busy || refund_clock != HtlcRefundClockState::Open,
+                                            class: "px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50",
+                                            onclick: move |_| {
+                                                let id = tid.clone();
+                                                busy_id.set(Some(id.clone()));
+                                                feedback.set(None);
+                                                spawn(async move {
+                                                    match scruple::get_outgoing_token_secret(&id).await {
+                                                        Ok(raw_tok) => match scruple::refund_htlc_token(&raw_tok).await {
+                                                            Ok(note) => feedback.set(Some(Ok(format!(
+                                                                "Refunded expired HTLC ({}) back to Spending!",
+                                                                format_scruple_unit(note.amount, unit)
+                                                            )))),
+                                                            Err(e) => feedback.set(Some(Err(e))),
+                                                        },
+                                                        Err(e) => feedback.set(Some(Err(e))),
+                                                    }
+                                                    busy_id.set(None);
+                                                });
+                                            },
+                                            "{htlc_btn_label}"
+                                        }
+                                    },
+                                    OutgoingTokenActionKind::P2pkRefundable => rsx! {
+                                        if matches!(
+                                            refund_clock,
+                                            HtlcRefundClockState::NeedsClockSync
+                                                | HtlcRefundClockState::Locked { .. }
+                                        ) {
+                                            button {
+                                                r#type: "button",
+                                                disabled: *clock_syncing.read(),
+                                                class: "inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-border bg-background hover:bg-accent text-[11px] font-medium text-foreground cursor-pointer disabled:opacity-50",
+                                                onclick: move |_| {
+                                                    clock_syncing.set(true);
+                                                    feedback.set(None);
+                                                    spawn(async move {
+                                                        if let Err(e) = scruple::sync_all().await {
+                                                            feedback.set(Some(Err(e)));
+                                                        }
+                                                        clock_syncing.set(false);
+                                                    });
+                                                },
+                                                RefreshIcon { class: "w-3 h-3".to_string() }
+                                                if *clock_syncing.read() { "Syncing…" } else { "Sync Mint Clock" }
+                                            }
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            disabled: is_busy || refund_clock != HtlcRefundClockState::Open,
+                                            class: "px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50",
+                                            onclick: move |_| {
+                                                let id = tid.clone();
+                                                busy_id.set(Some(id.clone()));
+                                                feedback.set(None);
+                                                spawn(async move {
+                                                    match scruple::get_outgoing_token_secret(&id).await {
+                                                        Ok(raw_tok) => match scruple::reclaim_expired_p2pk_token(&raw_tok).await {
+                                                            Ok(note) => feedback.set(Some(Ok(format!(
+                                                                "Reclaimed expired P2PK token ({}) back to Spending!",
+                                                                format_scruple_unit(note.amount, unit)
+                                                            )))),
+                                                            Err(e) => feedback.set(Some(Err(e))),
+                                                        },
+                                                        Err(e) => feedback.set(Some(Err(e))),
+                                                    }
+                                                    busy_id.set(None);
+                                                });
+                                            },
+                                            "{p2pk_btn_label}"
+                                        }
+                                    },
+                                    OutgoingTokenActionKind::P2pkIrrevocable => rsx! {
+                                        span { class: "px-2 py-1 rounded-lg bg-muted text-muted-foreground text-[11px] font-medium",
+                                            "Awaiting recipient"
+                                        }
+                                    },
+                                }
                             }
                         }
                     }

@@ -127,6 +127,35 @@ fn parse_wiki_cloud_draft(d_tag: &str, json: &str, updated_at: u64) -> Option<Wi
 
 const WIKI_DRAFT_STORE: LocalDraftStore<WikiLocalDraft> = LocalDraftStore::new("wiki_draft");
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WikiComposerSession {
+    pubkey: Option<String>,
+    has_signer: bool,
+    session_gen: u64,
+}
+
+fn wiki_draft_account_key(pubkey: Option<&str>) -> String {
+    pubkey
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "anon".to_string())
+}
+
+fn should_reset_wiki_composer_on_session_change(
+    prev: &WikiComposerSession,
+    next: &WikiComposerSession,
+) -> bool {
+    let pubkey_changed = match (&prev.pubkey, &next.pubkey) {
+        (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
+        (None, None) => false,
+        _ => true,
+    };
+    let signer_detached = prev.has_signer && !next.has_signer;
+    let session_bumped = prev.session_gen != next.session_gen;
+    pubkey_changed || signer_detached || session_bumped
+}
+
 fn format_from_key(key: &str) -> ContentFormat {
     match key {
         "asciidoc" => ContentFormat::AsciiDoc,
@@ -152,7 +181,6 @@ pub fn WikiNew(
     let is_editing = edit.as_ref().is_some_and(|e| !e.trim().is_empty());
     let is_forking = !is_editing && fork.as_ref().is_some_and(|f| !f.trim().is_empty());
 
-    let account_key = auth_store::get_pubkey().unwrap_or_else(|| "anon".to_string());
     let draft_scope = edit
         .as_deref()
         .or(fork.as_deref())
@@ -182,7 +210,7 @@ pub fn WikiNew(
     let mut remote_baseline_hash = use_signal(|| None::<u64>);
 
     let mut cloud_drafts = use_signal(Vec::<WikiCloudDraft>::new);
-    let loading_cloud_drafts = use_signal(|| false);
+    let mut loading_cloud_drafts = use_signal(|| false);
     let mut show_cloud_drafts = use_signal(|| false);
     let mut active_cloud_draft_id = use_signal(|| None::<String>);
     let cloud_drafts_guard = use_stale_guard();
@@ -193,6 +221,48 @@ pub fn WikiNew(
     let selection_sync_guard = use_stale_guard();
     let mut inline_trigger_prefix = use_signal(String::new);
     let hydrate_guard = use_stale_guard();
+    let mut last_session = use_signal(|| WikiComposerSession {
+        pubkey: auth_store::AUTH_STATE.peek().pubkey.clone(),
+        has_signer: *nostr_client::HAS_SIGNER.peek(),
+        session_gen: auth_store::session_generation(),
+    });
+
+    // Reset all decrypted NIP-37 drafts, local draft prompts, and editor fields on
+    // logout, signer detach, or in-place account switch so Account A's drafts never
+    // leak into Account B or overwrite Account A's LocalDraftStore slot.
+    use_effect(move || {
+        let next = WikiComposerSession {
+            pubkey: auth_store::AUTH_STATE.read().pubkey.clone(),
+            has_signer: *nostr_client::HAS_SIGNER.read(),
+            session_gen: auth_store::session_generation(),
+        };
+        let prev = last_session.peek().clone();
+        if prev == next {
+            return;
+        }
+        last_session.set(next.clone());
+        if should_reset_wiki_composer_on_session_change(&prev, &next) {
+            cloud_drafts_guard.bump();
+            hydrate_guard.bump();
+            cloud_drafts.set(Vec::new());
+            loading_cloud_drafts.set(false);
+            show_cloud_drafts.set(false);
+            active_cloud_draft_id.set(None);
+            pending_local_draft.set(None);
+            remote_baseline_hash.set(None);
+            draft_badge.set(None);
+            error.set(None);
+            title.set(String::new());
+            identifier.set(String::new());
+            summary.set(String::new());
+            content.set(String::new());
+            topics.set(Vec::new());
+            selected_format.set(ContentFormat::Djot);
+            fork_source.set(None);
+            auto_identifier.set(!is_editing && !is_forking);
+            hydrated.set(false);
+        }
+    });
 
     // Load NIP-37 cloud drafts (`kind 31234`, `k = "30818"`) once signer & user relays are ready.
     let refresh_cloud_drafts = move || {
@@ -201,12 +271,16 @@ pub fn WikiNew(
         }
         let mut loading_cloud_drafts = loading_cloud_drafts;
         let mut cloud_drafts = cloud_drafts;
+        let session_gen = auth_store::session_generation();
         let token = cloud_drafts_guard.bump();
         loading_cloud_drafts.set(true);
         spawn(async move {
             match draft_store::load_generic_drafts(KIND_WIKI_ARTICLE).await {
                 Ok(raw) => {
-                    if cloud_drafts_guard.is_stale(token) {
+                    if cloud_drafts_guard.is_stale(token)
+                        || !auth_store::session_current(session_gen)
+                        || !*nostr_client::HAS_SIGNER.peek()
+                    {
                         return;
                     }
                     let mut parsed: Vec<WikiCloudDraft> = raw
@@ -220,16 +294,25 @@ pub fn WikiNew(
                     log::warn!("Failed to load wiki NIP-37 drafts: {e}");
                 }
             }
-            if !cloud_drafts_guard.is_stale(token) {
+            if !cloud_drafts_guard.is_stale(token) && auth_store::session_current(session_gen) {
                 loading_cloud_drafts.set(false);
             }
         });
     };
 
     use_effect(move || {
+        let _pubkey = auth_store::AUTH_STATE.read().pubkey.clone();
         let has_signer = *nostr_client::HAS_SIGNER.read();
         let relays_ready = *crate::stores::relay::USER_RELAYS_APPLIED.read();
-        if !has_signer || !relays_ready {
+        if !has_signer {
+            cloud_drafts_guard.bump();
+            cloud_drafts.set(Vec::new());
+            active_cloud_draft_id.set(None);
+            show_cloud_drafts.set(false);
+            loading_cloud_drafts.set(false);
+            return;
+        }
+        if !relays_ready {
             return;
         }
         refresh_cloud_drafts();
@@ -239,10 +322,10 @@ pub fn WikiNew(
     let edit_for_eff = edit.clone();
     let fork_for_eff = fork.clone();
     let topic_for_eff = topic.clone();
-    let acc_for_restore = account_key.clone();
     let scope_for_restore = draft_scope.clone();
     use_effect(move || {
-        if *hydrated.peek() {
+        let current_acc = wiki_draft_account_key(auth_store::AUTH_STATE.read().pubkey.as_deref());
+        if *hydrated.read() {
             return;
         }
         let target_naddr = edit_for_eff
@@ -260,8 +343,9 @@ pub fn WikiNew(
             if !*nostr_client::CLIENT_INITIALIZED.read() {
                 return;
             }
+            let session_gen = auth_store::session_generation();
             let token = hydrate_guard.bump();
-            let acc = acc_for_restore.clone();
+            let acc = current_acc;
             let scope = scope_for_restore.clone();
             spawn(async move {
                 // Read any crash-saved local draft BEFORE hydration finishes so autosave
@@ -269,7 +353,7 @@ pub fn WikiNew(
                 let saved_local = WIKI_DRAFT_STORE.read(&[&acc, &scope]);
                 match wiki_store::fetch_wiki_page_by_naddr(&addr).await {
                     Ok(Some(page)) => {
-                        if hydrate_guard.is_stale(token) {
+                        if hydrate_guard.is_stale(token) || !auth_store::session_current(session_gen) {
                             return;
                         }
                         let remote_title = page.article.title.clone();
@@ -331,7 +415,7 @@ pub fn WikiNew(
                         hydrated.set(true);
                     }
                     Ok(None) => {
-                        if !hydrate_guard.is_stale(token) {
+                        if !hydrate_guard.is_stale(token) && auth_store::session_current(session_gen) {
                             error.set(Some("Could not load source wiki page from relays.".to_string()));
                             if let Some(saved) = saved_local {
                                 pending_local_draft.set(Some(saved));
@@ -340,7 +424,7 @@ pub fn WikiNew(
                         }
                     }
                     Err(e) => {
-                        if !hydrate_guard.is_stale(token) {
+                        if !hydrate_guard.is_stale(token) && auth_store::session_current(session_gen) {
                             error.set(Some(format!("Failed to load wiki page: {e}")));
                             if let Some(saved) = saved_local {
                                 pending_local_draft.set(Some(saved));
@@ -373,7 +457,7 @@ pub fn WikiNew(
             identifier.set(norm);
         }
 
-        if let Some(saved) = WIKI_DRAFT_STORE.read(&[&acc_for_restore, &scope_for_restore]) {
+        if let Some(saved) = WIKI_DRAFT_STORE.read(&[&current_acc, &scope_for_restore]) {
             if !saved.identifier.is_empty() {
                 auto_identifier.set(false);
                 identifier.set(saved.identifier);
@@ -391,9 +475,9 @@ pub fn WikiNew(
     });
 
     // Crash-safe local autosave (strictly gated on completed hydration and no pending restore prompt).
-    let acc_for_save = account_key.clone();
     let scope_for_save = draft_scope.clone();
     use_effect(move || {
+        let current_acc = wiki_draft_account_key(auth_store::AUTH_STATE.read().pubkey.as_deref());
         let is_hydrated = *hydrated.read();
         let has_pending_prompt = pending_local_draft.read().is_some();
         let t = title.read().clone();
@@ -407,7 +491,7 @@ pub fn WikiNew(
             return;
         }
         if t.trim().is_empty() && c.trim().is_empty() {
-            WIKI_DRAFT_STORE.clear(&[&acc_for_save, &scope_for_save]);
+            WIKI_DRAFT_STORE.clear(&[&current_acc, &scope_for_save]);
             return;
         }
         let snapshot = WikiLocalDraft {
@@ -423,7 +507,7 @@ pub fn WikiNew(
         if baseline.is_some_and(|h| h == snapshot.fingerprint()) {
             return;
         }
-        WIKI_DRAFT_STORE.save(&[&acc_for_save, &scope_for_save], &snapshot);
+        WIKI_DRAFT_STORE.save(&[&current_acc, &scope_for_save], &snapshot);
     });
 
     let content_hash = use_memo(move || {
@@ -569,6 +653,7 @@ pub fn WikiNew(
         if t.is_empty() && c.trim().is_empty() {
             return;
         }
+        let session_gen = auth_store::session_generation();
         saving_draft.set(true);
         draft_badge.set(Some(ComposerDraftBadge::Saving));
         spawn(async move {
@@ -596,6 +681,10 @@ pub fn WikiNew(
                 .await
             {
                 Ok(_) => {
+                    if !auth_store::session_current(session_gen) {
+                        saving_draft.set(false);
+                        return;
+                    }
                     active_cloud_draft_id.set(Some(id.clone()));
                     let saved_entry = WikiCloudDraft {
                         identifier: id.clone(),
@@ -613,15 +702,16 @@ pub fn WikiNew(
                     draft_badge.set(Some(ComposerDraftBadge::Saved("NIP-37 synced".to_string())));
                 }
                 Err(e) => {
-                    error.set(Some(format!("Could not sync NIP-37 draft: {e}")));
-                    draft_badge.set(Some(ComposerDraftBadge::Dirty));
+                    if auth_store::session_current(session_gen) {
+                        error.set(Some(format!("Could not sync NIP-37 draft: {e}")));
+                        draft_badge.set(Some(ComposerDraftBadge::Dirty));
+                    }
                 }
             }
             saving_draft.set(false);
         });
     };
 
-    let acc_for_pub = account_key.clone();
     let scope_for_pub = draft_scope.clone();
     let handle_submit = use_callback(move |_: ()| {
         if !*nostr_client::CLIENT_INITIALIZED.read() {
@@ -650,7 +740,8 @@ pub fn WikiNew(
             return;
         }
 
-        let acc = acc_for_pub.clone();
+        let acc = wiki_draft_account_key(auth_store::get_pubkey().as_deref());
+        let session_gen = auth_store::session_generation();
         let scope = scope_for_pub.clone();
         spawn(async move {
             saving.set(true);
@@ -674,13 +765,17 @@ pub fn WikiNew(
             {
                 Ok(published) => {
                     WIKI_DRAFT_STORE.clear(&[&acc, &scope]);
-                    let cloud_id_opt = active_cloud_draft_id.peek().clone();
-                    if let Some(cloud_id) = cloud_id_opt {
-                        let _ = draft_store::delete_generic_draft(KIND_WIKI_ARTICLE, &cloud_id).await;
+                    if auth_store::session_current(session_gen) {
+                        let cloud_id_opt = active_cloud_draft_id.peek().clone();
+                        if let Some(cloud_id) = cloud_id_opt {
+                            let _ = draft_store::delete_generic_draft(KIND_WIKI_ARTICLE, &cloud_id).await;
+                        }
+                        unsaved.mark_saved(*content_hash.peek());
+                        saving.set(false);
+                        nav.push(crate::route_paths::wiki_detail(&(published.npub), &(published.identifier)));
+                    } else {
+                        saving.set(false);
                     }
-                    unsaved.mark_saved(*content_hash.peek());
-                    saving.set(false);
-                    nav.push(crate::route_paths::wiki_detail(&(published.npub), &(published.identifier)));
                 }
                 Err(e) => {
                     error.set(Some(e));
@@ -788,7 +883,6 @@ pub fn WikiNew(
 
             if let Some(saved_draft) = pending_local_draft.read().clone() {
                 {
-                    let acc_discard = account_key.clone();
                     let scope_discard = draft_scope.clone();
                     let draft_to_apply = saved_draft.clone();
                     rsx! {
@@ -822,6 +916,7 @@ pub fn WikiNew(
                                     r#type: "button",
                                     class: "px-3 py-1.5 rounded-lg text-xs font-medium border border-border hover:bg-accent transition cursor-pointer",
                                     onclick: move |_| {
+                                        let acc_discard = wiki_draft_account_key(auth_store::get_pubkey().as_deref());
                                         WIKI_DRAFT_STORE.clear(&[&acc_discard, &scope_discard]);
                                         pending_local_draft.set(None);
                                         draft_badge.set(None);
@@ -1092,15 +1187,23 @@ pub fn WikiNew(
                                                         class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
                                                         onclick: move |_| {
                                                             let id_to_delete = del_id.clone();
+                                                            let session_gen = auth_store::session_generation();
                                                             spawn(async move {
                                                                 match draft_store::delete_generic_draft(KIND_WIKI_ARTICLE, &id_to_delete).await {
                                                                     Ok(()) => {
+                                                                        if !auth_store::session_current(session_gen) {
+                                                                            return;
+                                                                        }
                                                                         cloud_drafts.write().retain(|d| d.identifier != id_to_delete);
                                                                         if active_cloud_draft_id.peek().as_deref() == Some(id_to_delete.as_str()) {
                                                                             active_cloud_draft_id.set(None);
                                                                         }
                                                                     }
-                                                                    Err(e) => error.set(Some(format!("Failed to delete cloud draft: {e}"))),
+                                                                    Err(e) => {
+                                                                        if auth_store::session_current(session_gen) {
+                                                                            error.set(Some(format!("Failed to delete cloud draft: {e}")));
+                                                                        }
+                                                                    }
                                                                 }
                                                             });
                                                         },
@@ -1117,5 +1220,48 @@ pub fn WikiNew(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wiki_composer_session_reset_on_logout_and_account_switch() {
+        let acct_a = WikiComposerSession {
+            pubkey: Some("aaaa".repeat(16)),
+            has_signer: true,
+            session_gen: 1,
+        };
+        let acct_a_cold = WikiComposerSession {
+            pubkey: Some("aaaa".repeat(16)),
+            has_signer: false,
+            session_gen: 1,
+        };
+        let logged_out = WikiComposerSession {
+            pubkey: None,
+            has_signer: false,
+            session_gen: 2,
+        };
+        let acct_b = WikiComposerSession {
+            pubkey: Some("bbbb".repeat(16)),
+            has_signer: true,
+            session_gen: 2,
+        };
+
+        // Cold signer attachment for the same account does not wipe in-progress edits.
+        assert!(!should_reset_wiki_composer_on_session_change(&acct_a_cold, &acct_a));
+        // Logout, signer detach, and in-place account switch MUST reset composer state.
+        assert!(should_reset_wiki_composer_on_session_change(&acct_a, &logged_out));
+        assert!(should_reset_wiki_composer_on_session_change(&acct_a, &acct_a_cold));
+        assert!(should_reset_wiki_composer_on_session_change(&acct_a, &acct_b));
+
+        assert_eq!(wiki_draft_account_key(Some("AABB")), "aabb");
+        assert_eq!(wiki_draft_account_key(None), "anon");
+        assert_ne!(
+            wiki_draft_account_key(acct_a.pubkey.as_deref()),
+            wiki_draft_account_key(acct_b.pubkey.as_deref())
+        );
     }
 }

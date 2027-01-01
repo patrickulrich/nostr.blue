@@ -290,6 +290,12 @@ pub fn clear_relay_purposes() {
 static BLOCKED_RELAYS_MIRROR: LazyLock<RwLock<HashSet<String>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));
 
+/// Runtime-free mirror of the user's device-local relay list (`LOCAL_RELAYS`),
+/// consulted by the main-pool SOCKS5 proxy bypass and `is_connectable_relay_url`
+/// on raw tokio SDK threads without a Dioxus runtime.
+static LOCAL_RELAYS_MIRROR: LazyLock<RwLock<HashSet<String>>> =
+    LazyLock::new(|| RwLock::new(HashSet::new()));
+
 /// Canonical key for relay-set membership: the WHATWG URL normalization
 /// (lowercased scheme and host), with the path-only trailing slash removed —
 /// the SDK's `RelayUrl` keeps `wss://host/` and `wss://host` distinct, and
@@ -309,6 +315,26 @@ fn read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
 /// Whether `relay_url` is on the user's NIP-51 blocked relay list.
 pub fn is_blocked_relay(relay_url: &RelayUrl) -> bool {
     read(&BLOCKED_RELAYS_MIRROR).contains(&relay_key(relay_url.as_str()))
+}
+
+/// Whether `url` matches an explicitly user-configured entry in `LOCAL_RELAYS`.
+/// Runtime-free and safe to call from raw tokio SDK threads (proxy / admit policy).
+pub fn is_configured_local_relay(url: &str) -> bool {
+    let key = relay_key(url);
+    !key.is_empty() && read(&LOCAL_RELAYS_MIRROR).contains(&key)
+}
+
+/// Synchronize the runtime-free `LOCAL_RELAYS` mirror immediately (called on boot
+/// cache load and Settings writes before the async reactive mirror loop ticks).
+pub fn set_local_relays_mirror(urls: &[String]) {
+    let next: HashSet<String> = urls
+        .iter()
+        .map(|url| relay_key(url))
+        .filter(|key| !key.is_empty())
+        .collect();
+    *LOCAL_RELAYS_MIRROR
+        .write()
+        .unwrap_or_else(|p| p.into_inner()) = next;
 }
 
 /// Whether `relay_url` is in Tier 1 (user's own configured relay lists, joined
@@ -503,9 +529,15 @@ pub fn refresh_relay_mirrors() {
         .iter()
         .map(|url| relay_key(url))
         .collect();
+    let local_mirror: HashSet<String> = local_relays
+        .iter()
+        .map(|url| relay_key(url))
+        .filter(|key| !key.is_empty())
+        .collect();
 
     *AUTH_APPROVED_RELAYS.write().unwrap_or_else(|p| p.into_inner()) = approved;
     *BLOCKED_RELAYS_MIRROR.write().unwrap_or_else(|p| p.into_inner()) = blocked;
+    *LOCAL_RELAYS_MIRROR.write().unwrap_or_else(|p| p.into_inner()) = local_mirror;
     *CONFIGURED_RELAY_PURPOSES
         .write()
         .unwrap_or_else(|p| p.into_inner()) = configured_purposes;
@@ -683,8 +715,8 @@ impl AdmitPolicy for EphemeralAdmissionPolicy {
                 log::info!("Refused ephemeral pool insertion for blocked relay {relay_url}");
                 return Ok(AdmitStatus::rejected("Relay is blocked"));
             }
-            if !crate::stores::relay::coverage::is_connectable_relay_url(relay_url.as_str()) {
-                log::debug!("Refused ephemeral pool insertion for unconnectable relay {relay_url}");
+            if !crate::stores::relay::coverage::is_connectable_public_relay_url(relay_url.as_str()) {
+                log::debug!("Refused ephemeral pool insertion for non-public/unconnectable relay {relay_url}");
                 return Ok(AdmitStatus::rejected("Relay URL is not connectable"));
             }
             Ok(AdmitStatus::success())
@@ -717,9 +749,27 @@ impl AdmitPolicy for EphemeralAdmissionPolicy {
 
 #[cfg(test)]
 pub(crate) fn seed_relays_for_tests(approved: &[&str], blocked: &[&str]) {
-    *AUTH_APPROVED_RELAYS.write().unwrap() = approved.iter().map(|url| relay_key(url)).collect();
-    DYNAMIC_AUTH_APPROVED.write().unwrap().clear();
-    *BLOCKED_RELAYS_MIRROR.write().unwrap() = blocked.iter().map(|url| relay_key(url)).collect();
+    *AUTH_APPROVED_RELAYS
+        .write()
+        .unwrap_or_else(|p| p.into_inner()) = approved.iter().map(|url| relay_key(url)).collect();
+    DYNAMIC_AUTH_APPROVED
+        .write()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
+    *BLOCKED_RELAYS_MIRROR
+        .write()
+        .unwrap_or_else(|p| p.into_inner()) = blocked.iter().map(|url| relay_key(url)).collect();
+}
+
+#[cfg(test)]
+pub(crate) fn seed_local_relays_for_tests(local: &[&str]) {
+    *LOCAL_RELAYS_MIRROR
+        .write()
+        .unwrap_or_else(|p| p.into_inner()) = local
+        .iter()
+        .map(|url| relay_key(url))
+        .filter(|key| !key.is_empty())
+        .collect();
 }
 
 #[cfg(test)]
@@ -956,5 +1006,95 @@ mod tests {
             futures::executor::block_on(policy.admit_connection(&url("wss://other.example"))).unwrap(),
             AdmitStatus::Success
         );
+    }
+
+    #[test]
+    fn admit_relay_blocks_ssrf_and_clearnet_ws_while_allowing_local_and_proxied_onion() {
+        let _proxy_lock = crate::stores::nostr_client::proxy_test_lock();
+        let _lock = mirror_lock();
+        seed_relays_for_tests(&[], &[]);
+        seed_local_relays_for_tests(&[]);
+        crate::stores::nostr_client::set_proxy_mirror(None);
+
+        let main = policy();
+        let eph = EphemeralAdmissionPolicy;
+
+        // Loopback, private, link-local, metadata, and clearnet ws:// must be rejected.
+        for bad in [
+            "ws://relay.example.com",
+            "wss://127.0.0.1:8443",
+            "wss://[::1]:8443",
+            "wss://localhost:8443",
+            "wss://foo.localhost:8443",
+            "wss://169.254.169.254/",
+            "wss://192.168.1.1/",
+            "wss://[::ffff:127.0.0.1]:8443",
+        ] {
+            assert_ne!(
+                futures::executor::block_on(main.admit_relay(&url(bad))).unwrap(),
+                AdmitStatus::Success,
+                "main policy must reject {bad}"
+            );
+            assert_ne!(
+                futures::executor::block_on(eph.admit_relay(&url(bad))).unwrap(),
+                AdmitStatus::Success,
+                "ephemeral policy must reject {bad}"
+            );
+        }
+
+        // Public wss:// is admitted on both policies.
+        assert_eq!(
+            futures::executor::block_on(main.admit_relay(&url("wss://relay.damus.io"))).unwrap(),
+            AdmitStatus::Success
+        );
+        assert_eq!(
+            futures::executor::block_on(eph.admit_relay(&url("wss://relay.damus.io"))).unwrap(),
+            AdmitStatus::Success
+        );
+
+        // Explicit user LOCAL_RELAYS allowlists the exact relay on the main pool
+        // only — never on EphemeralAdmissionPolicy.
+        seed_local_relays_for_tests(&["ws://127.0.0.1:7777", "wss://192.168.1.50:8443"]);
+        assert_eq!(
+            futures::executor::block_on(main.admit_relay(&url("ws://127.0.0.1:7777/"))).unwrap(),
+            AdmitStatus::Success
+        );
+        assert_eq!(
+            futures::executor::block_on(main.admit_relay(&url("wss://192.168.1.50:8443"))).unwrap(),
+            AdmitStatus::Success
+        );
+        assert_ne!(
+            futures::executor::block_on(eph.admit_relay(&url("ws://127.0.0.1:7777"))).unwrap(),
+            AdmitStatus::Success,
+            "ephemeral policy must never honor LOCAL_RELAYS bypass"
+        );
+        assert_ne!(
+            futures::executor::block_on(eph.admit_relay(&url("wss://192.168.1.50:8443"))).unwrap(),
+            AdmitStatus::Success
+        );
+
+        // With a native Tor/SOCKS5 proxy active, ws://*.onion is admitted while
+        // clearnet ws:// remains rejected.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let onion_ws = "ws://2jsnlhfnelig5acq6iacydmzdbdmg7xwunm4xl6qwbvzacw4lwrjmlyd.onion";
+            assert_ne!(
+                futures::executor::block_on(main.admit_relay(&url(onion_ws))).unwrap(),
+                AdmitStatus::Success
+            );
+            crate::stores::nostr_client::set_proxy_mirror(Some("socks5h://127.0.0.1:9050".to_string()));
+            assert_eq!(
+                futures::executor::block_on(main.admit_relay(&url(onion_ws))).unwrap(),
+                AdmitStatus::Success
+            );
+            assert_ne!(
+                futures::executor::block_on(main.admit_relay(&url("ws://relay.example.com"))).unwrap(),
+                AdmitStatus::Success,
+                "clearnet ws:// must stay rejected even with proxy enabled"
+            );
+            crate::stores::nostr_client::set_proxy_mirror(None);
+        }
+
+        seed_local_relays_for_tests(&[]);
     }
 }

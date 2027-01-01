@@ -274,8 +274,8 @@ pub(super) fn run_post_login_init() {
         );
 
         // Restore NWC wallet connection after password unlock / Google restore /
-        // account switch if not already connected during boot.
-        if !crate::stores::nwc_store::is_connected() {
+        // account switch if not already connected or restoring during boot.
+        if !crate::stores::nwc_store::is_connected_or_connecting() {
             crate::platform::spawn::spawn_forever_catch_unwind("nwc_post_login_restore", async move {
                 if session_current(generation) {
                     crate::stores::nwc_store::restore_connection().await;

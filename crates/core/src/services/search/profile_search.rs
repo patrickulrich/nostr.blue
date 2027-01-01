@@ -188,9 +188,103 @@ pub fn search_cached_profiles(
     results
 }
 
-/// Resolve a full NIP-05 address (`user@domain` — the caller MUST enforce the
-/// `@` separator, since `Nip05Address::parse` coerces bare domains to `_@domain`)
-/// via the domain's well-known nostr.json document.
+/// Normalize a direct NIP-05 lookup input (`user@domain.tld` or `@domain.tld`,
+/// where `@domain.tld` maps to root identifier `_@domain.tld`).
+/// Returns `(name, domain, display_address)`.
+pub fn normalize_nip05_lookup_address(input: &str) -> Option<(String, String, String)> {
+    super::query_parser::parse_direct_nip05(input)
+}
+
+/// Validate a single NIP-05 `relays` entry: must be a public `wss://` URL
+/// with no embedded credentials or private/loopback host.
+pub fn validate_nip05_relay_url(raw: &str) -> Option<RelayUrl> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return None;
+    }
+    let parsed_url = url::Url::parse(trimmed).ok()?;
+    if !parsed_url.scheme().eq_ignore_ascii_case("wss") {
+        return None;
+    }
+    if !parsed_url.username().is_empty() || parsed_url.password().is_some() {
+        return None;
+    }
+    match parsed_url.host() {
+        Some(url::Host::Domain(domain))
+            if crate::utils::validation::is_public_hostname(domain) => {}
+        _ => return None,
+    }
+    RelayUrl::parse(trimmed).ok()
+}
+
+/// Parse a NIP-05 `.well-known/nostr.json` document with strict validation:
+/// - `names[name]` must be an exact 64-char ASCII hex secp256k1 pubkey;
+/// - Each `relays[pubkey]` entry is validated individually as a public `wss://`
+///   relay URL (bad entries are skipped without discarding valid entries).
+pub fn parse_nip05_json_strict(
+    name: &str,
+    raw_json: &str,
+) -> std::result::Result<(PublicKey, Vec<RelayUrl>), String> {
+    let json: serde_json::Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("NIP-05 JSON parse failed: {e}"))?;
+    let names_obj = json
+        .get("names")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "NIP-05 document missing 'names' object".to_string())?;
+
+    let raw_pk = names_obj
+        .get(name)
+        .or_else(|| {
+            names_obj
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v)
+        })
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("NIP-05 name '{name}' not found"))?;
+
+    if raw_pk.len() != 64 || !raw_pk.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("NIP-05 pubkey must be a 64-character hex string".to_string());
+    }
+    let pubkey = PublicKey::from_hex(raw_pk)
+        .map_err(|e| format!("NIP-05 pubkey is not a valid secp256k1 key: {e}"))?;
+    pubkey
+        .xonly()
+        .map_err(|e| format!("NIP-05 pubkey is not a valid secp256k1 curve point: {e}"))?;
+    let pk_hex = pubkey.to_hex();
+
+    let mut relays: Vec<RelayUrl> = Vec::new();
+    let mut seen_relays: HashSet<String> = HashSet::new();
+    if let Some(relays_obj) = json.get("relays").and_then(|v| v.as_object())
+        && let Some(entries) = relays_obj
+            .get(&pk_hex)
+            .or_else(|| {
+                relays_obj
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&pk_hex))
+                    .map(|(_, v)| v)
+            })
+            .and_then(|v| v.as_array())
+    {
+        for entry in entries {
+            if relays.len() >= 16 {
+                break;
+            }
+            if let Some(raw_url) = entry.as_str()
+                && let Some(validated) = validate_nip05_relay_url(raw_url)
+                && seen_relays.insert(validated.to_string())
+            {
+                relays.push(validated);
+            }
+        }
+    }
+
+    Ok((pubkey, relays))
+}
+
+/// Resolve a full NIP-05 address (`user@domain.tld` or `@domain.tld`, mapped
+/// to `_@domain.tld`) via the domain's well-known `nostr.json` document with
+/// strict 64-hex pubkey validation and per-entry `wss://` relay validation.
 ///
 /// On success the resolved profile is written into `PROFILE_CACHE` (minimal
 /// metadata) so subsequent cache scans match it.
@@ -202,7 +296,11 @@ pub async fn resolve_nip05_profile(
     if crate::platform::http::is_full_proxy_active() {
         return Ok(None);
     }
-    let parsed = Nip05Address::parse(address).map_err(|e| e.to_string())?;
+    let Some((norm_name, norm_domain, display_addr)) = normalize_nip05_lookup_address(address) else {
+        return Ok(None);
+    };
+    let canonical = format!("{norm_name}@{norm_domain}");
+    let parsed = Nip05Address::parse(&canonical).map_err(|e| e.to_string())?;
     let _ = crate::utils::validation::validate_public_domain(parsed.domain())?;
     let url = parsed.url().to_string();
     let _ = crate::platform::http::validate_outbound_url(&url, true)?;
@@ -219,36 +317,193 @@ pub async fn resolve_nip05_profile(
     let body = crate::platform::http::read_response_text_bounded(resp, MAX_NIP05_BODY_BYTES)
         .await
         .map_err(|e| format!("NIP-05 body read failed: {e}"))?;
-    let profile = Nip05Profile::from_raw_json(&parsed, &body)
-        .map_err(|e| format!("NIP-05 parse failed: {e}"))?;
+    let (pubkey, relays) = parse_nip05_json_strict(parsed.name(), &body)?;
 
-    let pubkey = profile.public_key;
+    let pk_hex = pubkey.to_hex();
     let name = parsed.name().to_string();
-    let minimal_metadata = Metadata {
-        name: Some(name.clone()),
-        nip05: Some(address.to_string()),
-        ..Default::default()
-    };
-    // Seed the cache ONLY when the pubkey has no entry — a resolved
-    // name-only stub must never degrade an existing (possibly rich) profile
-    // (see `should_cache_search_result` for the general rules).
-    if get_cached_profile(&pubkey.to_hex()).is_none() {
-        cache_profile(&pubkey.to_hex(), &minimal_metadata, None);
+    let cached = get_cached_profile(&pk_hex);
+    if cached.is_none() {
+        let minimal_metadata = Metadata {
+            name: Some(name.clone()),
+            nip05: Some(display_addr.clone()),
+            ..Default::default()
+        };
+        cache_profile(&pk_hex, &minimal_metadata, None);
     }
 
     Ok(Some(Nip05Resolution {
         result: ProfileSearchResult {
             pubkey,
-            name: Some(name),
-            display_name: None,
-            picture: None,
-            nip05: Some(address.to_string()),
+            name: cached
+                .as_ref()
+                .and_then(|p| p.name.clone())
+                .or(Some(name)),
+            display_name: cached.as_ref().and_then(|p| p.display_name.clone()),
+            picture: cached.as_ref().and_then(|p| p.picture.clone()),
+            nip05: cached
+                .as_ref()
+                .and_then(|p| p.nip05.clone())
+                .or(Some(display_addr)),
             is_contact: false,
             is_thread_participant: false,
             relevance: 10_000,
         },
-        relays: profile.relays,
+        relays,
     }))
+}
+
+/// Native `nostrdb` profile prefix search executed inside `tokio::task::spawn_blocking`
+/// so LMDB cursor reads never block the UI executor.
+///
+/// Deduplicates pubkeys with `HashSet`, enforces `PolicyNdbDatabase` (deleted /
+/// expired / vanished / wiped suppression) + cached mute/block exclusion, and
+/// filters trailing cursor misses via `score_profile(...) > 0`.
+#[cfg(feature = "native")]
+pub async fn search_ndb_profiles(
+    query: &str,
+    limit: usize,
+    contact_set: &HashSet<String>,
+) -> Vec<ProfileSearchResult> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let Some(ndb) = crate::stores::ndb::get_ndb().cloned() else {
+        return Vec::new();
+    };
+    let query_owned = trimmed.to_string();
+    let query_lower = trimmed.to_lowercase();
+    let search_cap = (limit.saturating_mul(4)).clamp(32, 256) as u32;
+
+    let raw_hits = tokio::task::spawn_blocking(move || {
+        let Ok(txn) = nostrdb::Transaction::new(&ndb) else {
+            return Vec::new();
+        };
+        let Ok(pk_refs) = ndb.search_profile(&txn, &query_owned, search_cap) else {
+            return Vec::new();
+        };
+        let mut seen: HashSet<[u8; 32]> = HashSet::with_capacity(pk_refs.len());
+        let mut matched = Vec::new();
+
+        for pk_bytes in pk_refs {
+            if !seen.insert(*pk_bytes) {
+                continue;
+            }
+            let Ok(pubkey) = PublicKey::from_slice(pk_bytes) else {
+                continue;
+            };
+            let Ok(profile_rec) = ndb.get_profile_by_pubkey(&txn, pk_bytes) else {
+                continue;
+            };
+            // Enforce PolicyNdbDatabase (NIP-09 deleted, NIP-40 expired, NIP-62 vanished, pre-wipe).
+            let note_key = nostrdb::NoteKey::new(profile_rec.record().note_key());
+            let suppressed = match ndb.get_note_by_key(&txn, note_key) {
+                Ok(note) => {
+                    let mut tags: Vec<Vec<String>> = Vec::new();
+                    for tag in note.tags().iter() {
+                        let row: Vec<String> = tag
+                            .into_iter()
+                            .map(|s| match s.variant() {
+                                nostrdb::NdbStrVariant::Id(id) => {
+                                    EventId::from_byte_array(*id).to_hex()
+                                }
+                                nostrdb::NdbStrVariant::Str(s) => s.to_string(),
+                            })
+                            .collect();
+                        tags.push(row);
+                    }
+                    let kind = u16::try_from(note.kind()).unwrap_or(0);
+                    crate::stores::ndb::policy_db::is_note_data_suppressed_by_policy(
+                        note.id(),
+                        note.pubkey(),
+                        kind,
+                        note.created_at(),
+                        &tags,
+                    )
+                }
+                Err(_) => crate::stores::ndb::policy_db::is_note_data_suppressed_by_policy(
+                    &[0u8; 32],
+                    pk_bytes,
+                    0,
+                    0,
+                    &[],
+                ),
+            };
+            if suppressed {
+                continue;
+            }
+
+            let Some(profile) = profile_rec.record().profile() else {
+                continue;
+            };
+            let name = profile
+                .name()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let display_name = profile
+                .display_name()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let picture = profile
+                .picture()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let nip05 = profile
+                .nip05()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            let pk_hex = pubkey.to_hex();
+            let base = score_profile(
+                &query_lower,
+                name.as_deref(),
+                display_name.as_deref(),
+                nip05.as_deref(),
+                &pk_hex,
+            );
+            if base == 0 {
+                continue;
+            }
+            matched.push((pubkey, pk_hex, name, display_name, picture, nip05, base));
+        }
+        matched
+    })
+    .await
+    .unwrap_or_default();
+
+    let mut out = Vec::with_capacity(raw_hits.len());
+    for (pubkey, pk_hex, name, display_name, picture, nip05, base) in raw_hits {
+        if crate::stores::social::content_policy::is_author_blocked_cached(&pk_hex) {
+            continue;
+        }
+        let is_contact = contact_set.contains(&pk_hex);
+        let mut relevance = base;
+        if is_contact {
+            relevance += 1000;
+        } else {
+            let wot = crate::stores::social::wot_store::wot_score(&pk_hex);
+            if wot > 0 {
+                relevance += u32::from(wot) * 5;
+            }
+        }
+        out.push(ProfileSearchResult {
+            pubkey,
+            name,
+            display_name,
+            picture,
+            nip05,
+            is_contact,
+            is_thread_participant: false,
+            relevance,
+        });
+    }
+    out.sort_compact_by_key(result_sort_key);
+    out.truncate(limit);
+    out
 }
 
 /// Build a search result from a kind 0 event, writing it into `PROFILE_CACHE`
@@ -559,7 +814,7 @@ pub async fn search_profiles(
         }]);
     }
 
-    let client_opt = (*NOSTR_CLIENT.read()).clone();
+    let client_opt = NOSTR_CLIENT.peek().clone();
     let client = match client_opt {
         Some(c) => c,
         None => return Err("Nostr client not initialized".to_string()),
@@ -567,6 +822,83 @@ pub async fn search_profiles(
     let contact_pubkeys = get_contact_pubkeys().await;
     let contact_set: HashSet<String> = contact_pubkeys.iter().map(|p| p.to_hex()).collect();
     let mut results = search_cached_profiles(query, limit, &contact_pubkeys, &[]);
+
+    // Merge deep local DB profile hits (native `nostrdb::Ndb::search_profile`
+    // off the UI thread, or web `nostr-sqlite` kind-0 query).
+    let mut local_seen: HashSet<PublicKey> = results.iter().map(|r| r.pubkey).collect();
+    #[cfg(feature = "native")]
+    {
+        for hit in search_ndb_profiles(query, limit, &contact_set).await {
+            if local_seen.insert(hit.pubkey) {
+                results.push(hit);
+            }
+        }
+    }
+    #[cfg(not(feature = "native"))]
+    if results.len() < limit && query.chars().count() >= 2 {
+        let query_lower_local = query.to_lowercase();
+        let db_filter = Filter::new()
+            .kind(Kind::Metadata)
+            .search(query)
+            .limit(limit.saturating_mul(4).max(32));
+        if let Ok(events) = client.database().query(db_filter).await {
+            for ev in events {
+                if !local_seen.insert(ev.pubkey) {
+                    continue;
+                }
+                let pk_hex = ev.pubkey.to_hex();
+                if crate::stores::social::content_policy::is_author_blocked_cached(&pk_hex) {
+                    continue;
+                }
+                let Some(mut parsed) = ingest_metadata_event(&ev, &contact_set) else {
+                    continue;
+                };
+                let base = score_profile(
+                    &query_lower_local,
+                    parsed.name.as_deref(),
+                    parsed.display_name.as_deref(),
+                    parsed.nip05.as_deref(),
+                    &pk_hex,
+                );
+                if base == 0 {
+                    continue;
+                }
+                parsed.relevance = base + if parsed.is_contact { 1000 } else { 0 };
+                results.push(parsed);
+            }
+        }
+    }
+
+    // Direct NIP-05 lookup (`user@domain.tld` or `@domain.tld`) when relay/network lookup is enabled.
+    if query_relays && normalize_nip05_lookup_address(query).is_some()
+        && let Ok(Some(resolution)) = resolve_nip05_profile(query).await
+    {
+        let mut nip05_res = resolution.result;
+        let pk_hex = nip05_res.pubkey.to_hex();
+        if let Ok(full_profile) = crate::stores::profiles::fetch_profile(pk_hex.clone()).await {
+            let meta = crate::stores::profiles::profile_to_metadata(&full_profile);
+            cache_profile_search_result(&pk_hex, &meta, None);
+            if meta.name.is_some() {
+                nip05_res.name = meta.name;
+            }
+            if meta.display_name.is_some() {
+                nip05_res.display_name = meta.display_name;
+            }
+            if meta.picture.is_some() {
+                nip05_res.picture = meta.picture;
+            }
+            if meta.nip05.is_some() {
+                nip05_res.nip05 = meta.nip05;
+            }
+        }
+        nip05_res.is_contact = contact_set.contains(&pk_hex);
+        nip05_res.relevance = 10_000;
+        if let Some(existing) = results.iter_mut().find(|r| r.pubkey == nip05_res.pubkey) {
+            *existing = nip05_res;
+        } else {
+            results.insert(0, nip05_res);
+        }
+    }
 
     if query_relays && query.chars().count() >= 2 {
         let query_lower = query.to_lowercase();
@@ -959,5 +1291,55 @@ mod tests {
 
         assert!(generic_relay_rank_score(0, false, 0) > generic_relay_rank_score(1, false, 0));
         assert!(generic_relay_rank_score(1, false, 0) > generic_relay_rank_score(10, false, 0));
+    }
+
+    #[test]
+    fn nip05_strict_json_validates_64_hex_and_filters_relays_per_entry() {
+        let keys = Keys::generate();
+        let pk_hex = keys.public_key().to_hex();
+        let json = format!(
+            r#"{{
+                "names": {{
+                    "alice": "{pk_hex}",
+                    "_": "{pk_hex}",
+                    "bad_short": "deadbeef",
+                    "bad_npub": "{}",
+                    "bad_offcurve": "{}"
+                }},
+                "relays": {{
+                    "{pk_hex}": [
+                        "wss://relay.example.com",
+                        "ws://insecure.example.com",
+                        "https://not-a-relay.example.com",
+                        "wss://127.0.0.1:7777",
+                        "wss://localhost/relay",
+                        "wss://user:pass@relay.example.com",
+                        "wss://relay.two.example.org",
+                        12345
+                    ]
+                }}
+            }}"#,
+            keys.public_key().to_bech32().unwrap(),
+            "ff".repeat(32)
+        );
+
+        let (pk, relays) = parse_nip05_json_strict("alice", &json).unwrap();
+        assert_eq!(pk, keys.public_key());
+        assert_eq!(relays.len(), 2);
+        assert_eq!(relays[0].as_str(), "wss://relay.example.com");
+        assert_eq!(relays[1].as_str(), "wss://relay.two.example.org");
+
+        // Root identifier `_` via `@domain`
+        let (root_pk, _) = parse_nip05_json_strict("_", &json).unwrap();
+        assert_eq!(root_pk, keys.public_key());
+        assert_eq!(
+            normalize_nip05_lookup_address("@example.com"),
+            Some(("_".to_string(), "example.com".to_string(), "@example.com".to_string()))
+        );
+
+        // Invalid pubkeys strictly rejected
+        assert!(parse_nip05_json_strict("bad_short", &json).is_err());
+        assert!(parse_nip05_json_strict("bad_npub", &json).is_err());
+        assert!(parse_nip05_json_strict("bad_offcurve", &json).is_err());
     }
 }

@@ -7,9 +7,15 @@
 
 use std::sync::Once;
 
-#[cfg(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "spark"))]
+#[cfg(any(
+    feature = "cashu",
+    feature = "scruple",
+    feature = "bch",
+    feature = "spark",
+    feature = "btc"
+))]
 use dioxus::prelude::*;
-#[cfg(feature = "cashu")]
+#[cfg(any(feature = "cashu", feature = "btc"))]
 use std::sync::Arc;
 
 pub use nostrblue_core::stores::relay;
@@ -53,6 +59,181 @@ impl lifecycle::CashuEcashPort for WalletsCashuEcashPort {
     ) -> lifecycle::LocalBoxFuture<'static, Result<u64, String>> {
         Box::pin(async move { stores::cashu::receive::receive_tokens(token).await })
     }
+}
+
+#[cfg(feature = "cashu")]
+fn select_bolt12_candidate_mint(
+    candidates: &[(String, u64, bool)],
+    needed_sats: u64,
+) -> Option<String> {
+    candidates
+        .iter()
+        .filter(|(_, spendable, _)| *spendable >= needed_sats)
+        .max_by_key(|(_, spendable, advertises_bolt12)| (*advertises_bolt12, *spendable))
+        .map(|(mint, _, _)| mint.clone())
+}
+
+#[cfg(feature = "cashu")]
+struct WalletsCashuBolt12PayPort;
+
+#[cfg(feature = "cashu")]
+impl lifecycle::CashuBolt12PayPort for WalletsCashuBolt12PayPort {
+    fn has_spendable_balance(&self) -> bool {
+        if dioxus::core::Runtime::try_current().is_none() {
+            return false;
+        }
+        let status_ok = matches!(
+            *stores::cashu::WALLET_STATUS.peek(),
+            stores::cashu::WalletStatus::Ready | stores::cashu::WalletStatus::Recovering
+        );
+        if !status_ok {
+            return false;
+        }
+        stores::cashu_cdk_bridge::WALLET_BALANCES.peek().available > 0
+            || stores::cashu::get_mints()
+                .iter()
+                .any(|m| stores::cashu::get_mint_spendable_balance(m) > 0)
+    }
+
+    fn pay_bolt12_non_zap(
+        &self,
+        offer: String,
+        amount_msat: Option<u64>,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<(Option<String>, u64), String>> {
+        Box::pin(async move {
+            let validated =
+                stores::cashu::validate_bolt12_nut25_melt_input(&offer, amount_msat, "sat")?;
+            let needed_sats = validated
+                .effective_msat
+                .map(|msat| msat / 1000)
+                .unwrap_or(1)
+                .max(1);
+            let candidates: Vec<(String, u64, bool)> = stores::cashu::get_mints()
+                .into_iter()
+                .map(|mint| {
+                    let spendable = stores::cashu::get_mint_spendable_balance(&mint);
+                    let advertises_bolt12 = stores::cashu::peek_mint_capabilities(&mint)
+                        .is_some_and(|caps| {
+                            caps.melt_methods
+                                .iter()
+                                .any(|(method, unit)| method == "bolt12" && unit == "sat")
+                        });
+                    (mint, spendable, advertises_bolt12)
+                })
+                .collect();
+            let mint_url = select_bolt12_candidate_mint(&candidates, needed_sats).ok_or_else(
+                || {
+                    format!(
+                        "No Cashu mint has at least {needed_sats} spendable sats to pay this BOLT12 offer."
+                    )
+                },
+            )?;
+            let res =
+                stores::cashu::pay_bolt12_offer_non_zap(mint_url, "sat", offer, amount_msat)
+                    .await?;
+            match res.outcome {
+                stores::cashu::MeltExecutionOutcome::Paid { preimage, fee_paid } => {
+                    Ok((preimage, fee_paid))
+                }
+                stores::cashu::MeltExecutionOutcome::Pending { quote_id, .. } => Err(format!(
+                    "Cashu BOLT12 melt quote {quote_id} is still pending; check Cashu Wallet pending quotes."
+                )),
+                stores::cashu::MeltExecutionOutcome::Ambiguous { quote_id, reason } => Err(format!(
+                    "Cashu BOLT12 melt quote {quote_id} status is ambiguous ({reason}); reconcile before retrying."
+                )),
+                stores::cashu::MeltExecutionOutcome::Failed { reason } => Err(reason),
+            }
+        })
+    }
+}
+
+#[cfg(feature = "btc")]
+struct WalletsBtcOnChainPort;
+
+#[cfg(feature = "btc")]
+impl lifecycle::BtcOnChainPort for WalletsBtcOnChainPort {
+    fn balances(&self) -> (Option<u64>, Option<u64>) {
+        if dioxus::core::Runtime::try_current().is_none() {
+            return (None, None);
+        }
+        use stores::btc::{BtcOnChainStoreStateStoreExt, BTC_ONCHAIN_WALLET};
+        use stores::wallet_balance_cache::{CachedWalletBalancesStoreExt, CACHED_WALLET_BALANCES};
+        let st = BTC_ONCHAIN_WALLET.resolve();
+        if *st.initialized().peek() {
+            let funding = if *st.funding_key_ready().peek() {
+                Some(
+                    st.funding_confirmed_sats()
+                        .peek()
+                        .saturating_add(*st.funding_unconfirmed_sats().peek()),
+                )
+            } else {
+                None
+            };
+            let nipbc = Some(
+                st.nipbc_confirmed_sats()
+                    .peek()
+                    .saturating_add(*st.nipbc_unconfirmed_sats().peek()),
+            );
+            (funding, nipbc)
+        } else {
+            let cached = CACHED_WALLET_BALANCES.resolve();
+            (
+                *cached.btc_onchain_funding_sats().peek(),
+                *cached.btc_onchain_nipbc_sats().peek(),
+            )
+        }
+    }
+
+    fn active_mode(&self) -> nostrblue_core::stores::ui::settings_store::OnchainBtcWalletMode {
+        stores::btc::active_mode_peek()
+    }
+
+    fn fetch_fee_tiers(
+        &self,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<lifecycle::BtcFeeTiers, String>> {
+        Box::pin(async move { stores::btc::fetch_live_fee_tiers().await })
+    }
+
+    fn preview_onchain_send(
+        &self,
+        mode: nostrblue_core::stores::ui::settings_store::OnchainBtcWalletMode,
+        outputs: Vec<(String, u64)>,
+        fee_rate_sat_vb: f64,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<lifecycle::BtcOnChainSendPreview, String>> {
+        Box::pin(async move {
+            stores::btc::preview_send_for_port(mode, outputs, fee_rate_sat_vb).await
+        })
+    }
+
+    fn execute_onchain_send(
+        &self,
+        mode: nostrblue_core::stores::ui::settings_store::OnchainBtcWalletMode,
+        outputs: Vec<(String, u64)>,
+        fee_rate_sat_vb: f64,
+        approved_max_fee_sats: u64,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<lifecycle::BtcOnChainSendOutcome, String>> {
+        Box::pin(async move {
+            stores::btc::execute_send_for_port(
+                mode,
+                outputs,
+                fee_rate_sat_vb,
+                approved_max_fee_sats,
+            )
+            .await
+        })
+    }
+}
+
+#[cfg(feature = "btc")]
+fn btc_logout_reset_hook(_pubkey: Option<&str>) {
+    stores::btc::reset_btc_wallet_memory();
+}
+
+#[cfg(feature = "btc")]
+fn btc_purge_account_hook(pubkey_hex: String) -> lifecycle::SendBoxFuture<'static, ()> {
+    Box::pin(async move {
+        stores::btc::purge_account_blobs(&pubkey_hex).await;
+    })
 }
 
 #[cfg(feature = "cashu")]
@@ -178,8 +359,18 @@ pub fn register_store_ports() {
         #[cfg(feature = "cashu")]
         {
             lifecycle::register_cashu_ecash_port(Arc::new(WalletsCashuEcashPort));
+            lifecycle::register_cashu_bolt12_pay_port(Arc::new(WalletsCashuBolt12PayPort));
             lifecycle::register_cashu_reclaim_hook(cashu_reclaim_proof);
             lifecycle::register_cashu_blossom_pay_hook(cashu_blossom_pay);
+        }
+
+        #[cfg(feature = "btc")]
+        {
+            lifecycle::register_btc_onchain_port(Arc::new(WalletsBtcOnChainPort));
+            lifecycle::register_logout_sync_hook(btc_logout_reset_hook);
+            lifecycle::register_vault_lock_hook(stores::btc::reset_btc_wallet_memory);
+            lifecycle::register_session_clear_hook(stores::btc::reset_btc_wallet_memory);
+            lifecycle::register_account_purge_async_hook(btc_purge_account_hook);
         }
     });
 }
@@ -210,7 +401,8 @@ pub fn init() {
             feature = "cashu",
             feature = "scruple",
             feature = "bch",
-            feature = "spark"
+            feature = "spark",
+            feature = "btc"
         ))]
         nostrblue_shared_ui::register_clink_offer_renderer(|offer_bech32| {
             rsx! {
@@ -297,5 +489,40 @@ mod blossom_nut10_tests {
             tags: Some(vec![vec!["sigflag".into(), "SIG_UNKNOWN".into()]]),
         };
         assert!(nut10_request_to_spending_conditions(&bad_sigflag).is_err());
+    }
+
+    #[test]
+    fn bolt12_candidate_mint_selection_prefers_bolt12_capable_and_funded_mints() {
+        let candidates = vec![
+            ("https://mint-a.example".to_string(), 50_000, false),
+            ("https://mint-b.example".to_string(), 10_000, true),
+            ("https://mint-c.example".to_string(), 25_000, true),
+        ];
+        // Prefers BOLT12-capable mint with highest balance when >= needed_sats
+        assert_eq!(
+            select_bolt12_candidate_mint(&candidates, 5_000).as_deref(),
+            Some("https://mint-c.example")
+        );
+        // Falls back to funded mint when BOLT12-capable mints don't cover needed_sats
+        assert_eq!(
+            select_bolt12_candidate_mint(&candidates, 40_000).as_deref(),
+            Some("https://mint-a.example")
+        );
+        // Returns None when no mint can cover needed_sats
+        assert_eq!(select_bolt12_candidate_mint(&candidates, 100_000), None);
+    }
+}
+
+#[cfg(all(test, feature = "btc"))]
+mod btc_port_tests {
+    use super::*;
+    use lifecycle::BtcOnChainPort;
+    use nostrblue_core::stores::ui::settings_store::OnchainBtcWalletMode;
+
+    #[test]
+    fn btc_onchain_port_defaults_safely_outside_dioxus_runtime() {
+        let port = WalletsBtcOnChainPort;
+        assert_eq!(port.balances(), (None, None));
+        assert_eq!(port.active_mode(), OnchainBtcWalletMode::FundingKey);
     }
 }

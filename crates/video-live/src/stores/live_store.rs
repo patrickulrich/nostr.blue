@@ -23,6 +23,7 @@ const LIVENESS_CACHE_CAP: usize = 512;
 const LIVE_HOST_INDEX_CAP: usize = 512;
 const LIVENESS_TTL_SECS: u64 = 300;
 const PROBE_MAX_BYTES: usize = 32 * 1024;
+const MAX_IN_FLIGHT_PROBES: usize = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamLivenessEntry {
@@ -99,6 +100,62 @@ pub static LIVE_MINI_PLAYER: GlobalStore<LiveMiniPlayerState> =
 static IN_FLIGHT_PROBES: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
+/// RAII guard owning one slot in `IN_FLIGHT_PROBES`.
+///
+/// Unconditionally removes the URL on completion, component-scoped task
+/// cancellation/unmount, or panic so the probe cap can never be permanently leaked.
+struct InFlightProbeGuard(String);
+
+impl InFlightProbeGuard {
+    fn try_acquire(url: String) -> Option<Self> {
+        let mut inflight = IN_FLIGHT_PROBES.lock().unwrap_or_else(|e| e.into_inner());
+        if inflight.len() >= MAX_IN_FLIGHT_PROBES || !inflight.insert(url.clone()) {
+            return None;
+        }
+        Some(Self(url))
+    }
+
+    fn url(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for InFlightProbeGuard {
+    fn drop(&mut self) {
+        let mut inflight = IN_FLIGHT_PROBES.lock().unwrap_or_else(|e| e.into_inner());
+        inflight.remove(&self.0);
+    }
+}
+
+/// Commit `FOLLOWING_LIVE_STREAMS` / `FOLLOWING_LIVE_LOADED` only if `session_gen`
+/// is still the active auth session (prevents cross-account overwrite after logout/switch).
+pub(crate) fn commit_following_live_streams_if_current(
+    session_gen: u64,
+    streams: Vec<Event>,
+) -> bool {
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return false;
+    }
+    *FOLLOWING_LIVE_STREAMS.write() = streams;
+    *FOLLOWING_LIVE_LOADED.write() = true;
+    true
+}
+
+/// Commit `FOLLOWING_LIVE_NESTS` / `FOLLOWING_LIVE_NESTS_LOADED` only if `session_gen`
+/// is still the active auth session (prevents cross-account overwrite after logout/switch).
+#[cfg_attr(not(feature = "nests"), allow(dead_code))]
+fn commit_following_live_nests_if_current(
+    session_gen: u64,
+    active: Vec<FollowingLiveNest>,
+) -> bool {
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return false;
+    }
+    *FOLLOWING_LIVE_NESTS.write() = active;
+    *FOLLOWING_LIVE_NESTS_LOADED.write() = true;
+    true
+}
+
 /// Reset account-scoped live stream & live audio room state on logout.
 pub fn reset_account_state() {
     *FOLLOWING_LIVE_STREAMS.write() = Vec::new();
@@ -154,18 +211,45 @@ pub fn live_stream_for_host_tracked(pubkey_hex: &str) -> Option<LiveHostEntry> {
     Some(entry)
 }
 
-/// Index observed kind-30311 events into `LIVE_NOW_BY_HOST` and `event_cache::ADDRESSABLES`.
+/// Index observed kind-30311 events into `LIVE_NOW_BY_HOST` and `event_cache::ADDRESSABLES`,
+/// invalidating stale `Offline` liveness verdicts when a newer `status=live` revision arrives.
 pub fn record_observed_live_streams(events: &[Event]) {
+    record_observed_live_streams_at(events, crate::platform::timestamp::now_secs());
+}
+
+fn record_observed_live_streams_at(events: &[Event], now_secs: u64) {
     crate::stores::video_store::ensure_video_live_reset_hook_registered();
-    let now = crate::platform::timestamp::now_secs();
     let mut host_map = LIVE_NOW_BY_HOST.resolve();
     for ev in events {
         crate::stores::event_cache::ingest_event(ev);
         let Some(parsed) = parse_live_stream(ev) else {
             continue;
         };
-        record_parsed_host_presence(&mut host_map, &parsed, now);
+        if parsed.effective_status(now_secs) == LiveStatus::Live {
+            for url in &parsed.streaming_urls {
+                invalidate_offline_liveness_if_newer(url, parsed.created_at);
+            }
+        }
+        record_parsed_host_presence(&mut host_map, &parsed, now_secs);
     }
+}
+
+/// Clear a cached `Offline` verdict when a newer `status=live` `kind:30311`
+/// (`event_created_at > entry.checked_at_secs`) arrives, preventing a 5-minute
+/// stale-`Offline` trap after a streamer reconnects.
+pub fn invalidate_offline_liveness_if_newer(url: &str, event_created_at: u64) -> bool {
+    let key = url.trim().to_string();
+    if key.is_empty() {
+        return false;
+    }
+    let map = STREAM_LIVENESS.resolve();
+    if map.peek_entry(&key).is_some_and(|e| {
+        e.verdict == StreamLivenessVerdict::Offline && event_created_at > e.checked_at_secs
+    }) {
+        map.remove_entry(&key);
+        return true;
+    }
+    false
 }
 
 fn record_parsed_host_presence(
@@ -282,28 +366,30 @@ pub fn record_observed_live_nests(
 /// Updates `FOLLOWING_LIVE_NESTS`, `FOLLOWING_LIVE_NESTS_LOADED`, and `LIVE_NOW_BY_HOST`.
 #[cfg_attr(not(feature = "nests"), allow(dead_code))]
 pub async fn load_following_live_nests() {
-    let Some(pubkey_str) = crate::stores::auth_store::AUTH_STATE.read().pubkey.clone() else {
-        *FOLLOWING_LIVE_NESTS.write() = Vec::new();
-        *FOLLOWING_LIVE_NESTS_LOADED.write() = true;
+    crate::stores::video_store::ensure_video_live_reset_hook_registered();
+    let session_gen = crate::stores::auth_store::session_generation();
+    let Some(pubkey_str) = crate::stores::auth_store::AUTH_STATE.peek().pubkey.clone() else {
+        commit_following_live_nests_if_current(session_gen, Vec::new());
         return;
     };
 
     let contacts = match crate::stores::nostr_client::fetch_contacts(pubkey_str).await {
         Ok(c) if !c.is_empty() => c,
         _ => {
-            *FOLLOWING_LIVE_NESTS.write() = Vec::new();
-            *FOLLOWING_LIVE_NESTS_LOADED.write() = true;
+            commit_following_live_nests_if_current(session_gen, Vec::new());
             return;
         }
     };
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return;
+    }
 
     let author_pks: Vec<PublicKey> = contacts
         .iter()
         .filter_map(|c| PublicKey::parse(c).ok())
         .collect();
     if author_pks.is_empty() {
-        *FOLLOWING_LIVE_NESTS.write() = Vec::new();
-        *FOLLOWING_LIVE_NESTS_LOADED.write() = true;
+        commit_following_live_nests_if_current(session_gen, Vec::new());
         return;
     }
 
@@ -326,6 +412,9 @@ pub async fn load_following_live_nests() {
         crate::stores::nostr_client::fetch_nest_events(by_p_tag, timeout),
     )
     .await;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return;
+    }
 
     let mut latest_by_coord: HashMap<String, MeetingSpace> = HashMap::new();
     for ev in res_a
@@ -364,6 +453,9 @@ pub async fn load_following_live_nests() {
         )
         .await
         {
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return;
+            }
             for ev in p_events {
                 if let Ok(pres) = parse_room_presence(&ev)
                     && !pres.room_coordinate.is_empty()
@@ -374,6 +466,9 @@ pub async fn load_following_live_nests() {
                         .insert(pres.pubkey.to_ascii_lowercase());
                 }
             }
+        }
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return;
         }
     }
 
@@ -407,8 +502,7 @@ pub async fn load_following_live_nests() {
     });
     active.truncate(10);
 
-    *FOLLOWING_LIVE_NESTS.write() = active;
-    *FOLLOWING_LIVE_NESTS_LOADED.write() = true;
+    commit_following_live_nests_if_current(session_gen, active);
 }
 
 /// O(1) reactive lookup for a stream URL's cached HLS liveness verdict.
@@ -491,6 +585,11 @@ pub fn schedule_liveness_probe(url: String) {
     if trimmed.is_empty() {
         return;
     }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("https://") && !lower.starts_with("http://") {
+        // Non-HTTP(S) transports (e.g. `moq://`) are not probeable via HTTP/HLS.
+        return;
+    }
     if crate::platform::http::is_full_proxy_active() {
         return;
     }
@@ -502,25 +601,21 @@ pub fn schedule_liveness_probe(url: String) {
     {
         return;
     }
-    {
-        let mut inflight = IN_FLIGHT_PROBES.lock().unwrap_or_else(|e| e.into_inner());
-        if inflight.len() >= 12 || !inflight.insert(trimmed.clone()) {
-            return;
-        }
-    }
-    let is_hls = trimmed.to_ascii_lowercase().contains(".m3u8");
+    let Some(guard) = InFlightProbeGuard::try_acquire(trimmed) else {
+        return;
+    };
+    let is_hls = lower.contains(".m3u8");
     spawn(async move {
-        let verdict = run_liveness_probe(&trimmed, is_hls).await;
+        let verdict = run_liveness_probe(guard.url(), is_hls).await;
         let checked_at = crate::platform::timestamp::now_secs();
         STREAM_LIVENESS.resolve().insert_entry(
-            trimmed.clone(),
+            guard.url().to_string(),
             StreamLivenessEntry {
                 verdict,
                 checked_at_secs: checked_at,
             },
         );
-        let mut inflight = IN_FLIGHT_PROBES.lock().unwrap_or_else(|e| e.into_inner());
-        inflight.remove(&trimmed);
+        drop(guard);
     });
 }
 
@@ -576,5 +671,231 @@ mod tests {
         assert_eq!(classify_probe_response(403, true, ""), StreamLivenessVerdict::Unknown);
         assert_eq!(classify_probe_response(429, true, ""), StreamLivenessVerdict::Unknown);
         assert_eq!(classify_probe_response(200, false, ""), StreamLivenessVerdict::Online);
+    }
+
+    #[test]
+    fn test_session_generation_guard_blocks_stale_following_nests_and_streams_writes() {
+        use nostr::event::{EventBuilder, FinalizeEvent, Tag};
+        use nostr::key::Keys;
+
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
+
+        reset_account_state();
+        let keys = Keys::generate();
+        let nest_ev = EventBuilder::new(Kind::Custom(30312), "")
+            .tags(vec![
+                Tag::identifier("nest-1"),
+                Tag::custom("title", ["Audio Room"]),
+                Tag::custom("status", ["open"]),
+                Tag::custom("streaming", ["https://moq.example.com:4443"]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let space = parse_meeting_space(&nest_ev).expect("valid meeting space");
+        let sample_nest = FollowingLiveNest {
+            space,
+            participant_count: Some(3),
+        };
+        let sample_stream = EventBuilder::new(Kind::LiveEvent, "")
+            .tags(vec![
+                Tag::identifier("stream-1"),
+                Tag::custom("status", ["live"]),
+                Tag::custom("streaming", ["https://cdn.example.com/live.m3u8"]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+
+        let current_gen = crate::stores::auth_store::session_generation();
+        let stale_gen = current_gen.wrapping_add(1);
+
+        // Stale generation writes must be suppressed (neither data nor *_LOADED mutates).
+        assert!(!commit_following_live_nests_if_current(
+            stale_gen,
+            vec![sample_nest.clone()],
+        ));
+        assert!(FOLLOWING_LIVE_NESTS.peek().is_empty());
+        assert!(!*FOLLOWING_LIVE_NESTS_LOADED.peek());
+
+        assert!(!commit_following_live_streams_if_current(
+            stale_gen,
+            vec![sample_stream.clone()],
+        ));
+        assert!(FOLLOWING_LIVE_STREAMS.peek().is_empty());
+        assert!(!*FOLLOWING_LIVE_LOADED.peek());
+
+        // Matching generation writes succeed.
+        assert!(commit_following_live_nests_if_current(
+            current_gen,
+            vec![sample_nest],
+        ));
+        assert_eq!(FOLLOWING_LIVE_NESTS.peek().len(), 1);
+        assert!(*FOLLOWING_LIVE_NESTS_LOADED.peek());
+
+        assert!(commit_following_live_streams_if_current(
+            current_gen,
+            vec![sample_stream],
+        ));
+        assert_eq!(FOLLOWING_LIVE_STREAMS.peek().len(), 1);
+        assert!(*FOLLOWING_LIVE_LOADED.peek());
+
+        reset_account_state();
+    }
+
+    #[test]
+    fn test_inflight_probe_guard_releases_slots_on_cancel_beyond_cap() {
+        use std::future::Future;
+        use std::pin::pin;
+        use std::task::{Context, Poll, Waker};
+
+        // Simulate 20 component-scoped probe futures cancelled before completion (exceeding cap 12).
+        for i in 0..20usize {
+            let url = format!("https://stream.example.com/cancel-test-{i}/live.m3u8");
+            let guard = InFlightProbeGuard::try_acquire(url.clone())
+                .expect("guard should acquire after prior cancelled probes dropped");
+            {
+                let inflight = IN_FLIGHT_PROBES.lock().unwrap_or_else(|e| e.into_inner());
+                assert!(inflight.contains(&url));
+            }
+            {
+                let mut fut = pin!(async move {
+                    let _guard = guard;
+                    std::future::pending::<()>().await;
+                });
+                let mut cx = Context::from_waker(Waker::noop());
+                assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+            }
+            let inflight = IN_FLIGHT_PROBES.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                !inflight.contains(&url),
+                "dropped probe future must release IN_FLIGHT_PROBES slot"
+            );
+        }
+
+        // Cap still holds while probes are active and recovers immediately on drop.
+        let mut active_guards = Vec::new();
+        for i in 0..MAX_IN_FLIGHT_PROBES {
+            let url = format!("https://stream.example.com/cap-test-{i}/live.m3u8");
+            active_guards.push(
+                InFlightProbeGuard::try_acquire(url)
+                    .expect("slot within MAX_IN_FLIGHT_PROBES should succeed"),
+            );
+        }
+        assert!(
+            InFlightProbeGuard::try_acquire(
+                "https://stream.example.com/cap-overflow/live.m3u8".to_string()
+            )
+            .is_none()
+        );
+        active_guards.pop();
+        let recovered = InFlightProbeGuard::try_acquire(
+            "https://stream.example.com/cap-recovered/live.m3u8".to_string(),
+        );
+        assert!(recovered.is_some());
+        drop(recovered);
+        drop(active_guards);
+    }
+
+    #[test]
+    fn test_newer_live_event_invalidates_offline_liveness_cache_and_indexes_moq() {
+        use nostr::event::{EventBuilder, FinalizeEvent, Tag};
+        use nostr::key::Keys;
+
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
+
+        let keys = Keys::generate();
+        let hls_url = "https://cdn.example.com/reconnect/live.m3u8".to_string();
+        let checked_at = 10_000u64;
+        let now = 10_050u64;
+
+        STREAM_LIVENESS.resolve().insert_entry(
+            hls_url.clone(),
+            StreamLivenessEntry {
+                verdict: StreamLivenessVerdict::Offline,
+                checked_at_secs: checked_at,
+            },
+        );
+
+        let build_stream = |status: &str, url: &str, created_at: u64| {
+            EventBuilder::new(Kind::LiveEvent, "")
+                .tags(vec![
+                    Tag::identifier("reconnect-stream"),
+                    Tag::custom("status", [status]),
+                    Tag::custom("streaming", [url]),
+                ])
+                .custom_created_at(Timestamp::from(created_at))
+                .finalize(&keys)
+                .unwrap()
+        };
+
+        // Older or equal `status=live` event must NOT clear the Offline verdict.
+        let older_live = build_stream("live", &hls_url, checked_at - 10);
+        let equal_live = build_stream("live", &hls_url, checked_at);
+        record_observed_live_streams_at(&[older_live, equal_live], now);
+        assert_eq!(
+            STREAM_LIVENESS
+                .resolve()
+                .peek_entry(&hls_url)
+                .map(|e| e.verdict),
+            Some(StreamLivenessVerdict::Offline)
+        );
+
+        // Newer `status=ended` event must NOT clear the Offline verdict.
+        let newer_ended = build_stream("ended", &hls_url, checked_at + 20);
+        record_observed_live_streams_at(&[newer_ended], now);
+        assert_eq!(
+            STREAM_LIVENESS
+                .resolve()
+                .peek_entry(&hls_url)
+                .map(|e| e.verdict),
+            Some(StreamLivenessVerdict::Offline)
+        );
+
+        // Newer `status=live` event (`created_at > checked_at_secs`) invalidates stale Offline!
+        let reconnected_live = build_stream("live", &hls_url, checked_at + 30);
+        record_observed_live_streams_at(&[reconnected_live], now);
+        assert!(
+            STREAM_LIVENESS.resolve().peek_entry(&hls_url).is_none(),
+            "newer status=live event must evict stale Offline liveness entry"
+        );
+
+        // Healthy `Online` entries are preserved when newer `status=live` updates arrive.
+        STREAM_LIVENESS.resolve().insert_entry(
+            hls_url.clone(),
+            StreamLivenessEntry {
+                verdict: StreamLivenessVerdict::Online,
+                checked_at_secs: checked_at,
+            },
+        );
+        let heartbeat_live = build_stream("live", &hls_url, checked_at + 40);
+        record_observed_live_streams_at(&[heartbeat_live], now);
+        assert_eq!(
+            STREAM_LIVENESS
+                .resolve()
+                .peek_entry(&hls_url)
+                .map(|e| e.verdict),
+            Some(StreamLivenessVerdict::Online)
+        );
+
+        // `moq://`-only live stream is indexed into `LIVE_NOW_BY_HOST`.
+        let moq_keys = Keys::generate();
+        let moq_ev = EventBuilder::new(Kind::LiveEvent, "")
+            .tags(vec![
+                Tag::identifier("moq-live"),
+                Tag::custom("status", ["live"]),
+                Tag::custom("streaming", ["moq://moq.example.com:4443/live/room1"]),
+            ])
+            .custom_created_at(Timestamp::from(now - 5))
+            .finalize(&moq_keys)
+            .unwrap();
+        record_observed_live_streams_at(&[moq_ev], now);
+        let host_entry = LIVE_NOW_BY_HOST
+            .resolve()
+            .peek_entry(&moq_keys.public_key().to_hex());
+        assert!(
+            host_entry.is_some(),
+            "moq:// live stream must populate LIVE_NOW_BY_HOST"
+        );
     }
 }

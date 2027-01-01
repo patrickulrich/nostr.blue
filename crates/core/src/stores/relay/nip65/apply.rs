@@ -543,6 +543,7 @@ pub async fn init_own_relay_lists(client: Arc<Client>) -> Result<(), String> {
 /// Call during app init BEFORE async client init
 pub fn init_local_relays_from_cache() {
     let relays = load_local_relays();
+    crate::services::admission_policy::set_local_relays_mirror(&relays);
     if !relays.is_empty() {
         log::info!("Loaded {} local relays from cache", relays.len());
         *LOCAL_RELAYS.write() = relays;
@@ -560,6 +561,7 @@ pub fn init_local_relays_from_cache() {
 /// Called after client init to merge local relays with other sources
 pub async fn apply_local_relays_to_client(client: Arc<Client>) {
     let local_relays = LOCAL_RELAYS.peek().clone();
+    crate::services::admission_policy::set_local_relays_mirror(&local_relays);
     if local_relays.is_empty() {
         return;
     }

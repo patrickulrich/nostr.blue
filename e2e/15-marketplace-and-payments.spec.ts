@@ -276,6 +276,14 @@ test('/scruplewallet redirects to /wallet?asset=xsl, boots dual-pocket wallet, t
   await expect(acceptBtn).toBeVisible({ timeout: 20_000 });
   await acceptBtn.click();
 
+  // Scruple must require an explicit 24-word phrase (never silently generate one).
+  await expect(
+    page.getByRole('heading', { name: '24-Word Post-Quantum Funding Key Required', exact: true }),
+  ).toBeVisible({ timeout: 20_000 });
+  await page.getByRole('button', { name: 'Set or Import 24 Words', exact: true }).click();
+  await page.getByRole('button', { name: 'Generate Fresh 24 Words', exact: true }).click();
+  await page.getByRole('button', { name: 'Save & Initialize', exact: true }).click();
+
   // Scruple 6-tab underline bar should render once wallet initializes
   const tablist = page.getByRole('tablist', { name: 'Scruple wallet tabs' });
   await expect(tablist).toBeVisible({ timeout: 30_000 });

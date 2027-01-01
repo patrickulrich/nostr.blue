@@ -25,6 +25,8 @@ use nostrblue_protocol::wallet_uri::{
 use nostrblue_protocol::CompactSortExt;
 
 use super::move_panel::BitcoinMovePanel;
+#[cfg(feature = "btc")]
+use crate::components::btc::{BtcOnChainPrefillAction, BtcOnChainWorkspace};
 #[cfg(feature = "cashu")]
 use crate::components::cashu::{CashuPrefillAction, CashuWalletWorkspace};
 use crate::components::clink::{ClinkDebitWorkspace, ClinkOfferPaySheet, ClinkPrefillAction};
@@ -48,6 +50,8 @@ use crate::stores::{auth_store, clink_store, nwc_store, profiles};
 pub enum BitcoinSubWallet {
     #[default]
     Overview,
+    #[cfg(feature = "btc")]
+    OnChain,
     #[cfg(feature = "spark")]
     Spark,
     #[cfg(feature = "cashu")]
@@ -60,6 +64,8 @@ pub enum BitcoinSubWallet {
 impl BitcoinSubWallet {
     pub fn from_param(wallet: Option<&str>) -> Self {
         match wallet.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            #[cfg(feature = "btc")]
+            Some("onchain") | Some("l1") | Some("btc_l1") => Self::OnChain,
             #[cfg(feature = "spark")]
             Some("spark") => Self::Spark,
             #[cfg(feature = "cashu")]
@@ -74,6 +80,8 @@ impl BitcoinSubWallet {
     pub fn as_param(self) -> Option<&'static str> {
         match self {
             Self::Overview => None,
+            #[cfg(feature = "btc")]
+            Self::OnChain => Some("onchain"),
             #[cfg(feature = "spark")]
             Self::Spark => Some("spark"),
             #[cfg(feature = "cashu")]
@@ -87,6 +95,8 @@ impl BitcoinSubWallet {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Overview => "All BTC",
+            #[cfg(feature = "btc")]
+            Self::OnChain => "On-Chain",
             #[cfg(feature = "spark")]
             Self::Spark => "Spark",
             #[cfg(feature = "cashu")]
@@ -100,6 +110,8 @@ impl BitcoinSubWallet {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReceiveTransferType {
+    #[cfg(feature = "btc")]
+    OnChainBitcoin,
     #[cfg(feature = "spark")]
     SparkAddress,
     #[cfg(feature = "cashu")]
@@ -111,6 +123,8 @@ enum ReceiveTransferType {
 /// Per-provider prefill signal channels passed from `/wallet` into [`BitcoinHub`].
 #[derive(Clone, Copy, PartialEq)]
 pub struct BitcoinPrefillChannels {
+    #[cfg(feature = "btc")]
+    pub onchain: Signal<Option<BtcOnChainPrefillAction>>,
     #[cfg(feature = "spark")]
     pub spark: Signal<Option<SparkPrefillAction>>,
     #[cfg(feature = "cashu")]
@@ -129,6 +143,8 @@ pub fn BitcoinHub(
     on_open_qr: EventHandler<()>,
     prefills: BitcoinPrefillChannels,
 ) -> Element {
+    #[cfg(feature = "btc")]
+    let onchain_prefill = prefills.onchain;
     #[cfg(feature = "spark")]
     let spark_prefill = prefills.spark;
     #[cfg(feature = "cashu")]
@@ -221,10 +237,53 @@ pub fn BitcoinHub(
         .and_then(|i| i.alias.clone())
         .unwrap_or_else(|| "NWC Wallet".to_string());
 
+    #[cfg(feature = "btc")]
+    let (
+        btc_onchain_ready,
+        btc_onchain_syncing,
+        btc_onchain_nipbc_sats,
+        btc_onchain_sats,
+        btc_onchain_mode,
+        btc_funding_addr,
+        btc_nipbc_addr,
+    ) = {
+        use crate::stores::btc::{BtcOnChainStoreStateStoreExt, BTC_ONCHAIN_WALLET};
+        use nostrblue_core::stores::ui::settings_store::{AppSettingsStoreExt, SETTINGS};
+        let st = BTC_ONCHAIN_WALLET.resolve();
+        let ready = *st.initialized().read();
+        let syncing = *st.syncing().read();
+        let mode = if ready {
+            *st.mode().read()
+        } else {
+            SETTINGS.resolve().payments().read().onchain_btc_wallet_mode
+        };
+        let funding_sats = if ready {
+            st.funding_confirmed_sats()
+                .read()
+                .saturating_add(*st.funding_unconfirmed_sats().read())
+        } else {
+            cached.btc_onchain_funding_sats().read().unwrap_or(0)
+        };
+        let nipbc_sats = if ready {
+            st.nipbc_confirmed_sats()
+                .read()
+                .saturating_add(*st.nipbc_unconfirmed_sats().read())
+        } else {
+            cached.btc_onchain_nipbc_sats().read().unwrap_or(0)
+        };
+        let total = funding_sats.saturating_add(nipbc_sats);
+        let f_addr = st.funding_receive_address().read().clone();
+        let n_addr = st.nipbc_address().read().clone();
+        (ready, syncing, nipbc_sats, total, mode, f_addr, n_addr)
+    };
+    #[cfg(not(feature = "btc"))]
+    let btc_onchain_sats = 0u64;
+
     let clink_active = clink_store::active_debit_entry_tracked();
     let total_btc_sats = spark_sats
         .saturating_add(cashu_sats)
-        .saturating_add(nwc_sats);
+        .saturating_add(nwc_sats)
+        .saturating_add(btc_onchain_sats);
     let total_btc_fiat = format_btc_fiat_reactive(total_btc_sats);
 
     // Quick Send & Receive state on Overview
@@ -239,11 +298,15 @@ pub fn BitcoinHub(
         {
             ReceiveTransferType::SparkAddress
         }
-        #[cfg(all(not(feature = "spark"), feature = "cashu"))]
+        #[cfg(all(not(feature = "spark"), feature = "btc"))]
+        {
+            ReceiveTransferType::OnChainBitcoin
+        }
+        #[cfg(all(not(feature = "spark"), not(feature = "btc"), feature = "cashu"))]
         {
             ReceiveTransferType::CashuLightning
         }
-        #[cfg(all(not(feature = "spark"), not(feature = "cashu")))]
+        #[cfg(all(not(feature = "spark"), not(feature = "btc"), not(feature = "cashu")))]
         {
             ReceiveTransferType::NwcInvoice
         }
@@ -255,6 +318,8 @@ pub fn BitcoinHub(
 
     let sub_tabs: Vec<BitcoinSubWallet> = {
         let mut t = vec![BitcoinSubWallet::Overview];
+        #[cfg(feature = "btc")]
+        t.push(BitcoinSubWallet::OnChain);
         #[cfg(feature = "spark")]
         t.push(BitcoinSubWallet::Spark);
         #[cfg(feature = "cashu")]
@@ -278,81 +343,84 @@ pub fn BitcoinHub(
             offer_sheet_open.set(true);
             return;
         }
-        match classify_universal_input(&trimmed) {
-            Ok(UniversalWalletInput::Clink(ClinkPointer::Offer(offer))) => {
-                offer_sheet_bech32.set(offer.encode().unwrap_or(trimmed));
-                offer_sheet_recipient.set(None);
-                offer_sheet_open.set(true);
+        #[cfg(feature = "btc")]
+        if crate::stores::btc::is_valid_mainnet_silent_payment_address(&trimmed) {
+            let mut op = onchain_prefill;
+            op.set(Some(BtcOnChainPrefillAction::Send {
+                target: trimmed,
+                amount_sats: None,
+            }));
+            on_select_sub.call(BitcoinSubWallet::OnChain);
+            return;
+        }
+        let Ok(classified) = classify_universal_input(&trimmed) else {
+            #[cfg(feature = "btc")]
+            if let Ok(parsed_btc) = crate::stores::btc::parse_btc_onchain_send_input(&trimmed) {
+                let mut op = onchain_prefill;
+                op.set(Some(BtcOnChainPrefillAction::Send {
+                    target: parsed_btc.address,
+                    amount_sats: parsed_btc.amount_sats,
+                }));
+                on_select_sub.call(BitcoinSubWallet::OnChain);
+                return;
             }
-            Ok(UniversalWalletInput::Clink(ClinkPointer::Debit(debit))) => {
-                let mut cp = clink_prefill;
-                cp.set(Some(ClinkPrefillAction::ConnectDebit(
-                    debit.encode().unwrap_or(trimmed),
-                )));
-                on_select_sub.call(BitcoinSubWallet::Clink);
-            }
-            Ok(UniversalWalletInput::Lightning(ParsedLightningInput::Bolt11 { invoice: inv }))
-            | Ok(UniversalWalletInput::Spark(ParsedSparkInput::Bolt11Invoice { invoice: inv })) => {
-                #[cfg(feature = "spark")]
-                if spark_ready {
-                    let mut sp = spark_prefill;
-                    sp.set(Some(SparkPrefillAction::SendTo(Some(inv))));
-                    on_select_sub.call(BitcoinSubWallet::Spark);
-                    return;
-                }
-                if nwc_connected {
-                    let mut np = nwc_prefill;
-                    np.set(Some(NwcPrefillAction::PayInvoice(inv)));
-                    on_select_sub.call(BitcoinSubWallet::Nwc);
-                    return;
-                }
-                #[cfg(feature = "cashu")]
-                if cashu_ready {
-                    let mut cp = cashu_prefill;
-                    cp.set(Some(CashuPrefillAction::SendLightning(inv)));
-                    on_select_sub.call(BitcoinSubWallet::Cashu);
-                    return;
-                }
-                if has_clink_active {
-                    let mut cp = clink_prefill;
-                    cp.set(Some(ClinkPrefillAction::PayInvoice(inv)));
-                    on_select_sub.call(BitcoinSubWallet::Clink);
-                    return;
-                }
-                quick_send_err.set(Some(
-                    "Connect Spark, Cashu, NWC, or CLINK Debit first to pay this invoice.".to_string(),
-                ));
-            }
-            Ok(UniversalWalletInput::Lightning(ParsedLightningInput::LightningAddress {
-                address: addr,
-            }))
-            | Ok(UniversalWalletInput::Lightning(ParsedLightningInput::Lnurl { lnurl: addr }))
-            | Ok(UniversalWalletInput::Lightning(ParsedLightningInput::Bolt12Offer {
-                offer: addr,
-            }))
-            | Ok(UniversalWalletInput::Spark(ParsedSparkInput::SparkBech32m { raw: addr, .. }))
-            | Ok(UniversalWalletInput::Spark(ParsedSparkInput::LightningAddress {
-                address: addr,
-            }))
-            | Ok(UniversalWalletInput::Spark(ParsedSparkInput::Lnurl { lnurl: addr }))
-            | Ok(UniversalWalletInput::Spark(ParsedSparkInput::BitcoinOnchain { raw: addr }))
-            | Ok(UniversalWalletInput::BitcoinOnchain { raw: addr, .. }) => {
-                #[cfg(feature = "spark")]
+            quick_send_err.set(Some(
+                "Enter a valid BOLT11 invoice, BOLT12 offer, Lightning Address, CLINK noffer1…, BIP-321 URI, Silent Payment sp1…, or Cashu token.".to_string(),
+            ));
+            return;
+        };
+        let avail = BtcRouteAvailability {
+            btc_onchain_enabled: cfg!(feature = "btc"),
+            #[cfg(feature = "btc")]
+            btc_onchain_ready,
+            #[cfg(not(feature = "btc"))]
+            btc_onchain_ready: false,
+            spark_enabled: cfg!(feature = "spark"),
+            #[cfg(feature = "spark")]
+            spark_ready,
+            #[cfg(not(feature = "spark"))]
+            spark_ready: false,
+            nwc_connected,
+            cashu_enabled: cfg!(feature = "cashu"),
+            #[cfg(feature = "cashu")]
+            cashu_ready,
+            #[cfg(not(feature = "cashu"))]
+            cashu_ready: false,
+            clink_active: has_clink_active,
+        };
+        match plan_btc_destination_route(classified, avail) {
+            BtcDestinationRoute::BtcOnChainSend {
+                target,
+                amount_sats,
+            } => {
+                #[cfg(feature = "btc")]
                 {
-                    let mut sp = spark_prefill;
-                    sp.set(Some(SparkPrefillAction::SendTo(Some(addr))));
-                    on_select_sub.call(BitcoinSubWallet::Spark);
+                    let mut op = onchain_prefill;
+                    op.set(Some(BtcOnChainPrefillAction::Send {
+                        target,
+                        amount_sats,
+                    }));
+                    on_select_sub.call(BitcoinSubWallet::OnChain);
                 }
-                #[cfg(not(feature = "spark"))]
+                #[cfg(not(feature = "btc"))]
                 {
-                    let _ = addr;
+                    let _ = (target, amount_sats);
                     quick_send_err.set(Some(
-                        "Enable Spark Lightning to pay Lightning Addresses, LNURL, or Bitcoin L1 directly.".to_string(),
+                        "On-Chain Bitcoin L1 wallet is not enabled in this build.".to_string(),
                     ));
                 }
             }
-            Ok(UniversalWalletInput::BitcoinUnified(uri)) => {
-                let target = uri.lightning.or(uri.onchain_address).unwrap_or(uri.raw);
+            BtcDestinationRoute::ClinkOffer(encoded) => {
+                offer_sheet_bech32.set(encoded);
+                offer_sheet_recipient.set(None);
+                offer_sheet_open.set(true);
+            }
+            BtcDestinationRoute::ClinkDebit(encoded) => {
+                let mut cp = clink_prefill;
+                cp.set(Some(ClinkPrefillAction::ConnectDebit(encoded)));
+                on_select_sub.call(BitcoinSubWallet::Clink);
+            }
+            BtcDestinationRoute::SparkSend(target) => {
                 #[cfg(feature = "spark")]
                 {
                     let mut sp = spark_prefill;
@@ -363,28 +431,63 @@ pub fn BitcoinHub(
                 {
                     let _ = target;
                     quick_send_err.set(Some(
-                        "Enable Spark Lightning to settle BIP-321 Bitcoin URIs.".to_string(),
+                        "Enable Spark Lightning to pay this Bitcoin or Lightning destination.".to_string(),
                     ));
                 }
             }
-            #[cfg(feature = "cashu")]
-            Ok(UniversalWalletInput::Cashu(ParsedCashuInput::Token { raw_token: tok })) => {
-                let mut cp = cashu_prefill;
-                cp.set(Some(CashuPrefillAction::ClaimToken(tok)));
-                on_select_sub.call(BitcoinSubWallet::Cashu);
+            BtcDestinationRoute::NwcPayInvoice(inv) => {
+                let mut np = nwc_prefill;
+                np.set(Some(NwcPrefillAction::PayInvoice(inv)));
+                on_select_sub.call(BitcoinSubWallet::Nwc);
             }
-            #[cfg(feature = "cashu")]
-            Ok(UniversalWalletInput::Cashu(ParsedCashuInput::PaymentRequest {
-                raw_request: req,
-            })) => {
-                let mut cp = cashu_prefill;
-                cp.set(Some(CashuPrefillAction::PayRequest(req)));
-                on_select_sub.call(BitcoinSubWallet::Cashu);
+            BtcDestinationRoute::CashuSendLightning(val) => {
+                #[cfg(feature = "cashu")]
+                {
+                    let mut cp = cashu_prefill;
+                    cp.set(Some(CashuPrefillAction::SendLightning(val)));
+                    on_select_sub.call(BitcoinSubWallet::Cashu);
+                }
+                #[cfg(not(feature = "cashu"))]
+                {
+                    let _ = val;
+                    quick_send_err.set(Some(
+                        "Enable Cashu eCash to pay BOLT12 offers or melt Lightning invoices.".to_string(),
+                    ));
+                }
             }
-            _ => {
-                quick_send_err.set(Some(
-                    "Enter a valid BOLT11 invoice, Lightning Address, CLINK noffer1…, BIP-321 URI, or Cashu token.".to_string(),
-                ));
+            BtcDestinationRoute::ClinkPayInvoice(inv) => {
+                let mut cp = clink_prefill;
+                cp.set(Some(ClinkPrefillAction::PayInvoice(inv)));
+                on_select_sub.call(BitcoinSubWallet::Clink);
+            }
+            BtcDestinationRoute::CashuClaimToken(tok) => {
+                #[cfg(feature = "cashu")]
+                {
+                    let mut cp = cashu_prefill;
+                    cp.set(Some(CashuPrefillAction::ClaimToken(tok)));
+                    on_select_sub.call(BitcoinSubWallet::Cashu);
+                }
+                #[cfg(not(feature = "cashu"))]
+                {
+                    let _ = tok;
+                    quick_send_err.set(Some("Enable Cashu eCash to claim tokens.".to_string()));
+                }
+            }
+            BtcDestinationRoute::CashuPayRequest(req) => {
+                #[cfg(feature = "cashu")]
+                {
+                    let mut cp = cashu_prefill;
+                    cp.set(Some(CashuPrefillAction::PayRequest(req)));
+                    on_select_sub.call(BitcoinSubWallet::Cashu);
+                }
+                #[cfg(not(feature = "cashu"))]
+                {
+                    let _ = req;
+                    quick_send_err.set(Some("Enable Cashu eCash to pay Cashu requests.".to_string()));
+                }
+            }
+            BtcDestinationRoute::Error(msg) => {
+                quick_send_err.set(Some(msg));
             }
         }
     });
@@ -525,6 +628,18 @@ pub fn BitcoinHub(
                                 {
                                     let cur_recv = *receive_type.read();
                                     let qr_payload: Option<(String, String)> = match cur_recv {
+                                        #[cfg(feature = "btc")]
+                                        ReceiveTransferType::OnChainBitcoin => {
+                                            use nostrblue_core::stores::ui::settings_store::OnchainBtcWalletMode;
+                                            match btc_onchain_mode {
+                                                OnchainBtcWalletMode::FundingKey => btc_funding_addr
+                                                    .clone()
+                                                    .map(|a| (a, "On-Chain Bitcoin · Funding Key (SegWit)".to_string())),
+                                                OnchainBtcWalletMode::NipBc => btc_nipbc_addr
+                                                    .clone()
+                                                    .map(|a| (a, "On-Chain Bitcoin · NIP-BC Taproot".to_string())),
+                                            }
+                                        }
                                         #[cfg(feature = "spark")]
                                         ReceiveTransferType::SparkAddress => {
                                             spark_ln_addr
@@ -563,6 +678,8 @@ pub fn BitcoinHub(
                                             div { class: "rounded-xl border border-dashed border-border bg-muted/30 p-5 text-center space-y-2",
                                                 p { class: "text-xs text-muted-foreground",
                                                     match cur_recv {
+                                                        #[cfg(feature = "btc")]
+                                                        ReceiveTransferType::OnChainBitcoin => "Enable On-Chain Bitcoin to display your fresh BIP-84 SegWit (bc1q…) or NIP-BC Taproot address.",
                                                         #[cfg(feature = "spark")]
                                                         ReceiveTransferType::SparkAddress => "Open Spark to initialize your wallet or claim a Lightning Address.",
                                                         #[cfg(feature = "cashu")]
@@ -575,6 +692,12 @@ pub fn BitcoinHub(
                                                     r#type: "button",
                                                     class: "px-3.5 py-1.5 rounded-xl bg-primary text-primary-foreground text-xs font-semibold cursor-pointer",
                                                     onclick: move |_| match cur_recv {
+                                                        #[cfg(feature = "btc")]
+                                                        ReceiveTransferType::OnChainBitcoin => {
+                                                            let mut op = onchain_prefill;
+                                                            op.set(Some(BtcOnChainPrefillAction::Receive));
+                                                            on_select_sub.call(BitcoinSubWallet::OnChain);
+                                                        }
                                                         #[cfg(feature = "spark")]
                                                         ReceiveTransferType::SparkAddress => {
                                                             let mut sp = spark_prefill;
@@ -603,6 +726,27 @@ pub fn BitcoinHub(
 
                                         // Beneath-QR transfer-type switcher
                                         div { class: "flex flex-wrap items-center justify-center gap-1.5 pt-1",
+                                            {
+                                                #[cfg(feature = "btc")]
+                                                {
+                                                    rsx! {
+                                                        button {
+                                                            r#type: "button",
+                                                            class: if cur_recv == ReceiveTransferType::OnChainBitcoin {
+                                                                "px-2.5 py-1 rounded-full bg-orange-500/15 text-orange-700 dark:text-orange-300 border border-orange-500/30 text-[11px] font-semibold cursor-pointer"
+                                                            } else {
+                                                                "px-2.5 py-1 rounded-full border border-border bg-background text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
+                                                            },
+                                                            onclick: move |_| receive_type.set(ReceiveTransferType::OnChainBitcoin),
+                                                            "On-Chain"
+                                                        }
+                                                    }
+                                                }
+                                                #[cfg(not(feature = "btc"))]
+                                                {
+                                                    rsx! {}
+                                                }
+                                            }
                                             {
                                                 #[cfg(feature = "spark")]
                                                 {
@@ -673,6 +817,56 @@ pub fn BitcoinHub(
 
                         // Provider Cards Grid
                         div { class: "grid grid-cols-1 sm:grid-cols-2 gap-3",
+                            {
+                                #[cfg(feature = "btc")]
+                                {
+                                    rsx! {
+                                        button {
+                                            r#type: "button",
+                                            class: "rounded-2xl border border-border bg-card hover:bg-accent/40 p-4 flex items-center justify-between gap-3 text-start transition cursor-pointer",
+                                            onclick: move |_| on_select_sub.call(BitcoinSubWallet::OnChain),
+                                            div { class: "flex items-center gap-3 min-w-0",
+                                                div { class: "w-9 h-9 rounded-full bg-orange-500/12 text-orange-600 dark:text-orange-400 flex items-center justify-center shrink-0",
+                                                    BitcoinIcon { class: "w-4 h-4".to_string() }
+                                                }
+                                                div { class: "min-w-0",
+                                                    div { class: "text-sm font-semibold text-foreground", "Bitcoin On-Chain (L1)" }
+                                                    div { class: "text-xs text-muted-foreground truncate",
+                                                        if btc_onchain_syncing {
+                                                            "Syncing Esplora…"
+                                                        } else if btc_onchain_ready {
+                                                            "SegWit + NIP-BC · Ready"
+                                                        } else {
+                                                            "Opt-in L1 · SegWit & NIP-BC"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            div { class: "flex items-center gap-1.5 shrink-0",
+                                                div { class: "text-end space-y-0.5",
+                                                    div { class: "font-mono text-sm font-semibold tabular-nums text-foreground",
+                                                        if hide_balances {
+                                                            "••••"
+                                                        } else {
+                                                            "{format_sats_exact(btc_onchain_sats)}"
+                                                        }
+                                                    }
+                                                    if !hide_balances && btc_onchain_nipbc_sats > 0 {
+                                                        span { class: "px-1.5 py-0.5 rounded-full bg-orange-500/12 text-orange-700 dark:text-orange-300 font-mono text-[10px] font-semibold tabular-nums",
+                                                            "{format_sats_exact(btc_onchain_nipbc_sats)} NIP-BC"
+                                                        }
+                                                    }
+                                                }
+                                                ChevronRightIcon { class: "w-4 h-4 text-muted-foreground".to_string() }
+                                            }
+                                        }
+                                    }
+                                }
+                                #[cfg(not(feature = "btc"))]
+                                {
+                                    rsx! {}
+                                }
+                            }
                             {
                                 #[cfg(feature = "spark")]
                                 {
@@ -849,6 +1043,14 @@ pub fn BitcoinHub(
                         }
                     }
                 },
+                #[cfg(feature = "btc")]
+                BitcoinSubWallet::OnChain => rsx! {
+                    BtcOnChainWorkspace {
+                        initial_tab: tab.clone(),
+                        external_prefill: Some(onchain_prefill),
+                        on_tab_change: move |t| on_tab_change.call(t),
+                    }
+                },
                 #[cfg(feature = "spark")]
                 BitcoinSubWallet::Spark => rsx! {
                     SparkWalletWorkspace {
@@ -890,6 +1092,322 @@ pub fn BitcoinHub(
                     on_close: move |_| offer_sheet_open.set(false),
                 }
             }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BtcRouteAvailability {
+    btc_onchain_enabled: bool,
+    btc_onchain_ready: bool,
+    spark_enabled: bool,
+    spark_ready: bool,
+    nwc_connected: bool,
+    cashu_enabled: bool,
+    cashu_ready: bool,
+    clink_active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BtcDestinationRoute {
+    ClinkOffer(String),
+    ClinkDebit(String),
+    BtcOnChainSend {
+        target: String,
+        amount_sats: Option<u64>,
+    },
+    SparkSend(String),
+    NwcPayInvoice(String),
+    CashuSendLightning(String),
+    ClinkPayInvoice(String),
+    CashuClaimToken(String),
+    CashuPayRequest(String),
+    Error(String),
+}
+
+fn route_bolt11_by_readiness(inv: String, avail: BtcRouteAvailability) -> BtcDestinationRoute {
+    if avail.spark_enabled && avail.spark_ready {
+        return BtcDestinationRoute::SparkSend(inv);
+    }
+    if avail.nwc_connected {
+        return BtcDestinationRoute::NwcPayInvoice(inv);
+    }
+    if avail.cashu_enabled && avail.cashu_ready {
+        return BtcDestinationRoute::CashuSendLightning(inv);
+    }
+    if avail.clink_active {
+        return BtcDestinationRoute::ClinkPayInvoice(inv);
+    }
+    BtcDestinationRoute::Error(
+        "Connect Spark, Cashu, NWC, or CLINK Debit first to pay this invoice.".to_string(),
+    )
+}
+
+fn plan_btc_destination_route(
+    input: UniversalWalletInput,
+    avail: BtcRouteAvailability,
+) -> BtcDestinationRoute {
+    match input {
+        UniversalWalletInput::Clink(ClinkPointer::Offer(offer)) => match offer.encode() {
+            Ok(encoded) => BtcDestinationRoute::ClinkOffer(encoded),
+            Err(_) => BtcDestinationRoute::Error("Invalid CLINK offer pointer.".to_string()),
+        },
+        UniversalWalletInput::Clink(ClinkPointer::Debit(debit)) => match debit.encode() {
+            Ok(encoded) => BtcDestinationRoute::ClinkDebit(encoded),
+            Err(_) => BtcDestinationRoute::Error("Invalid CLINK debit pointer.".to_string()),
+        },
+        UniversalWalletInput::Lightning(ParsedLightningInput::Bolt11 { invoice: inv })
+        | UniversalWalletInput::Spark(ParsedSparkInput::Bolt11Invoice { invoice: inv }) => {
+            route_bolt11_by_readiness(inv, avail)
+        }
+        UniversalWalletInput::Lightning(ParsedLightningInput::Bolt12Offer { offer }) => {
+            if avail.cashu_enabled {
+                BtcDestinationRoute::CashuSendLightning(offer)
+            } else {
+                BtcDestinationRoute::Error(
+                    "BOLT12 offers require Cashu eCash (NUT-25); Spark does not support BOLT12."
+                        .to_string(),
+                )
+            }
+        }
+        UniversalWalletInput::BitcoinOnchain {
+            raw,
+            address,
+            amount_sats,
+            ..
+        } => {
+            let target = address.unwrap_or(raw);
+            if avail.btc_onchain_enabled && (avail.btc_onchain_ready || !avail.spark_enabled) {
+                BtcDestinationRoute::BtcOnChainSend {
+                    target,
+                    amount_sats,
+                }
+            } else if avail.spark_enabled {
+                BtcDestinationRoute::SparkSend(target)
+            } else if avail.btc_onchain_enabled {
+                BtcDestinationRoute::BtcOnChainSend {
+                    target,
+                    amount_sats,
+                }
+            } else {
+                BtcDestinationRoute::Error(
+                    "Enable Bitcoin On-Chain or Spark Lightning to send to Bitcoin L1 addresses."
+                        .to_string(),
+                )
+            }
+        }
+        UniversalWalletInput::Lightning(ParsedLightningInput::LightningAddress {
+            address: addr,
+        })
+        | UniversalWalletInput::Lightning(ParsedLightningInput::Lnurl { lnurl: addr })
+        | UniversalWalletInput::Spark(ParsedSparkInput::SparkBech32m { raw: addr, .. })
+        | UniversalWalletInput::Spark(ParsedSparkInput::LightningAddress { address: addr })
+        | UniversalWalletInput::Spark(ParsedSparkInput::Lnurl { lnurl: addr })
+        | UniversalWalletInput::Spark(ParsedSparkInput::BitcoinOnchain { raw: addr }) => {
+            if avail.spark_enabled {
+                BtcDestinationRoute::SparkSend(addr)
+            } else {
+                BtcDestinationRoute::Error(
+                    "Enable Spark Lightning to pay Lightning Addresses, LNURL, or Bitcoin L1 directly."
+                        .to_string(),
+                )
+            }
+        }
+        UniversalWalletInput::BitcoinUnified(uri) => {
+            if let Some(inv) = uri.lightning {
+                match route_bolt11_by_readiness(inv.clone(), avail) {
+                    BtcDestinationRoute::Error(_) if avail.spark_enabled => {
+                        return BtcDestinationRoute::SparkSend(inv);
+                    }
+                    other => return other,
+                }
+            }
+            if let Some(offer) = uri.bolt12_offer {
+                if avail.cashu_enabled {
+                    return BtcDestinationRoute::CashuSendLightning(offer);
+                }
+                if uri.onchain_address.is_none() {
+                    return BtcDestinationRoute::Error(
+                        "BOLT12 offers require Cashu eCash (NUT-25).".to_string(),
+                    );
+                }
+            }
+            let target = uri.onchain_address.unwrap_or(uri.raw);
+            if avail.btc_onchain_enabled && (avail.btc_onchain_ready || !avail.spark_enabled) {
+                BtcDestinationRoute::BtcOnChainSend {
+                    target,
+                    amount_sats: uri.amount_sats,
+                }
+            } else if avail.spark_enabled {
+                BtcDestinationRoute::SparkSend(target)
+            } else {
+                BtcDestinationRoute::Error(
+                    "Enable Bitcoin On-Chain or Spark Lightning to settle BIP-321 Bitcoin URIs."
+                        .to_string(),
+                )
+            }
+        }
+        UniversalWalletInput::Cashu(ParsedCashuInput::Token { raw_token: tok })
+        | UniversalWalletInput::Cashu(ParsedCashuInput::UrFragment { raw_ur: tok }) => {
+            if avail.cashu_enabled {
+                BtcDestinationRoute::CashuClaimToken(tok)
+            } else {
+                BtcDestinationRoute::Error("Enable Cashu eCash to claim tokens.".to_string())
+            }
+        }
+        UniversalWalletInput::Cashu(ParsedCashuInput::PaymentRequest { raw_request: req }) => {
+            if avail.cashu_enabled {
+                BtcDestinationRoute::CashuPayRequest(req)
+            } else {
+                BtcDestinationRoute::Error(
+                    "Enable Cashu eCash to pay Cashu requests.".to_string(),
+                )
+            }
+        }
+        _ => BtcDestinationRoute::Error(
+            "Enter a valid BOLT11 invoice, BOLT12 offer, Lightning Address, CLINK noffer1…, BIP-321 URI, or Cashu token."
+                .to_string(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostrblue_protocol::wallet_uri::Bip321Uri;
+
+    #[test]
+    fn bolt12_offer_and_bip321_lno_route_to_cashu_not_spark() {
+        let avail = BtcRouteAvailability {
+            btc_onchain_enabled: true,
+            btc_onchain_ready: false,
+            spark_enabled: true,
+            spark_ready: true,
+            nwc_connected: true,
+            cashu_enabled: true,
+            cashu_ready: true,
+            clink_active: true,
+        };
+        assert_eq!(
+            plan_btc_destination_route(
+                UniversalWalletInput::Lightning(ParsedLightningInput::Bolt12Offer {
+                    offer: "lno1example".to_string(),
+                }),
+                avail,
+            ),
+            BtcDestinationRoute::CashuSendLightning("lno1example".to_string())
+        );
+
+        let bip_lno = Bip321Uri {
+            raw: "bitcoin:?lno=lno1example".to_string(),
+            onchain_address: None,
+            amount_sats: None,
+            lightning: None,
+            bolt12_offer: Some("lno1example".to_string()),
+            label: None,
+            message: None,
+        };
+        assert_eq!(
+            plan_btc_destination_route(UniversalWalletInput::BitcoinUnified(bip_lno), avail),
+            BtcDestinationRoute::CashuSendLightning("lno1example".to_string())
+        );
+    }
+
+    #[test]
+    fn bip321_lightning_falls_back_to_nwc_cashu_clink_when_spark_not_ready() {
+        let bip_ln = Bip321Uri {
+            raw: "bitcoin:bc1qtest?lightning=lnbc10u1p".to_string(),
+            onchain_address: Some("bc1qtest".to_string()),
+            amount_sats: None,
+            lightning: Some("lnbc10u1p".to_string()),
+            bolt12_offer: None,
+            label: None,
+            message: None,
+        };
+        assert_eq!(
+            plan_btc_destination_route(
+                UniversalWalletInput::BitcoinUnified(bip_ln.clone()),
+                BtcRouteAvailability {
+                    btc_onchain_enabled: true,
+                    btc_onchain_ready: false,
+                    spark_enabled: true,
+                    spark_ready: false,
+                    nwc_connected: true,
+                    cashu_enabled: true,
+                    cashu_ready: true,
+                    clink_active: true,
+                },
+            ),
+            BtcDestinationRoute::NwcPayInvoice("lnbc10u1p".to_string())
+        );
+        assert_eq!(
+            plan_btc_destination_route(
+                UniversalWalletInput::BitcoinUnified(bip_ln.clone()),
+                BtcRouteAvailability {
+                    btc_onchain_enabled: true,
+                    btc_onchain_ready: false,
+                    spark_enabled: true,
+                    spark_ready: false,
+                    nwc_connected: false,
+                    cashu_enabled: true,
+                    cashu_ready: true,
+                    clink_active: true,
+                },
+            ),
+            BtcDestinationRoute::CashuSendLightning("lnbc10u1p".to_string())
+        );
+        assert_eq!(
+            plan_btc_destination_route(
+                UniversalWalletInput::BitcoinUnified(bip_ln),
+                BtcRouteAvailability {
+                    btc_onchain_enabled: true,
+                    btc_onchain_ready: false,
+                    spark_enabled: true,
+                    spark_ready: false,
+                    nwc_connected: false,
+                    cashu_enabled: true,
+                    cashu_ready: false,
+                    clink_active: true,
+                },
+            ),
+            BtcDestinationRoute::ClinkPayInvoice("lnbc10u1p".to_string())
+        );
+    }
+
+    #[test]
+    fn onchain_btc_destination_routes_to_onchain_workspace_when_ready() {
+        let onchain_input = UniversalWalletInput::BitcoinOnchain {
+            raw: "bitcoin:bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4?amount=0.001".to_string(),
+            address: Some("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4".to_string()),
+            amount_sats: Some(100_000),
+            label: None,
+            message: None,
+        };
+        assert_eq!(
+            plan_btc_destination_route(
+                onchain_input,
+                BtcRouteAvailability {
+                    btc_onchain_enabled: true,
+                    btc_onchain_ready: true,
+                    spark_enabled: true,
+                    spark_ready: true,
+                    nwc_connected: false,
+                    cashu_enabled: false,
+                    cashu_ready: false,
+                    clink_active: false,
+                },
+            ),
+            BtcDestinationRoute::BtcOnChainSend {
+                target: "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4".to_string(),
+                amount_sats: Some(100_000),
+            }
+        );
+
+        #[cfg(feature = "btc")]
+        {
+            assert_eq!(BitcoinSubWallet::from_param(Some("onchain")), BitcoinSubWallet::OnChain);
+            assert_eq!(BitcoinSubWallet::OnChain.as_param(), Some("onchain"));
+            assert_eq!(BitcoinSubWallet::OnChain.label(), "On-Chain");
         }
     }
 }

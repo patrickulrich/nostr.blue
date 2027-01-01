@@ -18,7 +18,10 @@ use nostr_sdk::prelude::{Filter, Kind, PublicKey};
 use nostr::types::Url;
 
 use crate::platform::http::http_client;
-use crate::stores::media::blossom_store::{get_servers, KIND_USER_BLOSSOM_SERVERS};
+use crate::stores::media::blossom_store::{
+    self, get_servers, is_host_allowed_for_read_auth, normalize_read_auth_host, peek_servers,
+    sign_read_auth_header, ReadAuthContext, KIND_USER_BLOSSOM_SERVERS,
+};
 use crate::stores::nostr_client;
 use crate::platform::timestamp::now_secs;
 
@@ -451,6 +454,210 @@ pub fn sanitize_server_text(raw: &str) -> String {
     collapsed.chars().take(200).collect()
 }
 
+/// Maximum size for a reactive BUD-11 `t=get` read-auth media blob fetch (25 MiB).
+const MAX_READ_AUTH_BLOB_BYTES: usize = 25 * 1024 * 1024;
+
+/// Outcome of a strictly reactive BUD-11 `401` `t=get` read-auth fetch attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadAuthFetchOutcome {
+    /// Server responded `200 OK` with SHA-256-verified bytes and a safe MIME type.
+    Loaded { bytes: Vec<u8>, mime_type: String },
+    /// Server responded `401 Unauthorized`, and the host is neither in the user's
+    /// configured Blossom servers (`kind:10063`) nor in `SETTINGS.blossom_read_auth_hosts`.
+    /// UI surfaces an explicit per-host consent action before signing any auth event.
+    NeedsConsent {
+        host: String,
+        url: String,
+        sha256: String,
+    },
+    /// Server responded `401 Unauthorized` on an allowed host, but no active signer
+    /// is attached (logged out or read-only session).
+    SignerRequired { host: String },
+    /// URL did not return `401`, lacked a 64-hex SHA-256, or context disallows read-auth.
+    NotApplicable,
+    /// Authenticated retry failed (non-2xx, size cap, hash mismatch, or network error).
+    Failed(String),
+}
+
+fn infer_safe_image_mime(content_type: Option<&str>, url: &str) -> String {
+    if let Some(raw_ct) = content_type {
+        let base = raw_ct
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if base.starts_with("image/")
+            && base.len() <= 64
+            && base
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'+' | b'.'))
+        {
+            return base;
+        }
+    }
+    if let Ok(parsed) = Url::parse(url)
+        && let Some(ext) = parsed
+            .path_segments()
+            .and_then(|mut s| s.next_back())
+            .and_then(|seg| seg.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()))
+    {
+        return match ext.as_str() {
+            "jpg" | "jpeg" => "image/jpeg",
+            "png" => "image/png",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            "avif" => "image/avif",
+            "bmp" => "image/bmp",
+            "svg" => "image/svg+xml",
+            _ => "application/octet-stream",
+        }
+        .to_string();
+    }
+    "application/octet-stream".to_string()
+}
+
+fn peek_consented_read_auth_hosts() -> Vec<String> {
+    use crate::stores::ui::settings_store::{AppSettingsStoreExt, SETTINGS};
+    use dioxus::prelude::ReadableExt;
+
+    if dioxus::core::Runtime::try_current().is_none() {
+        return Vec::new();
+    }
+    SETTINGS
+        .resolve()
+        .blossom_read_auth_hosts()
+        .peek()
+        .clone()
+}
+
+/// Strictly reactive BUD-11 `401` `t=get` read-auth fallback for Blossom blob URLs.
+///
+/// NEVER sends `Authorization` preemptively:
+/// 1. Refuses unconditionally for [`ReadAuthContext::PrivateEncrypted`].
+/// 2. Requires a safe remote Blossom URL and a valid 64-hex SHA-256 hash.
+/// 3. Performs an unauthenticated `HEAD` (or `GET` only if `405`) probe and proceeds
+///    ONLY when `401 Unauthorized` is observed.
+/// 4. Enforces [`is_host_allowed_for_read_auth`] against configured Blossom servers
+///    (`kind:10063`) and `SETTINGS.blossom_read_auth_hosts`; non-consented hosts
+///    return [`ReadAuthFetchOutcome::NeedsConsent`] instead of signing silently.
+/// 5. Signs a scoped `kind:24242` event (`t=get`, host-only `server`, `x`, 90s
+///    `expiration`, `URL_SAFE_NO_PAD`) and verifies SHA-256 on downloaded bytes.
+pub async fn try_reactive_read_auth_fetch(
+    url: &str,
+    expected_sha256: Option<&str>,
+    context: ReadAuthContext,
+) -> ReadAuthFetchOutcome {
+    if context == ReadAuthContext::PrivateEncrypted {
+        return ReadAuthFetchOutcome::NotApplicable;
+    }
+    let Ok(parsed_url) = Url::parse(url.trim()) else {
+        return ReadAuthFetchOutcome::NotApplicable;
+    };
+    if !is_safe_remote_blossom_url(&parsed_url) {
+        return ReadAuthFetchOutcome::NotApplicable;
+    }
+    let sha256 = expected_sha256
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .or_else(|| {
+            bud03::extract_sha256(parsed_url.path()).map(|h| h.to_string().to_ascii_lowercase())
+        });
+    let Some(sha256) = sha256 else {
+        return ReadAuthFetchOutcome::NotApplicable;
+    };
+    let Some(host) = normalize_read_auth_host(parsed_url.as_str()) else {
+        return ReadAuthFetchOutcome::NotApplicable;
+    };
+
+    let client = match http_client() {
+        Ok(c) => c,
+        Err(e) => return ReadAuthFetchOutcome::Failed(format!("http client: {e}")),
+    };
+
+    // Step 1: Strictly reactive unauthenticated probe to confirm 401 Unauthorized.
+    let probe_status = match crate::platform::http::send_with_timeout(
+        client.head(parsed_url.as_str()),
+        "probe blossom 401 status",
+    )
+    .await
+    {
+        Ok(resp) if resp.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED => {
+            match crate::platform::http::send_with_timeout(
+                client.get(parsed_url.as_str()),
+                "probe blossom 401 status via get",
+            )
+            .await
+            {
+                Ok(get_resp) => get_resp.status(),
+                Err(_) => return ReadAuthFetchOutcome::NotApplicable,
+            }
+        }
+        Ok(resp) => resp.status(),
+        Err(_) => return ReadAuthFetchOutcome::NotApplicable,
+    };
+
+    if probe_status != reqwest::StatusCode::UNAUTHORIZED {
+        return ReadAuthFetchOutcome::NotApplicable;
+    }
+
+    // Step 2: Policy check — configured Blossom servers or explicitly consented hosts only.
+    let configured_servers = peek_servers();
+    let consented_hosts = peek_consented_read_auth_hosts();
+    if !is_host_allowed_for_read_auth(
+        parsed_url.as_str(),
+        &configured_servers,
+        &consented_hosts,
+        context,
+    ) {
+        return ReadAuthFetchOutcome::NeedsConsent {
+            host,
+            url: parsed_url.to_string(),
+            sha256,
+        };
+    }
+
+    // Step 3: Sign strictly scoped BUD-11 `t=get` token and fetch verified bytes.
+    if nostr_client::get_signer().is_none() {
+        return ReadAuthFetchOutcome::SignerRequired { host };
+    }
+    let auth_header = match sign_read_auth_header(parsed_url.as_str(), &sha256).await {
+        Ok(h) => h,
+        Err(e) => return ReadAuthFetchOutcome::Failed(e),
+    };
+
+    let req = client
+        .get(parsed_url.as_str())
+        .header(reqwest::header::AUTHORIZATION, auth_header);
+    let resp = match crate::platform::http::send_with_timeout(req, "fetch blossom blob with read auth").await {
+        Ok(r) => r,
+        Err(e) => return ReadAuthFetchOutcome::Failed(e),
+    };
+    if !resp.status().is_success() {
+        return ReadAuthFetchOutcome::Failed(format!("HTTP {}", resp.status()));
+    }
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let bytes =
+        match crate::platform::http::read_response_bytes_bounded(resp, MAX_READ_AUTH_BLOB_BYTES)
+            .await
+        {
+            Ok(b) => b,
+            Err(e) => return ReadAuthFetchOutcome::Failed(e),
+        };
+    let actual_sha = blossom_store::calculate_sha256(&bytes);
+    if !actual_sha.eq_ignore_ascii_case(&sha256) {
+        return ReadAuthFetchOutcome::Failed(format!(
+            "SHA-256 mismatch (expected {sha256}, got {actual_sha})"
+        ));
+    }
+    let mime_type = infer_safe_image_mime(content_type.as_deref(), parsed_url.as_str());
+    ReadAuthFetchOutcome::Loaded { bytes, mime_type }
+}
+
 /// Extract blob hashes worth reporting from a note (BUD-09): `imeta` URL
 /// fields, `blossom:` URIs, and any 64-hex path segment in a content URL.
 pub fn extract_blob_hashes(event: &nostr::event::Event) -> Vec<String> {
@@ -569,5 +776,33 @@ mod tests {
         ]);
         let event = builder.finalize(&keys).unwrap();
         assert_eq!(extract_blob_hashes(&event), vec![HASH.to_string()]);
+    }
+
+    #[test]
+    fn infer_safe_image_mime_rejects_non_image_content_types() {
+        assert_eq!(
+            infer_safe_image_mime(Some("image/webp; charset=utf-8"), "https://cdn.example/a"),
+            "image/webp"
+        );
+        // Hostile text/html Content-Type falls back to extension / octet-stream
+        assert_eq!(
+            infer_safe_image_mime(Some("text/html"), &format!("https://cdn.example/{HASH}.png")),
+            "image/png"
+        );
+        assert_eq!(
+            infer_safe_image_mime(Some("application/javascript"), &format!("https://cdn.example/{HASH}")),
+            "application/octet-stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn reactive_read_auth_refuses_private_encrypted_context_before_network() {
+        let outcome = try_reactive_read_auth_fetch(
+            &format!("https://media.example.com/{HASH}.png"),
+            Some(HASH),
+            ReadAuthContext::PrivateEncrypted,
+        )
+        .await;
+        assert_eq!(outcome, ReadAuthFetchOutcome::NotApplicable);
     }
 }

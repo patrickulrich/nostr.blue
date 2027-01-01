@@ -1707,3 +1707,88 @@ fn test_p2_45_creation_or_take_reject_reasons_cover_v0_20_5_variants() {
         );
     }
 }
+
+#[test]
+fn test_trade_pubkey_rotation_updates_maker_pubkey_and_watches_pre_rotation_key_briefly() {
+    use super::super::trade_store::TradeRole;
+
+    let k2 = Keys::generate();
+    let k5 = Keys::generate();
+    let k2_hex = k2.public_key().to_hex();
+    let k5_hex = k5.public_key().to_hex();
+
+    let mut trade = default_test_trade(TradeStatus::Pending);
+    trade.order_id = uuid::Uuid::new_v4().to_string();
+    trade.role = TradeRole::Maker;
+    trade.trade_index = Some(2);
+    trade.my_trade_pubkey = Some(k2_hex.clone());
+    trade.maker_pubkey = k2_hex.clone();
+    trade.pending_rotation_pubkey = Some(k5_hex.clone());
+    trade.pending_rotation_index = Some(5);
+
+    let (status, _) = apply_mostro_action_from(
+        &mut trade,
+        A::TradePubkey,
+        &None,
+        test_sender(),
+        &test_sender(),
+        &k5_hex,
+    );
+    assert_eq!(status, None);
+    assert_eq!(trade.trade_index, Some(5));
+    assert_eq!(trade.my_trade_pubkey.as_deref(), Some(k5_hex.as_str()));
+    assert_eq!(
+        trade.maker_pubkey, k5_hex,
+        "confirmed Action::TradePubkey must sync maker_pubkey for TradeRole::Maker"
+    );
+    assert!(trade.pending_rotation_pubkey.is_none());
+    assert!(trade.pending_rotation_index.is_none());
+
+    // Pre-rotation key k2 stays watched briefly for in-flight takes and expires after grace window.
+    let now = crate::platform::timestamp::now_secs();
+    let active = active_pre_rotation_routes_for_order_at(&trade.order_id, now);
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].0, k2.public_key());
+    assert_eq!(active[0].1.trade_index, 2);
+    assert_eq!(active[0].1.order_id, trade.order_id);
+
+    let expired = active_pre_rotation_routes_for_order_at(
+        &trade.order_id,
+        now + PRE_ROTATION_WATCH_GRACE_SECS + 1,
+    );
+    assert!(expired.is_empty());
+}
+
+#[test]
+fn test_cashu_escrow_settled_to_dispute_action_allowed_and_lightning_blocked() {
+    let dispute_id = uuid::Uuid::new_v4();
+    let payload = Some(P::Dispute(dispute_id, None));
+
+    // Cashu Track B/D: Settled -> Dispute is allowed when cashu_mint_url is set.
+    let mut cashu = default_test_trade(TradeStatus::Settled);
+    cashu.cashu_mint_url = Some("https://mint.example.com".to_string());
+    let (status, _) = apply_mostro_action_from(
+        &mut cashu,
+        A::DisputeInitiatedByYou,
+        &payload,
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    assert_eq!(status, Some(TradeStatus::Dispute));
+    assert_eq!(cashu.dispute_id.as_deref(), Some(dispute_id.to_string().as_str()));
+
+    // Lightning trade without cashu_mint_url still blocks Settled -> Dispute and rolls back.
+    let mut ln = default_test_trade(TradeStatus::Settled);
+    ln.cashu_mint_url = None;
+    let (ln_status, _) = apply_mostro_action_from(
+        &mut ln,
+        A::DisputeInitiatedByYou,
+        &payload,
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    assert_eq!(ln_status, None);
+    assert!(ln.dispute_id.is_none());
+}

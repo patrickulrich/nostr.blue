@@ -429,8 +429,8 @@ pub fn parse_product_shipping_option_refs_with_currency(
             .nth(2)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let coord_kind_invalid = parse_coord_parts(&coordinate)
-            .is_some_and(|(k, _, _)| k != KIND_SHIPPING && k != KIND_COLLECTION);
+        let coord_kind_invalid = !parse_coord_parts(&coordinate)
+            .is_some_and(|(k, _, _)| k == KIND_SHIPPING || k == KIND_COLLECTION);
         let has_extra = slice.len() == 3;
         let supported_shape = slice.len() == 2 || has_extra;
         let extra_cost = if has_extra {
@@ -829,5 +829,31 @@ mod tests {
         assert_eq!(weight_to_grams(2.0, "lb"), Some(907));
         let (l, w, h) = parse_dimensions_cm("10x20x30", "cm").unwrap();
         assert!((l - 10.0).abs() < 1e-6 && (w - 20.0).abs() < 1e-6 && (h - 30.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_shipping_option_ref_rejects_malformed_or_wrong_kind_coordinates() {
+        let keys = Keys::generate();
+        let pk = keys.public_key().to_hex();
+        let ev = EventBuilder::new(Kind::Custom(KIND_PRODUCT), "Ceramic cup")
+            .tags([
+                Tag::custom("price", vec!["2000".to_string(), "SATS".to_string()]),
+                Tag::custom("shipping_option", vec![format!("30406:{pk}:std"), "500".to_string()]),
+                Tag::custom("shipping_option", vec![format!("30405:{pk}:ship-col"), "250".to_string()]),
+                Tag::custom("shipping_option", vec!["30406:not-a-hex-pubkey:std".to_string()]),
+                Tag::custom("shipping_option", vec![format!("30402:{pk}:wrong-kind")]),
+                Tag::custom("shipping_option", vec!["garbage".to_string()]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let refs = parse_product_shipping_option_refs_with_currency(&ev, Some("SATS"));
+        assert_eq!(refs.len(), 5);
+        assert!(!refs[0].extra_cost_malformed);
+        assert!(refs[0].is_shipping_option_ref());
+        assert!(!refs[1].extra_cost_malformed);
+        assert!(refs[1].is_collection_ref());
+        assert!(refs[2].extra_cost_malformed);
+        assert!(refs[3].extra_cost_malformed);
+        assert!(refs[4].extra_cost_malformed);
     }
 }

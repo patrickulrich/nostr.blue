@@ -5,12 +5,15 @@
 //!   stripping eXIf/tEXt/zTXt/iTXt/tIME and all unknown ancillary chunks; rejecting unknown critical chunks)
 //! - WebP (strict RIFF allowlist: VP8/VP8L/VP8X(clearing EXIF+XMP flags)/ALPH/ANIM/ANMF/ICCP)
 //! - GIF (keeps graphic control & NETSCAPE2.0/ANIMEXTS1.0 loop extensions; strips comments, XMP & unknown extensions)
-//! - ISO-BMFF MP4/MOV/M4A (in-place offset-preserving scrub of `udta`/`meta`/`uuid`/`prft`/`loci`/`tref`/3GPP
+//! - ISO-BMFF MP4/MOV/M4A (in-place offset-preserving scrub of `udta`/`meta`/`uuid`/`prft`/`tref`/3GPP
 //!   metadata boxes, `mvhd`/`tkhd`/`mdhd` timestamps, `hdlr` handler names, and `stsd` visual `compressorname`)
+//! - ISO/IEC 23008-12 AVIF/HEIF/HEIC (in-place `meta`-preserving scrub that keeps `hdlr`/`pitm`/`iinf`/
+//!   `iloc`/`iprp` intact while zeroing `Exif`/`mime` item extents, `uuid`/`udta` boxes, and `hdlr` names)
 //! - Matroska / WebM EBML (in-place `Void` 0xEC replacement of `Info` identifying fields, `Tags`, `Attachments`,
 //!   and `TrackEntry.Name` without shifting `SeekHead`/`Cues` byte offsets)
-//! - PDF (in-place offset-preserving scrub of `/Info` metadata values & XMP `/Metadata` streams; refuses
-//!   encrypted or digitally signed PDFs in strict mode unless explicitly allowed)
+//! - PDF (stream-aware, in-place offset-preserving scrub of `/Info` metadata values, indirect string refs,
+//!   and `/Type /Metadata` or `/Subtype /XML` XMP streams; fails closed on `/Encrypt`, digital signatures,
+//!   `/ObjStm` compressed object streams, unresolvable indirect refs, and unknown `/Filter` chains)
 //! - MP3 (leading ID3v2 and trailing ID3v1 tags)
 //!
 //! Use [`strip_media_metadata_strict`] on privacy-critical encrypted upload paths (such as Marmot MLS
@@ -44,7 +47,11 @@ pub fn strip_media_metadata_strict(
         return strip_gif_metadata(data)
             .ok_or_else(|| "Malformed or truncated GIF could not be safely metadata-scrubbed".to_string());
     }
+    let lower = mime_type.trim().to_ascii_lowercase();
     if data.len() >= 8 && &data[4..8] == b"ftyp" {
+        if is_heif_or_avif_container(data) || is_heif_or_avif_mime(&lower) {
+            return strip_heif_avif_metadata_strict(data);
+        }
         return strip_mp4_metadata_strict(data);
     }
     if data.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
@@ -57,7 +64,6 @@ pub fn strip_media_metadata_strict(
         return Ok(strip_id3_metadata(data));
     }
 
-    let lower = mime_type.trim().to_ascii_lowercase();
     if lower == "image/jpeg" || lower == "image/jpg" {
         return strip_jpeg_metadata(data)
             .ok_or_else(|| "Declared JPEG bytes are malformed and cannot be metadata-scrubbed".to_string());
@@ -73,6 +79,9 @@ pub fn strip_media_metadata_strict(
     if lower == "image/gif" {
         return strip_gif_metadata(data)
             .ok_or_else(|| "Declared GIF bytes are malformed and cannot be metadata-scrubbed".to_string());
+    }
+    if is_heif_or_avif_mime(&lower) {
+        return strip_heif_avif_metadata_strict(data);
     }
     if lower.contains("mp4")
         || lower.contains("quicktime")
@@ -112,7 +121,12 @@ pub fn strip_media_metadata(data: &[u8], mime_type: &str) -> Vec<u8> {
     if data.len() >= 6 && (data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")) {
         return strip_gif_metadata(data).unwrap_or_else(|| data.to_vec());
     }
+    let lower = mime_type.trim().to_ascii_lowercase();
     if data.len() >= 8 && &data[4..8] == b"ftyp" {
+        if is_heif_or_avif_container(data) || is_heif_or_avif_mime(&lower) {
+            // Never dispatch AVIF/HEIF/HEIC to `strip_mp4_metadata`, which destroys top-level `meta`.
+            return strip_heif_avif_metadata_strict(data).unwrap_or_else(|_| data.to_vec());
+        }
         return strip_mp4_metadata(data);
     }
     if data.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
@@ -125,7 +139,9 @@ pub fn strip_media_metadata(data: &[u8], mime_type: &str) -> Vec<u8> {
         return strip_id3_metadata(data);
     }
 
-    let lower = mime_type.to_ascii_lowercase();
+    if is_heif_or_avif_mime(&lower) {
+        return strip_heif_avif_metadata_strict(data).unwrap_or_else(|_| data.to_vec());
+    }
     if lower.contains("mp4")
         || lower.contains("quicktime")
         || lower.contains("m4a")
@@ -532,6 +548,9 @@ pub fn strip_mp4_metadata_strict(data: &[u8]) -> Result<Vec<u8>, String> {
     if data.len() < 8 {
         return Err("MP4/MOV container is too short to be valid ISO-BMFF".to_string());
     }
+    if is_heif_or_avif_container(data) {
+        return strip_heif_avif_metadata_strict(data);
+    }
     let mut out = data.to_vec();
     if !scrub_mp4_range(&mut out, 0, data.len(), 0) {
         return Err("Malformed or truncated ISO-BMFF container could not be safely metadata-scrubbed".to_string());
@@ -541,9 +560,540 @@ pub fn strip_mp4_metadata_strict(data: &[u8]) -> Result<Vec<u8>, String> {
 
 /// Best-effort ISO-BMFF (MP4/MOV/M4A) metadata scrubber.
 pub fn strip_mp4_metadata(data: &[u8]) -> Vec<u8> {
+    if is_heif_or_avif_container(data) {
+        return strip_heif_avif_metadata_strict(data).unwrap_or_else(|_| data.to_vec());
+    }
     let mut out = data.to_vec();
     let _ = scrub_mp4_range(&mut out, 0, data.len(), 0);
     out
+}
+
+fn is_heif_or_avif_mime(lower: &str) -> bool {
+    matches!(
+        lower,
+        "image/avif"
+            | "image/avif-sequence"
+            | "image/heic"
+            | "image/heic-sequence"
+            | "image/heif"
+            | "image/heif-sequence"
+    )
+}
+
+fn parse_isobmff_box_header(buf: &[u8], pos: usize, end: usize) -> Option<([u8; 4], usize, usize)> {
+    if end.saturating_sub(pos) < 8 {
+        return None;
+    }
+    let size32 = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as u64;
+    let box_type = [buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]];
+    let (box_size, header_len) = if size32 == 0 {
+        ((end - pos) as u64, 8usize)
+    } else if size32 == 1 {
+        if end.saturating_sub(pos) < 16 {
+            return None;
+        }
+        let size64 = u64::from_be_bytes([
+            buf[pos + 8],
+            buf[pos + 9],
+            buf[pos + 10],
+            buf[pos + 11],
+            buf[pos + 12],
+            buf[pos + 13],
+            buf[pos + 14],
+            buf[pos + 15],
+        ]);
+        (size64, 16usize)
+    } else {
+        (size32, 8usize)
+    };
+    let box_size_usize = usize::try_from(box_size).ok()?;
+    if box_size_usize < header_len {
+        return None;
+    }
+    let payload_start = pos.checked_add(header_len)?;
+    let box_end = pos.checked_add(box_size_usize)?;
+    if box_end > end || box_end <= pos || payload_start > box_end {
+        return None;
+    }
+    Some((box_type, payload_start, box_end))
+}
+
+fn is_heif_avif_brand(brand: &[u8]) -> bool {
+    matches!(
+        brand,
+        b"avif"
+            | b"avis"
+            | b"heic"
+            | b"heix"
+            | b"hevc"
+            | b"hevx"
+            | b"heim"
+            | b"heis"
+            | b"mif1"
+            | b"msf1"
+            | b"miaf"
+    )
+}
+
+/// Detect AVIF / HEIC / HEIF (ISO/IEC 23008-12) containers via `ftyp` major/compatible
+/// brands OR a top-level `meta` FullBox whose `hdlr` child declares `pict`.
+pub fn is_heif_or_avif_container(data: &[u8]) -> bool {
+    if data.len() < 12 {
+        return false;
+    }
+    let mut pos = 0usize;
+    let end = data.len();
+    let mut box_count = 0usize;
+    while pos < end && box_count < 64 {
+        let Some((box_type, payload_start, box_end)) = parse_isobmff_box_header(data, pos, end)
+        else {
+            break;
+        };
+        box_count += 1;
+        if &box_type == b"ftyp" {
+            let payload = &data[payload_start..box_end];
+            if payload.len() >= 4 && is_heif_avif_brand(&payload[0..4]) {
+                return true;
+            }
+            if payload.len() >= 12 {
+                for chunk in payload[8..].as_chunks::<4>().0 {
+                    if is_heif_avif_brand(chunk) {
+                        return true;
+                    }
+                }
+            }
+        } else if &box_type == b"meta" && box_end.saturating_sub(payload_start) >= 12 {
+            // ISO/IEC 14496-12 `meta` is a FullBox (4-byte version/flags followed by child boxes).
+            let mut mpos = payload_start + 4;
+            while mpos < box_end {
+                let Some((ctype, cpay, cend)) = parse_isobmff_box_header(data, mpos, box_end)
+                else {
+                    break;
+                };
+                if &ctype == b"hdlr" && cend.saturating_sub(cpay) >= 12 {
+                    if &data[cpay + 8..cpay + 12] == b"pict" {
+                        return true;
+                    }
+                    break;
+                }
+                mpos = cend;
+            }
+        }
+        pos = box_end;
+    }
+    false
+}
+
+fn read_be_uint(buf: &[u8], pos: usize, size: u8) -> Option<(u64, usize)> {
+    match size {
+        0 => Some((0, pos)),
+        4 => {
+            let end = pos.checked_add(4)?;
+            let slice = buf.get(pos..end)?;
+            Some((
+                u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]) as u64,
+                end,
+            ))
+        }
+        8 => {
+            let end = pos.checked_add(8)?;
+            let slice = buf.get(pos..end)?;
+            Some((
+                u64::from_be_bytes([
+                    slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+                ]),
+                end,
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn parse_iinf_metadata_item_ids(payload: &[u8]) -> Result<Vec<u32>, String> {
+    if payload.len() < 6 {
+        return Err("Truncated ISO/IEC 23008-12 iinf box".to_string());
+    }
+    let version = payload[0];
+    let (entry_count, mut pos) = if version == 0 {
+        (u16::from_be_bytes([payload[4], payload[5]]) as usize, 6usize)
+    } else if payload.len() >= 8 {
+        (
+            u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize,
+            8usize,
+        )
+    } else {
+        return Err("Truncated ISO/IEC 23008-12 iinf v1 box".to_string());
+    };
+
+    if entry_count > 16_384 {
+        return Err("Excessive ISO/IEC 23008-12 iinf entry count".to_string());
+    }
+
+    let mut metadata_ids = Vec::new();
+    for _ in 0..entry_count {
+        let Some((box_type, pstart, bend)) = parse_isobmff_box_header(payload, pos, payload.len())
+        else {
+            return Err("Malformed infe entry inside ISO/IEC 23008-12 iinf box".to_string());
+        };
+        if &box_type == b"infe" {
+            let infe = &payload[pstart..bend];
+            if infe.len() < 8 {
+                return Err("Truncated infe FullBox".to_string());
+            }
+            let infe_ver = infe[0];
+            match infe_ver {
+                0 | 1 => {
+                    let item_id = u32::from(u16::from_be_bytes([infe[4], infe[5]]));
+                    let tail = String::from_utf8_lossy(&infe[8..]).to_ascii_lowercase();
+                    if tail.contains("exif")
+                        || tail.contains("xmp")
+                        || tail.contains("rdf")
+                        || tail.contains("iptc")
+                        || tail.contains("metadata")
+                    {
+                        metadata_ids.push(item_id);
+                    }
+                }
+                2 => {
+                    if infe.len() < 12 {
+                        return Err("Truncated infe v2 box".to_string());
+                    }
+                    let item_id = u32::from(u16::from_be_bytes([infe[4], infe[5]]));
+                    let item_type = &infe[8..12];
+                    if item_type == b"Exif" || item_type == b"mime" {
+                        metadata_ids.push(item_id);
+                    }
+                }
+                3 => {
+                    if infe.len() < 14 {
+                        return Err("Truncated infe v3 box".to_string());
+                    }
+                    let item_id = u32::from_be_bytes([infe[4], infe[5], infe[6], infe[7]]);
+                    let item_type = &infe[10..14];
+                    if item_type == b"Exif" || item_type == b"mime" {
+                        metadata_ids.push(item_id);
+                    }
+                }
+                _ => {
+                    return Err(format!("Unsupported infe version {infe_ver} in AVIF/HEIF"));
+                }
+            }
+        }
+        pos = bend;
+    }
+    Ok(metadata_ids)
+}
+
+fn collect_iloc_zero_ranges(
+    iloc: &[u8],
+    metadata_ids: &[u32],
+    file_len: usize,
+    protected_ranges: &[(usize, usize)],
+    idat_range: Option<(usize, usize)>,
+) -> Result<Vec<(usize, usize)>, String> {
+    if iloc.len() < 8 {
+        return Err("Truncated ISO/IEC 23008-12 iloc box".to_string());
+    }
+    let version = iloc[0];
+    if version > 2 {
+        return Err(format!("Unsupported iloc version {version} in AVIF/HEIF"));
+    }
+    let offset_size = (iloc[4] >> 4) & 0x0F;
+    let length_size = iloc[4] & 0x0F;
+    let base_offset_size = (iloc[5] >> 4) & 0x0F;
+    let index_size = if version >= 1 { iloc[5] & 0x0F } else { 0 };
+    if ![offset_size, length_size, base_offset_size, index_size]
+        .into_iter()
+        .all(|s| matches!(s, 0 | 4 | 8))
+    {
+        return Err("Invalid field width in ISO/IEC 23008-12 iloc box".to_string());
+    }
+
+    let (item_count, mut pos) = if version < 2 {
+        (u16::from_be_bytes([iloc[6], iloc[7]]) as usize, 8usize)
+    } else if iloc.len() >= 10 {
+        (
+            u32::from_be_bytes([iloc[6], iloc[7], iloc[8], iloc[9]]) as usize,
+            10usize,
+        )
+    } else {
+        return Err("Truncated ISO/IEC 23008-12 iloc v2 box".to_string());
+    };
+    if item_count > 16_384 {
+        return Err("Excessive ISO/IEC 23008-12 iloc item count".to_string());
+    }
+
+    let mut remaining: std::collections::HashSet<u32> = metadata_ids.iter().copied().collect();
+    let mut zero_ranges = Vec::new();
+
+    for _ in 0..item_count {
+        let item_id = if version < 2 {
+            let slice = iloc
+                .get(pos..pos.checked_add(2).ok_or("iloc overflow")?)
+                .ok_or("Truncated iloc item_id")?;
+            pos += 2;
+            u32::from(u16::from_be_bytes([slice[0], slice[1]]))
+        } else {
+            let slice = iloc
+                .get(pos..pos.checked_add(4).ok_or("iloc overflow")?)
+                .ok_or("Truncated iloc v2 item_id")?;
+            pos += 4;
+            u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]])
+        };
+
+        let construction_method = if version >= 1 {
+            let slice = iloc
+                .get(pos..pos.checked_add(2).ok_or("iloc overflow")?)
+                .ok_or("Truncated iloc construction_method")?;
+            pos += 2;
+            u16::from_be_bytes([slice[0], slice[1]]) & 0x000F
+        } else {
+            0
+        };
+
+        let dri_slice = iloc
+            .get(pos..pos.checked_add(2).ok_or("iloc overflow")?)
+            .ok_or("Truncated iloc data_reference_index")?;
+        let data_reference_index = u16::from_be_bytes([dri_slice[0], dri_slice[1]]);
+        pos += 2;
+
+        let (base_offset, next_pos) =
+            read_be_uint(iloc, pos, base_offset_size).ok_or("Truncated iloc base_offset")?;
+        pos = next_pos;
+
+        let ext_slice = iloc
+            .get(pos..pos.checked_add(2).ok_or("iloc overflow")?)
+            .ok_or("Truncated iloc extent_count")?;
+        let extent_count = u16::from_be_bytes([ext_slice[0], ext_slice[1]]) as usize;
+        pos += 2;
+
+        let is_meta_item = remaining.remove(&item_id);
+        if is_meta_item {
+            if data_reference_index != 0 {
+                return Err("AVIF/HEIF metadata item uses external data reference".to_string());
+            }
+            if construction_method > 1 {
+                return Err(format!(
+                    "Unsupported iloc construction_method {construction_method} on AVIF/HEIF metadata item"
+                ));
+            }
+        }
+
+        for _ in 0..extent_count {
+            let (_ext_idx, np) =
+                read_be_uint(iloc, pos, index_size).ok_or("Truncated iloc extent_index")?;
+            pos = np;
+            let (ext_off, np) =
+                read_be_uint(iloc, pos, offset_size).ok_or("Truncated iloc extent_offset")?;
+            pos = np;
+            let (ext_len, np) =
+                read_be_uint(iloc, pos, length_size).ok_or("Truncated iloc extent_length")?;
+            pos = np;
+
+            if is_meta_item {
+                if ext_len == 0 && length_size == 0 {
+                    return Err("AVIF/HEIF metadata item uses unbounded extent_length=0".to_string());
+                }
+                let ext_len_usize =
+                    usize::try_from(ext_len).map_err(|_| "AVIF/HEIF extent length overflow")?;
+                let rel = base_offset
+                    .checked_add(ext_off)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or("AVIF/HEIF extent offset overflow")?;
+
+                let (abs_start, abs_end) = if construction_method == 0 {
+                    let abs_end = rel
+                        .checked_add(ext_len_usize)
+                        .ok_or("AVIF/HEIF extent end overflow")?;
+                    if abs_end > file_len {
+                        return Err("AVIF/HEIF metadata extent extends past EOF".to_string());
+                    }
+                    for &(ps, pe) in protected_ranges {
+                        if rel < pe && abs_end > ps {
+                            return Err(
+                                "AVIF/HEIF metadata extent overlaps structural container header"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    (rel, abs_end)
+                } else {
+                    let (idat_start, idat_end) = idat_range.ok_or(
+                        "AVIF/HEIF metadata item references idat but no idat box exists",
+                    )?;
+                    let abs_start = idat_start
+                        .checked_add(rel)
+                        .ok_or("AVIF/HEIF idat extent start overflow")?;
+                    let abs_end = abs_start
+                        .checked_add(ext_len_usize)
+                        .ok_or("AVIF/HEIF idat extent end overflow")?;
+                    if abs_end > idat_end {
+                        return Err("AVIF/HEIF idat metadata extent extends past idat".to_string());
+                    }
+                    (abs_start, abs_end)
+                };
+                if abs_start < abs_end {
+                    zero_ranges.push((abs_start, abs_end));
+                }
+            }
+        }
+    }
+
+    if !remaining.is_empty() {
+        return Err(
+            "AVIF/HEIF iinf declared metadata items missing from iloc box".to_string(),
+        );
+    }
+    Ok(zero_ranges)
+}
+
+/// Fail-closed ISO/IEC 23008-12 (AVIF / HEIC / HEIF) metadata scrubber.
+///
+/// Preserves the mandatory top-level `meta` box (`hdlr`/`pitm`/`iinf`/`iloc`/`iprp`)
+/// and exact byte offsets while zeroing `Exif` and `mime` (XMP/RDF) item extents in
+/// place, zeroing `hdlr` handler names, turning `uuid`/`udta`/3GPP metadata boxes
+/// into `free`, and scrubbing any `moov` sequence timestamps.
+pub fn strip_heif_avif_metadata_strict(data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.len() < 12 || &data[4..8] != b"ftyp" {
+        return Err("Invalid or truncated AVIF/HEIF container".to_string());
+    }
+    let mut out = data.to_vec();
+    let total_len = out.len();
+    let mut pos = 0usize;
+    let mut saw_meta = false;
+    let mut protected_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut zero_ranges: Vec<(usize, usize)> = Vec::new();
+
+    // First pass: validate top-level framing and collect protected structural box headers.
+    while pos < total_len {
+        let Some((box_type, payload_start, box_end)) =
+            parse_isobmff_box_header(&out, pos, total_len)
+        else {
+            return Err("Malformed or truncated AVIF/HEIF top-level box framing".to_string());
+        };
+        if &box_type == b"ftyp" {
+            protected_ranges.push((pos, box_end));
+        } else if &box_type == b"meta" {
+            if box_end.saturating_sub(payload_start) < 4 {
+                return Err("Truncated AVIF/HEIF meta FullBox".to_string());
+            }
+            // Protect `meta` header + 4-byte FullBox version/flags (note `idat` inside `meta`
+            // is validated separately against `idat_range`).
+            protected_ranges.push((pos, payload_start + 4));
+        }
+        pos = box_end;
+    }
+
+    // Second pass: scrub top-level metadata boxes and inspect `meta` (`iinf`/`iloc`/`idat`).
+    pos = 0;
+    while pos < total_len {
+        let Some((box_type, payload_start, box_end)) =
+            parse_isobmff_box_header(&out, pos, total_len)
+        else {
+            return Err("Malformed AVIF/HEIF container".to_string());
+        };
+        if matches!(
+            &box_type,
+            b"udta"
+                | b"uuid"
+                | b"prft"
+                | b"cprt"
+                | b"auth"
+                | b"titl"
+                | b"dscp"
+                | b"gnre"
+                | b"perf"
+                | b"yrrc"
+                | b"loci"
+                | b"kywd"
+                | b"albm"
+                | b"rtng"
+                | b"clsf"
+        ) {
+            out[pos + 4..pos + 8].copy_from_slice(b"free");
+            out[payload_start..box_end].fill(0);
+        } else if &box_type == b"moov" {
+            if !scrub_mp4_range(&mut out, payload_start, box_end, 1) {
+                return Err("Malformed moov box in AVIF/HEIF sequence".to_string());
+            }
+        } else if &box_type == b"meta" {
+            saw_meta = true;
+            let mut mpos = payload_start + 4;
+            let mut metadata_item_ids: Vec<u32> = Vec::new();
+            let mut iloc_range: Option<(usize, usize)> = None;
+            let mut idat_range: Option<(usize, usize)> = None;
+
+            while mpos < box_end {
+                let Some((ctype, cpay, cend)) = parse_isobmff_box_header(&out, mpos, box_end)
+                else {
+                    return Err("Malformed child box inside AVIF/HEIF meta box".to_string());
+                };
+                match &ctype {
+                    b"hdlr" => {
+                        zero_mp4_hdlr_name(&mut out[cpay..cend]);
+                    }
+                    b"udta"
+                    | b"uuid"
+                    | b"prft"
+                    | b"cprt"
+                    | b"auth"
+                    | b"titl"
+                    | b"dscp"
+                    | b"gnre"
+                    | b"perf"
+                    | b"yrrc"
+                    | b"loci"
+                    | b"kywd"
+                    | b"albm"
+                    | b"rtng"
+                    | b"clsf" => {
+                        out[mpos + 4..mpos + 8].copy_from_slice(b"free");
+                        out[cpay..cend].fill(0);
+                    }
+                    b"iinf" => {
+                        protected_ranges.push((mpos, cend));
+                        metadata_item_ids.extend(parse_iinf_metadata_item_ids(&out[cpay..cend])?);
+                    }
+                    b"iloc" => {
+                        protected_ranges.push((mpos, cend));
+                        iloc_range = Some((cpay, cend));
+                    }
+                    b"idat" => {
+                        idat_range = Some((cpay, cend));
+                    }
+                    _ => {}
+                }
+                mpos = cend;
+            }
+
+            if !metadata_item_ids.is_empty() {
+                let Some((iloc_start, iloc_end)) = iloc_range else {
+                    return Err(
+                        "AVIF/HEIF has EXIF/XMP items in iinf without an iloc box".to_string(),
+                    );
+                };
+                let ranges = collect_iloc_zero_ranges(
+                    &out[iloc_start..iloc_end],
+                    &metadata_item_ids,
+                    total_len,
+                    &protected_ranges,
+                    idat_range,
+                )?;
+                zero_ranges.extend(ranges);
+            }
+        }
+        pos = box_end;
+    }
+
+    if !saw_meta {
+        return Err("AVIF/HEIF container is missing mandatory meta box".to_string());
+    }
+
+    for (start, end) in zero_ranges {
+        out[start..end].fill(0);
+    }
+
+    Ok(out)
 }
 
 /// Zero `creation_time` and `modification_time` in an ISO-BMFF FullBox payload
@@ -882,32 +1432,531 @@ fn find_bytes(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
         .map(|off| from + off)
 }
 
-fn contains_pdf_token(data: &[u8], token: &[u8]) -> bool {
-    let mut from = 0usize;
-    while let Some(idx) = find_bytes(data, token, from) {
-        let after = idx + token.len();
-        let next_delim = data.get(after).is_none_or(|&b| {
-            b.is_ascii_whitespace()
-                || matches!(b, b'/' | b'<' | b'>' | b'[' | b']' | b'(' | b')' | b'%')
-        });
-        if next_delim {
-            return true;
-        }
-        from = after;
-    }
-    false
+fn is_pdf_whitespace(b: u8) -> bool {
+    matches!(b, 0x00 | b'\t' | b'\n' | 0x0C | b'\r' | b' ')
 }
 
-/// Fail-closed in-place PDF metadata scrubber.
+fn is_pdf_delimiter(b: u8) -> bool {
+    matches!(
+        b,
+        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+    )
+}
+
+fn skip_pdf_ws_and_comments(data: &[u8], mut pos: usize, limit: usize) -> usize {
+    while pos < limit {
+        let b = data[pos];
+        if is_pdf_whitespace(b) {
+            pos += 1;
+        } else if b == b'%' {
+            while pos < limit && !matches!(data[pos], b'\r' | b'\n') {
+                pos += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Read a PDF Name token starting with `/` at `pos`, decoding `#XX` hex escapes.
+fn read_pdf_name(data: &[u8], pos: usize, limit: usize) -> Result<(Vec<u8>, usize), String> {
+    if pos >= limit || data[pos] != b'/' {
+        return Err("Expected PDF name starting with '/'".to_string());
+    }
+    let mut decoded = Vec::with_capacity(16);
+    decoded.push(b'/');
+    let mut i = pos + 1;
+    while i < limit {
+        let b = data[i];
+        if is_pdf_whitespace(b) || is_pdf_delimiter(b) {
+            break;
+        }
+        if b == b'#' {
+            if i + 2 >= limit {
+                return Err("Truncated #XX hex escape in PDF name".to_string());
+            }
+            let hi = hex_nibble(data[i + 1])
+                .ok_or_else(|| "Invalid #XX hex escape in PDF name".to_string())?;
+            let lo = hex_nibble(data[i + 2])
+                .ok_or_else(|| "Invalid #XX hex escape in PDF name".to_string())?;
+            decoded.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            decoded.push(b);
+            i += 1;
+        }
+    }
+    Ok((decoded, i))
+}
+
+/// Advance past a PDF literal string `(...)` starting at `pos` (`data[pos] == b'('`).
+/// Returns the index immediately AFTER the closing `)`.
+fn scan_pdf_literal_string(data: &[u8], pos: usize, limit: usize) -> Option<usize> {
+    if pos >= limit || data[pos] != b'(' {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut i = pos + 1;
+    let mut escaped = false;
+    while i < limit && depth > 0 {
+        let b = data[i];
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i + 1);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Advance past a PDF hex string `<...>` starting at `pos` (`data[pos] == b'<'` and not `<<`).
+/// Returns the index immediately AFTER the closing `>`.
+fn scan_pdf_hex_string(data: &[u8], pos: usize, limit: usize) -> Option<usize> {
+    if pos >= limit || data[pos] != b'<' || data.get(pos + 1) == Some(&b'<') {
+        return None;
+    }
+    let mut i = pos + 1;
+    while i < limit {
+        if data[i] == b'>' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Scan a balanced PDF dictionary `<< ... >>` starting at `pos` (`&data[pos..pos+2] == b"<<"`).
+/// Returns the index immediately AFTER the matching closing `>>`.
+fn scan_balanced_pdf_dict(data: &[u8], pos: usize, limit: usize) -> Option<usize> {
+    if pos + 2 > limit || &data[pos..pos + 2] != b"<<" {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut i = pos + 2;
+    while i < limit {
+        match data[i] {
+            b'%' => {
+                while i < limit && !matches!(data[i], b'\r' | b'\n') {
+                    i += 1;
+                }
+            }
+            b'(' => {
+                i = scan_pdf_literal_string(data, i, limit)?;
+            }
+            b'<' if i + 1 < limit && data[i + 1] == b'<' => {
+                depth += 1;
+                i += 2;
+            }
+            b'<' => {
+                i = scan_pdf_hex_string(data, i, limit)?;
+            }
+            b'>' if i + 1 < limit && data[i + 1] == b'>' => {
+                depth -= 1;
+                i += 2;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Scan a balanced PDF array `[ ... ]` starting at `pos` (`data[pos] == b'['`).
+fn scan_balanced_pdf_array(data: &[u8], pos: usize, limit: usize) -> Option<usize> {
+    if pos >= limit || data[pos] != b'[' {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut i = pos + 1;
+    while i < limit {
+        match data[i] {
+            b'%' => {
+                while i < limit && !matches!(data[i], b'\r' | b'\n') {
+                    i += 1;
+                }
+            }
+            b'(' => {
+                i = scan_pdf_literal_string(data, i, limit)?;
+            }
+            b'<' if i + 1 < limit && data[i + 1] == b'<' => {
+                i = scan_balanced_pdf_dict(data, i, limit)?;
+            }
+            b'<' => {
+                i = scan_pdf_hex_string(data, i, limit)?;
+            }
+            b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b']' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn read_pdf_word(data: &[u8], pos: usize, limit: usize) -> (&[u8], usize) {
+    let mut i = pos;
+    while i < limit && !is_pdf_whitespace(data[i]) && !is_pdf_delimiter(data[i]) {
+        i += 1;
+    }
+    (&data[pos..i], i)
+}
+
+#[derive(Debug, Clone)]
+enum PdfValueKind {
+    LiteralString,
+    HexString,
+    Name(Vec<u8>),
+    Integer(i64),
+    IndirectRef(u32, u16),
+    Array,
+    Dict,
+    Null,
+    Other,
+}
+
+#[derive(Debug, Clone)]
+struct PdfDictField {
+    key: Vec<u8>,
+    key_start: usize,
+    val_start: usize,
+    val_end: usize,
+    kind: PdfValueKind,
+}
+
+/// Parse top-level key/value entries inside a balanced PDF dictionary `<< ... >>`.
+fn parse_pdf_dict_fields(
+    data: &[u8],
+    dict_start: usize,
+    dict_end: usize,
+) -> Result<Vec<PdfDictField>, String> {
+    if dict_end < dict_start + 4 || &data[dict_start..dict_start + 2] != b"<<" {
+        return Err("Malformed PDF dictionary bounds".to_string());
+    }
+    let inner_end = dict_end - 2;
+    let mut pos = skip_pdf_ws_and_comments(data, dict_start + 2, inner_end);
+    let mut fields = Vec::new();
+
+    while pos < inner_end {
+        if data[pos] != b'/' {
+            return Err("Expected PDF dictionary key name".to_string());
+        }
+        let key_start = pos;
+        let (key, after_key) = read_pdf_name(data, pos, inner_end)?;
+        let val_start = skip_pdf_ws_and_comments(data, after_key, inner_end);
+        if val_start >= inner_end {
+            return Err("PDF dictionary key missing value".to_string());
+        }
+
+        let (val_end, kind) = match data[val_start] {
+            b'(' => {
+                let end = scan_pdf_literal_string(data, val_start, inner_end)
+                    .ok_or_else(|| "Unclosed PDF literal string in dictionary".to_string())?;
+                (end, PdfValueKind::LiteralString)
+            }
+            b'<' if val_start + 1 < inner_end && data[val_start + 1] == b'<' => {
+                let end = scan_balanced_pdf_dict(data, val_start, inner_end)
+                    .ok_or_else(|| "Unclosed nested PDF dictionary".to_string())?;
+                (end, PdfValueKind::Dict)
+            }
+            b'<' => {
+                let end = scan_pdf_hex_string(data, val_start, inner_end)
+                    .ok_or_else(|| "Unclosed PDF hex string in dictionary".to_string())?;
+                (end, PdfValueKind::HexString)
+            }
+            b'[' => {
+                let end = scan_balanced_pdf_array(data, val_start, inner_end)
+                    .ok_or_else(|| "Unclosed PDF array in dictionary".to_string())?;
+                (end, PdfValueKind::Array)
+            }
+            b'/' => {
+                let (name, end) = read_pdf_name(data, val_start, inner_end)?;
+                (end, PdfValueKind::Name(name))
+            }
+            _ => {
+                let (tok1, after1) = read_pdf_word(data, val_start, inner_end);
+                if tok1.is_empty() {
+                    return Err("Unexpected delimiter while parsing PDF dictionary value".to_string());
+                }
+                if tok1 == b"null" {
+                    (after1, PdfValueKind::Null)
+                } else if let Ok(n1) = std::str::from_utf8(tok1)
+                    .ok()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .ok_or(())
+                {
+                    // Check for indirect reference `<obj_num> <gen_num> R`.
+                    let p2 = skip_pdf_ws_and_comments(data, after1, inner_end);
+                    let (tok2, after2) = read_pdf_word(data, p2, inner_end);
+                    let p3 = skip_pdf_ws_and_comments(data, after2, inner_end);
+                    let (tok3, after3) = read_pdf_word(data, p3, inner_end);
+                    if n1 >= 0
+                        && tok3 == b"R"
+                        && let Ok(obj_num) = u32::try_from(n1)
+                        && let Some(gen_num) =
+                            std::str::from_utf8(tok2).ok().and_then(|s| s.parse::<u16>().ok())
+                    {
+                        (after3, PdfValueKind::IndirectRef(obj_num, gen_num))
+                    } else {
+                        (after1, PdfValueKind::Integer(n1))
+                    }
+                } else {
+                    (after1, PdfValueKind::Other)
+                }
+            }
+        };
+
+        fields.push(PdfDictField {
+            key,
+            key_start,
+            val_start,
+            val_end,
+            kind,
+        });
+        pos = skip_pdf_ws_and_comments(data, val_end, inner_end);
+    }
+
+    Ok(fields)
+}
+
+#[derive(Debug, Clone)]
+struct PdfParsedDict {
+    fields: Vec<PdfDictField>,
+    stream_body: Option<(usize, usize)>,
+    enclosing_obj: Option<(u32, u16)>,
+}
+
+#[derive(Debug, Clone)]
+struct PdfIndirectObject {
+    body_start: usize,
+    body_end: usize,
+}
+
+fn is_allowed_removable_pdf_filter(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"/FlateDecode"
+            | b"/Fl"
+            | b"/ASCIIHexDecode"
+            | b"/AHx"
+            | b"/ASCII85Decode"
+            | b"/A85"
+            | b"/LZWDecode"
+            | b"/LZW"
+            | b"/RunLengthDecode"
+            | b"/RL"
+    )
+}
+
+fn validate_metadata_filter_array(data: &[u8], start: usize, end: usize) -> Result<(), String> {
+    if end < start + 2 || data[start] != b'[' || data[end - 1] != b']' {
+        return Err("Malformed /Filter array on PDF metadata stream".to_string());
+    }
+    let mut pos = skip_pdf_ws_and_comments(data, start + 1, end - 1);
+    while pos < end - 1 {
+        if data[pos] != b'/' {
+            return Err("Unsupported non-name entry in PDF metadata /Filter array".to_string());
+        }
+        let (name, next) = read_pdf_name(data, pos, end - 1)?;
+        if !is_allowed_removable_pdf_filter(&name) {
+            return Err(format!(
+                "Unsupported PDF metadata stream filter {}",
+                String::from_utf8_lossy(&name)
+            ));
+        }
+        pos = skip_pdf_ws_and_comments(data, next, end - 1);
+    }
+    Ok(())
+}
+
+struct PdfScanResult {
+    dicts: Vec<PdfParsedDict>,
+    objects: std::collections::HashMap<(u32, u16), PdfIndirectObject>,
+    all_names: Vec<Vec<u8>>,
+}
+
+/// Parse indirect objects, balanced dictionaries, and stream boundaries across a PDF
+/// while keeping binary stream payloads completely isolated from dictionary parsing.
+fn scan_pdf_structure(data: &[u8]) -> Result<PdfScanResult, String> {
+    let len = data.len();
+    let mut dicts = Vec::new();
+    let mut objects = std::collections::HashMap::new();
+    let mut all_names = Vec::new();
+
+    let mut current_obj: Option<((u32, u16), usize)> = None;
+    let mut pos = 0usize;
+
+    while pos < len {
+        pos = skip_pdf_ws_and_comments(data, pos, len);
+        if pos >= len {
+            break;
+        }
+        match data[pos] {
+            b'(' => {
+                pos = scan_pdf_literal_string(data, pos, len)
+                    .ok_or_else(|| "Unclosed PDF literal string".to_string())?;
+            }
+            b'<' if pos + 1 < len && data[pos + 1] == b'<' => {
+                let dict_start = pos;
+                let dict_end = scan_balanced_pdf_dict(data, dict_start, len)
+                    .ok_or_else(|| "Unclosed PDF dictionary".to_string())?;
+                let fields = parse_pdf_dict_fields(data, dict_start, dict_end)?;
+                for f in &fields {
+                    all_names.push(f.key.clone());
+                    if let PdfValueKind::Name(ref n) = f.kind {
+                        all_names.push(n.clone());
+                    }
+                }
+
+                // Check if `stream` immediately follows this dictionary.
+                let after_dict = skip_pdf_ws_and_comments(data, dict_end, len);
+                let (word, after_word) = read_pdf_word(data, after_dict, len);
+                let mut stream_body = None;
+                if word == b"stream" {
+                    let mut body_start = after_word;
+                    if data.get(body_start) == Some(&b'\r') {
+                        body_start += 1;
+                    }
+                    if data.get(body_start) == Some(&b'\n') {
+                        body_start += 1;
+                    }
+                    // Prefer explicit direct integer `/Length` when valid and followed by `endstream`.
+                    let direct_len = fields.iter().find_map(|f| {
+                        if f.key == b"/Length"
+                            && let PdfValueKind::Integer(n) = f.kind
+                            && n >= 0
+                        {
+                            usize::try_from(n).ok()
+                        } else {
+                            None
+                        }
+                    });
+                    let (body_end, next_pos) = if let Some(dlen) = direct_len
+                        && let Some(cand_end) = body_start.checked_add(dlen)
+                        && cand_end <= len
+                    {
+                        let check_pos = skip_pdf_ws_and_comments(data, cand_end, len);
+                        let (ew, after_ew) = read_pdf_word(data, check_pos, len);
+                        if ew == b"endstream" {
+                            (cand_end, after_ew)
+                        } else {
+                            let found = find_bytes(data, b"endstream", body_start)
+                                .ok_or_else(|| "PDF stream missing endstream marker".to_string())?;
+                            (found, found + b"endstream".len())
+                        }
+                    } else {
+                        let found = find_bytes(data, b"endstream", body_start)
+                            .ok_or_else(|| "PDF stream missing endstream marker".to_string())?;
+                        (found, found + b"endstream".len())
+                    };
+                    stream_body = Some((body_start, body_end));
+                    pos = next_pos;
+                } else {
+                    pos = dict_end;
+                }
+
+                dicts.push(PdfParsedDict {
+                    fields,
+                    stream_body,
+                    enclosing_obj: current_obj.map(|(id, _)| id),
+                });
+            }
+            b'<' => {
+                pos = scan_pdf_hex_string(data, pos, len)
+                    .ok_or_else(|| "Unclosed PDF hex string".to_string())?;
+            }
+            b'/' => {
+                let (name, next) = read_pdf_name(data, pos, len)?;
+                all_names.push(name);
+                pos = next;
+            }
+            b'[' => {
+                pos += 1;
+            }
+            b']' | b'{' | b'}' | b')' | b'>' => {
+                pos += 1;
+            }
+            _ => {
+                let (tok1, after1) = read_pdf_word(data, pos, len);
+                if tok1 == b"endobj" {
+                    if let Some((obj_id, body_start)) = current_obj.take() {
+                        objects.insert(
+                            obj_id,
+                            PdfIndirectObject {
+                                body_start,
+                                body_end: pos,
+                            },
+                        );
+                    }
+                    pos = after1;
+                    continue;
+                }
+                if let Some(obj_num) =
+                    std::str::from_utf8(tok1).ok().and_then(|s| s.parse::<u32>().ok())
+                {
+                    let p2 = skip_pdf_ws_and_comments(data, after1, len);
+                    let (tok2, after2) = read_pdf_word(data, p2, len);
+                    let p3 = skip_pdf_ws_and_comments(data, after2, len);
+                    let (tok3, after3) = read_pdf_word(data, p3, len);
+                    if tok3 == b"obj"
+                        && let Some(gen_num) =
+                            std::str::from_utf8(tok2).ok().and_then(|s| s.parse::<u16>().ok())
+                    {
+                        current_obj = Some(((obj_num, gen_num), after3));
+                        pos = after3;
+                        continue;
+                    }
+                }
+                pos = after1;
+            }
+        }
+    }
+
+    Ok(PdfScanResult {
+        dicts,
+        objects,
+        all_names,
+    })
+}
+
+/// Fail-closed, stream-aware in-place PDF metadata scrubber.
 ///
-/// - Refuses encrypted (`/Encrypt`) or digitally signed (`/ByteRange` + `/Sig` /
-///   `/DocMDP` / `/Cert`) PDFs unless `allow_unstripped_signed_pdf` is `true`,
-///   so cryptographic signatures are never broken and encrypted metadata is never
-///   leaked silently.
+/// - Refuses encrypted (`/Encrypt`), digitally signed (`/ByteRange` + `/Sig` /
+///   `/DocMDP` / `/Cert`), or compressed object-stream (`/ObjStm`) PDFs unless
+///   `allow_unstripped_signed_pdf` is `true` (decoding `#XX` PDF name escapes).
 /// - Preserves exact file byte offsets (`xref` tables remain valid) by blanking
-///   `/Info` string/hex metadata values (`/Title`, `/Author`, `/Subject`,
-///   `/Keywords`, `/Creator`, `/Producer`, `/CreationDate`, `/ModDate`,
-///   `/Trapped`) and XMP `/Metadata` packets/streams in-place with ASCII spaces.
+///   `/Info` string/hex values (including trailer `/Info` objects and indirect
+///   string references like `/Author 12 0 R`) and `/Type /Metadata` or
+///   `/Subtype /XML` streams (with balanced `<< >>` dictionary parsing and
+///   whitespace-agnostic `/Filter` + `/DecodeParms` blanking) in-place with
+///   ASCII spaces without ever corrupting non-metadata streams (e.g., XObjects).
 pub fn strip_pdf_metadata_strict(
     data: &[u8],
     allow_unstripped_signed_pdf: bool,
@@ -915,24 +1964,63 @@ pub fn strip_pdf_metadata_strict(
     if !data.starts_with(b"%PDF-") || find_bytes(data, b"%%EOF", 0).is_none() {
         return Err("Invalid or truncated PDF document".to_string());
     }
-    let is_encrypted = contains_pdf_token(data, b"/Encrypt");
-    let is_signed = contains_pdf_token(data, b"/ByteRange")
-        && (contains_pdf_token(data, b"/Sig")
-            || contains_pdf_token(data, b"/DocMDP")
-            || contains_pdf_token(data, b"/Cert"));
-    if is_encrypted || is_signed {
+
+    let PdfScanResult {
+        dicts,
+        objects,
+        all_names,
+    } = match scan_pdf_structure(data) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            if allow_unstripped_signed_pdf {
+                return Ok(data.to_vec());
+            }
+            return Err(err);
+        }
+    };
+
+    let has_name = |target: &[u8]| all_names.iter().any(|n| n.as_slice() == target);
+    let is_encrypted = has_name(b"/Encrypt");
+    let is_signed = has_name(b"/ByteRange")
+        && (has_name(b"/Sig") || has_name(b"/DocMDP") || has_name(b"/Cert"));
+    let has_obj_stm = has_name(b"/ObjStm");
+
+    if is_encrypted || is_signed || has_obj_stm {
         if allow_unstripped_signed_pdf {
             return Ok(data.to_vec());
         }
-        return Err(
+        let reason = if has_obj_stm {
+            "PDF contains compressed object streams (/ObjStm) that cannot be safely metadata-scrubbed in-place"
+        } else {
             "Encrypted or digitally signed PDF cannot be safely metadata-scrubbed without explicit opt-in"
-                .to_string(),
-        );
+        };
+        return Err(reason.to_string());
     }
 
     let mut out = data.to_vec();
 
-    // 1. Blank standard PDF Info dictionary string/hex values in-place.
+    // Collect any indirect object IDs referenced by `/Info <n> <g> R` (e.g. trailer or xref dict).
+    let mut info_obj_ids = std::collections::HashSet::new();
+    for d in &dicts {
+        for f in &d.fields {
+            if f.key == b"/Info"
+                && let PdfValueKind::IndirectRef(obj_num, gen_num) = f.kind
+            {
+                if !objects.contains_key(&(obj_num, gen_num)) {
+                    if allow_unstripped_signed_pdf {
+                        return Ok(data.to_vec());
+                    }
+                    return Err(format!(
+                        "PDF trailer /Info references missing or compressed object {obj_num} {gen_num} R"
+                    ));
+                }
+                info_obj_ids.insert((obj_num, gen_num));
+            }
+        }
+    }
+
+    // 1. Blank standard PDF Info dictionary values (plus all entries in trailer `/Info` objects),
+    //    resolving indirect string objects (`/Author 12 0 R`) or failing closed.
     const INFO_KEYS: &[&[u8]] = &[
         b"/Title",
         b"/Author",
@@ -943,124 +2031,170 @@ pub fn strip_pdf_metadata_strict(
         b"/CreationDate",
         b"/ModDate",
     ];
-    for &key in INFO_KEYS {
-        let mut cursor = 0usize;
-        while let Some(pos) = find_bytes(&out, key, cursor) {
-            let mut val_start = pos + key.len();
-            // Ensure exact key token boundary.
-            if out.get(val_start).is_some_and(|&b| {
-                !b.is_ascii_whitespace() && !matches!(b, b'(' | b'<')
-            }) {
-                cursor = val_start;
+
+    let mut scrub_dict_fields = |fields: &[PdfDictField], is_info_dict: bool| -> Result<(), String> {
+        for f in fields {
+            let is_std_info = INFO_KEYS.contains(&f.key.as_slice());
+            let should_scrub = is_std_info
+                || (is_info_dict && f.key.as_slice() != b"/Type" && f.key.as_slice() != b"/Trapped");
+            if !should_scrub {
                 continue;
             }
-            while val_start < out.len() && out[val_start].is_ascii_whitespace() {
-                val_start += 1;
-            }
-            if val_start >= out.len() {
-                break;
-            }
-            if out[val_start] == b'(' {
-                // Literal PDF string `(...)` with balanced parens and `\` escapes.
-                let mut depth = 1usize;
-                let mut i = val_start + 1;
-                let mut escaped = false;
-                while i < out.len() && depth > 0 {
-                    let b = out[i];
-                    if escaped {
-                        escaped = false;
-                    } else if b == b'\\' {
-                        escaped = true;
-                    } else if b == b'(' {
-                        depth += 1;
-                    } else if b == b')' {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
+            match f.kind {
+                PdfValueKind::LiteralString | PdfValueKind::HexString => {
+                    if f.val_end >= f.val_start + 2 {
+                        out[f.val_start + 1..f.val_end - 1].fill(b' ');
                     }
-                    i += 1;
                 }
-                if depth == 0 {
-                    out[val_start + 1..i].fill(b' ');
-                    cursor = i + 1;
-                    continue;
+                PdfValueKind::IndirectRef(obj_num, gen_num) => {
+                    let Some(target) = objects.get(&(obj_num, gen_num)) else {
+                        if allow_unstripped_signed_pdf {
+                            continue;
+                        }
+                        return Err(format!(
+                            "PDF metadata key {} references unresolvable indirect object {obj_num} {gen_num} R",
+                            String::from_utf8_lossy(&f.key)
+                        ));
+                    };
+                    let body_pos = skip_pdf_ws_and_comments(&out, target.body_start, target.body_end);
+                    if body_pos < target.body_end
+                        && out[body_pos] == b'('
+                        && let Some(str_end) =
+                            scan_pdf_literal_string(&out, body_pos, target.body_end)
+                    {
+                        out[body_pos + 1..str_end - 1].fill(b' ');
+                        continue;
+                    }
+                    if body_pos < target.body_end
+                        && out[body_pos] == b'<'
+                        && let Some(str_end) = scan_pdf_hex_string(&out, body_pos, target.body_end)
+                    {
+                        out[body_pos + 1..str_end - 1].fill(b' ');
+                        continue;
+                    }
+                    if !allow_unstripped_signed_pdf {
+                        return Err(format!(
+                            "PDF metadata key {} references non-string indirect object {obj_num} {gen_num} R",
+                            String::from_utf8_lossy(&f.key)
+                        ));
+                    }
                 }
-            } else if out[val_start] == b'<' && out.get(val_start + 1) != Some(&b'<') {
-                // Hex PDF string `<...>` — fill interior with ASCII `20` (spaces) or `0`.
-                if let Some(end) = find_bytes(&out, b">", val_start + 1) {
-                    out[val_start + 1..end].fill(b' ');
-                    cursor = end + 1;
-                    continue;
+                PdfValueKind::Null => {}
+                _ => {
+                    if is_std_info && !allow_unstripped_signed_pdf {
+                        return Err(format!(
+                            "PDF metadata key {} has non-scrubbable value type",
+                            String::from_utf8_lossy(&f.key)
+                        ));
+                    }
                 }
             }
-            cursor = val_start;
+        }
+        Ok(())
+    };
+
+    for d in &dicts {
+        let is_info_dict = d
+            .enclosing_obj
+            .is_some_and(|id| info_obj_ids.contains(&id));
+        scrub_dict_fields(&d.fields, is_info_dict)?;
+        // Also handle inline `/Info << ... >>` inside trailer dictionaries.
+        for f in &d.fields {
+            if f.key == b"/Info"
+                && matches!(f.kind, PdfValueKind::Dict)
+                && let Ok(nested) = parse_pdf_dict_fields(data, f.val_start, f.val_end)
+            {
+                scrub_dict_fields(&nested, true)?;
+            }
         }
     }
 
-    // 2. Scrub uncompressed XMP packets (`<?xpacket ... ?> ... <?xpacket end=...?>` and `<x:xmpmeta...></x:xmpmeta>`).
+    // 2. Scrub ONLY true metadata streams (`/Type /Metadata` or `/Subtype /XML`),
+    //    never non-metadata streams (like Image XObjects that merely reference `/Metadata 10 0 R`).
+    for d in &dicts {
+        let Some((body_start, body_end)) = d.stream_body else {
+            continue;
+        };
+        let is_meta_stream = d.fields.iter().any(|f| {
+            (f.key == b"/Type"
+                && matches!(&f.kind, PdfValueKind::Name(n) if n.as_slice() == b"/Metadata"))
+                || (f.key == b"/Subtype"
+                    && matches!(&f.kind, PdfValueKind::Name(n) if n.as_slice() == b"/XML"))
+        });
+        if !is_meta_stream {
+            continue;
+        }
+
+        // Validate and blank `/Filter` and any paired `/DecodeParms` (or `/DP`) before
+        // overwriting the stream body with ASCII spaces.
+        for f in &d.fields {
+            if f.key == b"/Filter" {
+                match &f.kind {
+                    PdfValueKind::Name(name) if is_allowed_removable_pdf_filter(name) => {
+                        out[f.key_start..f.val_end].fill(b' ');
+                    }
+                    PdfValueKind::Array => {
+                        validate_metadata_filter_array(data, f.val_start, f.val_end)?;
+                        out[f.key_start..f.val_end].fill(b' ');
+                    }
+                    _ => {
+                        if !allow_unstripped_signed_pdf {
+                            return Err(
+                                "PDF metadata stream uses unsupported or indirect /Filter"
+                                    .to_string(),
+                            );
+                        }
+                        return Ok(data.to_vec());
+                    }
+                }
+            } else if f.key == b"/DecodeParms" || f.key == b"/DP" {
+                match f.kind {
+                    PdfValueKind::Dict | PdfValueKind::Array | PdfValueKind::Null => {
+                        out[f.key_start..f.val_end].fill(b' ');
+                    }
+                    _ => {
+                        if !allow_unstripped_signed_pdf {
+                            return Err(
+                                "PDF metadata stream uses indirect /DecodeParms".to_string(),
+                            );
+                        }
+                        return Ok(data.to_vec());
+                    }
+                }
+            }
+        }
+
+        out[body_start..body_end].fill(b' ');
+    }
+
+    // 3. Scrub uncompressed XMP packets (`<?xpacket ... ?> ... <?xpacket end=...?>` and `<x:xmpmeta...></x:xmpmeta>`),
+    //    failing closed in strict mode if an opening XMP marker has no closing marker.
     for (open_pat, close_pat) in [
         (&b"<?xpacket"[..], &b"<?xpacket end="[..]),
         (&b"<x:xmpmeta"[..], &b"</x:xmpmeta>"[..]),
     ] {
         let mut cursor = 0usize;
         while let Some(start) = find_bytes(&out, open_pat, cursor) {
-            if let Some(close_start) = find_bytes(&out, close_pat, start + open_pat.len()) {
-                let end = if close_pat == b"<?xpacket end=" {
-                    find_bytes(&out, b"?>", close_start)
-                        .map(|p| p + 2)
-                        .unwrap_or(close_start + close_pat.len())
-                } else {
-                    close_start + close_pat.len()
+            let Some(close_start) = find_bytes(&out, close_pat, start + open_pat.len()) else {
+                if allow_unstripped_signed_pdf {
+                    break;
+                }
+                return Err("Unclosed XMP metadata packet could not be safely scrubbed".to_string());
+            };
+            let end = if close_pat == b"<?xpacket end=" {
+                let Some(qend) = find_bytes(&out, b"?>", close_start) else {
+                    if allow_unstripped_signed_pdf {
+                        break;
+                    }
+                    return Err("Unclosed <?xpacket end=...> tag in PDF".to_string());
                 };
-                out[start..end].fill(b' ');
-                cursor = end;
+                qend + 2
             } else {
-                break;
-            }
+                close_start + close_pat.len()
+            };
+            out[start..end].fill(b' ');
+            cursor = end;
         }
-    }
-
-    // 3. Scrub any `/Type /Metadata` or `/Subtype /XML` stream (including Flate-compressed
-    //    XMP streams) by blanking its `/Filter` directive and filling its stream body with spaces.
-    let mut cursor = 0usize;
-    while let Some(dict_start) = find_bytes(&out, b"<<", cursor) {
-        let Some(dict_end) = find_bytes(&out, b">>", dict_start + 2) else {
-            break;
-        };
-        let dict_slice = &out[dict_start..dict_end + 2];
-        let is_meta_stream = contains_pdf_token(dict_slice, b"/Metadata")
-            && (contains_pdf_token(dict_slice, b"/XML") || contains_pdf_token(dict_slice, b"/Type"));
-        if is_meta_stream {
-            // Blank any `/Filter /FlateDecode` (or `/Filter[/FlateDecode]`) inside this dict.
-            for filter_pat in [
-                &b"/Filter /FlateDecode"[..],
-                &b"/Filter/FlateDecode"[..],
-                &b"/Filter [/FlateDecode]"[..],
-                &b"/Filter[/FlateDecode]"[..],
-            ] {
-                if let Some(fpos) = find_bytes(&out[dict_start..dict_end], filter_pat, 0) {
-                    out[dict_start + fpos..dict_start + fpos + filter_pat.len()].fill(b' ');
-                }
-            }
-            // Locate immediately following `stream` ... `endstream` within 16 bytes of `>>`.
-            let search_end = (dict_end + 24).min(out.len());
-            if let Some(st_off) = find_bytes(&out[dict_end + 2..search_end], b"stream", 0) {
-                let mut body_start = dict_end + 2 + st_off + b"stream".len();
-                if out.get(body_start) == Some(&b'\r') {
-                    body_start += 1;
-                }
-                if out.get(body_start) == Some(&b'\n') {
-                    body_start += 1;
-                }
-                if let Some(body_end) = find_bytes(&out, b"endstream", body_start) {
-                    out[body_start..body_end].fill(b' ');
-                    cursor = body_end + b"endstream".len();
-                    continue;
-                }
-            }
-        }
-        cursor = dict_end + 2;
     }
 
     Ok(out)
@@ -1854,5 +2988,170 @@ mod tests {
             strip_media_metadata_strict(signed_pdf, "application/pdf", true).unwrap(),
             signed_pdf
         );
+    }
+
+    fn build_test_isobmff_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn avif_and_heic_preserve_meta_box_and_scrub_exif_and_xmp_extents() {
+        for (major, compat, mime) in [
+            (b"avif", b"mif1", "image/avif"),
+            (b"heic", b"mif1", "image/heic"),
+        ] {
+            // Build ftyp box
+            let mut ftyp_pay = Vec::new();
+            ftyp_pay.extend_from_slice(major);
+            ftyp_pay.extend_from_slice(&0u32.to_be_bytes());
+            ftyp_pay.extend_from_slice(compat);
+            let ftyp = build_test_isobmff_box(b"ftyp", &ftyp_pay);
+
+            // Build hdlr (pict + secret camera handler name)
+            let mut hdlr_pay = vec![0u8; 24];
+            hdlr_pay[8..12].copy_from_slice(b"pict");
+            hdlr_pay.extend_from_slice(b"SecretPhonePict\0");
+            let hdlr = build_test_isobmff_box(b"hdlr", &hdlr_pay);
+
+            // Build iinf v0 with 3 items: id=1 av01 (image), id=2 Exif, id=3 mime (XMP)
+            let mut infe1 = vec![2, 0, 0, 0]; // version 2
+            infe1.extend_from_slice(&1u16.to_be_bytes());
+            infe1.extend_from_slice(&0u16.to_be_bytes());
+            infe1.extend_from_slice(b"av01");
+            infe1.push(0);
+            let mut infe2 = vec![2, 0, 0, 0];
+            infe2.extend_from_slice(&2u16.to_be_bytes());
+            infe2.extend_from_slice(&0u16.to_be_bytes());
+            infe2.extend_from_slice(b"Exif");
+            infe2.push(0);
+            let mut infe3 = vec![2, 0, 0, 0];
+            infe3.extend_from_slice(&3u16.to_be_bytes());
+            infe3.extend_from_slice(&0u16.to_be_bytes());
+            infe3.extend_from_slice(b"mime");
+            infe3.extend_from_slice(b"\0application/rdf+xml\0");
+
+            let mut iinf_pay = vec![0, 0, 0, 0];
+            iinf_pay.extend_from_slice(&3u16.to_be_bytes());
+            iinf_pay.extend_from_slice(&build_test_isobmff_box(b"infe", &infe1));
+            iinf_pay.extend_from_slice(&build_test_isobmff_box(b"infe", &infe2));
+            iinf_pay.extend_from_slice(&build_test_isobmff_box(b"infe", &infe3));
+            let iinf = build_test_isobmff_box(b"iinf", &iinf_pay);
+
+            // Construct mdat payload: [IMAGE_BYTES][EXIF_SECRET_GPS][XMP_SECRET_DATA]
+            let img_bytes = b"AV1_IMAGE_PIXEL_PAYLOAD!";
+            let exif_bytes = b"\x00\x00\x00\x00EXIF_SECRET_GPS!";
+            let xmp_bytes = b"<x:xmpmeta>XMP_SECRET!</x:xmpmeta>";
+            let mut mdat_pay = Vec::new();
+            mdat_pay.extend_from_slice(img_bytes);
+            mdat_pay.extend_from_slice(exif_bytes);
+            mdat_pay.extend_from_slice(xmp_bytes);
+            let mdat = build_test_isobmff_box(b"mdat", &mdat_pay);
+
+            // Pre-compute iloc box size (v0: offset_size=4, length_size=4, base=0, 3 items * 14 bytes = 42 + 8 = 50)
+            let iloc_total_len = 8 + 8 + 3 * (2 + 2 + 2 + 4 + 4);
+            let meta_total_len = 8 + 4 + hdlr.len() + iinf.len() + iloc_total_len;
+            let mdat_payload_offset = (ftyp.len() + meta_total_len + 8) as u32;
+
+            let img_off = mdat_payload_offset;
+            let exif_off = img_off + img_bytes.len() as u32;
+            let xmp_off = exif_off + exif_bytes.len() as u32;
+
+            let mut iloc_pay = vec![0, 0, 0, 0, 0x44, 0x00]; // v0, off=4, len=4, base=0
+            iloc_pay.extend_from_slice(&3u16.to_be_bytes());
+            for (id, off, len) in [
+                (1u16, img_off, img_bytes.len() as u32),
+                (2u16, exif_off, exif_bytes.len() as u32),
+                (3u16, xmp_off, xmp_bytes.len() as u32),
+            ] {
+                iloc_pay.extend_from_slice(&id.to_be_bytes());
+                iloc_pay.extend_from_slice(&0u16.to_be_bytes()); // data_ref_idx = 0
+                iloc_pay.extend_from_slice(&1u16.to_be_bytes()); // extent_count = 1
+                iloc_pay.extend_from_slice(&off.to_be_bytes());
+                iloc_pay.extend_from_slice(&len.to_be_bytes());
+            }
+            let iloc = build_test_isobmff_box(b"iloc", &iloc_pay);
+            assert_eq!(iloc.len(), iloc_total_len);
+
+            let mut meta_pay = vec![0, 0, 0, 0];
+            meta_pay.extend_from_slice(&hdlr);
+            meta_pay.extend_from_slice(&iinf);
+            meta_pay.extend_from_slice(&iloc);
+            let meta = build_test_isobmff_box(b"meta", &meta_pay);
+            assert_eq!(meta.len(), meta_total_len);
+
+            let mut file = Vec::new();
+            file.extend_from_slice(&ftyp);
+            file.extend_from_slice(&meta);
+            file.extend_from_slice(&mdat);
+
+            // Both strict and best-effort MUST preserve top-level `meta`, keep pixels intact,
+            // and scrub EXIF, XMP, and handler name without shifting offsets.
+            for stripped in [
+                strip_media_metadata_strict(&file, mime, false).expect("strict avif/heic"),
+                strip_media_metadata(&file, mime),
+            ] {
+                assert_eq!(stripped.len(), file.len(), "offsets must stay intact");
+                assert_eq!(
+                    &stripped[ftyp.len() + 4..ftyp.len() + 8],
+                    b"meta",
+                    "top-level meta box must NEVER be overwritten to free"
+                );
+                assert!(stripped.windows(4).any(|w| w == b"pict"));
+                assert!(stripped.windows(img_bytes.len()).any(|w| w == img_bytes));
+                assert!(!stripped.windows(15).any(|w| w == b"EXIF_SECRET_GPS"));
+                assert!(!stripped.windows(11).any(|w| w == b"XMP_SECRET!"));
+                assert!(!stripped.windows(15).any(|w| w == b"SecretPhonePict"));
+            }
+        }
+    }
+
+    #[test]
+    fn pdf_strict_scrubber_rejects_objstm_resolves_indirect_info_and_preserves_xobjects() {
+        // 1. /ObjStm must fail closed in strict mode (including #XX-escaped /ObjSt#6D).
+        let objstm_pdf = b"%PDF-1.5\n1 0 obj\n<< /Type /ObjStm /N 1 /First 5 /Length 8 >>\nstream\n12345678\nendstream\nendobj\n%%EOF\n";
+        assert!(strip_pdf_metadata_strict(objstm_pdf, false).is_err());
+        let escaped_objstm = b"%PDF-1.5\n1 0 obj\n<< /Type /ObjSt#6D /Length 4 >>\nstream\n1234\nendstream\nendobj\n%%EOF\n";
+        assert!(strip_pdf_metadata_strict(escaped_objstm, false).is_err());
+
+        // 2. Indirect /Author 12 0 R string object is resolved and scrubbed in-place.
+        let indirect_pdf = b"%PDF-1.7\n1 0 obj\n<< /Author 12 0 R /Creator (Tool) >>\nendobj\n12 0 obj\n(Secret Author Name)\nendobj\n%%EOF\n";
+        let clean_indirect = strip_pdf_metadata_strict(indirect_pdf, false).expect("resolves indirect");
+        assert_eq!(clean_indirect.len(), indirect_pdf.len());
+        assert!(!clean_indirect.windows(18).any(|w| w == b"Secret Author Name"));
+        assert!(!clean_indirect.windows(4).any(|w| w == b"Tool"));
+
+        // Missing indirect /Author object fails closed.
+        let missing_ref_pdf = b"%PDF-1.7\n1 0 obj\n<< /Author 99 0 R >>\nendobj\n%%EOF\n";
+        assert!(strip_pdf_metadata_strict(missing_ref_pdf, false).is_err());
+
+        // 3. Nested /DecodeParms << /Predictor 12 >> + multiline /Filter\n/FlateDecode
+        //    and /Filter [ /FlateDecode ] are blanked cleanly; Image XObject referencing
+        //    /Metadata 2 0 R is NOT corrupted.
+        let complex_pdf = b"%PDF-1.7\n\
+1 0 obj\n<< /Type /XObject /Subtype /Image /Metadata 2 0 R /Length 12 >>\nstream\nIMAGE_PIXELS\nendstream\nendobj\n\
+2 0 obj\n<< /Type /Metadata /Subtype /XML /DecodeParms << /Predictor 12 >> /Filter\n/FlateDecode /Length 16 >>\nstream\nCOMPRESSED_XMP!!\nendstream\nendobj\n\
+3 0 obj\n<< /Type /Metadata /Filter [ /ASCII85Decode /FlateDecode ] /Length 10 >>\nstream\nXMP_ARRAY!\nendstream\nendobj\n%%EOF\n";
+        let clean_complex = strip_pdf_metadata_strict(complex_pdf, false).expect("complex pdf");
+        assert_eq!(clean_complex.len(), complex_pdf.len());
+        assert!(
+            clean_complex.windows(12).any(|w| w == b"IMAGE_PIXELS"),
+            "Image XObject stream must NOT be blanked"
+        );
+        assert!(!clean_complex.windows(16).any(|w| w == b"COMPRESSED_XMP!!"));
+        assert!(!clean_complex.windows(10).any(|w| w == b"XMP_ARRAY!"));
+        assert!(!clean_complex.windows(7).any(|w| w == b"/Filter"));
+        assert!(!clean_complex.windows(12).any(|w| w == b"/DecodeParms"));
+
+        // 4. Unknown /Filter on metadata stream fails closed instead of leaving active filter over spaces.
+        let unknown_filter_pdf = b"%PDF-1.7\n2 0 obj\n<< /Type /Metadata /Subtype /XML /Filter /JBIG2Decode /Length 6 >>\nstream\nSECRET\nendstream\nendobj\n%%EOF\n";
+        assert!(strip_pdf_metadata_strict(unknown_filter_pdf, false).is_err());
+
+        // 5. Unclosed XMP packet fails closed in strict mode.
+        let unclosed_xmp = b"%PDF-1.7\n1 0 obj\n<< /Title (ok) >>\nendobj\n<x:xmpmeta>UNCLOSED_SECRET\n%%EOF\n";
+        assert!(strip_pdf_metadata_strict(unclosed_xmp, false).is_err());
     }
 }

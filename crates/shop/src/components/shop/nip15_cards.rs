@@ -784,8 +784,12 @@ pub fn Nip15AddressViewer(naddr: String, kind: u16) -> Element {
                         Nip15ViewerPayload::Auction { auction, bids, statuses, summary } => {
                             let (phase_label, phase_class) = auction_phase_badge(summary.phase);
                             let seller_pk = auction.pubkey.clone();
-                            let status_by_bid: std::collections::HashMap<String, &Nip15BidStatus> =
-                                statuses.iter().map(|s| (s.bid_event_id.clone(), s)).collect();
+                            let status_by_bid =
+                                nostrblue_protocol::nip15::latest_verified_bid_statuses(
+                                    &auction,
+                                    &bids,
+                                    &statuses,
+                                );
                             rsx! {
                                 div { class: "space-y-5",
                                     div { class: "bg-card border border-border/80 rounded-2xl p-5 space-y-4",
@@ -858,7 +862,9 @@ pub fn Nip15AddressViewer(naddr: String, kind: u16) -> Element {
                                             div { class: "divide-y divide-border/60",
                                                 for bid in bids.iter().take(25) {
                                                     {
-                                                        let st = status_by_bid.get(&bid.event_id).copied();
+                                                        let st = status_by_bid
+                                                            .get(&bid.event_id.to_ascii_lowercase())
+                                                            .copied();
                                                         let bidder_name = merchant_display_name(&bid.bidder_pubkey);
                                                         rsx! {
                                                             div { key: "{bid.event_id}", class: "py-2.5 flex items-center justify-between gap-3 text-xs",

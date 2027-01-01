@@ -1,5 +1,7 @@
 use nostrblue_protocol::CompactSortExt;
 use super::super::*;
+use super::attribution::{Bolt12ZapAccumulator, OnchainZapAccumulator};
+use super::onchain_zap_verify::OnchainZapVerifier;
 use super::MAX_RELAY_LIMIT;
 use crate::stores::nostr_client::get_client;
 use crate::stores::signer::SIGNER_INFO;
@@ -325,7 +327,11 @@ pub(super) async fn fetch_zap_receipt_counts(
     let events = fetch_paginated_interaction_events(
         &client,
         &[*event_id],
-        &[Kind::ZapReceipt],
+        &[
+            Kind::ZapReceipt,
+            Kind::Custom(nostrblue_protocol::nips::nip_b1::KIND_BOLT12_ZAP),
+            Kind::Custom(nostrblue_protocol::nips::nip_bc::KIND_ONCHAIN_ZAP),
+        ],
         timeout,
         zap_page_limit,
         zap_max_pages,
@@ -335,31 +341,54 @@ pub(super) async fn fetch_zap_receipt_counts(
     )
     .await?
     .events;
+    let event_key = event_id.to_hex();
     let allowed: &[nostr::key::PublicKey] = anchor_recipients
-        .get(&event_id.to_hex())
+        .get(&event_key)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let allowed_set: HashSet<nostr::key::PublicKey> = allowed.iter().copied().collect();
     prime_zap_recipient_keys_filtered(&events, Some(&allowed_set)).await;
+    let verified_onchain_zaps = OnchainZapVerifier::verify_events_batch(&events).await;
     let current_user_pk: Option<nostr::key::PublicKey> = SIGNER_INFO
         .read()
         .as_ref()
         .and_then(|info| nostr::key::PublicKey::from_hex(&info.public_key).ok());
-    let mut counts = InteractionCounts::default();
+    let mut counts_map: HashMap<String, InteractionCounts> = HashMap::new();
+    counts_map.insert(event_key.clone(), InteractionCounts::default());
+    let mut bolt12_zaps = Bolt12ZapAccumulator::default();
+    let mut onchain_zaps = OnchainZapAccumulator::default();
 
     for event in events {
-        // Only receipts whose zap request references this note AND one of its
-        // legitimate recipients (author or NIP-57 zap split) count.
-        if let Some(zap) = verified_zap_for_recipients(&event, Some(event_id), allowed) {
-            counts.zaps += 1;
-            counts.zap_amount_sats += zap.amount_sats();
-            if current_user_pk.is_some() && current_user_pk == zap.sender {
-                counts.user_zapped = Some(true);
+        match event.kind {
+            Kind::ZapReceipt => {
+                if nostrblue_protocol::bch_tips::is_legacy_bch_tip_event(&event) {
+                    continue;
+                }
+                // Only receipts whose zap request references this note AND one of its
+                // legitimate recipients (author or NIP-57 zap split) count.
+                if let Some(zap) = verified_zap_for_recipients(&event, Some(event_id), allowed) {
+                    let counts = counts_map.entry(event_key.clone()).or_default();
+                    counts.zaps += 1;
+                    counts.zap_amount_sats = counts.zap_amount_sats.saturating_add(zap.amount_sats());
+                    if current_user_pk.is_some() && current_user_pk == zap.sender {
+                        counts.user_zapped = Some(true);
+                    }
+                }
             }
+            Kind::Custom(k) if k == nostrblue_protocol::nips::nip_b1::KIND_BOLT12_ZAP => {
+                bolt12_zaps.record(&event_key, &event, allowed);
+            }
+            Kind::Custom(k) if k == nostrblue_protocol::nips::nip_bc::KIND_ONCHAIN_ZAP => {
+                onchain_zaps.record(&event_key, &event, allowed);
+            }
+            _ => {}
         }
     }
 
-    Ok(counts)
+    bolt12_zaps.finalize_into(&mut counts_map, current_user_pk);
+    onchain_zaps.finalize_into(&mut counts_map, current_user_pk, &verified_onchain_zaps);
+
+    Ok(counts_map.remove(&event_key).unwrap_or_default())
 }
 
 /// Resolve allowed NIP-57 zap recipients (`{ author } ∪ zap splits`) for each

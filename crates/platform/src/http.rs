@@ -61,20 +61,187 @@ static PROXY_STREAM_CLIENT: std::sync::LazyLock<std::sync::RwLock<ProxyClientSta
 static PROXY_PRIVACY_CLIENT: std::sync::LazyLock<std::sync::RwLock<ProxyClientState>> =
     std::sync::LazyLock::new(|| std::sync::RwLock::new(ProxyClientState::Direct));
 
-/// Resolved native proxy configuration for WebSocket transports (e.g., Scruple Electrum WS)
-/// that must route through SOCKS5h or fail closed without leaking clearnet DNS/traffic.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Returns `true` if `host` is a Tor `.onion` hostname, handling optional
+/// FQDN trailing dots (e.g., `example.onion.`) and ASCII case-insensitivity.
+pub fn is_onion_host(host: &str) -> bool {
+    let normalized = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    normalized.len() > ".onion".len()
+        && normalized
+            .get(normalized.len() - ".onion".len()..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".onion"))
+}
+
+/// Format a host for URL authority / HTTP `Host:` headers, wrapping IPv6
+/// literals in `[...]` while leaving IPv4 literals and domain names bare.
+pub fn format_host_for_authority(host: &str) -> String {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if unbracketed.contains(':') {
+        format!("[{unbracketed}]")
+    } else {
+        unbracketed.to_string()
+    }
+}
+
+/// Redact any embedded credentials (`user:pass@`) from a proxy URL before logging.
+pub fn redact_proxy_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let has_scheme = trimmed.contains("://");
+    let with_scheme = if has_scheme {
+        trimmed.to_string()
+    } else {
+        format!("socks5h://{trimmed}")
+    };
+    if let Ok(mut parsed) = reqwest::Url::parse(&with_scheme) {
+        let has_creds = !parsed.username().is_empty() || parsed.password().is_some();
+        if !has_creds && !trimmed.contains('@') {
+            return trimmed.to_string();
+        }
+        let _ = parsed.set_username("***");
+        let _ = parsed.set_password(None);
+        let serialized = parsed.to_string();
+        let trimmed_slash = if parsed.path() == "/"
+            && parsed.query().is_none()
+            && parsed.fragment().is_none()
+            && !trimmed.ends_with('/')
+        {
+            serialized.trim_end_matches('/').to_string()
+        } else {
+            serialized
+        };
+        if has_scheme {
+            return trimmed_slash;
+        }
+        return trimmed_slash
+            .strip_prefix("socks5h://")
+            .unwrap_or(&trimmed_slash)
+            .to_string();
+    }
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if let Some((_, after_at)) = rest.rsplit_once('@') {
+            return format!("{scheme}://***@{after_at}");
+        }
+    } else if let Some((_, after_at)) = trimmed.rsplit_once('@') {
+        return format!("***@{after_at}");
+    }
+    trimmed.to_string()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decode a URL userinfo segment (RFC 3986). Preserves literal `+`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn decode_percent_encoded(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// Extract a dialable host string from a parsed URL, stripping enclosing `[`/`]`
+/// brackets from IPv6 literals so `TcpStream::connect` and `Socks5Stream::connect`
+/// accept IPv6 addresses without failing address resolution.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn url_connect_host(url: &reqwest::Url) -> Option<String> {
+    let raw = url.host_str()?;
+    let stripped = raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw);
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(stripped.to_string())
+    }
+}
+
+/// Resolved native proxy configuration for WebSocket transports (e.g., Scruple Electrum WS,
+/// BCH Fulcrum WSS) that must route through SOCKS5h or fail closed without leaking clearnet
+/// DNS/traffic.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Socks5ProxyTarget {
     Direct,
     Socks5h {
         host: String,
         port: u16,
+        username: Option<String>,
+        password: Option<String>,
         onion_only: bool,
     },
     /// An HTTP (non-SOCKS5) proxy is configured; raw WS sockets should fall back to proxied HTTP polling.
     NonSocksProxy,
     /// Proxy specification was invalid; callers MUST fail closed and never connect directly.
     FailedClosed(String),
+}
+
+impl Socks5ProxyTarget {
+    /// Returns `true` when this target carries SOCKS5 RFC 1929 credentials.
+    pub fn has_credentials(&self) -> bool {
+        matches!(
+            self,
+            Self::Socks5h {
+                username: Some(_),
+                ..
+            } | Self::Socks5h {
+                password: Some(_),
+                ..
+            }
+        )
+    }
+}
+
+impl std::fmt::Debug for Socks5ProxyTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Direct => f.write_str("Direct"),
+            Self::Socks5h {
+                host,
+                port,
+                username,
+                password,
+                onion_only,
+            } => f
+                .debug_struct("Socks5h")
+                .field("host", host)
+                .field("port", port)
+                .field("username", &username.as_ref().map(|_| "<redacted>"))
+                .field("password", &password.as_ref().map(|_| "<redacted>"))
+                .field("onion_only", onion_only)
+                .finish(),
+            Self::NonSocksProxy => f.write_str("NonSocksProxy"),
+            Self::FailedClosed(reason) => f.debug_tuple("FailedClosed").field(reason).finish(),
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -152,17 +319,52 @@ fn normalize_proxy_spec_for_reqwest(spec: &str) -> (bool, String) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn parse_socks5_proxy_target(spec: &str) -> Option<Socks5ProxyTarget> {
+    let (is_onion_only, normalized_spec) = normalize_proxy_spec_for_reqwest(spec);
+    let u = reqwest::Url::parse(&normalized_spec).ok()?;
+    let scheme = u.scheme();
+    if scheme == "socks5h" || scheme == "socks5" {
+        let host = url_connect_host(&u)?;
+        let port = u.port_or_known_default()?;
+        let username = (!u.username().is_empty()).then(|| decode_percent_encoded(u.username()));
+        let password = u.password().map(decode_percent_encoded);
+        Some(Socks5ProxyTarget::Socks5h {
+            host,
+            port,
+            username,
+            password,
+            onion_only: is_onion_only,
+        })
+    } else if scheme == "http" || scheme == "https" {
+        let _host = url_connect_host(&u)?;
+        let _port = u.port_or_known_default()?;
+        Some(Socks5ProxyTarget::NonSocksProxy)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn build_proxy_for_spec(spec: &str) -> Result<reqwest::Proxy, String> {
+    let safe_spec = redact_proxy_url(spec);
     let (onion_only, normalized) = normalize_proxy_spec_for_reqwest(spec);
     let parsed = reqwest::Url::parse(&normalized)
-        .map_err(|e| format!("Invalid proxy URL '{spec}': {e}"))?;
-    if parsed.host_str().is_none() || parsed.port().is_none() {
-        return Err(format!("Proxy URL '{spec}' must include both host and port"));
+        .map_err(|e| format!("Invalid proxy URL '{safe_spec}': {e}"))?;
+    if !matches!(parsed.scheme(), "socks5h" | "socks5" | "http" | "https") {
+        return Err(format!(
+            "Unsupported proxy scheme '{}' in '{safe_spec}'",
+            parsed.scheme()
+        ));
+    }
+    if url_connect_host(&parsed).is_none() || parsed.port_or_known_default().is_none() {
+        return Err(format!(
+            "Proxy URL '{safe_spec}' must include both host and port"
+        ));
     }
     if onion_only {
         let proxy_target = normalized;
         Ok(reqwest::Proxy::custom(move |url| {
-            if url.host_str().is_some_and(|h| h.ends_with(".onion")) {
+            if url.host_str().is_some_and(is_onion_host) {
                 Some(proxy_target.clone())
             } else {
                 None
@@ -170,7 +372,7 @@ fn build_proxy_for_spec(spec: &str) -> Result<reqwest::Proxy, String> {
         }))
     } else {
         let proxy = reqwest::Proxy::all(&normalized)
-            .map_err(|e| format!("Invalid proxy URL '{spec}': {e}"))?;
+            .map_err(|e| format!("Invalid proxy URL '{safe_spec}': {e}"))?;
         Ok(proxy.no_proxy(reqwest::NoProxy::from_string(
             "localhost,.localhost,127.0.0.1,::1",
         )))
@@ -218,20 +420,8 @@ pub fn set_http_proxy(proxy_url: Option<&str>) -> Result<(), String> {
                 Ok(())
             }
             Some(spec) => {
-                let is_onion_only = spec.starts_with("onion://");
-                let (_, normalized_spec) = normalize_proxy_spec_for_reqwest(spec);
-                let socks_target = reqwest::Url::parse(&normalized_spec).ok().and_then(|u| {
-                    let scheme = u.scheme();
-                    if scheme == "socks5h" || scheme == "socks5" {
-                        Some(Socks5ProxyTarget::Socks5h {
-                            host: u.host_str()?.to_string(),
-                            port: u.port()?,
-                            onion_only: is_onion_only,
-                        })
-                    } else {
-                        Some(Socks5ProxyTarget::NonSocksProxy)
-                    }
-                });
+                let (is_onion_only, _) = normalize_proxy_spec_for_reqwest(spec);
+                let socks_target = parse_socks5_proxy_target(spec);
                 let build_res = (|| -> Result<(reqwest::Client, reqwest::Client, reqwest::Client, reqwest::Client), String> {
                     let proxy = build_proxy_for_spec(spec)?;
                     let built = reqwest::Client::builder()
@@ -845,8 +1035,7 @@ pub fn pinned_http_client(
     privacy_unpooled: bool,
     timeout: std::time::Duration,
 ) -> Result<reqwest::Client, String> {
-    let host_is_proxied =
-        is_full_proxy_active() || host.trim().to_ascii_lowercase().ends_with(".onion");
+    let host_is_proxied = is_full_proxy_active() || is_onion_host(host);
     if privacy_unpooled {
         match &*PROXY_PRIVACY_CLIENT
             .read()
@@ -892,8 +1081,7 @@ pub fn pinned_streaming_http_client(
     host: &str,
     addrs: &[std::net::SocketAddr],
 ) -> Result<reqwest::Client, String> {
-    let host_is_proxied =
-        is_full_proxy_active() || host.trim().to_ascii_lowercase().ends_with(".onion");
+    let host_is_proxied = is_full_proxy_active() || is_onion_host(host);
     match &*PROXY_STREAM_CLIENT
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -1066,5 +1254,98 @@ mod dns_guard_tests {
             SCRUPLE_REQUEST_TIMEOUT
         )
         .is_ok());
+    }
+
+    #[test]
+    fn onion_host_detection_handles_trailing_dots_and_case() {
+        assert!(is_onion_host("example.onion"));
+        assert!(is_onion_host("example.onion."));
+        assert!(is_onion_host("EXAMPLE.ONION..."));
+        assert!(is_onion_host("sub.example.onion."));
+        assert!(!is_onion_host(".onion"));
+        assert!(!is_onion_host(".onion."));
+        assert!(!is_onion_host("example.onion.com"));
+        assert!(!is_onion_host("example.com"));
+        assert!(!is_onion_host("[::1]"));
+    }
+
+    #[test]
+    fn proxy_spec_parsing_handles_ipv6_brackets_default_ports_and_percent_decoded_creds() {
+        assert_eq!(
+            parse_socks5_proxy_target("socks5h://user:p%40ss+1%2B2@[::1]:9050"),
+            Some(Socks5ProxyTarget::Socks5h {
+                host: "::1".to_string(),
+                port: 9050,
+                username: Some("user".to_string()),
+                password: Some("p@ss+1+2".to_string()),
+                onion_only: false,
+            })
+        );
+        assert_eq!(
+            parse_socks5_proxy_target("onion://:tok%3Aen@[2001:db8::1]:9050"),
+            Some(Socks5ProxyTarget::Socks5h {
+                host: "2001:db8::1".to_string(),
+                port: 9050,
+                username: None,
+                password: Some("tok:en".to_string()),
+                onion_only: true,
+            })
+        );
+        // Debug impl must never leak proxy credentials.
+        let target = parse_socks5_proxy_target("socks5h://alice:supersecret@127.0.0.1:9050")
+            .expect("valid socks5h");
+        assert!(target.has_credentials());
+        let dbg = format!("{target:?}");
+        assert!(!dbg.contains("alice"), "debug leaked username: {dbg}");
+        assert!(!dbg.contains("supersecret"), "debug leaked password: {dbg}");
+
+        // Default HTTP/HTTPS ports are accepted via `port_or_known_default()`.
+        assert_eq!(
+            parse_socks5_proxy_target("http://proxy.example"),
+            Some(Socks5ProxyTarget::NonSocksProxy)
+        );
+        assert_eq!(
+            parse_socks5_proxy_target("https://proxy.example"),
+            Some(Socks5ProxyTarget::NonSocksProxy)
+        );
+        assert!(build_proxy_for_spec("http://proxy.example").is_ok());
+        assert!(build_proxy_for_spec("https://proxy.example").is_ok());
+        assert!(build_proxy_for_spec("http://proxy.example:80").is_ok());
+        assert!(build_proxy_for_spec("https://proxy.example:443").is_ok());
+        assert!(build_proxy_for_spec("socks5h://[::1]:9050").is_ok());
+        // Unsupported scheme or missing SOCKS5 port fails closed without leaking credentials.
+        let err = build_proxy_for_spec("socks5h://alice:topsecret@proxy.example").unwrap_err();
+        assert!(!err.contains("topsecret"), "error leaked password: {err}");
+        assert!(!err.contains("alice"), "error leaked username: {err}");
+        assert!(build_proxy_for_spec("ftp://proxy.example:21").is_err());
+    }
+
+    #[test]
+    fn redact_proxy_url_scrubs_credentials_and_preserves_host() {
+        assert_eq!(
+            redact_proxy_url("http://alice:s3cr3t@proxy.example:8080"),
+            "http://***@proxy.example:8080"
+        );
+        assert_eq!(
+            redact_proxy_url("socks5h://user:p%40ss@[::1]:9050"),
+            "socks5h://***@[::1]:9050"
+        );
+        assert_eq!(
+            redact_proxy_url("http://127.0.0.1:41234"),
+            "http://127.0.0.1:41234"
+        );
+        let malformed = redact_proxy_url("http://alice:secret@bad host");
+        assert!(!malformed.contains("secret"));
+        assert!(!malformed.contains("alice"));
+        assert!(malformed.contains("bad host"));
+    }
+
+    #[test]
+    fn format_host_for_authority_brackets_ipv6_only() {
+        assert_eq!(format_host_for_authority("::1"), "[::1]");
+        assert_eq!(format_host_for_authority("[::1]"), "[::1]");
+        assert_eq!(format_host_for_authority("2001:db8::1"), "[2001:db8::1]");
+        assert_eq!(format_host_for_authority("127.0.0.1"), "127.0.0.1");
+        assert_eq!(format_host_for_authority("proxy.example"), "proxy.example");
     }
 }

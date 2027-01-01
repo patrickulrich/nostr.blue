@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use dioxus::prelude::*;
 
 use nostrblue_platform::storage;
@@ -21,6 +23,26 @@ pub struct SavedLocation {
 pub static LOCATIONS: GlobalSignal<Vec<SavedLocation>> = Signal::global(Vec::new);
 pub static SELECTED_LOCATION_INDEX: GlobalSignal<usize> = Signal::global(|| 0);
 
+/// Runtime-free monotonic generation counter guarding `init_gps_location` across
+/// `.await` points so a logout, account switch, or newer GPS lookup prevents a
+/// stale GPS callback from mutating `LOCATIONS`, `SELECTED_LOCATION_INDEX`, or storage.
+static GPS_INIT_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Invalidate any in-flight GPS geolocation / reverse-geocoding task.
+/// Safe to invoke outside a Dioxus runtime.
+pub fn invalidate_gps_init() {
+    GPS_INIT_GEN.fetch_add(1, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(crate) fn current_gps_init_gen() -> u64 {
+    GPS_INIT_GEN.load(Ordering::SeqCst)
+}
+
+pub(crate) fn is_gps_init_current(captured_gen: u64) -> bool {
+    GPS_INIT_GEN.load(Ordering::SeqCst) == captured_gen
+}
+
 pub fn init_from_cache() {
     if let Ok(locs) = storage::get::<Vec<SavedLocation>>(LOCATIONS_KEY)
         && !locs.is_empty()
@@ -28,7 +50,7 @@ pub fn init_from_cache() {
         *LOCATIONS.write() = locs;
     }
     if let Ok(idx) = storage::get::<usize>(SELECTED_KEY)
-        && idx < LOCATIONS.read().len()
+        && idx < LOCATIONS.peek().len()
     {
         *SELECTED_LOCATION_INDEX.write() = idx;
     }
@@ -184,6 +206,13 @@ pub fn get_selected() -> Option<SavedLocation> {
     locs.get(idx).cloned()
 }
 
+/// Non-reactive lookup of the currently selected location (safe in async store code).
+pub fn get_selected_peek() -> Option<SavedLocation> {
+    let locs = LOCATIONS.peek();
+    let idx = *SELECTED_LOCATION_INDEX.peek();
+    locs.get(idx).cloned()
+}
+
 /// Non-reactive lookup of the currently selected location ID (safe in async fetch guards).
 pub fn get_selected_id() -> Option<String> {
     let locs = LOCATIONS.peek();
@@ -198,8 +227,15 @@ pub fn has_location(id: &str) -> bool {
 
 /// Fetch current GPS position, reverse-geocode its city name, update (or insert
 /// at index 0) the GPS location slot, and select it immediately.
+///
+/// Guarded by runtime-free `GPS_INIT_GEN` across both `.await` boundaries so a
+/// logout, account switch, or newer GPS lookup cancels stale state writes.
 pub async fn init_gps_location() -> Result<SavedLocation, String> {
+    let gps_gen = GPS_INIT_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let (lat, lon) = nostrblue_platform::geolocation::get_current_position().await?;
+    if !is_gps_init_current(gps_gen) {
+        return Err("GPS location request cancelled by account or session change".to_string());
+    }
 
     let (resolved_name, resolved_admin, resolved_country) =
         match nostrblue_services_api::geocoding::reverse_geocode_city(lat, lon).await {
@@ -210,6 +246,10 @@ pub async fn init_gps_location() -> Result<SavedLocation, String> {
             ),
             _ => ("Current Location".to_string(), None, None),
         };
+
+    if !is_gps_init_current(gps_gen) {
+        return Err("GPS location request cancelled by account or session change".to_string());
+    }
 
     let updated = SavedLocation {
         id: "gps".to_string(),
@@ -222,6 +262,10 @@ pub async fn init_gps_location() -> Result<SavedLocation, String> {
         is_current_gps: true,
     };
 
+    if dioxus::core::Runtime::try_current().is_none() {
+        return Err("Weather runtime unavailable".to_string());
+    }
+
     let mut locs = LOCATIONS.write();
     if let Some(pos) = locs.iter().position(|l| l.is_current_gps) {
         let existing_id = locs[pos].id.clone();
@@ -232,12 +276,16 @@ pub async fn init_gps_location() -> Result<SavedLocation, String> {
         let ret = locs[pos].clone();
         drop(locs);
         *SELECTED_LOCATION_INDEX.write() = pos;
+        super::weather_store::invalidate_in_flight_fetches();
+        *super::weather_store::WEATHER_ERROR.write() = None;
         save_to_cache();
         return Ok(ret);
     }
     locs.insert(0, updated.clone());
     drop(locs);
     *SELECTED_LOCATION_INDEX.write() = 0;
+    super::weather_store::invalidate_in_flight_fetches();
+    *super::weather_store::WEATHER_ERROR.write() = None;
     save_to_cache();
     Ok(updated)
 }

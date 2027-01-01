@@ -6,8 +6,8 @@ use crate::components::icons::{
     HighlighterIcon, ListIcon, ShareIcon, ZapIcon,
 };
 use crate::components::{
-    Nip05Badge, NoteFollowReportBanner, ProfileTrustBadge, ResilientImage, SensitiveGuard,
-    UserAvatar,
+    Nip05Badge, NoteFollowReportBanner, ProfileTrustBadge, ReadAloudButton, ResilientImage,
+    SensitiveGuard, UserAvatar,
 };
 use crate::hooks::{use_author_metadata, use_follow_action};
 use crate::stores::media::{open_lightbox, LightboxImage};
@@ -112,6 +112,14 @@ pub fn ArticleReaderTopBar(
                         HighlighterIcon { class: "w-4 h-4".to_string() }
                         if highlights_count > 0 {
                             span { class: "tabular-nums", "{highlights_count}" }
+                        }
+                    }
+
+                    if let Some(ref ev) = event {
+                        ReadAloudButton {
+                            text: ev.content.clone(),
+                            title: Some(title.clone()),
+                            compact: true,
                         }
                     }
 

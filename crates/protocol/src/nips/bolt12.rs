@@ -21,6 +21,12 @@ pub enum Bolt12Amount {
     Undecodable,
 }
 
+/// Bitcoin mainnet genesis block hash in internal byte order (BOLT12 `offer_chains` default).
+pub const BITCOIN_MAINNET_CHAIN_HASH: [u8; 32] = [
+    0x6f, 0xe2, 0x8c, 0x0a, 0xb6, 0xf1, 0xb3, 0x72, 0xc1, 0xa6, 0xa2, 0x46, 0xae, 0x63, 0xf7, 0x4f,
+    0x93, 0x1e, 0x83, 0x65, 0xe1, 0x5a, 0x08, 0x9c, 0x68, 0xd6, 0x19, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
 /// Decoded BOLT12 offer summary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bolt12OfferSummary {
@@ -34,6 +40,27 @@ pub struct Bolt12OfferSummary {
     pub description: Option<String>,
     /// Absolute UNIX expiry timestamp in seconds, if present.
     pub absolute_expiry: Option<u64>,
+    /// Maximum quantity allowed per invoice request (TLV 20), if present (`Some(0)` = unbounded).
+    pub quantity_max: Option<u64>,
+    /// Explicit `offer_chains` (TLV 2) chain hashes; empty means Bitcoin mainnet per BOLT12.
+    pub chains: Vec<[u8; 32]>,
+    /// Issuer node pubkey (33-byte compressed secp256k1, TLV 22), if present.
+    pub issuer_id: Option<[u8; 33]>,
+    /// Whether the offer carries blinded `offer_paths` (TLV 16).
+    pub has_paths: bool,
+}
+
+impl Bolt12OfferSummary {
+    /// Per BOLT12, absent `offer_chains` implies Bitcoin mainnet; otherwise Bitcoin mainnet's
+    /// chain hash must appear in `chains`.
+    pub fn supports_mainnet(&self) -> bool {
+        self.chains.is_empty() || self.chains.contains(&BITCOIN_MAINNET_CHAIN_HASH)
+    }
+
+    /// Returns `true` if `absolute_expiry` is set and `now_secs >= absolute_expiry`.
+    pub fn is_expired_at(&self, now_secs: u64) -> bool {
+        self.absolute_expiry.is_some_and(|exp| now_secs >= exp)
+    }
 }
 
 const BECH32_CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
@@ -43,20 +70,8 @@ fn decode_bech32_char(b: u8) -> Option<u8> {
     BECH32_CHARSET.iter().position(|&c| c == lower).map(|i| i as u8)
 }
 
-/// Decode a BOLT12 unchecksummed bech32 string (`lno1…`) into raw TLV bytes.
-///
-/// Per BOLT12:
-/// - Must be all lowercase or all uppercase (no mixed case).
-/// - Supports `+` followed by optional whitespace to split long offers.
-/// - HRP must be `"lno"`.
-/// - No 6-character bech32 checksum is present; trailing bits < 5 must be zero.
-fn decode_bolt12_bech32(input: &str) -> Result<Vec<u8>, &'static str> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Err("empty BOLT12 string");
-    }
-
-    // Collapse BOLT12 `+` line-continuation markers (`+<optional whitespace>`).
+/// Strip BOLT12 `+` line-continuation markers (`+<optional ASCII whitespace>`).
+fn strip_bolt12_continuations(trimmed: &str) -> String {
     let mut cleaned = String::with_capacity(trimmed.len());
     let mut chars = trimmed.chars().peekable();
     while let Some(c) = chars.next() {
@@ -68,6 +83,26 @@ fn decode_bolt12_bech32(input: &str) -> Result<Vec<u8>, &'static str> {
         }
         cleaned.push(c);
     }
+    cleaned
+}
+
+/// Decode a BOLT12 unchecksummed bech32 string (`<hrp>1…`) into raw TLV bytes.
+///
+/// Per BOLT12:
+/// - Must be all lowercase or all uppercase (no mixed case).
+/// - Supports `+` followed by optional whitespace to split long strings.
+/// - HRP must match `expected_hrp` (ASCII case-insensitive).
+/// - No 6-character bech32 checksum is present; trailing bits < 5 must be zero.
+pub(crate) fn decode_bolt12_bech32_with_hrp(
+    input: &str,
+    expected_hrp: &str,
+) -> Result<Vec<u8>, &'static str> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("empty BOLT12 string");
+    }
+
+    let cleaned = strip_bolt12_continuations(trimmed);
 
     let has_lower = cleaned.bytes().any(|b| b.is_ascii_lowercase());
     let has_upper = cleaned.bytes().any(|b| b.is_ascii_uppercase());
@@ -77,8 +112,8 @@ fn decode_bolt12_bech32(input: &str) -> Result<Vec<u8>, &'static str> {
 
     let sep = cleaned.rfind('1').ok_or("missing bech32 separator")?;
     let hrp = &cleaned[..sep];
-    if !hrp.eq_ignore_ascii_case("lno") {
-        return Err("invalid BOLT12 offer HRP (expected lno)");
+    if !hrp.eq_ignore_ascii_case(expected_hrp) {
+        return Err("invalid BOLT12 HRP");
     }
     let data_part = &cleaned[sep + 1..];
     if data_part.is_empty() {
@@ -114,7 +149,34 @@ fn decode_bolt12_bech32(input: &str) -> Result<Vec<u8>, &'static str> {
     Ok(out)
 }
 
-fn read_bigsize(bytes: &[u8], pos: &mut usize) -> Result<u64, &'static str> {
+/// Encode raw TLV bytes into canonical lowercase unchecksummed BOLT12 bech32 (`<hrp>1…`).
+#[allow(dead_code)]
+pub(crate) fn encode_bolt12_bech32_with_hrp(hrp: &str, payload: &[u8]) -> String {
+    let mut out = String::with_capacity(hrp.len() + 1 + (payload.len() * 8).div_ceil(5));
+    out.push_str(&hrp.to_ascii_lowercase());
+    out.push('1');
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    for &b in payload {
+        acc = (acc << 8) | u32::from(b);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(BECH32_CHARSET[((acc >> bits) & 0x1f) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(BECH32_CHARSET[((acc << (5 - bits)) & 0x1f) as usize] as char);
+    }
+    out
+}
+
+fn decode_bolt12_bech32(input: &str) -> Result<Vec<u8>, &'static str> {
+    decode_bolt12_bech32_with_hrp(input, "lno")
+        .map_err(|e| if e == "invalid BOLT12 HRP" { "invalid BOLT12 offer HRP (expected lno)" } else { e })
+}
+
+pub(crate) fn read_bigsize(bytes: &[u8], pos: &mut usize) -> Result<u64, &'static str> {
     let first = *bytes.get(*pos).ok_or("unexpected EOF in BigSize")?;
     *pos += 1;
     match first {
@@ -169,9 +231,32 @@ fn read_bigsize(bytes: &[u8], pos: &mut usize) -> Result<u64, &'static str> {
     }
 }
 
+/// Write a canonical BOLT1 BigSize integer to `out`.
+pub(crate) fn write_bigsize(val: u64, out: &mut Vec<u8>) {
+    if val < 0xfd {
+        out.push(val as u8);
+    } else if val <= 0xffff {
+        out.push(0xfd);
+        out.extend_from_slice(&(val as u16).to_be_bytes());
+    } else if val <= 0xffff_ffff {
+        out.push(0xfe);
+        out.extend_from_slice(&(val as u32).to_be_bytes());
+    } else {
+        out.push(0xff);
+        out.extend_from_slice(&val.to_be_bytes());
+    }
+}
+
+/// Encode a canonical BOLT1 BigSize integer into a fresh byte vector.
+pub(crate) fn encode_bigsize(val: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(9);
+    write_bigsize(val, &mut out);
+    out
+}
+
 /// Decode BOLT12 `tu64` (`HighZeroBytesDroppedBigSize`): 0..=8 big-endian bytes,
 /// with no leading zero bytes.
-fn decode_tu64(val: &[u8]) -> Result<u64, &'static str> {
+pub(crate) fn read_tu64(val: &[u8]) -> Result<u64, &'static str> {
     if val.len() > 8 {
         return Err("tu64 exceeds 8 bytes");
     }
@@ -183,6 +268,21 @@ fn decode_tu64(val: &[u8]) -> Result<u64, &'static str> {
         out = (out << 8) | u64::from(b);
     }
     Ok(out)
+}
+
+/// Encode a canonical BOLT12 `tu64` (`HighZeroBytesDroppedBigSize`).
+#[allow(dead_code)]
+pub(crate) fn encode_tu64(val: u64) -> Vec<u8> {
+    if val == 0 {
+        return Vec::new();
+    }
+    let be = val.to_be_bytes();
+    let first_non_zero = be.iter().position(|&b| b != 0).unwrap_or(8);
+    be[first_non_zero..].to_vec()
+}
+
+fn decode_tu64(val: &[u8]) -> Result<u64, &'static str> {
+    read_tu64(val)
 }
 
 /// Decode and validate a BOLT12 offer (`lno1…`).
@@ -199,9 +299,10 @@ pub fn decode_bolt12_offer(input: &str) -> Result<Bolt12OfferSummary, &'static s
     let mut raw_amount: Option<u64> = None;
     let mut description: Option<String> = None;
     let mut absolute_expiry: Option<u64> = None;
+    let mut quantity_max: Option<u64> = None;
+    let mut chains: Vec<[u8; 32]> = Vec::new();
     let mut has_paths = false;
-    let mut has_issuer_id = false;
-    let mut has_chains = false;
+    let mut issuer_id: Option<[u8; 33]> = None;
 
     while pos < bytes.len() {
         let tlv_type = read_bigsize(&bytes, &mut pos)?;
@@ -234,7 +335,9 @@ pub fn decode_bolt12_offer(input: &str) -> Result<Bolt12OfferSummary, &'static s
                 if val.is_empty() || !val.len().is_multiple_of(32) {
                     return Err("invalid offer_chains length");
                 }
-                has_chains = true;
+                for chunk in val.as_chunks::<32>().0 {
+                    chains.push(*chunk);
+                }
             }
             4 => {
                 // offer_metadata: arbitrary bytes
@@ -278,14 +381,16 @@ pub fn decode_bolt12_offer(input: &str) -> Result<Bolt12OfferSummary, &'static s
             }
             20 => {
                 // offer_quantity_max: tu64
-                let _ = decode_tu64(val)?;
+                quantity_max = Some(decode_tu64(val)?);
             }
             22 => {
                 // offer_issuer_id: valid 33-byte compressed secp256k1 pubkey
                 if val.len() != 33 || secp256k1::PublicKey::from_slice(val).is_err() {
                     return Err("invalid offer_issuer_id pubkey");
                 }
-                has_issuer_id = true;
+                let mut pk = [0u8; 33];
+                pk.copy_from_slice(val);
+                issuer_id = Some(pk);
             }
             other => {
                 // Per BOLT12 "it's ok to be odd": unknown even types are invalid.
@@ -298,7 +403,7 @@ pub fn decode_bolt12_offer(input: &str) -> Result<Bolt12OfferSummary, &'static s
 
     // BOLT12 semantic rules (matching `lightning::offers::offer::OfferContents::try_from`):
     // 1. Must have offer_issuer_id OR offer_paths.
-    if !has_issuer_id && !has_paths {
+    if issuer_id.is_none() && !has_paths {
         return Err("BOLT12 offer missing both offer_issuer_id and offer_paths");
     }
     // 2. If offer_currency is set, offer_amount MUST also be set.
@@ -309,7 +414,6 @@ pub fn decode_bolt12_offer(input: &str) -> Result<Bolt12OfferSummary, &'static s
     if raw_amount.is_some() && description.is_none() {
         return Err("BOLT12 offer has offer_amount without offer_description");
     }
-    let _ = has_chains;
 
     let amount_msat = match (&currency, raw_amount) {
         (None, Some(msat)) => Some(msat),
@@ -322,7 +426,61 @@ pub fn decode_bolt12_offer(input: &str) -> Result<Bolt12OfferSummary, &'static s
         raw_amount,
         description,
         absolute_expiry,
+        quantity_max,
+        chains,
+        issuer_id,
+        has_paths,
     })
+}
+
+/// Decode a BOLT12 offer and reject offers that explicitly restrict `offer_chains`
+/// to non-mainnet networks (testnet/signet/regtest).
+pub fn decode_mainnet_bolt12_offer(input: &str) -> Result<Bolt12OfferSummary, &'static str> {
+    let summary = decode_bolt12_offer(input)?;
+    if !summary.supports_mainnet() {
+        return Err("BOLT12 offer is not valid for Bitcoin mainnet");
+    }
+    Ok(summary)
+}
+
+/// Validate and canonicalize a BOLT12 offer (`lno1…`): trims surrounding
+/// whitespace, collapses `+` line continuations, validates TLV structure, and
+/// returns the canonical lowercase `lno1…` string.
+pub fn canonicalize_bolt12_offer(input: &str) -> Result<String, &'static str> {
+    let _ = decode_bolt12_offer(input)?;
+    Ok(strip_bolt12_continuations(input.trim()).to_ascii_lowercase())
+}
+
+/// Validate and canonicalize a Bitcoin mainnet BOLT12 offer (`lno1…`).
+pub fn canonicalize_mainnet_bolt12_offer(input: &str) -> Result<String, &'static str> {
+    let _ = decode_mainnet_bolt12_offer(input)?;
+    Ok(strip_bolt12_continuations(input.trim()).to_ascii_lowercase())
+}
+
+/// Resolve a BIP-321 `amount=` (in millisatoshis) against a decoded BOLT12 offer.
+///
+/// - Forwards `bip321_amount_msat` into amountless BTC `lno=` offers.
+/// - Rejects zero `bip321_amount_msat`.
+/// - Rejects conflicting fixed `offer.amount_msat` vs `bip321_amount_msat`.
+/// - Rejects forwarding a BTC `amount=` into a fiat-denominated BOLT12 offer.
+pub fn resolve_bip321_bolt12_amount(
+    bip321_amount_msat: Option<u64>,
+    offer: &Bolt12OfferSummary,
+) -> Result<Option<u64>, String> {
+    if bip321_amount_msat == Some(0) {
+        return Err("BIP-321 amount must be greater than zero".to_string());
+    }
+    match (bip321_amount_msat, offer.amount_msat) {
+        (Some(uri_msat), Some(offer_msat)) if uri_msat != offer_msat => Err(format!(
+            "BIP-321 amount ({uri_msat} msat) conflicts with fixed BOLT12 offer amount ({offer_msat} msat)"
+        )),
+        (Some(_), Some(offer_msat)) | (None, Some(offer_msat)) => Ok(Some(offer_msat)),
+        (Some(_), None) if offer.currency.is_some() => Err(
+            "Cannot apply BIP-321 BTC amount to a fiat-denominated BOLT12 offer".to_string(),
+        ),
+        (Some(uri_msat), None) => Ok(Some(uri_msat)),
+        (None, None) => Ok(None),
+    }
 }
 
 /// Classify the amount of a `lno1…` BOLT12 offer without requiring `cdk` or `lightning`.
@@ -402,5 +560,134 @@ mod tests {
             encoded.push(CHARSET[((acc << (5 - bits)) & 31) as usize] as char);
         }
         assert!(decode_bolt12_offer(&encoded).is_err());
+    }
+
+    #[test]
+    fn bolt12_decodes_offer_chains_quantity_max_and_enforces_mainnet() {
+        fn encode_lno(payload: &[u8]) -> String {
+            let mut bits = 0u32;
+            let mut acc = 0u32;
+            let mut encoded = String::from("lno1");
+            const CHARSET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+            for &b in payload {
+                acc = (acc << 8) | u32::from(b);
+                bits += 8;
+                while bits >= 5 {
+                    bits -= 5;
+                    encoded.push(CHARSET[((acc >> bits) & 31) as usize] as char);
+                }
+            }
+            if bits > 0 {
+                encoded.push(CHARSET[((acc << (5 - bits)) & 31) as usize] as char);
+            }
+            encoded
+        }
+
+        // Valid compressed secp256k1 generator point G
+        let pk_g: [u8; 33] = [
+            0x02, 0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce,
+            0x87, 0x0b, 0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81,
+            0x5b, 0x16, 0xf8, 0x17, 0x98,
+        ];
+        // Testnet3 chain hash (non-mainnet)
+        let testnet_chain = [0x43u8; 32];
+
+        let mut testnet_tlv = vec![2, 32];
+        testnet_tlv.extend_from_slice(&testnet_chain);
+        testnet_tlv.extend_from_slice(&[14, 2, 0x03, 0xe8]); // expiry = 1000 (canonical tu64)
+        testnet_tlv.extend_from_slice(&[20, 1, 5]); // quantity_max = 5
+        testnet_tlv.extend_from_slice(&[22, 33]);
+        testnet_tlv.extend_from_slice(&pk_g);
+
+        let testnet_lno = encode_lno(&testnet_tlv);
+        let decoded = decode_bolt12_offer(&testnet_lno).expect("decodes testnet offer");
+        assert!(!decoded.supports_mainnet());
+        assert_eq!(decoded.quantity_max, Some(5));
+        assert!(decoded.is_expired_at(1000));
+        assert!(!decoded.is_expired_at(999));
+        assert!(decode_mainnet_bolt12_offer(&testnet_lno).is_err());
+
+        let mut mainnet_tlv = vec![2, 32];
+        mainnet_tlv.extend_from_slice(&BITCOIN_MAINNET_CHAIN_HASH);
+        mainnet_tlv.extend_from_slice(&[22, 33]);
+        mainnet_tlv.extend_from_slice(&pk_g);
+        let mainnet_lno = encode_lno(&mainnet_tlv);
+        let ok_main = decode_mainnet_bolt12_offer(&mainnet_lno).expect("accepts mainnet offer");
+        assert!(ok_main.supports_mainnet());
+        assert_eq!(ok_main.issuer_id, Some(pk_g));
+    }
+
+    #[test]
+    fn bigsize_and_tu64_and_bech32_roundtrip() {
+        for &v in &[
+            0u64,
+            1,
+            0xfc,
+            0xfd,
+            0xffff,
+            0x1_0000,
+            0xffff_ffff,
+            0x1_0000_0000,
+            u64::MAX,
+        ] {
+            let encoded = encode_bigsize(v);
+            let mut pos = 0;
+            assert_eq!(read_bigsize(&encoded, &mut pos).unwrap(), v);
+            assert_eq!(pos, encoded.len());
+
+            let tu = encode_tu64(v);
+            assert_eq!(read_tu64(&tu).unwrap(), v);
+        }
+
+        let payload = b"bolt12-bech32-payload-bytes";
+        let encoded = encode_bolt12_bech32_with_hrp("lnp", payload);
+        assert!(encoded.starts_with("lnp1"));
+        assert_eq!(
+            decode_bolt12_bech32_with_hrp(&encoded, "lnp").unwrap(),
+            payload
+        );
+        assert!(decode_bolt12_bech32_with_hrp(&encoded, "lno").is_err());
+
+        // Canonicalization collapses `+` line continuations and lowercases uppercase offers.
+        let split_upper = format!(
+            "{}+\n  {}",
+            AMOUNTLESS_OFFER[..20].to_ascii_uppercase(),
+            AMOUNTLESS_OFFER[20..].to_ascii_uppercase()
+        );
+        assert_eq!(
+            canonicalize_mainnet_bolt12_offer(&split_upper).unwrap(),
+            AMOUNTLESS_OFFER
+        );
+    }
+
+    #[test]
+    fn resolve_bip321_bolt12_amount_forwards_and_rejects_conflicts() {
+        let amountless = decode_bolt12_offer(AMOUNTLESS_OFFER).unwrap();
+        let fixed = decode_bolt12_offer(FIXED_AMOUNT_OFFER).unwrap();
+        let fixed_msat = fixed.amount_msat.expect("fixed offer has msat");
+        let fiat = decode_bolt12_offer(FIAT_OFFER).unwrap();
+
+        // Amountless offer forwards BIP-321 amount=.
+        assert_eq!(
+            resolve_bip321_bolt12_amount(Some(21_000), &amountless).unwrap(),
+            Some(21_000)
+        );
+        assert_eq!(resolve_bip321_bolt12_amount(None, &amountless).unwrap(), None);
+        assert!(resolve_bip321_bolt12_amount(Some(0), &amountless).is_err());
+
+        // Fixed offer accepts None or exact match, rejects any mismatch.
+        assert_eq!(
+            resolve_bip321_bolt12_amount(None, &fixed).unwrap(),
+            Some(fixed_msat)
+        );
+        assert_eq!(
+            resolve_bip321_bolt12_amount(Some(fixed_msat), &fixed).unwrap(),
+            Some(fixed_msat)
+        );
+        assert!(resolve_bip321_bolt12_amount(Some(fixed_msat + 1000), &fixed).is_err());
+
+        // Fiat-denominated offer rejects conflicting BTC amount=, accepts None.
+        assert_eq!(resolve_bip321_bolt12_amount(None, &fiat).unwrap(), None);
+        assert!(resolve_bip321_bolt12_amount(Some(10_000), &fiat).is_err());
     }
 }

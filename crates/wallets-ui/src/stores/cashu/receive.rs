@@ -14,9 +14,9 @@ use super::utils::{normalize_mint_url, sanitize_and_validate_token};
 use crate::stores::cashu_cdk_bridge;
 use dioxus::prelude::*;
 use nostrblue_protocol::cashu_types::{
-    decode_cashu_token_offline, derive_cashu_compressed_pubkey_hex, derive_nutzap_p2pk_pubkey_hex,
-    format_cashu_amount, is_auth_unit, normalize_cashu_unit, CashuCurrencyUnit, CashuWorkerRequest,
-    CashuWorkerResponse,
+    canonicalize_escrow_mint_url, decode_cashu_token_offline, derive_cashu_compressed_pubkey_hex,
+    derive_nutzap_p2pk_pubkey_hex, format_cashu_amount, is_auth_unit, normalize_cashu_unit,
+    CashuCurrencyUnit, CashuWorkerRequest, CashuWorkerResponse,
 };
 
 /// Result summary for a received Cashu token (preserving its exact currency unit).
@@ -390,6 +390,57 @@ pub async fn receive_tokens_with_details(
     })
 }
 
+/// Offline fail-closed validation of a 2-of-3 Cashu escrow token prior to
+/// mint auto-connect, engine swap, or NIP-60 mint registration (`P1-21`).
+///
+/// Enforces:
+/// 1. Explicit `Sat` currency unit (rejects absent, `msat`, `usd`, etc.).
+/// 2. Authorized trade mint binding (`canonicalize_escrow_mint_url(decoded.mint_url) == canonicalize_escrow_mint_url(mint_url_hint)`).
+/// 3. Exact satoshi amount matching `expected_sats` when known (`Some(sats)` with `sats > 0`).
+#[cfg_attr(not(feature = "mostro"), allow(dead_code))]
+pub fn validate_escrow_sweep_token_offline(
+    token_str: &str,
+    mint_url_hint: Option<&str>,
+    expected_sats: Option<u64>,
+) -> Result<(String, u64), String> {
+    let raw_hint = mint_url_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "Authorized trade Cashu mint URL is required before sweeping an escrow token."
+                .to_string()
+        })?;
+    let expected_mint = canonicalize_escrow_mint_url(raw_hint)?;
+
+    let decoded = decode_cashu_token_offline(token_str.trim())
+        .map_err(|e| format!("Invalid Cashu escrow token: {e}"))?;
+    if decoded.secrets.is_empty() {
+        return Err("Cashu escrow token contains no proofs.".to_string());
+    }
+    if decoded.explicit_unit != Some(CashuCurrencyUnit::Sat) {
+        return Err(format!(
+            "Cashu escrow token must explicitly use unit 'sat' (got {:?}).",
+            decoded.explicit_unit
+        ));
+    }
+    let decoded_mint = canonicalize_escrow_mint_url(&decoded.mint_url)?;
+    if decoded_mint != expected_mint {
+        return Err(format!(
+            "Cashu escrow token mint '{decoded_mint}' does not match trade mint '{expected_mint}'."
+        ));
+    }
+    if let Some(expected) = expected_sats
+        && expected > 0
+        && decoded.total_amount != expected
+    {
+        return Err(format!(
+            "Cashu escrow token amount ({} sats) does not match trade amount ({expected} sats).",
+            decoded.total_amount
+        ));
+    }
+    Ok((normalize_mint_url(&expected_mint), decoded.total_amount))
+}
+
 /// Sweep a 2-of-3 Cashu escrow token using counterparty/daemon witness signatures
 /// and the user's Mostro trade secret key.
 #[cfg_attr(not(feature = "mostro"), allow(dead_code))]
@@ -399,12 +450,32 @@ pub async fn sweep_escrow_token(
     trade_secret_hex: String,
     mint_url_hint: Option<String>,
 ) -> Result<u64, String> {
-    let decoded_mint = decode_cashu_token_offline(token_str.trim())
-        .ok()
-        .map(|d| d.mint_url)
-        .or_else(|| mint_url_hint.clone())
-        .ok_or("Could not determine Cashu mint URL from token.")?;
-    let mint_url = normalize_mint_url(&decoded_mint);
+    sweep_escrow_token_checked(
+        token_str,
+        external_sigs,
+        trade_secret_hex,
+        mint_url_hint,
+        None,
+    )
+    .await
+}
+
+/// Sweep a 2-of-3 Cashu escrow token with strict offline mint, explicit `Sat`
+/// unit, and optional exact `expected_sats` verification BEFORE mint
+/// auto-connect or NIP-60 wallet registration (`P1-21`).
+#[cfg_attr(not(feature = "mostro"), allow(dead_code))]
+pub async fn sweep_escrow_token_checked(
+    token_str: String,
+    external_sigs: Vec<(String, String)>,
+    trade_secret_hex: String,
+    mint_url_hint: Option<String>,
+    expected_sats: Option<u64>,
+) -> Result<u64, String> {
+    let (mint_url, _validated_sats) = validate_escrow_sweep_token_offline(
+        &token_str,
+        mint_url_hint.as_deref(),
+        expected_sats,
+    )?;
     let was_new_mint = !super::mint_mgmt::get_mints()
         .iter()
         .any(|m| super::utils::mint_matches(m, &mint_url));
@@ -420,6 +491,7 @@ pub async fn sweep_escrow_token(
         trade_secret_hex,
         mint_url_hint: Some(mint_url.clone()),
         signing_keys_hex,
+        expected_sats,
     })
     .await?
     {
@@ -624,5 +696,86 @@ mod seller_token_tests {
             }
             other => panic!("unexpected request variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn escrow_sweep_offline_validation_enforces_explicit_sat_mint_and_exact_amount() {
+        let valid = encode_test_cashu_token("https://MINT.example.com:443/", "sat", 10_000);
+        let (norm_mint, amt) = validate_escrow_sweep_token_offline(
+            &valid,
+            Some("https://mint.example.com"),
+            Some(10_000),
+        )
+        .expect("matching mint, explicit sat, exact amount must pass");
+        assert_eq!(norm_mint, "https://mint.example.com");
+        assert_eq!(amt, 10_000);
+
+        // Missing authorized mint hint fails closed.
+        assert!(validate_escrow_sweep_token_offline(&valid, None, Some(10_000)).is_err());
+
+        // Mismatched mint fails closed.
+        assert!(
+            validate_escrow_sweep_token_offline(
+                &valid,
+                Some("https://other-mint.example.com"),
+                Some(10_000),
+            )
+            .is_err()
+        );
+
+        // Non-sat unit fails closed.
+        let msat = encode_test_cashu_token("https://mint.example.com", "msat", 10_000);
+        assert!(
+            validate_escrow_sweep_token_offline(
+                &msat,
+                Some("https://mint.example.com"),
+                Some(10_000),
+            )
+            .is_err()
+        );
+
+        // Absent unit (not explicitly "sat") fails closed.
+        let no_unit_json = serde_json::json!({
+            "token": [{
+                "mint": "https://mint.example.com",
+                "proofs": [{
+                    "id": "009a1f293253e41e",
+                    "amount": 10_000,
+                    "secret": "test-secret-no-unit",
+                    "C": format!("02{}", "11".repeat(32)),
+                }]
+            }]
+        });
+        let no_unit_tok = format!(
+            "cashuA{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(&no_unit_json).unwrap())
+        );
+        assert!(
+            validate_escrow_sweep_token_offline(
+                &no_unit_tok,
+                Some("https://mint.example.com"),
+                Some(10_000),
+            )
+            .is_err()
+        );
+
+        // Amount mismatch (underpaid or overpaid) fails closed when expected_sats is known.
+        assert!(
+            validate_escrow_sweep_token_offline(
+                &valid,
+                Some("https://mint.example.com"),
+                Some(10_001),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_escrow_sweep_token_offline(
+                &valid,
+                Some("https://mint.example.com"),
+                Some(9_999),
+            )
+            .is_err()
+        );
     }
 }

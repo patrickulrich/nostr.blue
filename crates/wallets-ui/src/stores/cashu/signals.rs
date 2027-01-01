@@ -369,20 +369,23 @@ where
     }
     Ok(available)
 }
-/// Crash-safe token replacement: add new tokens BEFORE deleting old ones
+/// Atomically replace `event_ids_to_delete` in `WALLET_TOKENS` with `tokens_to_add`.
 ///
-/// Ensures worst case on crash is duplicate tokens (recoverable), never lost tokens.
+/// Filters out replaced event IDs BEFORE extending `tokens_to_add` so preserved
+/// non-unspent (`Reserved`/`Pending`/`PendingSpent`) `TokenData` entries reusing
+/// an original NIP-60 `event_id` are never wiped immediately after insertion.
+/// Because `atomic_token_update` mutates a cloned working copy and commits
+/// atomically, filter-before-extend preserves crash-safety with zero lost or
+/// duplicate proofs.
 pub fn atomic_token_replace(
     tokens_to_add: Vec<super::types::TokenData>,
     event_ids_to_delete: &[String],
 ) -> Result<u64, String> {
     atomic_token_update(|tokens| {
-        for token in tokens_to_add {
-            tokens.push(token);
-        }
         if !event_ids_to_delete.is_empty() {
             tokens.retain(|t| !event_ids_to_delete.contains(&t.event_id));
         }
+        tokens.extend(tokens_to_add);
         Ok(())
     })
 }
@@ -733,8 +736,12 @@ pub fn find_mint_quote(quote_id: &str) -> Option<MintQuoteInfo> {
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_sat_balances, mint_lock_key};
+    use super::{
+        atomic_token_replace, compute_sat_balances, mint_lock_key, WalletTokensStoreStoreExt,
+        WALLET_TOKENS,
+    };
     use crate::stores::cashu::types::{ProofData, ProofState, TokenData};
+    use dioxus::prelude::*;
 
     fn proof(amount: u64, state: ProofState) -> ProofData {
         ProofData {
@@ -847,5 +854,72 @@ mod tests {
                 "key of {url} must be a fixed point"
             );
         }
+    }
+
+    #[test]
+    fn atomic_token_replace_filters_before_extend_preserving_reused_event_ids() {
+        let dom = VirtualDom::new(VNode::empty);
+        dom.in_scope(ScopeId::ROOT, || {
+            let mk_proof = |secret: &str, amount: u64, state: ProofState| ProofData {
+                id: "009a1f293253e41e".to_string(),
+                amount,
+                secret: secret.to_string(),
+                c: "02".to_string() + &"11".repeat(32),
+                witness: None,
+                dleq: None,
+                p2pk_e: None,
+                state,
+                transaction_id: None,
+                state_set_at: None,
+            };
+
+            *WALLET_TOKENS.resolve().data().write() = vec![TokenData {
+                event_id: "ev-orig".to_string(),
+                mint: "https://mint.example".to_string(),
+                unit: "sat".to_string(),
+                proofs: vec![
+                    mk_proof("sec-old-unspent", 100, ProofState::Unspent),
+                    mk_proof("sec-pending-send", 40, ProofState::PendingSpent),
+                ],
+                created_at: 10,
+            }];
+
+            // Preserved non-unspent proof reuses original `ev-orig` while new change uses `ev-new`.
+            let preserved = TokenData {
+                event_id: "ev-orig".to_string(),
+                mint: "https://mint.example".to_string(),
+                unit: "sat".to_string(),
+                proofs: vec![mk_proof("sec-pending-send", 40, ProofState::PendingSpent)],
+                created_at: 11,
+            };
+            let replacement = TokenData {
+                event_id: "ev-new".to_string(),
+                mint: "https://mint.example".to_string(),
+                unit: "sat".to_string(),
+                proofs: vec![mk_proof("sec-change", 60, ProofState::Unspent)],
+                created_at: 12,
+            };
+
+            let avail = atomic_token_replace(vec![preserved, replacement], &["ev-orig".to_string()])
+                .expect("atomic_token_replace must succeed");
+            assert_eq!(avail, 60);
+
+            let tokens = WALLET_TOKENS.resolve().data().peek().clone();
+            assert_eq!(tokens.len(), 2);
+            let kept_orig = tokens
+                .iter()
+                .find(|t| t.event_id == "ev-orig")
+                .expect("preserved non-unspent token reusing ev-orig must survive");
+            assert_eq!(kept_orig.proofs.len(), 1);
+            assert_eq!(kept_orig.proofs[0].secret, "sec-pending-send");
+            assert_eq!(kept_orig.proofs[0].state, ProofState::PendingSpent);
+
+            let kept_new = tokens
+                .iter()
+                .find(|t| t.event_id == "ev-new")
+                .expect("replacement token must be present");
+            assert_eq!(kept_new.proofs.len(), 1);
+            assert_eq!(kept_new.proofs[0].secret, "sec-change");
+        });
     }
 }

@@ -4,7 +4,8 @@
 //! Uses HelloAO Bible API for content and Nostr for social highlighting features.
 //! Highlight logic is delegated to the centralized nip84 module.
 pub use crate::services::bible_api::{
-    fetch_books, fetch_chapter, fetch_complete_translation, fetch_translations,
+    fetch_books, fetch_chapter, fetch_chapter_plain_text_preferred, fetch_complete_translation,
+    fetch_complete_translation_for_search_or_low_ram, fetch_translations,
     get_chapter_api_url, group_by_language, sort_translations_by_priority, verse_to_plain_text,
     Book, ChapterContent, ChapterResponse, Translation, VerseContent,
     RECOMMENDED_TRANSLATIONS,
@@ -302,7 +303,7 @@ pub async fn initialize() -> StdResult<(), String> {
         }
         *RECENT_POSITIONS.write() = saved;
     }
-    if *BIBLE_STORE_INITIALIZED.read() {
+    if *BIBLE_STORE_INITIALIZED.peek() {
         return Ok(());
     }
     *LOADING_TRANSLATIONS.write() = true;
@@ -455,6 +456,33 @@ pub async fn load_chapter(
         Err(e) => Err(e),
     }
 }
+
+/// Load a chapter preferring the lighter `{chapter}.simple.json` endpoint for
+/// plain-text consumers (Verse of the Day, parallel comparison, AI/search),
+/// falling back gracefully to `{chapter}.json`. Reads from `CHAPTER_CACHE` or
+/// offline storage when already available without overwriting rich cached chapters.
+pub async fn load_chapter_plain_text(
+    translation: &str,
+    book: &str,
+    chapter: u32,
+) -> StdResult<ChapterResponse, String> {
+    if let Some(cached) = get_cached_chapter(translation, book, chapter) {
+        return Ok(cached.response);
+    }
+    if is_offline_available(translation) {
+        let offline = match BibleOffline::open().await {
+            Ok(store) => store.load_chapter(translation, book, chapter).await,
+            Err(e) => {
+                log::warn!("The offline Bible is not available: {e}");
+                None
+            }
+        };
+        if let Some(data) = offline {
+            return Ok(data);
+        }
+    }
+    fetch_chapter_plain_text_preferred(translation, book, chapter).await
+}
 /// Create a rich public NIP-84 Bible highlight event with NIP-73 `i`/`k` tags,
 /// NIP-32 ribbon color, mood/topic hashtags, and optional Home feed quote note.
 #[allow(clippy::too_many_arguments)]
@@ -506,12 +534,30 @@ pub async fn create_rich_highlight(
     Ok(event)
 }
 
+/// Whether an async `fetch_user_highlights` result should still be written into
+/// `USER_HIGHLIGHTS` after awaiting relay I/O.
+pub(crate) fn should_apply_user_highlights(
+    captured_gen: u64,
+    current_gen: u64,
+    active_pubkey: Option<&str>,
+    target_pubkey_hex: &str,
+) -> bool {
+    captured_gen == current_gen
+        && active_pubkey.is_some_and(|pk| pk.eq_ignore_ascii_case(target_pubkey_hex))
+}
+
 /// Fetch user's Bible highlights
 /// Uses centralized nip84 module and filters for Bible-specific highlights.
 pub async fn fetch_user_highlights(pubkey: &PublicKey) -> StdResult<Vec<BibleHighlight>, String> {
+    let session_gen = crate::stores::auth_store::session_generation();
+    let target_hex = pubkey.to_hex();
     let all_highlights = nip84::fetch_user_highlights(pubkey).await?;
     let highlights = nip84::filter_bible_highlights(all_highlights);
-    *USER_HIGHLIGHTS.write() = highlights.clone();
+    let current_gen = crate::stores::auth_store::session_generation();
+    let active_pk = crate::stores::auth_store::get_pubkey();
+    if should_apply_user_highlights(session_gen, current_gen, active_pk.as_deref(), &target_hex) {
+        *USER_HIGHLIGHTS.write() = highlights.clone();
+    }
     log::info!("Fetched {} user Bible highlights", highlights.len());
     Ok(highlights)
 }
@@ -536,7 +582,7 @@ pub async fn fetch_chapter_highlights(
     .await
     {
         Ok(highlights) => {
-            if *LATEST_REQUESTED_HIGHLIGHT_URL.read() == req_key {
+            if *LATEST_REQUESTED_HIGHLIGHT_URL.peek() == req_key {
                 *CURRENT_CHAPTER_HIGHLIGHTS.write() = highlights.clone();
             }
             log::info!(
@@ -821,7 +867,8 @@ pub fn is_favorite(id: &str) -> bool {
 pub fn is_offline_available(id: &str) -> bool {
     DOWNLOADED_TRANSLATIONS.read().contains(&id.to_string())
 }
-/// Download a translation for offline use
+/// Download a translation for offline use (prefers `complete.simple.json` on
+/// WASM & mobile low-RAM targets with automatic fallback to `complete.json`).
 pub async fn download_translation(id: &str) -> StdResult<(), String> {
     *DOWNLOAD_IN_PROGRESS.write() = Some(id.to_string());
     let result = download_translation_inner(id).await;
@@ -835,12 +882,38 @@ pub async fn download_translation(id: &str) -> StdResult<(), String> {
     result
 }
 async fn download_translation_inner(id: &str) -> StdResult<(), String> {
+    #[cfg(any(target_arch = "wasm32", feature = "mobile_platform"))]
+    let complete = fetch_complete_translation_for_search_or_low_ram(id).await?;
+    #[cfg(not(any(target_arch = "wasm32", feature = "mobile_platform")))]
     let complete = fetch_complete_translation(id).await?;
     BibleOffline::open()
         .await?
         .save_translation(id, &complete)
         .await?;
     Ok(())
+}
+
+/// Download a translation explicitly preferring `complete.simple.json` (with
+/// automatic fallback to `complete.json`) for fast, low-RAM full-Bible search.
+pub async fn download_translation_for_search(id: &str) -> StdResult<(), String> {
+    *DOWNLOAD_IN_PROGRESS.write() = Some(id.to_string());
+    let result = async {
+        let complete = fetch_complete_translation_for_search_or_low_ram(id).await?;
+        BibleOffline::open()
+            .await?
+            .save_translation(id, &complete)
+            .await?;
+        Ok(())
+    }
+    .await;
+    if result.is_ok() {
+        let mut downloaded = DOWNLOADED_TRANSLATIONS.write();
+        if !downloaded.contains(&id.to_string()) {
+            downloaded.push(id.to_string());
+        }
+    }
+    *DOWNLOAD_IN_PROGRESS.write() = None;
+    result
 }
 /// Remove an offline translation
 pub async fn remove_offline_translation(id: &str) -> StdResult<(), String> {
@@ -999,5 +1072,21 @@ mod tests {
         assert_eq!(extract_verses_from_reference("John 3:1-201"), None);
         assert_eq!(extract_verses_from_reference("John 3:1-4294967295"), None);
         assert_eq!(extract_verses_from_reference("John 3:999999"), None);
+    }
+
+    #[test]
+    fn user_highlights_guard_rejects_stale_session_and_account_mismatch() {
+        let alice = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let bob = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        assert!(should_apply_user_highlights(5, 5, Some(alice), alice));
+        assert!(should_apply_user_highlights(
+            5,
+            5,
+            Some(&alice.to_ascii_uppercase()),
+            alice
+        ));
+        assert!(!should_apply_user_highlights(5, 6, Some(alice), alice));
+        assert!(!should_apply_user_highlights(5, 5, None, alice));
+        assert!(!should_apply_user_highlights(5, 5, Some(bob), alice));
     }
 }

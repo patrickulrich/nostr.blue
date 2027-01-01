@@ -152,6 +152,9 @@ pub struct MerchantPayment {
     pub organizer_fee_invoice: Option<String>,
     pub organizer_fee_payment_hash: Option<String>,
     pub event_order_tags: Option<EventOrderTagsInput>,
+    /// True once this merchant's encrypted Kind-16/17 order has been delivered and persisted
+    /// locally, preventing duplicate sends or regenerated pickup secrets on partial retries.
+    pub order_submitted: bool,
 }
 
 /// Human-friendly error description for a weight-banded `ShippingQuoteError`.
@@ -1256,6 +1259,7 @@ mod tests {
             organizer_fee_invoice: None,
             organizer_fee_payment_hash: None,
             event_order_tags: None,
+            order_submitted: false,
         }
     }
 

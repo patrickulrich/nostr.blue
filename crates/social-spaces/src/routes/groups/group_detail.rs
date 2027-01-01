@@ -739,6 +739,13 @@ pub fn GroupWorkspace(
         GroupMembershipStatus::Admin { .. } | GroupMembershipStatus::Member
     );
     let is_admin = matches!(cur_membership, GroupMembershipStatus::Admin { .. });
+    let my_pk_for_caps = auth_store::get_pubkey().unwrap_or_default();
+    let chat_caps = crate::components::groups::chat::resolve_chat_capabilities(
+        &admins_list.read(),
+        &my_pk_for_caps,
+    );
+    let can_pin = chat_caps.can_pin;
+    let can_moderate_delete = chat_caps.can_moderate_delete;
     let is_private = cur_group.as_ref().is_some_and(|g| g.is_private);
     let is_restricted = cur_group.as_ref().is_some_and(|g| g.is_restricted);
     let is_closed = cur_group.as_ref().is_some_and(|g| g.is_closed);
@@ -1138,7 +1145,8 @@ pub fn GroupWorkspace(
                             GroupChatView {
                                 messages: messages.read().clone(),
                                 admins: admins_list.read().clone(),
-                                is_admin,
+                                can_pin,
+                                can_moderate_delete,
                                 relay_url: relay_url.clone(),
                                 group_id: group_id.clone(),
                                 loading: *loading.read(),
@@ -1301,7 +1309,7 @@ pub fn GroupWorkspace(
                                                         PinIcon { class: "w-3 h-3".to_string() }
                                                         "{label}"
                                                     }
-                                                    if is_admin
+                                                    if can_pin
                                                         && let Some(ref eid) = event_id_opt
                                                     {
                                                         {

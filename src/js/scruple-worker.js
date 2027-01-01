@@ -181,10 +181,24 @@ async function idbSave(key, b64) {
     let gotPrimary = false;
     let gotRev = false;
     let computedRev = 1;
+    let aborted = false;
 
     const maybeWrite = () => {
-      if (!gotPrimary || !gotRev) return;
+      if (!gotPrimary || !gotRev || aborted) return;
       const prevRev = prevRevStr ? Number.parseInt(prevRevStr, 10) || 0 : 0;
+      const expectedRev = tabKnownRevs.has(key) ? tabKnownRevs.get(key) : 0;
+      if (prevRev > expectedRev) {
+        aborted = true;
+        try {
+          tx.abort();
+        } catch {}
+        reject(
+          new Error(
+            `STALE_REVISION: IndexedDB vault "${key}" advanced from rev ${expectedRev} to ${prevRev} in another tab`
+          )
+        );
+        return;
+      }
       computedRev = prevRev + 1;
       if (prevB64 !== null) {
         store.put(prevB64, bk);
@@ -199,7 +213,9 @@ async function idbSave(key, b64) {
       gotPrimary = true;
       maybeWrite();
     };
-    reqPrimary.onerror = () => reject(reqPrimary.error || new Error('Scruple IDB read primary failed'));
+    reqPrimary.onerror = () => {
+      if (!aborted) reject(reqPrimary.error || new Error('Scruple IDB read primary failed'));
+    };
 
     const reqRev = store.get(rk);
     reqRev.onsuccess = () => {
@@ -207,11 +223,17 @@ async function idbSave(key, b64) {
       gotRev = true;
       maybeWrite();
     };
-    reqRev.onerror = () => reject(reqRev.error || new Error('Scruple IDB read rev failed'));
+    reqRev.onerror = () => {
+      if (!aborted) reject(reqRev.error || new Error('Scruple IDB read rev failed'));
+    };
 
     tx.oncomplete = () => resolve(computedRev);
-    tx.onerror = () => reject(tx.error || new Error('Scruple IDB write failed'));
-    tx.onabort = () => reject(tx.error || new Error('Scruple IDB write aborted'));
+    tx.onerror = () => {
+      if (!aborted) reject(tx.error || new Error('Scruple IDB write failed'));
+    };
+    tx.onabort = () => {
+      if (!aborted) reject(tx.error || new Error('Scruple IDB write aborted'));
+    };
   });
   tabKnownRevs.set(key, nextRev);
   broadcastVaultPing(key, nextRev);

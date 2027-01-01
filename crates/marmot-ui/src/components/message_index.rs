@@ -997,6 +997,61 @@ pub fn withholds_remote_fetches(
     false
 }
 
+/// Fail-closed per-peer UI privacy wall predicate for reaction lists and thread
+/// drawers where group-level `group_withhold_remote` is already known (`P2-40`).
+/// Returns `true` whenever remote HTTP fetches for `peer_pubkey_hex` MUST be
+/// withheld:
+/// - Group-level privacy wall is already active (`group_withhold_remote`)
+/// - Signed-in user's mute/block list has not finished hydrating yet (`None`)
+/// - `peer_pubkey_hex` is in `blocked_users`
+pub fn withholds_peer_remote_fetches(
+    group_withhold_remote: bool,
+    peer_pubkey_hex: &str,
+    blocked_users: Option<&std::collections::HashSet<String>>,
+    is_authenticated: bool,
+) -> bool {
+    if group_withhold_remote {
+        return true;
+    }
+    if is_authenticated && blocked_users.is_none() {
+        return true;
+    }
+    if let Some(blocked) = blocked_users
+        && !peer_pubkey_hex.is_empty()
+    {
+        let lower = peer_pubkey_hex.to_ascii_lowercase();
+        if blocked.contains(peer_pubkey_hex) || blocked.contains(&lower) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extract deduplicated, punycode- and BiDi-safe untrusted host labels for an
+/// external-tree (`0xF2E1`) Welcome's `ratchet_tree_urls` (`P1-33`).
+///
+/// Any dial-safe public HTTPS locator whose canonical origin is NOT in
+/// `trusted_servers` is returned so the UI can warn the user and require
+/// explicit consent before contacting that host.
+pub fn untrusted_ratchet_tree_hosts(urls: &[String], trusted_servers: &[String]) -> Vec<String> {
+    let mut hosts: Vec<String> = Vec::new();
+    for raw in urls {
+        let trimmed = raw.trim();
+        if !nostrblue_core::utils::validation::is_public_media_url(trimmed) {
+            continue;
+        }
+        if super::media_attachment::is_url_on_trusted_blossom_origin(trimmed, trusted_servers) {
+            continue;
+        }
+        if let Some(display_host) = format_untrusted_host_display(trimmed)
+            && !hosts.contains(&display_host)
+        {
+            hosts.push(display_host);
+        }
+    }
+    hosts
+}
+
 /// Format an untrusted remote host label (`host` or `host:port`) for explicit
 /// click-to-load prompts, preserving ASCII punycode (`xn--...` — never
 /// decoding homograph IDNs), stripping Unicode BiDi control characters, and
@@ -1643,6 +1698,47 @@ mod tests {
         let plain = format_untrusted_host_display("https://cdn.example.com/a.jpg")
             .expect("plain host");
         assert_eq!(plain, "\u{2066}cdn.example.com\u{2069}");
+    }
+
+    #[test]
+    fn p1_33_untrusted_ratchet_tree_hosts_flags_only_untrusted_public_https_origins() {
+        let trusted = vec![
+            "https://blossom.trusted.example".to_string(),
+            "https://group.blossom.example:8443".to_string(),
+        ];
+        let urls = vec![
+            "https://blossom.trusted.example/abcd".to_string(),
+            "https://group.blossom.example:8443/ef01".to_string(),
+            "https://untrusted.evil.example/tree".to_string(),
+            "https://untrusted.evil.example/mirror".to_string(),
+            "https://xn--pple-43d.example:9443/tree".to_string(),
+            "http://insecure.example/tree".to_string(),
+            "https://127.0.0.1/local".to_string(),
+        ];
+        let untrusted = untrusted_ratchet_tree_hosts(&urls, &trusted);
+        assert_eq!(
+            untrusted,
+            vec![
+                "\u{2066}untrusted.evil.example\u{2069}".to_string(),
+                "\u{2066}xn--pple-43d.example:9443\u{2069}".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn p2_40_withholds_peer_remote_fetches_blocks_unhydrated_and_blocked_reactors() {
+        let empty = std::collections::HashSet::new();
+        let mut blocked = std::collections::HashSet::new();
+        blocked.insert("mallory".to_string());
+
+        // Group-level privacy wall always propagates.
+        assert!(withholds_peer_remote_fetches(true, "alice", Some(&empty), true));
+        // Authenticated user with unhydrated block list fails closed.
+        assert!(withholds_peer_remote_fetches(false, "alice", None, true));
+        // Blocked peer withheld even when group itself allows fetches.
+        assert!(withholds_peer_remote_fetches(false, "MALLORY", Some(&blocked), true));
+        // Non-blocked peer allowed once hydrated.
+        assert!(!withholds_peer_remote_fetches(false, "alice", Some(&blocked), true));
     }
 
     #[test]

@@ -482,7 +482,7 @@ pub async fn transfer_between_mints_unit(
             });
         }
         if let Err(e) =
-            super::signals::atomic_token_replace(replacement_tokens, &event_ids_to_delete)
+            super::internal::replace_mint_tokens_atomically(replacement_tokens, &event_ids_to_delete)
         {
             log::error!(
                 "Failed to replace source WALLET_TOKENS after transfer melt: {}",

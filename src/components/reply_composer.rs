@@ -158,19 +158,6 @@ pub(crate) fn build_reply_event_builder(
                 tags.push(p_tag_with_hint(pk));
             }
         }
-        // NIP-22 requires preserving standalone uppercase `P` root-author tags on
-        // depth-2+ replies (workaround for `nostr::nips::nip22::extract_root`
-        // dropping `P` when `E` lacks a slot-4 pubkey).
-        if root.is_none()
-            && target_event.kind == Kind::Comment
-            && !tags.iter().any(|t| t.kind() == "P")
-        {
-            for tag in target_event.tags.iter() {
-                if tag.kind() == "P" {
-                    tags.push(tag.clone());
-                }
-            }
-        }
 
         tags.extend(mention_tags);
         tags.extend(quote_tags);

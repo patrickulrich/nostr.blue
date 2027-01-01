@@ -6,7 +6,9 @@
 use crate::components::sheet::{SheetContent, SheetDescription, SheetHeader, SheetSide, SheetTitle};
 use crate::components::Sheet;
 use crate::hooks::use_stale_guard;
-use crate::services::bible_api::{InterlinearChapterResponse, LexiconEntry};
+use crate::services::bible_api::{
+    normalize_strongs_id, InterlinearChapterResponse, LexiconEntry,
+};
 use crate::stores::faith_store;
 use dioxus::prelude::*;
 
@@ -39,12 +41,15 @@ pub fn BibleInterlinearPanel(
     }));
 
     let mut open_lexicon = move |strongs: String, word: String| {
-        active_strongs.set(Some((strongs.clone(), word)));
+        let Some(normalized) = normalize_strongs_id(&strongs) else {
+            return;
+        };
+        active_strongs.set(Some((normalized.clone(), word)));
         lexicon_entry.set(None);
         loading_lexicon.set(true);
         let stamp = lex_stale.bump();
         spawn(async move {
-            let res = faith_store::load_lexicon_entry(&strongs).await;
+            let res = faith_store::load_lexicon_entry(&normalized).await;
             if lex_stale.is_stale(stamp) {
                 return;
             }
@@ -125,7 +130,10 @@ pub fn BibleInterlinearPanel(
                                                     class: "flex flex-wrap gap-2",
                                                     for word in verse.words.iter() {
                                                         {
-                                                            let strongs_opt = word.strongs.clone();
+                                                            let strongs_opt = word
+                                                                .strongs
+                                                                .as_deref()
+                                                                .and_then(normalize_strongs_id);
                                                             let text_preview = word.text.clone();
                                                             let title_attr = word
                                                                 .parsing_full

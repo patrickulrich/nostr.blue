@@ -778,6 +778,14 @@ pub(crate) fn ZapEntryCard(
     show_recipient: bool,
 ) -> Element {
     let _lnurl_ver = crate::services::payments::lnurl::LNURL_PUBKEY_VERSION();
+    let verified_zap = if show_recipient {
+        crate::services::aggregation::verified_zap_sent_by(&event, &profile_pubkey)
+    } else {
+        crate::services::aggregation::verified_zap_for_profile(&event, &profile_pubkey)
+    };
+    let is_verified_receipt = verified_zap.is_some();
+    let zap_amount = verified_zap.as_ref().map(|zap| zap.amount_sats());
+
     let zap_request_event = dip03::parse_description_event(&event);
     let anon_kind = zap_request_event
         .as_ref()
@@ -786,38 +794,78 @@ pub(crate) fn ZapEntryCard(
     let is_private_zap = matches!(anon_kind, dip03::AnonKind::Private(_));
     let is_anonymous_zap = matches!(anon_kind, dip03::AnonKind::Anonymous);
 
+    let current_signer = crate::stores::signer::get_signer();
+    let current_user_pk = crate::stores::auth_store::get_pubkey()
+        .and_then(|hex| PublicKey::from_hex(&hex).ok());
+    let is_relevant_to_signer = match (
+        current_signer.as_ref(),
+        current_user_pk,
+        zap_request_event.as_ref(),
+    ) {
+        (Some(_), Some(my_pk), Some(_)) if my_pk == profile_pubkey => true,
+        (Some(crate::stores::signer::SignerType::Keys(keys)), _, Some(req)) => {
+            dip03::is_sent_by_local_keys(keys, req)
+        }
+        _ => false,
+    };
+    let can_decrypt_private =
+        !show_recipient && is_verified_receipt && is_private_zap && is_relevant_to_signer;
+
     let private_zap_resolved = use_signal(|| None::<dip03::DecryptedPrivateZap>);
     let private_zap_failed = use_signal(|| false);
+    let decrypt_guard = crate::hooks::use_stale_guard::use_stale_guard();
     {
-        let zap_request_for_decrypt = zap_request_event.clone();
         let mut resolved_sig = private_zap_resolved;
         let mut failed_sig = private_zap_failed;
-        use_effect(move || {
-            if show_recipient {
-                return;
-            }
-            let Some(zap_request) = zap_request_for_decrypt.clone() else {
-                return;
-            };
-            if !matches!(
-                dip03::classify_anon(&zap_request),
-                dip03::AnonKind::Private(_)
-            ) {
-                return;
-            }
-            if resolved_sig.peek().is_some() || *failed_sig.peek() {
-                return;
-            }
-            spawn(async move {
-                match dip03::decrypt_private_zap(&zap_request).await {
-                    Ok(decrypted) => resolved_sig.set(Some(decrypted)),
-                    Err(e) => {
-                        log::warn!("Failed to decrypt private zap: {}", e);
-                        failed_sig.set(true);
-                    }
+        let decrypt_key = (
+            can_decrypt_private,
+            current_user_pk,
+            zap_request_event.clone(),
+        );
+        use_effect(use_reactive(
+            &decrypt_key,
+            move |(can_decrypt, _pk, zap_request_opt)| {
+                let stamp = decrypt_guard.bump();
+                if resolved_sig.peek().is_some() {
+                    resolved_sig.set(None);
                 }
-            });
-        });
+                if *failed_sig.peek() {
+                    failed_sig.set(false);
+                }
+                if !can_decrypt {
+                    return;
+                }
+                let Some(zap_request) = zap_request_opt else {
+                    return;
+                };
+                if !matches!(
+                    dip03::classify_anon(&zap_request),
+                    dip03::AnonKind::Private(_)
+                ) {
+                    return;
+                }
+                let session_gen = crate::stores::auth_store::session_generation();
+                spawn(async move {
+                    match dip03::decrypt_private_zap(&zap_request).await {
+                        Ok(decrypted) => {
+                            if !decrypt_guard.is_stale(stamp)
+                                && crate::stores::auth_store::session_current(session_gen)
+                            {
+                                resolved_sig.set(Some(decrypted));
+                            }
+                        }
+                        Err(e) => {
+                            log::warn!("Failed to decrypt private zap: {}", e);
+                            if !decrypt_guard.is_stale(stamp)
+                                && crate::stores::auth_store::session_current(session_gen)
+                            {
+                                failed_sig.set(true);
+                            }
+                        }
+                    }
+                });
+            },
+        ));
     }
 
     let linked_pubkey = if show_recipient {
@@ -844,8 +892,7 @@ pub(crate) fn ZapEntryCard(
     } else {
         private_zap_resolved.read().as_ref().map(|d| d.sender_pubkey)
     };
-    let private_pending = !show_recipient
-        && is_private_zap
+    let private_pending = can_decrypt_private
         && private_zap_resolved.read().is_none()
         && !*private_zap_failed.read();
 
@@ -882,13 +929,6 @@ pub(crate) fn ZapEntryCard(
         }
     } else {
         public_message
-    };
-    let zap_amount = if show_recipient {
-        crate::services::aggregation::verified_zap_sent_by(&event, &profile_pubkey)
-            .map(|zap| zap.amount_sats())
-    } else {
-        crate::services::aggregation::verified_zap_for_profile(&event, &profile_pubkey)
-            .map(|zap| zap.amount_sats())
     };
     let profile_hex = identity_pubkey.as_ref().map(|pk| pk.to_hex());
     let profile_sig = use_author_metadata(profile_hex.clone().unwrap_or_default());

@@ -84,6 +84,7 @@ pub async fn init_multi_wallet(
     mut seed: [u8; 64],
     initial_mints: Vec<String>,
 ) -> Result<(), String> {
+    let session_gen = crate::stores::auth_store::session_generation();
     log::info!(
         "Initializing Cashu engine with {} initial mint(s)",
         initial_mints.len()
@@ -140,6 +141,11 @@ pub async fn init_multi_wallet(
     })
     .await?;
 
+    if !crate::stores::auth_store::session_current(session_gen) {
+        engine_client::shutdown_sync();
+        return Err("Session changed during Cashu engine initialization".to_string());
+    }
+
     #[cfg(not(feature = "cashu_native"))]
     if let CashuWorkerResponse::InitOutcome {
         legacy_claim_stamp: Some(stamp),
@@ -162,6 +168,7 @@ pub async fn init_multi_wallet(
 /// takes effect immediately on all mint connections.
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn reapply_proxy() -> Result<(), String> {
+    let session_gen = crate::stores::auth_store::session_generation();
     if !*WALLET_ENGINE_READY.peek() {
         return Ok(());
     }
@@ -183,7 +190,13 @@ pub async fn reapply_proxy() -> Result<(), String> {
             mints.push(u);
         }
     }
+    if !crate::stores::auth_store::session_current(session_gen) || !*WALLET_ENGINE_READY.peek() {
+        return Ok(());
+    }
     super::cashu::internal::init_multi_mint_wallet(&mints).await?;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Ok(());
+    }
     let _ = sync_wallet_state().await;
     Ok(())
 }
@@ -261,6 +274,7 @@ pub async fn sync_wallet_state_for_mints(mint_urls: &[String]) -> Result<(), Str
 }
 
 async fn sync_wallet_state_inner(allowed_locked_mints: &HashSet<String>) -> Result<(), String> {
+    let session_gen = crate::stores::auth_store::session_generation();
     if !*WALLET_ENGINE_READY.peek() {
         log::debug!("sync_wallet_state: Cashu engine not initialized");
         return Ok(());
@@ -276,6 +290,12 @@ async fn sync_wallet_state_inner(allowed_locked_mints: &HashSet<String>) -> Resu
                 ));
             }
         };
+
+    // Guard against account switch or logout while awaiting the engine so stale
+    // proofs from Account A can never overwrite Account B's signals or status.
+    if !crate::stores::auth_store::session_current(session_gen) || !*WALLET_ENGINE_READY.peek() {
+        return Ok(());
+    }
 
     let existing_tokens = WALLET_TOKENS.resolve().data().peek().clone();
     let mut secret_to_owner: HashMap<String, (String, u64)> = HashMap::new();

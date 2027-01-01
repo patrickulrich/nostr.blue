@@ -180,6 +180,7 @@ impl std::fmt::Debug for AiProviderState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderStateSaveEvent {
     pub event_id: u64,
+    pub session_gen: u64,
     pub snapshot: AiProviderState,
     pub result: Result<(), String>,
 }
@@ -458,38 +459,126 @@ fn migrate_legacy_state(mut state: AiProviderState) -> AiProviderState {
     state
 }
 
-static PENDING_RELAY_STATE: OnceLock<Mutex<Option<AiProviderState>>> = OnceLock::new();
+/// Normalize an optional pubkey (hex or npub) into a lowercase hex account scope.
+pub fn normalize_account_scope(pubkey: Option<&str>) -> Option<String> {
+    let raw = pubkey?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    crate::utils::nips::nip19::normalize_pubkey(raw)
+        .ok()
+        .or_else(|| {
+            let lower = raw.to_ascii_lowercase();
+            (!lower.is_empty()).then_some(lower)
+        })
+}
 
-fn pending_relay_state() -> &'static Mutex<Option<AiProviderState>> {
+/// Compute the account-scoped storage key for AI provider credentials.
+///
+/// Authenticated accounts store under `nostr_blue_ai_provider_state_{pubkey_hex}`;
+/// logged-out sessions use `nostr_blue_ai_provider_state_anonymous` so accounts
+/// never read or overwrite another account's API keys or MCP bearer tokens.
+pub fn storage_key_for_pubkey(pubkey: Option<&str>) -> String {
+    match normalize_account_scope(pubkey) {
+        Some(pk) => format!("{STORAGE_KEY}_{pk}"),
+        None => format!("{STORAGE_KEY}_anonymous"),
+    }
+}
+
+/// Current active pubkey, safe both inside and outside the Dioxus runtime.
+fn active_pubkey_raw() -> Option<String> {
+    if dioxus::core::Runtime::try_current().is_some() {
+        crate::stores::auth_store::AUTH_STATE.peek().pubkey.clone()
+    } else {
+        crate::stores::auth_store::mirrored_pubkey()
+    }
+}
+
+/// Active account's scoped storage key.
+pub fn active_storage_key() -> String {
+    storage_key_for_pubkey(active_pubkey_raw().as_deref())
+}
+
+struct PendingRelayState {
+    session_gen: u64,
+    storage_key: String,
+    state: AiProviderState,
+}
+
+static PENDING_RELAY_STATE: OnceLock<Mutex<Option<PendingRelayState>>> = OnceLock::new();
+
+fn pending_relay_state() -> &'static Mutex<Option<PendingRelayState>> {
     PENDING_RELAY_STATE.get_or_init(|| Mutex::new(None))
 }
 
-pub fn clear_relay_state() {
-    *pending_relay_state().lock().expect("relay state lock poisoned") = None;
-    *AI_PROVIDER_STATE.write() = Nip78LoadState::default();
-    *PROVIDER_STATE_SAVE_EVENT.write() = None;
+/// Whether a relay-delivered credential snapshot is waiting for the active
+/// session and account key.
+pub fn has_pending_relay_state() -> bool {
+    let session_gen = crate::stores::auth_store::session_generation();
+    let storage_key = active_storage_key();
+    pending_relay_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|entry| entry.session_gen == session_gen && entry.storage_key == storage_key)
 }
 
-/// Clear every local copy of the AI-provider credentials. Called at logout
-/// so the next account never reads the previous account's API keys:
-///
-/// * the key-value cache under [`STORAGE_KEY`] (native `settings.json`
-///   entry and the web localStorage fallback);
-/// * the web IndexedDB record (`web_db`, the primary web store — the
-///   plain `storage::delete` at logout never reached it);
-/// * the pending relay snapshot, so it is not handed to the next account's
-///   panels.
-/// * the NIP-78 load-state signal (same reset as [`clear_relay_state`]).
+fn take_pending_relay_state(session_gen: u64, storage_key: &str) -> Option<AiProviderState> {
+    let mut guard = pending_relay_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let matches = guard
+        .as_ref()
+        .is_some_and(|entry| entry.session_gen == session_gen && entry.storage_key == storage_key);
+    if matches {
+        guard.take().map(|entry| entry.state)
+    } else {
+        // Drop any stale cross-session/cross-account relay state immediately.
+        if guard.is_some() {
+            *guard = None;
+        }
+        None
+    }
+}
+
+pub fn clear_relay_state() {
+    *pending_relay_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    if dioxus::core::Runtime::try_current().is_some() {
+        *AI_PROVIDER_STATE.write() = Nip78LoadState::default();
+        *PROVIDER_STATE_SAVE_EVENT.write() = None;
+    }
+}
+
+/// Clear every local copy of the AI-provider credentials for `pubkey` (or the
+/// currently active session when called via [`clear_local_credentials`]), plus
+/// any legacy unscoped entries, so the next account never reads the previous
+/// account's API keys.
 ///
 /// Async only because the IndexedDB delete is. Best-effort: a failed
 /// IndexedDB delete is logged, not propagated — logout must not be
 /// blocked by it.
-pub async fn clear_local_credentials() {
-    if let Err(e) = crate::platform::secure_storage::delete_secret_async(STORAGE_KEY).await {
-        log::warn!("clear_local_credentials: failed to delete secure cache: {e}");
+pub async fn clear_local_credentials_for_pubkey(pubkey: Option<&str>) {
+    let scoped_key = storage_key_for_pubkey(pubkey);
+    clear_local_credentials_for_key(&scoped_key).await;
+}
+
+async fn clear_local_credentials_for_key(scoped_key: &str) {
+    if let Err(e) = crate::platform::secure_storage::delete_secret_async(scoped_key).await {
+        log::warn!("clear_local_credentials: failed to delete scoped secure cache: {e}");
     }
-    if let Err(e) = storage::delete(STORAGE_KEY) {
-        log::warn!("clear_local_credentials: failed to delete local cache: {e}");
+    if let Err(e) = storage::delete(scoped_key) {
+        log::warn!("clear_local_credentials: failed to delete scoped local cache: {e}");
+    }
+    // Also purge any legacy unscoped entries left behind by older versions.
+    if scoped_key != STORAGE_KEY {
+        if let Err(e) = crate::platform::secure_storage::delete_secret_async(STORAGE_KEY).await {
+            log::warn!("clear_local_credentials: failed to delete legacy secure cache: {e}");
+        }
+        if let Err(e) = storage::delete(STORAGE_KEY) {
+            log::warn!("clear_local_credentials: failed to delete legacy local cache: {e}");
+        }
     }
     #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
     {
@@ -497,8 +586,12 @@ pub async fn clear_local_credentials() {
             log::warn!("clear_local_credentials: failed to clear IndexedDB record: {e}");
         }
     }
-    *pending_relay_state().lock().expect("relay state lock poisoned") = None;
-    *AI_PROVIDER_STATE.write() = Nip78LoadState::default();
+    clear_relay_state();
+}
+
+pub async fn clear_local_credentials() {
+    let scoped_key = active_storage_key();
+    clear_local_credentials_for_key(&scoped_key).await;
 }
 
 /// The migration fallback for a main blob that carries no AI credentials:
@@ -512,7 +605,7 @@ pub async fn sync_provider_state_from_relays() {
     let session_gen = crate::stores::auth_store::session_generation();
     // Guard against duplicate concurrent loads. Allow retry on Failed.
     {
-        let state = AI_PROVIDER_STATE.read().clone();
+        let state = AI_PROVIDER_STATE.peek().clone();
         if state.is_loading() {
             return;
         }
@@ -641,45 +734,116 @@ pub fn has_credentials(state: &AiProviderState) -> bool {
 /// — which is also what keeps the legacy loader below from running when the
 /// unified blob already supplied the credentials.
 pub fn apply_credentials(state: AiProviderState) {
+    let session_gen = crate::stores::auth_store::session_generation();
+    let storage_key = active_storage_key();
     let state = migrate_legacy_state(state);
-    if let Err(e) = cache_provider_state(&state) {
+    if let Err(e) = cache_provider_state_for_key(&storage_key, &state, session_gen) {
         log::warn!("apply_credentials: failed to cache: {e}");
     }
-    *pending_relay_state().lock().expect("relay state lock poisoned") = Some(state);
-    *AI_PROVIDER_STATE.write() = Nip78LoadState::Loaded;
+    *pending_relay_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(PendingRelayState {
+        session_gen,
+        storage_key,
+        state,
+    });
+    if dioxus::core::Runtime::try_current().is_some() {
+        *AI_PROVIDER_STATE.write() = Nip78LoadState::Loaded;
+    }
+}
+
+/// Core async body of [`schedule_provider_state_save_for_session`],
+/// parameterized on session checks and side effects so unit tests can
+/// deterministically verify that a session change before or during save aborts
+/// caching, save-event emission, and NIP-78 prefs enqueue.
+#[allow(clippy::too_many_arguments)]
+async fn execute_scheduled_provider_state_save<
+    FSession,
+    FSave,
+    FSaveFut,
+    FCache,
+    FEmit,
+    FEnqueue,
+    FEnqueueFut,
+>(
+    state: AiProviderState,
+    storage_key: String,
+    session_gen: u64,
+    is_session_current: FSession,
+    save_fn: FSave,
+    cache_fn: FCache,
+    emit_fn: FEmit,
+    enqueue_fn: FEnqueue,
+) -> bool
+where
+    FSession: Fn(u64, &str) -> bool,
+    FSave: FnOnce(String, AiProviderState) -> FSaveFut,
+    FSaveFut: std::future::Future<Output = Result<(), String>>,
+    FCache: FnOnce(&str, &AiProviderState) -> Result<(), String>,
+    FEmit: FnOnce(AiProviderState, Result<(), String>, u64),
+    FEnqueue: FnOnce() -> FEnqueueFut,
+    FEnqueueFut: std::future::Future<Output = ()>,
+{
+    if !is_session_current(session_gen, &storage_key) {
+        return false;
+    }
+    let result = save_fn(storage_key.clone(), state.clone()).await;
+    if !is_session_current(session_gen, &storage_key) {
+        return false;
+    }
+    if let Err(e) = cache_fn(&storage_key, &state) {
+        log::warn!("schedule_provider_state_save: failed to cache: {e}");
+    }
+    emit_fn(state, result, session_gen);
+    enqueue_fn().await;
+    true
 }
 
 /// Save a provider-state change everywhere it goes, and report the local
-/// result on [`PROVIDER_STATE_SAVE_EVENT`].
-///
-/// The local stores are written now. The relay copy is the unified main
-/// preference blob (`nostr.blue/prefs`), queued through its own debounced
-/// save — which already coalesces rapid edits into one encrypt + publish,
-/// so the separate queue this used to keep is gone, and with it the
-/// standalone `nostr.blue/ai_credentials` event: from now on it is only
-/// read, as the migration fallback for a blob that carries no credentials.
-///
-/// The cache is written before the blob is queued because the blob snapshots
-/// the credentials from that cache.
-pub fn schedule_provider_state_save(state: AiProviderState) {
-    let session_gen = crate::stores::auth_store::session_generation();
+/// result on [`PROVIDER_STATE_SAVE_EVENT`], strictly gated on `session_gen`
+/// and the active account's scoped storage key so a superseded session can
+/// never write credentials into another account's storage or NIP-78 blob.
+pub fn schedule_provider_state_save_for_session(state: AiProviderState, session_gen: u64) {
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return;
+    }
+    let storage_key = active_storage_key();
     spawn_forever(async move {
-        let result = save_provider_state(&state).await;
-        if !crate::stores::auth_store::session_current(session_gen) {
-            return;
-        }
-        if let Err(e) = cache_provider_state(&state) {
-            log::warn!("schedule_provider_state_save: failed to cache: {e}");
-        }
-        emit_provider_state_save_event(state.clone(), result);
-        nostrblue_core::lifecycle::run_prefs_enqueue_main_hooks().await;
+        let _ = execute_scheduled_provider_state_save(
+            state,
+            storage_key,
+            session_gen,
+            |expected_gen, expected_key| {
+                crate::stores::auth_store::session_current(expected_gen)
+                    && active_storage_key() == expected_key
+            },
+            |key, st| async move { save_provider_state_for_key(&key, &st, session_gen).await },
+            |key, st| cache_provider_state_for_key(key, st, session_gen),
+            emit_provider_state_save_event,
+            nostrblue_core::lifecycle::run_prefs_enqueue_main_hooks,
+        )
+        .await;
     });
 }
 
-fn emit_provider_state_save_event(snapshot: AiProviderState, result: Result<(), String>) {
+/// Save a provider-state change for the current session.
+pub fn schedule_provider_state_save(state: AiProviderState) {
+    let session_gen = crate::stores::auth_store::session_generation();
+    schedule_provider_state_save_for_session(state, session_gen);
+}
+
+fn emit_provider_state_save_event(
+    snapshot: AiProviderState,
+    result: Result<(), String>,
+    session_gen: u64,
+) {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return;
+    }
     let event_id = PROVIDER_STATE_SAVE_EVENT_ID.fetch_add(1, Ordering::SeqCst) + 1;
     *PROVIDER_STATE_SAVE_EVENT.write() = Some(ProviderStateSaveEvent {
         event_id,
+        session_gen,
         snapshot,
         result,
     });
@@ -687,20 +851,9 @@ fn emit_provider_state_save_event(snapshot: AiProviderState, result: Result<(), 
 
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 mod web_db {
-    use super::{migrate_legacy_state, AiProviderState};
     use crate::stores::ai_web_db;
 
     const STATE_KEY: &str = "state";
-
-    /// The provider state as stored, in the shape an earlier version may
-    /// have left it.
-    pub(super) async fn load_state() -> Result<AiProviderState, String> {
-        let stored = ai_web_db::open("AI provider")
-            .await?
-            .get_json::<AiProviderState>(ai_web_db::STORE_SETTINGS, STATE_KEY)
-            .await?;
-        Ok(migrate_legacy_state(stored.unwrap_or_default()))
-    }
 
     pub(super) async fn clear_state() -> Result<(), String> {
         ai_web_db::open("AI provider")
@@ -710,76 +863,67 @@ mod web_db {
     }
 }
 
-/// Read the synchronously cached AI provider state from encrypted
-/// `secure_storage` (OS keyring on desktop, Android Keystore on mobile,
-/// WebCrypto IndexedDB vault on Web WASM), with one-time migration off legacy
-/// plaintext `platform::storage`.
-pub fn load_cached_provider_state() -> Option<AiProviderState> {
-    if let Some(json) = crate::platform::secure_storage::get_secret(STORAGE_KEY)
-        && let Ok(parsed) = serde_json::from_str::<AiProviderState>(&json)
-    {
-        return Some(migrate_legacy_state(parsed));
-    }
-    if let Ok(legacy) = storage::get::<AiProviderState>(STORAGE_KEY) {
-        let migrated = migrate_legacy_state(legacy);
-        if let Ok(json) = serde_json::to_string(&migrated)
-            && crate::platform::secure_storage::set_secret(STORAGE_KEY, &json).is_ok()
-            && crate::platform::secure_storage::is_distinct_from_plain_storage()
-        {
-            let _ = storage::delete(STORAGE_KEY);
+/// Read the synchronously cached AI provider state for a specific scoped key
+/// from encrypted `secure_storage`. Fails closed across accounts: never falls
+/// back to the legacy unscoped global key.
+fn load_cached_provider_state_for_key(storage_key: &str) -> Option<AiProviderState> {
+    match crate::platform::secure_storage::lookup_secret(storage_key) {
+        crate::platform::secure_storage::SecretLookup::Found(json) => {
+            serde_json::from_str::<AiProviderState>(&json)
+                .ok()
+                .map(migrate_legacy_state)
         }
-        return Some(migrated);
+        crate::platform::secure_storage::SecretLookup::NotFound
+        | crate::platform::secure_storage::SecretLookup::Error(_) => None,
     }
-    None
+}
+
+/// Read the synchronously cached AI provider state for the active account from
+/// encrypted `secure_storage` (`nostr_blue_ai_provider_state_{pubkey_hex}` or
+/// `nostr_blue_ai_provider_state_anonymous`).
+pub fn load_cached_provider_state() -> Option<AiProviderState> {
+    let storage_key = active_storage_key();
+    load_cached_provider_state_for_key(&storage_key)
 }
 
 pub async fn load_provider_state() -> Result<AiProviderState, String> {
-    let mut state = {
-        #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
-        {
-            if let Some(cached_state) = load_cached_provider_state() {
-                cached_state
-            } else {
-                // One-time migration from legacy unencrypted `ai_web_db` into
-                // the encrypted WebCrypto vault, purging the plaintext copy.
-                let legacy = web_db::load_state().await?;
-                if has_credentials(&legacy)
-                    && let Ok(json) = serde_json::to_string(&legacy)
-                    && crate::platform::secure_storage::set_secret_async(STORAGE_KEY, &json)
-                        .await
-                        .is_ok()
-                {
-                    let _ = web_db::clear_state().await;
-                }
-                legacy
-            }
-        }
+    let session_gen = crate::stores::auth_store::session_generation();
+    let storage_key = active_storage_key();
+    let mut state = load_cached_provider_state_for_key(&storage_key).unwrap_or_default();
 
-        #[cfg(not(all(target_arch = "wasm32", feature = "web", not(feature = "native"))))]
-        {
-            load_cached_provider_state().unwrap_or_default()
-        }
-    };
-
-    if let Some(relay_state) = pending_relay_state()
-        .lock()
-        .expect("relay state lock poisoned")
-        .take()
-    {
+    if let Some(relay_state) = take_pending_relay_state(session_gen, &storage_key) {
         log::info!("load_provider_state: merging relay state into local cache");
         state = relay_state;
-        let _ = cache_provider_state(&state);
+        let _ = cache_provider_state_for_key(&storage_key, &state, session_gen);
+    }
+
+    if !crate::stores::auth_store::session_current(session_gen)
+        || active_storage_key() != storage_key
+    {
+        return Ok(AiProviderState::default());
     }
 
     Ok(state)
 }
 
-pub async fn save_provider_state(state: &AiProviderState) -> Result<(), String> {
+async fn save_provider_state_for_key(
+    storage_key: &str,
+    state: &AiProviderState,
+    expected_session_gen: u64,
+) -> Result<(), String> {
+    if !crate::stores::auth_store::session_current(expected_session_gen)
+        || active_storage_key() != storage_key
+    {
+        return Err("Session changed before AI provider state could be saved".to_string());
+    }
     let json = serde_json::to_string(state)
         .map_err(|e| format!("Failed to serialize AI provider state: {e}"))?;
-    crate::platform::secure_storage::set_secret_async(STORAGE_KEY, &json).await?;
+    crate::platform::secure_storage::set_secret_async(storage_key, &json).await?;
+    if !crate::stores::auth_store::session_current(expected_session_gen) {
+        return Err("Session changed while saving AI provider state".to_string());
+    }
     if crate::platform::secure_storage::is_distinct_from_plain_storage() {
-        let _ = storage::delete(STORAGE_KEY);
+        let _ = storage::delete(storage_key);
     }
     #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
     {
@@ -789,14 +933,42 @@ pub async fn save_provider_state(state: &AiProviderState) -> Result<(), String> 
     Ok(())
 }
 
-pub fn cache_provider_state(state: &AiProviderState) -> Result<(), String> {
+pub async fn save_provider_state(state: &AiProviderState) -> Result<(), String> {
+    let session_gen = crate::stores::auth_store::session_generation();
+    let storage_key = active_storage_key();
+    save_provider_state_for_key(&storage_key, state, session_gen).await
+}
+
+fn cache_provider_state_for_key(
+    storage_key: &str,
+    state: &AiProviderState,
+    expected_session_gen: u64,
+) -> Result<(), String> {
+    if !crate::stores::auth_store::session_current(expected_session_gen)
+        || active_storage_key() != storage_key
+    {
+        return Err("Session changed before AI provider state could be cached".to_string());
+    }
     let json = serde_json::to_string(state)
         .map_err(|e| format!("Failed to serialize AI provider state: {e}"))?;
-    crate::platform::secure_storage::set_secret(STORAGE_KEY, &json)?;
+    crate::platform::secure_storage::set_secret(storage_key, &json)?;
     if crate::platform::secure_storage::is_distinct_from_plain_storage() {
-        let _ = storage::delete(STORAGE_KEY);
+        let _ = storage::delete(storage_key);
     }
     Ok(())
+}
+
+pub fn cache_provider_state_for_session(
+    state: &AiProviderState,
+    expected_session_gen: u64,
+) -> Result<(), String> {
+    let storage_key = active_storage_key();
+    cache_provider_state_for_key(&storage_key, state, expected_session_gen)
+}
+
+pub fn cache_provider_state(state: &AiProviderState) -> Result<(), String> {
+    let session_gen = crate::stores::auth_store::session_generation();
+    cache_provider_state_for_session(state, session_gen)
 }
 
 #[cfg(test)]
@@ -864,6 +1036,7 @@ mod tests {
             format!("{:#?}", state),
             format!("{:?}", ProviderStateSaveEvent {
                 event_id: 1,
+                session_gen: 1,
                 snapshot: state.clone(),
                 result: Ok(()),
             }),
@@ -1125,5 +1298,183 @@ mod tests {
         assert_eq!(routstr.authentication_label(), "API Key or Cashu Token");
         #[cfg(not(feature = "direct_digital_payments"))]
         assert_eq!(routstr.authentication_label(), "API Key");
+    }
+
+    #[test]
+    fn storage_key_is_strictly_scoped_per_pubkey() {
+        let pk_a = "aa".repeat(32);
+        let pk_b = "bb".repeat(32);
+        let key_a = storage_key_for_pubkey(Some(&pk_a));
+        let key_a_upper = storage_key_for_pubkey(Some(&pk_a.to_ascii_uppercase()));
+        let key_b = storage_key_for_pubkey(Some(&pk_b));
+        let key_anon = storage_key_for_pubkey(None);
+        let key_blank = storage_key_for_pubkey(Some("   "));
+
+        assert_eq!(key_a, format!("{STORAGE_KEY}_{pk_a}"));
+        assert_eq!(key_a, key_a_upper);
+        assert_eq!(key_b, format!("{STORAGE_KEY}_{pk_b}"));
+        assert_ne!(key_a, key_b);
+        assert_ne!(key_a, STORAGE_KEY);
+        assert_eq!(key_anon, format!("{STORAGE_KEY}_anonymous"));
+        assert_eq!(key_blank, key_anon);
+        assert_ne!(key_a, key_anon);
+
+        // npub normalizes to the same lowercase hex storage key.
+        let key_npub = storage_key_for_pubkey(Some(
+            "npub1xtscya34g58tk0z605fvr788k263gsu6cy9x0mhnm87echrgufzsevkk5s",
+        ));
+        assert_eq!(
+            key_npub,
+            format!("{STORAGE_KEY}_32e1827635450ebb3c5a7d12c1f8e7b2b514439ac10a67eef3d9fd9c5c68e245")
+        );
+    }
+
+    #[test]
+    fn scheduled_provider_state_save_aborts_when_session_changes_before_or_during_save() {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        struct YieldOnce(bool);
+        impl std::future::Future for YieldOnce {
+            type Output = ();
+            fn poll(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<()> {
+                if self.0 {
+                    std::task::Poll::Ready(())
+                } else {
+                    self.0 = true;
+                    std::task::Poll::Pending
+                }
+            }
+        }
+
+        let state = AiProviderState {
+            selected_provider_id: ROUTSTR_PROVIDER_ID.to_string(),
+            routstr_api_key: Some("sk-account-a-secret".to_string()),
+            ..Default::default()
+        };
+        let key_a = storage_key_for_pubkey(Some(&"aa".repeat(32)));
+
+        // Case 1: Session already superseded before save starts -> zero side effects.
+        let saved = Rc::new(Cell::new(false));
+        let cached = Rc::new(Cell::new(false));
+        let emitted = Rc::new(Cell::new(false));
+        let enqueued = Rc::new(Cell::new(false));
+        {
+            let saved_c = saved.clone();
+            let cached_c = cached.clone();
+            let emitted_c = emitted.clone();
+            let enqueued_c = enqueued.clone();
+            let fut = execute_scheduled_provider_state_save(
+                state.clone(),
+                key_a.clone(),
+                1,
+                |_, _| false,
+                move |_, _| {
+                    saved_c.set(true);
+                    async { Ok(()) }
+                },
+                move |_, _| {
+                    cached_c.set(true);
+                    Ok(())
+                },
+                move |_, _, _| emitted_c.set(true),
+                move || {
+                    enqueued_c.set(true);
+                    async {}
+                },
+            );
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            let mut fut = std::pin::pin!(fut);
+            assert_eq!(fut.as_mut().poll(&mut cx), std::task::Poll::Ready(false));
+        }
+        assert!(!saved.get());
+        assert!(!cached.get());
+        assert!(!emitted.get());
+        assert!(!enqueued.get());
+
+        // Case 2: Session changes mid-await during save -> aborts cache, event emit, and NIP-78 enqueue.
+        let active_gen = Rc::new(Cell::new(7u64));
+        let active_key = Rc::new(RefCell::new(key_a.clone()));
+        let cached = Rc::new(Cell::new(false));
+        let emitted = Rc::new(Cell::new(false));
+        let enqueued = Rc::new(Cell::new(false));
+        {
+            let active_gen_c = active_gen.clone();
+            let active_key_c = active_key.clone();
+            let cached_c = cached.clone();
+            let emitted_c = emitted.clone();
+            let enqueued_c = enqueued.clone();
+            let fut = execute_scheduled_provider_state_save(
+                state,
+                key_a,
+                7,
+                move |expected_gen, expected_key| {
+                    active_gen_c.get() == expected_gen && *active_key_c.borrow() == expected_key
+                },
+                |_, _| async {
+                    YieldOnce(false).await;
+                    Ok(())
+                },
+                move |_, _| {
+                    cached_c.set(true);
+                    Ok(())
+                },
+                move |_, _, _| emitted_c.set(true),
+                move || {
+                    enqueued_c.set(true);
+                    async {}
+                },
+            );
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            let mut fut = std::pin::pin!(fut);
+            assert_eq!(fut.as_mut().poll(&mut cx), std::task::Poll::Pending);
+
+            // Simulate in-place account switch from Account A -> Account B while save is suspended.
+            active_gen.set(8);
+            *active_key.borrow_mut() = storage_key_for_pubkey(Some(&"bb".repeat(32)));
+
+            assert_eq!(fut.as_mut().poll(&mut cx), std::task::Poll::Ready(false));
+        }
+        assert!(!cached.get(), "superseded save must not write local cache");
+        assert!(!emitted.get(), "superseded save must not emit save event");
+        assert!(!enqueued.get(), "superseded save must not enqueue NIP-78 publish");
+    }
+
+    #[test]
+    fn pending_relay_state_rejects_mismatched_session_or_account() {
+        let key_a = storage_key_for_pubkey(Some(&"aa".repeat(32)));
+        let key_b = storage_key_for_pubkey(Some(&"bb".repeat(32)));
+        let state_a = AiProviderState {
+            selected_provider_id: ROUTSTR_PROVIDER_ID.to_string(),
+            routstr_api_key: Some("sk-secret-a".to_string()),
+            ..Default::default()
+        };
+
+        *pending_relay_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(PendingRelayState {
+            session_gen: 10,
+            storage_key: key_a.clone(),
+            state: state_a.clone(),
+        });
+
+        // Wrong account key drops and refuses to hand over Account A's relay state.
+        assert_eq!(take_pending_relay_state(10, &key_b), None);
+
+        // Matching session_gen + account key succeeds once.
+        *pending_relay_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(PendingRelayState {
+            session_gen: 11,
+            storage_key: key_a.clone(),
+            state: state_a.clone(),
+        });
+        assert_eq!(take_pending_relay_state(11, &key_a), Some(state_a));
+        assert_eq!(take_pending_relay_state(11, &key_a), None);
     }
 }

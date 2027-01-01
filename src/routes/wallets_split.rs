@@ -152,15 +152,19 @@ pub fn WalletHub(
     uri: Option<String>,
 ) -> Element {
     rsx! {
-        LazyVerticalBoundary {
-            loader: WALLETS_LOADER,
-            args: WalletsChunkArgs::WalletHub {
-                asset,
-                wallet,
-                tab,
-                uri,
-            },
-            label: "Wallet".to_string(),
+        crate::components::PrivacyLockGate {
+            scope: crate::stores::privacy_lock::LockScope::Wallet,
+            label: Some("Wallet".to_string()),
+            LazyVerticalBoundary {
+                loader: WALLETS_LOADER,
+                args: WalletsChunkArgs::WalletHub {
+                    asset,
+                    wallet,
+                    tab,
+                    uri,
+                },
+                label: "Wallet".to_string(),
+            }
         }
     }
 }

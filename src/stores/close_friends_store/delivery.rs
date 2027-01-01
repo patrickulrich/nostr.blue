@@ -102,6 +102,19 @@ pub struct PublishCloseFriendsStoryParams {
     pub content_warning: Option<String>,
 }
 
+/// Enforce strict 12-byte (96-bit / 24-hex-char) AES-GCM nonces on all outgoing
+/// Close Friends media encryptions (NIST SP 800-38D standard).
+fn verify_strict_12byte_nonce(nonce_hex: &str) -> Result<(), String> {
+    if nonce_hex.len() == 24 && nonce_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Close Friends media encryption requires a 12-byte (24 hex char) AES-GCM nonce, got {} chars",
+            nonce_hex.len()
+        ))
+    }
+}
+
 async fn encrypt_and_upload_media(
     payload: &CloseFriendsMediaPayload,
 ) -> Result<nostr::event::Tag, String> {
@@ -127,8 +140,9 @@ async fn encrypt_and_upload_media(
         .and_then(|(w, h)| u32::try_from(w).ok().zip(u32::try_from(h).ok()))
         .or(payload.dim_hint);
 
-    // 3. Encrypt with fresh AES-256-GCM key + 12-byte nonce.
+    // 3. Encrypt with fresh AES-256-GCM key + strict 12-byte nonce.
     let encrypted = encrypt_nip17_file(&stripped)?;
+    verify_strict_12byte_nonce(&encrypted.decryption_nonce_hex)?;
 
     // 4. Upload ciphertext with ephemeral throw-away Blossom auth (fail-closed).
     let blob_url =
@@ -138,6 +152,7 @@ async fn encrypt_and_upload_media(
     let preview_uploaded = if let Some(ref preview_raw) = payload.preview_bytes {
         let preview_stripped = strip_media_metadata(preview_raw, "application/octet-stream");
         let preview_enc = encrypt_nip17_file(&preview_stripped)?;
+        verify_strict_12byte_nonce(&preview_enc.decryption_nonce_hex)?;
         let preview_url =
             blossom_store::upload_encrypted_blob_ephemeral(preview_enc.ciphertext.clone(), None)
                 .await?;
@@ -218,6 +233,9 @@ where
         total,
     });
 
+    // `signer::gift_wrap` automatically propagates `["expiration", "<ts>"]` from
+    // expiring Close Friends story rumors onto each outer `kind:1059` wrap
+    // (with privacy-preserving jitter/bucketing) so relays prune ephemeral wraps.
     for &recipient_pk in recipients {
         let target_relays = recipient_inbox_or_read_relays(client, recipient_pk).await;
         if target_relays.is_empty() {
@@ -495,4 +513,89 @@ pub async fn send_private_comment(post: &PhotoPost, content: &str) -> Result<(),
     let recipients = interaction_targets(post, our_pk);
     let _ = deliver_rumor_to_recipients(&client, our_pk, &recipients, &rumor, |_| {}).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::prelude::Keys;
+
+    #[test]
+    fn enforces_strict_12byte_aes_gcm_nonce() {
+        let enc = encrypt_nip17_file(b"close friends photo payload").expect("encrypts");
+        assert!(verify_strict_12byte_nonce(&enc.decryption_nonce_hex).is_ok());
+        assert_eq!(enc.decryption_nonce_hex.len(), 24);
+        // Reject legacy 16-byte (32-hex) or malformed nonces on outgoing encryption.
+        assert!(verify_strict_12byte_nonce(&"ab".repeat(16)).is_err());
+        assert!(verify_strict_12byte_nonce("short").is_err());
+        assert!(verify_strict_12byte_nonce(&"zz".repeat(12)).is_err());
+    }
+
+    #[tokio::test]
+    async fn wrapping_close_friends_story_propagates_expiration_to_outer_gift_wrap() {
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let enc = encrypt_nip17_file(b"ephemeral story").expect("encrypts");
+        let imeta = build_encrypted_imeta_tag(&EncryptedImetaBuild {
+            url: "https://blossom.example/storyblob",
+            mime: "image/jpeg",
+            encrypted: &enc,
+            dim: Some((1080, 1920)),
+            blurhash: None,
+            thumbhash: None,
+            alt: None,
+            preview: None,
+        });
+        let now_secs = 1_750_000_000u64;
+        let expires_at = now_secs + STORY_WINDOW_SECS;
+        let story_rumor = build_close_friends_story_rumor(CloseFriendsStoryRumorParams {
+            author: alice.public_key(),
+            created_at: Timestamp::from_secs(now_secs),
+            expires_at: Timestamp::from_secs(expires_at),
+            is_video: false,
+            caption: "Tonight".to_string(),
+            imeta_tag: imeta.clone(),
+            overlays: vec![],
+            recipients: vec![bob.public_key()],
+            hashtags: vec![],
+            content_warning: None,
+        });
+
+        let wrap = signer::gift_wrap(&alice, bob.public_key(), story_rumor)
+            .await
+            .expect("wraps story");
+        assert_eq!(wrap.kind, nostr::event::Kind::GiftWrap);
+        let outer_exp = wrap
+            .tags
+            .iter()
+            .find(|t| t.kind() == "expiration")
+            .and_then(|t| t.content())
+            .and_then(|s| s.parse::<u64>().ok())
+            .expect("outer kind:1059 story wrap must carry expiration tag");
+        assert!(
+            outer_exp >= expires_at,
+            "outer wrap expiration ({outer_exp}) must not expire before the story ({expires_at})"
+        );
+
+        // Non-expiring Close Friends photo rumors must not attach an outer expiration tag.
+        let photo_rumor = build_close_friends_photo_rumor(CloseFriendsPhotoRumorParams {
+            author: alice.public_key(),
+            created_at: Timestamp::from_secs(now_secs),
+            caption: "Keep forever".to_string(),
+            title: None,
+            imeta_tags: vec![imeta],
+            recipients: vec![bob.public_key()],
+            hashtags: vec![],
+            location: None,
+            geohash: None,
+            content_warning: None,
+        });
+        let photo_wrap = signer::gift_wrap(&alice, bob.public_key(), photo_rumor)
+            .await
+            .expect("wraps photo");
+        assert!(
+            !photo_wrap.tags.iter().any(|t| t.kind() == "expiration"),
+            "non-expiring photo wrap should not carry an expiration tag"
+        );
+    }
 }

@@ -8,7 +8,7 @@ pub use nostrblue_core::utils::nips_registry::registry::*;
 
 use dioxus::prelude::*;
 
-/// External bundled directory containing the 157 per-spec markdown/AsciiDoc files.
+/// External bundled directory containing the 165 per-spec markdown/AsciiDoc files.
 /// Keeps ~1 MiB of documentation out of the compiled WASM `.rodata` section while
 /// working across web (`fetch`), desktop (bundle fs), and Android (`AssetManager`).
 static NIPS_DOCS_DIR: Asset = asset!("/assets/docs/nips");
@@ -49,7 +49,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(referenced.len(), 157, "expected 157 spec markdown files");
+        assert_eq!(referenced.len(), 165, "expected 165 spec markdown files");
 
         let mut on_disk = HashSet::new();
         for entry in std::fs::read_dir(&docs_dir).expect("read assets/docs/nips") {

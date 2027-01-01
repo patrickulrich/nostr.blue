@@ -188,6 +188,15 @@ impl DynamicFeedRules {
 
     /// Construct rules from a user-authored [`FeedDefinition`].
     pub fn from_definition(def: &FeedDefinition) -> Self {
+        Self::from_definition_and_hashtags(def, def.collected_hashtags())
+    }
+
+    /// Construct rules from a user-authored [`FeedDefinition`] using live-resolved
+    /// hashtags (e.g. from NIP-51 `kind:10015`/`30015` Interest Lists/Sets).
+    pub fn from_definition_and_hashtags(
+        def: &FeedDefinition,
+        resolved_hashtags: Vec<String>,
+    ) -> Self {
         let excluded_authors = def
             .excluded_authors
             .iter()
@@ -204,10 +213,17 @@ impl DynamicFeedRules {
         } else {
             RepliesMode::TopLevelOnly
         };
+        let mut required_hashtags = Vec::new();
+        for raw in resolved_hashtags {
+            let norm = raw.trim().trim_start_matches('#').to_lowercase();
+            if !norm.is_empty() && !required_hashtags.contains(&norm) {
+                required_hashtags.push(norm);
+            }
+        }
         Self {
             replies,
             content_types: def.content_types,
-            required_hashtags: def.collected_hashtags(),
+            required_hashtags,
             excluded_authors,
             excluded_keywords,
             wot_only: def.wot_only,
@@ -656,5 +672,45 @@ mod tests {
         assert!(classify_event_dynamic(&spam_ev, &rules).is_none());
         assert!(classify_event_dynamic(&wrong_tag, &rules).is_none());
         assert!(classify_event_dynamic(&good_ev, &rules).is_some());
+    }
+
+    #[test]
+    fn dynamic_rules_with_live_resolved_interest_set_hashtags_retain_newly_added_tags() {
+        let author = Keys::generate();
+        let new_tag_ev = EventBuilder::new(Kind::TextNote, "live interest set update #nostr")
+            .tag(Tag::hashtag("nostr"))
+            .finalize(&author)
+            .unwrap();
+        let unrelated_ev = EventBuilder::new(Kind::TextNote, "unrelated #cooking")
+            .tag(Tag::hashtag("cooking"))
+            .finalize(&author)
+            .unwrap();
+
+        let def = FeedDefinition {
+            id: "interest-feed".to_string(),
+            name: "Tech".to_string(),
+            sources: vec![crate::feeds::definition::FeedSource::InterestSet {
+                identifier: "tech".to_string(),
+                name: "Tech".to_string(),
+                hashtags: vec!["rust".to_string()],
+            }],
+            ..FeedDefinition::default()
+        };
+
+        // Stale snapshot alone only knows about "rust" and drops "#nostr".
+        let stale_rules = DynamicFeedRules::from_definition(&def);
+        assert!(classify_event_dynamic(&new_tag_ev, &stale_rules).is_none());
+
+        // Live-resolved hashtags include the newly added "nostr" tag and retain the post.
+        let live_rules = DynamicFeedRules::from_definition_and_hashtags(
+            &def,
+            vec!["rust".to_string(), "#Nostr".to_string()],
+        );
+        let kept = classify_events_dynamic(
+            vec![new_tag_ev.clone(), unrelated_ev],
+            &live_rules,
+        );
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].event().id, new_tag_ev.id);
     }
 }

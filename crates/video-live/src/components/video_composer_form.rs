@@ -4,14 +4,16 @@
 //! - Automatic client-side metadata extraction (`dim`, `duration`, `blurhash`, `thumbhash`)
 //! - Automatic cover poster frame capture & Blossom upload + interactive
 //!   "Use current video frame" picker
-//! - Stateful orientation-kind mismatch guard (`34235` Landscape vs `34236` Portrait)
-//!   allowing 1-click kind switching without losing form inputs
+//! - Stateful orientation-kind mismatch guard (`21` Landscape vs `22` Portrait,
+//!   or opt-in addressable `34235`/`34236`) allowing 1-click kind switching
+//!   without losing form inputs
+//! - Optional NIP-71 `segment` chapter editor + opt-in Editable/Addressable toggle
 //! - NIP-92 `imeta` alt-text, `MentionAutocomplete` description, `ComposerTagChips`,
 //!   and `NostrPublishOptionsBar` with live `imeta` / `duration` / `published_at` previews
 
 use crate::components::icons::{
-    AlertTriangleIcon, CameraIcon, ClockIcon, FilmIcon, PlusIcon, SparklesIcon, SpinnerIcon,
-    TrashIcon, VideoIcon,
+    AlertTriangleIcon, CameraIcon, ClockIcon, FilmIcon, ListIcon, PlusIcon, SparklesIcon,
+    SpinnerIcon, TrashIcon, VideoIcon,
 };
 use crate::components::toast::show_queued_toast;
 use crate::components::{
@@ -22,9 +24,13 @@ use crate::hooks::{calculate_multi_hash, use_stale_guard, use_unsaved_changes};
 use crate::platform::dom::extract_video_upload_metadata_script;
 use crate::stores::media::{blossom_store, imeta};
 use crate::stores::nostr_client::{self, HAS_SIGNER};
-use crate::utils::video_kinds::format_video_duration;
+use crate::utils::video_kinds::{
+    format_segment_timestamp, format_video_duration, parse_segment_timestamp, VideoSegment,
+    VIDEO_HORIZONTAL, VIDEO_HORIZONTAL_ADDR, VIDEO_VERTICAL, VIDEO_VERTICAL_ADDR,
+};
 use base64::Engine as _;
 use dioxus::prelude::*;
+use nostrblue_protocol::CompactSortExt;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use serde::Deserialize;
 
@@ -41,6 +47,87 @@ struct ExtractedVideoMeta {
     duration: Option<f64>,
     #[serde(default)]
     poster_base64: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChapterDraft {
+    id: u64,
+    start: String,
+    end: String,
+    title: String,
+}
+
+fn parse_chapter_drafts(drafts: &[ChapterDraft]) -> Result<Vec<VideoSegment>, String> {
+    let mut out = Vec::new();
+    for (idx, row) in drafts.iter().enumerate() {
+        let start_trim = row.start.trim();
+        let end_trim = row.end.trim();
+        let title_trim = row.title.trim();
+        if start_trim.is_empty() && end_trim.is_empty() && title_trim.is_empty() {
+            continue;
+        }
+        if title_trim.is_empty() {
+            return Err(format!("Chapter {} needs a title", idx + 1));
+        }
+        let start_secs = parse_segment_timestamp(start_trim).ok_or_else(|| {
+            format!(
+                "Chapter {} has an invalid start time '{}' (use MM:SS or HH:MM:SS.sss)",
+                idx + 1,
+                start_trim
+            )
+        })?;
+        let end_secs = parse_segment_timestamp(end_trim).ok_or_else(|| {
+            format!(
+                "Chapter {} has an invalid end time '{}' (use MM:SS or HH:MM:SS.sss)",
+                idx + 1,
+                end_trim
+            )
+        })?;
+        if end_secs < start_secs {
+            return Err(format!(
+                "Chapter {} end time must be at or after its start time",
+                idx + 1
+            ));
+        }
+        out.push(VideoSegment {
+            start_secs,
+            end_secs,
+            title: title_trim.to_string(),
+            thumbnail: None,
+        });
+    }
+    out.sort_compact_by(|a, b| {
+        a.start_secs
+            .total_cmp(&b.start_secs)
+            .then_with(|| a.end_secs.total_cmp(&b.end_secs))
+    });
+    Ok(out)
+}
+
+fn preview_chapter_segments(drafts: &[ChapterDraft]) -> Vec<VideoSegment> {
+    let mut out: Vec<VideoSegment> = drafts
+        .iter()
+        .filter_map(|row| {
+            let title = row.title.trim();
+            if title.is_empty() {
+                return None;
+            }
+            let start_secs = parse_segment_timestamp(&row.start)?;
+            let end_secs = parse_segment_timestamp(&row.end)?;
+            (end_secs >= start_secs).then(|| VideoSegment {
+                start_secs,
+                end_secs,
+                title: title.to_string(),
+                thumbnail: None,
+            })
+        })
+        .collect();
+    out.sort_compact_by(|a, b| {
+        a.start_secs
+            .total_cmp(&b.start_secs)
+            .then_with(|| a.end_secs.total_cmp(&b.end_secs))
+    });
+    out
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -83,17 +170,21 @@ impl VideoKind {
         }
     }
 
-    fn subtitle(self) -> &'static str {
-        match self {
-            Self::Video => "NIP-71 · Kind 34235 · Landscape video",
-            Self::Short => "NIP-71 · Kind 34236 · Portrait 9:16 vert",
+    fn subtitle(self, addressable: bool) -> &'static str {
+        match (self, addressable) {
+            (Self::Video, false) => "NIP-71 · Kind 21 · Landscape video",
+            (Self::Short, false) => "NIP-71 · Kind 22 · Portrait 9:16 vert",
+            (Self::Video, true) => "NIP-71 · Kind 34235 · Editable landscape video",
+            (Self::Short, true) => "NIP-71 · Kind 34236 · Editable portrait 9:16 vert",
         }
     }
 
-    fn event_kind(self) -> u16 {
-        match self {
-            Self::Video => 34235,
-            Self::Short => 34236,
+    fn event_kind(self, addressable: bool) -> u16 {
+        match (self, addressable) {
+            (Self::Video, false) => VIDEO_HORIZONTAL,
+            (Self::Short, false) => VIDEO_VERTICAL,
+            (Self::Video, true) => VIDEO_HORIZONTAL_ADDR,
+            (Self::Short, true) => VIDEO_VERTICAL_ADDR,
         }
     }
 
@@ -152,7 +243,8 @@ impl VideoKind {
     }
 }
 
-/// The video composer. `portrait` initializes as a Vert (kind 34236), landscape as a Video (kind 34235).
+/// The video composer. Defaults to standard NIP-71 regular kinds (`21` landscape, `22` vertical),
+/// with an opt-in toggle for legacy addressable kinds (`34235` / `34236`).
 #[component]
 pub fn VideoComposerForm(portrait: bool) -> Element {
     let navigator = navigator();
@@ -185,6 +277,9 @@ pub fn VideoComposerForm(portrait: bool) -> Element {
     let mut video_alt = use_signal(String::new);
     let mut thumbnail_url = use_signal(String::new);
     let hashtags = use_signal(Vec::<String>::new);
+    let mut addressable = use_signal(|| false);
+    let mut chapters = use_signal(Vec::<ChapterDraft>::new);
+    let mut next_chapter_id = use_signal(|| 1u64);
     let nostr_opts = use_signal(NostrOptionsState::default);
     let mut show_video_uploader = use_signal(|| true);
     let mut show_thumbnail_uploader = use_signal(|| false);
@@ -205,10 +300,18 @@ pub fn VideoComposerForm(portrait: bool) -> Element {
 
     let kind = *active_kind.read();
     let is_portrait = kind.is_portrait();
+    let is_addressable = *addressable.read();
 
     let content_hash = use_memo(move || {
         let video = video_url.read().clone().unwrap_or_default();
         let tags_str = hashtags.read().join(",");
+        let chapters_str = chapters
+            .read()
+            .iter()
+            .map(|c| format!("{}|{}|{}", c.start, c.end, c.title))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let addr_flag = if *addressable.read() { "1" } else { "0" };
         calculate_multi_hash(&[
             &title.read(),
             &description.read(),
@@ -216,6 +319,8 @@ pub fn VideoComposerForm(portrait: bool) -> Element {
             &video_alt.read(),
             &thumbnail_url.read(),
             &tags_str,
+            &chapters_str,
+            addr_flag,
         ])
     });
     let unsaved = use_unsaved_changes(content_hash);
@@ -398,8 +503,16 @@ pub fn VideoComposerForm(portrait: bool) -> Element {
         if !can_publish {
             return;
         }
+        let parsed_segments = match parse_chapter_drafts(&chapters.read()) {
+            Ok(segs) => segs,
+            Err(msg) => {
+                error_message.set(Some(msg));
+                return;
+            }
+        };
         let publish_kind = *active_kind.peek();
         let publish_portrait = publish_kind.is_portrait();
+        let publish_addressable = *addressable.peek();
         let title_val = title.read().trim().to_string();
         let description_val = description.read().clone();
         let video_url_val = video_url.read().clone().unwrap_or_default();
@@ -430,6 +543,8 @@ pub fn VideoComposerForm(portrait: bool) -> Element {
                 thumbnail_url_val,
                 tags_vec,
                 publish_portrait,
+                publish_addressable,
+                parsed_segments,
                 opts,
             )
             .await
@@ -461,14 +576,16 @@ pub fn VideoComposerForm(portrait: bool) -> Element {
     // Orientation-kind mismatch detection (strict aspect ratio check).
     let mismatch_suggestion: Option<(VideoKind, String)> = dim_val.and_then(|(w, h)| {
         if kind == VideoKind::Short && w > h {
+            let target_kind = VideoKind::Video.event_kind(is_addressable);
             Some((
                 VideoKind::Video,
-                format!("This video is landscape ({w}×{h}). Switch to Landscape Video (Kind 34235)?"),
+                format!("This video is landscape ({w}×{h}). Switch to Landscape Video (Kind {target_kind})?"),
             ))
         } else if kind == VideoKind::Video && h > w {
+            let target_kind = VideoKind::Short.event_kind(is_addressable);
             Some((
                 VideoKind::Short,
-                format!("This video is vertical ({w}×{h}). Switch to Portrait Vert (Kind 34236)?"),
+                format!("This video is vertical ({w}×{h}). Switch to Portrait Vert (Kind {target_kind})?"),
             ))
         } else {
             None
@@ -478,8 +595,16 @@ pub fn VideoComposerForm(portrait: bool) -> Element {
     let preview_tags: Vec<Vec<String>> = {
         let mut t = Vec::new();
         let title_trim = title.read().trim().to_string();
+        if is_addressable {
+            let slug = if title_trim.is_empty() {
+                "video".to_string()
+            } else {
+                crate::utils::slugify(&title_trim)
+            };
+            t.push(vec!["d".to_string(), format!("{slug}-<timestamp>")]);
+        }
         if !title_trim.is_empty() {
-            t.push(vec!["title".to_string(), title_trim]);
+            t.push(vec!["title".to_string(), title_trim.clone()]);
         }
         t.push(vec![
             "published_at".to_string(),
@@ -488,6 +613,13 @@ pub fn VideoComposerForm(portrait: bool) -> Element {
         if let Some(d) = dur_val {
             t.push(vec!["duration".to_string(), format!("{}", d.round() as u64)]);
         }
+        let alt_prefix = if is_portrait { "Short video" } else { "Video" };
+        let alt_summary = if title_trim.is_empty() {
+            alt_prefix.to_string()
+        } else {
+            format!("{alt_prefix}: {title_trim}")
+        };
+        t.push(vec!["alt".to_string(), alt_summary]);
         if let Some(ref url) = *video_url.read() {
             let mut imeta_tag = vec!["imeta".to_string()];
             if let Some(mut fields) = imeta::peek_imeta_fields_for(url) {
@@ -522,6 +654,9 @@ pub fn VideoComposerForm(portrait: bool) -> Element {
             }
             t.push(imeta_tag);
         }
+        for seg in preview_chapter_segments(&chapters.read()) {
+            t.push(seg.to_tag().as_slice().to_vec());
+        }
         for tag in hashtags.read().iter() {
             t.push(vec!["t".to_string(), tag.clone()]);
         }
@@ -533,7 +668,7 @@ pub fn VideoComposerForm(portrait: bool) -> Element {
             action_icon: Some(kind.action_icon()),
             action_accent: Some(kind.action_accent()),
             title: kind.heading().to_string(),
-            subtitle: Some(kind.subtitle().to_string()),
+            subtitle: Some(kind.subtitle(is_addressable).to_string()),
             width: ComposerWidth::Standard,
             back_route: Some(kind.back_route()),
             submit_label: if is_portrait { "Publish Vert".to_string() } else { "Publish Video".to_string() },
@@ -767,15 +902,195 @@ pub fn VideoComposerForm(portrait: bool) -> Element {
             }
 
             ComposerCard {
+                title: Some("Chapters (optional)".to_string()),
+                description: Some(
+                    "Add clickable timeline chapter markers (NIP-71 segment tags). Use MM:SS or HH:MM:SS.sss timestamps."
+                        .to_string(),
+                ),
+                div { class: "space-y-2.5",
+                    for (idx, row) in chapters.read().iter().enumerate() {
+                        {
+                            let row_id = row.id;
+                            let start_val = row.start.clone();
+                            let end_val = row.end.clone();
+                            let title_val = row.title.clone();
+                            rsx! {
+                                div {
+                                    key: "ch-{row_id}",
+                                    class: "grid grid-cols-1 sm:grid-cols-[120px_120px_1fr_auto] gap-2 items-center",
+                                    input {
+                                        r#type: "text",
+                                        disabled: *is_publishing.read(),
+                                        value: "{start_val}",
+                                        placeholder: "00:00:00.000",
+                                        aria_label: "Chapter {idx + 1} start time",
+                                        class: "w-full px-2.5 py-2 text-xs font-mono tabular-nums bg-background border border-border rounded-xl focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                                        oninput: move |e| {
+                                            if let Some(slot) = chapters.write().iter_mut().find(|c| c.id == row_id) {
+                                                slot.start = e.value();
+                                            }
+                                        },
+                                    }
+                                    input {
+                                        r#type: "text",
+                                        disabled: *is_publishing.read(),
+                                        value: "{end_val}",
+                                        placeholder: "00:01:00.000",
+                                        aria_label: "Chapter {idx + 1} end time",
+                                        class: "w-full px-2.5 py-2 text-xs font-mono tabular-nums bg-background border border-border rounded-xl focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                                        oninput: move |e| {
+                                            if let Some(slot) = chapters.write().iter_mut().find(|c| c.id == row_id) {
+                                                slot.end = e.value();
+                                            }
+                                        },
+                                    }
+                                    input {
+                                        r#type: "text",
+                                        disabled: *is_publishing.read(),
+                                        value: "{title_val}",
+                                        placeholder: "Chapter title (e.g. Intro, Demo)",
+                                        aria_label: "Chapter {idx + 1} title",
+                                        class: "w-full px-3 py-2 text-xs bg-background border border-border rounded-xl focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                                        oninput: move |e| {
+                                            if let Some(slot) = chapters.write().iter_mut().find(|c| c.id == row_id) {
+                                                slot.title = e.value();
+                                            }
+                                        },
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        disabled: *is_publishing.read(),
+                                        title: "Remove chapter",
+                                        aria_label: "Remove chapter {idx + 1}",
+                                        class: "p-2 rounded-xl text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer justify-self-end",
+                                        onclick: move |_| {
+                                            chapters.write().retain(|c| c.id != row_id);
+                                        },
+                                        TrashIcon { class: "w-4 h-4".to_string() }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        disabled: *is_publishing.read(),
+                        class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-muted hover:bg-accent text-foreground transition cursor-pointer",
+                        onclick: move |_| {
+                            let id = {
+                                let mut cur = next_chapter_id.write();
+                                let val = *cur;
+                                *cur += 1;
+                                val
+                            };
+                            let default_start = chapters
+                                .peek()
+                                .last()
+                                .map(|c| c.end.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "00:00:00.000".to_string());
+                            let default_end = (*extracted_duration.peek())
+                                .map(format_segment_timestamp)
+                                .unwrap_or_default();
+                            chapters.write().push(ChapterDraft {
+                                id,
+                                start: default_start,
+                                end: default_end,
+                                title: String::new(),
+                            });
+                        },
+                        ListIcon { class: "w-3.5 h-3.5".to_string() }
+                        "Add chapter"
+                    }
+                }
+            }
+
+            ComposerCard {
                 title: Some("Nostr Publishing Options".to_string()),
+                // Opt-in Editable / Addressable (Kind 34235 / 34236) toggle (default OFF -> Kind 21 / 22)
+                label { class: "flex items-start justify-between gap-3 p-3 rounded-xl bg-muted/50 border border-border/70 cursor-pointer",
+                    div { class: "space-y-0.5 min-w-0",
+                        div { class: "flex items-center gap-2 flex-wrap",
+                            span { class: "text-sm font-medium text-foreground",
+                                "Editable / Addressable (34235/34236)"
+                            }
+                            span { class: "px-2 py-0.5 rounded-full bg-background border border-border text-[11px] font-mono text-muted-foreground tabular-nums",
+                                "Kind {kind.event_kind(is_addressable)}"
+                            }
+                        }
+                        p { class: "text-xs text-muted-foreground",
+                            "Off publishes standard NIP-71 Kind 21/22. Enable to publish a legacy addressable event with a d-tag so metadata can be replaced later."
+                        }
+                    }
+                    input {
+                        r#type: "checkbox",
+                        disabled: *is_publishing.read(),
+                        checked: is_addressable,
+                        class: "mt-1 h-4 w-4 accent-primary rounded cursor-pointer shrink-0",
+                        onchange: move |e| addressable.set(e.checked()),
+                    }
+                }
+
                 NostrPublishOptionsBar {
                     state: nostr_opts,
                     caps: NostrOptionsCaps::MEDIA,
-                    event_kind: kind.event_kind(),
+                    event_kind: kind.event_kind(is_addressable),
                     preview_tags,
                     disabled: *is_publishing.read(),
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chapter_drafts_parse_sort_and_validate() {
+        let drafts = vec![
+            ChapterDraft {
+                id: 1,
+                start: "00:01:00.000".to_string(),
+                end: "02:30".to_string(),
+                title: "Main".to_string(),
+            },
+            ChapterDraft {
+                id: 2,
+                start: " ".to_string(),
+                end: "".to_string(),
+                title: "".to_string(),
+            },
+            ChapterDraft {
+                id: 3,
+                start: "0:00".to_string(),
+                end: "1:00".to_string(),
+                title: "Intro".to_string(),
+            },
+        ];
+        let segs = parse_chapter_drafts(&drafts).expect("parses");
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].title, "Intro");
+        assert_eq!(segs[0].start_secs, 0.0);
+        assert_eq!(segs[1].title, "Main");
+        assert_eq!(segs[1].start_secs, 60.0);
+        assert_eq!(segs[1].end_secs, 150.0);
+
+        let inverted = vec![ChapterDraft {
+            id: 4,
+            start: "02:00".to_string(),
+            end: "01:00".to_string(),
+            title: "Bad".to_string(),
+        }];
+        assert!(parse_chapter_drafts(&inverted).is_err());
+
+        let missing_title = vec![ChapterDraft {
+            id: 5,
+            start: "00:00".to_string(),
+            end: "00:30".to_string(),
+            title: "   ".to_string(),
+        }];
+        assert!(parse_chapter_drafts(&missing_title).is_err());
     }
 }

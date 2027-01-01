@@ -14,8 +14,8 @@
 use nostrblue_protocol::CompactSortExt;
 use super::codec::{
     build_order_message_wire_parts, canonical_payment_medium, canonicalize_shipping_coord,
-    compute_authoritative_seller_total, has_oversized_commerce_ext_tag, is_bolt11_string,
-    is_placeholder_payment_reference, is_valid_scruplepay_settled_proof,
+    compute_authoritative_seller_total, has_oversized_commerce_ext_tag, has_v2_event_order_tags,
+    is_bolt11_string, is_placeholder_payment_reference, is_valid_scruplepay_settled_proof,
     looks_like_payment_request_reference, order_verify_mutex, parse_order_message_from_rumor,
     validate_type2_bolt11_invoice, verify_incoming_seller_payment, OrderMessageContent,
     SellerPriceError, SellerTotalBreakdown, SellerTotalContext,
@@ -41,6 +41,145 @@ use nostrblue_protocol::nip99_commerce::{
 /// do not race while `PROCESSED_ORDER_EVENTS` waits for durable persistence to succeed.
 static IN_FLIGHT_ORDER_WRAPS: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
+
+/// Seller-side organizer fee verification & proof record keyed by composite order key.
+/// Deterministically recomputed whenever persisted order rumors are projected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SellerOrganizerFeeRecord {
+    pub expected_sats: u64,
+    pub reported_sats: Option<u64>,
+    pub proof: Option<String>,
+    pub verified: bool,
+    pub warning: Option<String>,
+}
+
+static SELLER_ORGANIZER_FEE_RECORDS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, SellerOrganizerFeeRecord>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Look up the seller-side organizer fee verification record for `order`, if any.
+pub fn get_order_organizer_fee_record(order: &ShopOrder) -> Option<SellerOrganizerFeeRecord> {
+    let key = composite_order_key_for_order(order);
+    SELLER_ORGANIZER_FEE_RECORDS
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&key).cloned())
+}
+
+fn record_seller_organizer_fee(order_key: &str, record: SellerOrganizerFeeRecord) {
+    if let Ok(mut map) = SELLER_ORGANIZER_FEE_RECORDS.lock() {
+        map.insert(order_key.to_string(), record);
+    }
+}
+
+/// Returns `true` if `proof` matches a structured Lightning settlement proof format
+/// emitted for organizer fees (64-hex preimage, or `nwc_settled:`/`spark_settled:`/
+/// `manual_settled:` followed by a 64-hex payment hash).
+pub(super) fn is_valid_organizer_fee_proof_format(proof: &str) -> bool {
+    let trimmed = proof.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    if let Some(hash) = trimmed
+        .strip_prefix("nwc_settled:")
+        .or_else(|| trimmed.strip_prefix("spark_settled:"))
+        .or_else(|| trimmed.strip_prefix("manual_settled:"))
+    {
+        return hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
+}
+
+/// Outcome of seller-side organizer fee verification against the Event Market roster.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SellerOrganizerFeeCheck {
+    NotRequired,
+    Verified {
+        expected_sats: u64,
+        reported_sats: u64,
+        proof: String,
+    },
+    Unverified {
+        expected_sats: u64,
+        reason: String,
+    },
+}
+
+/// Verify buyer-reported `organizer_fee_sats` and `organizer_fee_proof` against the
+/// Event Market roster's fee terms at `order_created_at` (failing closed on malformed
+/// fee metadata, future-dated rosters, expired active fees, underpayment, or invalid proof).
+pub(super) fn verify_seller_organizer_fee(
+    order_subtotal_sats: u64,
+    roster: &nostrblue_protocol::nip99_commerce::EventMarketRoster,
+    order_created_at: u64,
+    claimed_fee_sats: Option<u64>,
+    claimed_fee_proof: Option<&str>,
+) -> SellerOrganizerFeeCheck {
+    let expected = match nostrblue_protocol::nip99_commerce::calculate_organizer_fee_sats_for_roster_at(
+        order_subtotal_sats,
+        roster,
+        order_created_at,
+    ) {
+        Ok(sats) => sats,
+        Err(reason) => {
+            return SellerOrganizerFeeCheck::Unverified {
+                expected_sats: 0,
+                reason,
+            };
+        }
+    };
+    if expected == 0 {
+        if roster
+            .organizer_fee
+            .as_ref()
+            .is_some_and(|f| f.is_active() && f.is_expired_at(order_created_at))
+        {
+            return SellerOrganizerFeeCheck::Unverified {
+                expected_sats: 0,
+                reason: "Event Market organizer fee terms expired before order creation".into(),
+            };
+        }
+        return SellerOrganizerFeeCheck::NotRequired;
+    }
+    let Some(reported) = claimed_fee_sats else {
+        return SellerOrganizerFeeCheck::Unverified {
+            expected_sats: expected,
+            reason: format!("Missing required Event Market organizer fee ({expected} sats)"),
+        };
+    };
+    if reported < expected {
+        return SellerOrganizerFeeCheck::Unverified {
+            expected_sats: expected,
+            reason: format!(
+                "Buyer reported organizer fee {reported} sats, below required {expected} sats"
+            ),
+        };
+    }
+    let Some(proof) = claimed_fee_proof.map(str::trim).filter(|s| !s.is_empty()) else {
+        return SellerOrganizerFeeCheck::Unverified {
+            expected_sats: expected,
+            reason: format!(
+                "Missing organizer fee settlement proof for required {expected} sats fee"
+            ),
+        };
+    };
+    if !is_valid_organizer_fee_proof_format(proof) {
+        return SellerOrganizerFeeCheck::Unverified {
+            expected_sats: expected,
+            reason: format!(
+                "Invalid organizer fee settlement proof format for required {expected} sats fee"
+            ),
+        };
+    }
+    SellerOrganizerFeeCheck::Verified {
+        expected_sats: expected,
+        reported_sats: reported,
+        proof: proof.to_string(),
+    }
+}
 
 /// Returns `true` if `event_id` is a legacy synthetic local placeholder ID rather than
 /// a deterministic 64-hex Nostr rumor ID (`CM-ORD-10`).
@@ -335,15 +474,7 @@ fn decode_validated_kind16_rumor(rumor: &nostr::event::UnsignedEvent) -> Option<
     if parse_commerce_extension_tag(rumor).is_err() {
         return None;
     }
-    let has_v2_event_tags = rumor.tags.iter().any(|t| {
-        let s = t.as_slice();
-        (s.first().map(String::as_str)
-            == Some(nostrblue_protocol::nip99_commerce::WIRE_TAG_OPENMARKETS)
-            && s.get(1).map(String::as_str) == Some("event-market-order"))
-            || s.first().map(String::as_str) == Some("evidence")
-            || (s.first().map(String::as_str) == Some("event_market") && s.len() >= 3)
-    });
-    if has_v2_event_tags && parse_event_order_tags(rumor).is_err() {
+    if has_v2_event_order_tags(rumor) && !matches!(parse_event_order_tags(rumor), Ok(Some(_))) {
         return None;
     }
     let has_type_tag = rumor
@@ -1040,12 +1171,35 @@ where
             .get("event_market_coord")
             .and_then(|v| v.as_str())
             .map(String::from);
+        let event_occurrence_coord = msg
+            .payload
+            .get("event_occurrence_coord")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let event_evidence_verified = msg
+            .payload
+            .get("event_evidence_verified")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let claimed_organizer_fee_sats = msg
+            .payload
+            .get("organizer_fee_sats")
+            .and_then(|v| v.as_u64())
+            .filter(|&v| v > 0);
+        let claimed_organizer_fee_proof = msg
+            .payload
+            .get("organizer_fee_proof")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
         let mut note = msg
             .payload
             .get("note")
             .and_then(|v| v.as_str())
             .map(String::from);
         let mut price_unverified = false;
+        let mut organizer_fee_timeline_summary: Option<String> = None;
 
         if is_seller_side {
             let total_ctx = SellerTotalContext {
@@ -1055,6 +1209,9 @@ where
                 shipping_quote_json: shipping_quote_json.as_deref(),
                 fulfillment_mode: fulfillment_mode.as_deref(),
                 event_market_coord: event_market_coord.as_deref(),
+                event_occurrence_coord: event_occurrence_coord.as_deref(),
+                event_evidence_verified,
+                order_created_at: c_rec.created_at,
                 merchant_pubkey: &merchant_pubkey,
                 asset: order_asset,
             };
@@ -1115,6 +1272,113 @@ where
                     });
                 }
             }
+
+            // Verify and store Event Market organizer fee sats/proof on seller sync (`P1-40`).
+            let order_composite_key =
+                composite_order_key(&msg.order_id, &buyer_pubkey, &merchant_pubkey);
+            let cached_bundle = event_market_coord.as_deref().and_then(|mkt| {
+                if dioxus::core::Runtime::try_current().is_some() {
+                    let key = normalize_shop_coord(mkt);
+                    EVENT_MARKETS_STORE.resolve().peek_entry(&key)
+                } else {
+                    None
+                }
+            });
+            if let Some(bundle) = cached_bundle {
+                let fee_subtotal_sats = if is_scruple || is_bch { 0 } else { total_sats };
+                match verify_seller_organizer_fee(
+                    fee_subtotal_sats,
+                    &bundle.roster,
+                    c_rec.created_at,
+                    claimed_organizer_fee_sats,
+                    claimed_organizer_fee_proof.as_deref(),
+                ) {
+                    SellerOrganizerFeeCheck::NotRequired => {
+                        if claimed_organizer_fee_sats.is_some()
+                            || claimed_organizer_fee_proof.is_some()
+                        {
+                            record_seller_organizer_fee(
+                                &order_composite_key,
+                                SellerOrganizerFeeRecord {
+                                    expected_sats: 0,
+                                    reported_sats: claimed_organizer_fee_sats,
+                                    proof: claimed_organizer_fee_proof.clone(),
+                                    verified: true,
+                                    warning: None,
+                                },
+                            );
+                        }
+                    }
+                    SellerOrganizerFeeCheck::Verified {
+                        expected_sats,
+                        reported_sats,
+                        proof,
+                    } => {
+                        record_seller_organizer_fee(
+                            &order_composite_key,
+                            SellerOrganizerFeeRecord {
+                                expected_sats,
+                                reported_sats: Some(reported_sats),
+                                proof: Some(proof.clone()),
+                                verified: true,
+                                warning: None,
+                            },
+                        );
+                        organizer_fee_timeline_summary = Some(format!(
+                            "Organizer fee verified ({reported_sats} sats; expected {expected_sats} sats)"
+                        ));
+                    }
+                    SellerOrganizerFeeCheck::Unverified {
+                        expected_sats,
+                        reason,
+                    } => {
+                        price_unverified = true;
+                        record_seller_organizer_fee(
+                            &order_composite_key,
+                            SellerOrganizerFeeRecord {
+                                expected_sats,
+                                reported_sats: claimed_organizer_fee_sats,
+                                proof: claimed_organizer_fee_proof.clone(),
+                                verified: false,
+                                warning: Some(reason.clone()),
+                            },
+                        );
+                        let warning = format!(
+                            "Organizer fee unverified ({reason}); manual merchant review required."
+                        );
+                        organizer_fee_timeline_summary = Some(warning.clone());
+                        note = Some(match note {
+                            Some(existing) if !existing.trim().is_empty() => {
+                                format!("{existing}\n{warning}")
+                            }
+                            _ => warning,
+                        });
+                    }
+                }
+            } else if claimed_organizer_fee_sats.is_some() || claimed_organizer_fee_proof.is_some()
+            {
+                let proof_ok = claimed_organizer_fee_proof
+                    .as_deref()
+                    .is_some_and(is_valid_organizer_fee_proof_format);
+                record_seller_organizer_fee(
+                    &order_composite_key,
+                    SellerOrganizerFeeRecord {
+                        expected_sats: claimed_organizer_fee_sats.unwrap_or(0),
+                        reported_sats: claimed_organizer_fee_sats,
+                        proof: claimed_organizer_fee_proof.clone(),
+                        verified: proof_ok,
+                        warning: (!proof_ok)
+                            .then(|| "Organizer fee proof format unverified".to_string()),
+                    },
+                );
+                if let Some(sats) = claimed_organizer_fee_sats {
+                    organizer_fee_timeline_summary = Some(if proof_ok {
+                        format!("Organizer fee reported ({sats} sats with settlement proof)")
+                    } else {
+                        format!("Organizer fee reported ({sats} sats; proof unverified)")
+                    });
+                }
+            }
         }
 
         let mut fresh = ShopOrder {
@@ -1154,11 +1418,7 @@ where
             note,
             price_unverified,
             event_market_coord,
-            event_occurrence_coord: msg
-                .payload
-                .get("event_occurrence_coord")
-                .and_then(|v| v.as_str())
-                .map(String::from),
+            event_occurrence_coord,
             fulfillment_mode,
             pickup_claim_code: msg
                 .payload
@@ -1185,7 +1445,10 @@ where
                 actor_pubkey: c_rec.sender_pubkey.clone(),
                 kind: OrderMessageKind::Order,
                 status: Some("pending".into()),
-                summary: "Order placed".into(),
+                summary: match organizer_fee_timeline_summary {
+                    Some(fee_note) => format!("Order placed ({fee_note})"),
+                    None => "Order placed".into(),
+                },
                 reopens_event_id: None,
                 tracking_number: None,
                 carrier: None,
@@ -3945,5 +4208,110 @@ mod order_sync_tests {
         assert!(rcpt_entries[0]
             .summary
             .contains("Paid via Lightning backup + Cashu"));
+    }
+
+    #[test]
+    fn seller_sync_verifies_organizer_fee_sats_and_proof_and_rejects_malformed_event_order_tags() {
+        use nostrblue_protocol::nip99_commerce::{
+            EventMarketOrganizerFee, EventMarketRoster, EventMarketStatus,
+        };
+
+        let org_pk = "a".repeat(64);
+        let roster = EventMarketRoster {
+            event_id: "1".repeat(64),
+            d_tag: "fair".into(),
+            coordinate: format!("30409:{org_pk}:fair"),
+            naddr: String::new(),
+            organizer_pubkey: org_pk.clone(),
+            schedule_coordinate: Some(format!("31923:{org_pk}:sched")),
+            status: EventMarketStatus::Open,
+            title: "Fair".into(),
+            summary: None,
+            description: None,
+            banner: None,
+            location: None,
+            geohash: None,
+            pickup_instructions: None,
+            merchant_pubkeys: Vec::new(),
+            merchants: Vec::new(),
+            tags: Vec::new(),
+            protocol_version: 2,
+            prev_event_id: None,
+            organizer_fee: Some(EventMarketOrganizerFee {
+                state: "active".into(),
+                fee_bps: Some(250),
+                min_fee_sats: Some(500),
+                lightning_address: Some("host@example.com".into()),
+                expires_at: Some(1_900_000_000),
+            }),
+            organizer_fee_malformed: false,
+            created_at: 1_700_000_000,
+        };
+
+        let valid_preimage = "ab".repeat(32);
+        assert_eq!(
+            verify_seller_organizer_fee(
+                100_000,
+                &roster,
+                1_750_000_000,
+                Some(2_500),
+                Some(&valid_preimage),
+            ),
+            SellerOrganizerFeeCheck::Verified {
+                expected_sats: 2_500,
+                reported_sats: 2_500,
+                proof: valid_preimage.clone(),
+            }
+        );
+
+        // Underpaid organizer fee fails closed
+        assert!(matches!(
+            verify_seller_organizer_fee(
+                100_000,
+                &roster,
+                1_750_000_000,
+                Some(1_000),
+                Some(&valid_preimage),
+            ),
+            SellerOrganizerFeeCheck::Unverified { .. }
+        ));
+
+        // Missing or unstructured proof fails closed
+        assert!(matches!(
+            verify_seller_organizer_fee(
+                100_000,
+                &roster,
+                1_750_000_000,
+                Some(2_500),
+                Some("manual_payment"),
+            ),
+            SellerOrganizerFeeCheck::Unverified { .. }
+        ));
+
+        // Future-dated roster fails closed
+        assert!(matches!(
+            verify_seller_organizer_fee(
+                100_000,
+                &roster,
+                1_699_999_999,
+                Some(2_500),
+                Some(&valid_preimage),
+            ),
+            SellerOrganizerFeeCheck::Unverified { .. }
+        ));
+
+        // `event_auth` / `event_assignment` tags without valid v2 envelope MUST be rejected
+        // by `decode_validated_kind16_rumor` (parity between codec.rs and sync.rs, `P1-38`).
+        let buyer = Keys::generate();
+        let merchant = Keys::generate();
+        let malformed_v2 = EventBuilder::new(Kind::Custom(KIND_ORDER_MESSAGE), "")
+            .tags([
+                Tag::public_key(merchant.public_key()),
+                Tag::custom("type", ["1"]),
+                Tag::custom("order", ["ord-bad-v2"]),
+                Tag::custom("event_auth", ["cc".repeat(32)]),
+            ])
+            .finalize_unsigned(buyer.public_key());
+        assert!(decode_validated_kind16_rumor(&malformed_v2).is_none());
     }
 }

@@ -2,6 +2,8 @@
 //! expiring (`Sunset`) blobs, and HLS `.m3u8` video bundles without cancelling
 //! sibling jobs.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -39,7 +41,50 @@ pub struct BlossomSyncQueueStore {
 pub static BLOSSOM_SYNC_QUEUE: dioxus_stores::GlobalStore<BlossomSyncQueueStore> =
     Global::new(BlossomSyncQueueStore::default);
 
+/// Monotonic worker generation counter bumped on every `reset_sync_queue()` and
+/// `kick_worker()` so a departing previous-session worker can NEVER clear the
+/// incoming session's `running` flag or allow duplicate concurrent workers.
+static WORKER_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// RAII drop guard clearing `BLOSSOM_SYNC_QUEUE.running` ONLY when this worker
+/// still owns the active `(worker_gen, session_gen)` — preventing both stale-
+/// session clobbering and panicked-worker wedges.
+struct SyncWorkerGuard {
+    worker_gen: u64,
+    session_gen: u64,
+}
+
+impl SyncWorkerGuard {
+    fn acquire() -> Option<Self> {
+        let store = BLOSSOM_SYNC_QUEUE.resolve();
+        if *store.running().peek() {
+            return None;
+        }
+        let worker_gen = WORKER_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        let session_gen = auth_store::session_generation();
+        *store.running().write() = true;
+        Some(Self {
+            worker_gen,
+            session_gen,
+        })
+    }
+
+    fn is_current(&self) -> bool {
+        WORKER_GEN.load(Ordering::Acquire) == self.worker_gen
+            && auth_store::session_current(self.session_gen)
+    }
+}
+
+impl Drop for SyncWorkerGuard {
+    fn drop(&mut self) {
+        if self.is_current() && dioxus::core::Runtime::try_current().is_some() {
+            BLOSSOM_SYNC_QUEUE.resolve().running().set(false);
+        }
+    }
+}
+
 pub(crate) fn reset_sync_queue() {
+    WORKER_GEN.fetch_add(1, Ordering::AcqRel);
     let store = BLOSSOM_SYNC_QUEUE.resolve();
     *store.cancelled().write() = true;
     *store.running().write() = false;
@@ -177,15 +222,13 @@ pub fn enqueue_mirror_hls_bundle(playlist: &MediaItem, target_server: &str) -> u
 }
 
 fn kick_worker() {
-    let store = BLOSSOM_SYNC_QUEUE.resolve();
-    if *store.running().peek() {
+    let Some(worker_guard) = SyncWorkerGuard::acquire() else {
         return;
-    }
-    *store.running().write() = true;
-    let session_gen = auth_store::session_generation();
+    };
     crate::platform::spawn::spawn_forever_catch_unwind("blossom_sync_queue_worker", async move {
+        let guard = worker_guard;
         loop {
-            if !auth_store::session_current(session_gen) {
+            if !guard.is_current() {
                 break;
             }
             let store = BLOSSOM_SYNC_QUEUE.resolve();
@@ -219,7 +262,7 @@ fn kick_worker() {
                     .map(|_| ()),
                 None => Err("Blob no longer in inventory".to_string()),
             };
-            if !auth_store::session_current(session_gen) {
+            if !guard.is_current() {
                 break;
             }
             let mut jobs_store = store.jobs();
@@ -231,6 +274,53 @@ fn kick_worker() {
                 };
             }
         }
-        BLOSSOM_SYNC_QUEUE.resolve().running().set(false);
+        drop(guard);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_gen_guard_prevents_stale_worker_from_clearing_new_session_running_flag() {
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
+            reset_sync_queue();
+
+            // Account A starts worker gen 1.
+            let guard_a = SyncWorkerGuard::acquire().expect("worker A acquires running slot");
+            assert!(*BLOSSOM_SYNC_QUEUE.resolve().running().peek());
+            assert!(
+                SyncWorkerGuard::acquire().is_none(),
+                "duplicate worker must not start while worker A is active"
+            );
+
+            // Logout / account switch resets queue while worker A is still in flight,
+            // then Account B starts worker gen 2.
+            reset_sync_queue();
+            assert!(!*BLOSSOM_SYNC_QUEUE.resolve().running().peek());
+            let guard_b = SyncWorkerGuard::acquire().expect("worker B acquires running slot");
+            assert!(*BLOSSOM_SYNC_QUEUE.resolve().running().peek());
+            assert!(!guard_a.is_current());
+            assert!(guard_b.is_current());
+
+            // Worker A finishes and drops its guard: Account B's `running` MUST remain true!
+            drop(guard_a);
+            assert!(
+                *BLOSSOM_SYNC_QUEUE.resolve().running().peek(),
+                "stale worker A drop must not clear Account B's running flag"
+            );
+            assert!(
+                SyncWorkerGuard::acquire().is_none(),
+                "subsequent kick_worker must not spawn duplicate worker alongside worker B"
+            );
+
+            // When worker B finally exits/drops, `running` clears cleanly.
+            drop(guard_b);
+            assert!(!*BLOSSOM_SYNC_QUEUE.resolve().running().peek());
+        });
+    }
 }

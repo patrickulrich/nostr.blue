@@ -709,6 +709,11 @@ pub fn Layout() -> Element {
                     rsx! {}
                 }
             }
+            if *nostrblue_core::lifecycle::CALL_OVERLAY_ACTIVE.read() {
+                crate::components::PanelErrorBoundary { label: "active call",
+                    crate::routes::marmot_split::ActiveCallOverlayLazy {}
+                }
+            }
             if audio_chrome.zap_dialog_open {
                 crate::components::PanelErrorBoundary { label: "music zap dialog",
                     crate::routes::audio_split::MusicZapDialogLazy {}

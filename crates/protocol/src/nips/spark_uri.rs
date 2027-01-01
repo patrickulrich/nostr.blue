@@ -303,6 +303,74 @@ pub fn is_valid_lightning_address(raw: &str) -> bool {
     user_ok && domain_ok
 }
 
+/// Strict pure-Rust validator for a bare Bitcoin mainnet on-chain address:
+/// - P2PKH (`1...`) / P2SH (`3...`): full Base58Check (25 bytes, version `0x00`/`0x05`, SHA256d checksum)
+/// - SegWit v0 (`bc1q...`, Bech32, 20 or 32 byte program) / v1..=16 (`bc1p...`, Bech32m, 2..=40 byte program)
+pub fn is_valid_mainnet_btc_address(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 90 || s.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
+        return false;
+    }
+    if s.starts_with("bc1") || s.starts_with("BC1") {
+        // BIP-173/350 forbid mixed case; `bech32::segwit::decode` enforces checksum + program bounds.
+        let has_lower = s.bytes().any(|b| b.is_ascii_lowercase());
+        let has_upper = s.bytes().any(|b| b.is_ascii_uppercase());
+        if has_lower && has_upper {
+            return false;
+        }
+        return match bech32::segwit::decode(s) {
+            Ok((hrp, version, program)) => {
+                if !hrp.as_str().eq_ignore_ascii_case("bc") {
+                    return false;
+                }
+                if version.to_u8() == 0 {
+                    matches!(program.len(), 20 | 32)
+                } else {
+                    (2..=40).contains(&program.len())
+                }
+            }
+            Err(_) => false,
+        };
+    }
+    if s.starts_with('1') || s.starts_with('3') {
+        const ALPHABET: &[u8; 58] =
+            b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+        let zeros = s.bytes().take_while(|&b| b == b'1').count();
+        let mut digits: Vec<u8> = Vec::with_capacity(s.len());
+        for ch in s.bytes() {
+            let Some(val) = ALPHABET.iter().position(|&b| b == ch) else {
+                return false;
+            };
+            let mut carry = val as u32;
+            for d in &mut digits {
+                carry += u32::from(*d) * 58;
+                *d = (carry & 0xff) as u8;
+                carry >>= 8;
+            }
+            while carry > 0 {
+                digits.push((carry & 0xff) as u8);
+                carry >>= 8;
+            }
+        }
+        digits.reverse();
+        let mut decoded = Vec::with_capacity(zeros + digits.len());
+        decoded.extend(std::iter::repeat_n(0u8, zeros));
+        decoded.extend_from_slice(&digits);
+        if decoded.len() != 25 {
+            return false;
+        }
+        if !matches!(decoded[0], 0x00 | 0x05) {
+            return false;
+        }
+        let (payload, checksum) = decoded.split_at(21);
+        use sha2::{Digest, Sha256};
+        let h1 = Sha256::digest(payload);
+        let h2 = Sha256::digest(h1);
+        return checksum == &h2[..4];
+    }
+    false
+}
+
 /// Classify a pasted string or locally scanned QR code for the Spark wallet.
 pub fn classify_spark_input(raw: &str) -> Result<ParsedSparkInput, String> {
     let trimmed = raw.trim();
@@ -341,12 +409,17 @@ pub fn classify_spark_input(raw: &str) -> Result<ParsedSparkInput, String> {
         });
     }
 
-    // 3. On-chain Bitcoin BIP-21 URI or bare Bech32/Base58 mainnet address.
-    if strip_prefix_ascii_ci(trimmed, "bitcoin:").is_some()
-        || ln_lower.starts_with("bc1")
-        || trimmed.starts_with('1')
-        || trimmed.starts_with('3')
-    {
+    // 3. On-chain Bitcoin BIP-21/BIP-321 URI or strictly validated mainnet address
+    //    (checked strictly against `trimmed`, never `lightning:`-stripped `ln`).
+    if strip_prefix_ascii_ci(trimmed, "bitcoin:").is_some() {
+        if crate::wallet_uri::parse_bip321_uri(trimmed).is_some() {
+            return Ok(ParsedSparkInput::BitcoinOnchain {
+                raw: trimmed.to_string(),
+            });
+        }
+        return Err("Invalid Bitcoin BIP-21/BIP-321 payment URI".to_string());
+    }
+    if is_valid_mainnet_btc_address(trimmed) {
         return Ok(ParsedSparkInput::BitcoinOnchain {
             raw: trimmed.to_string(),
         });

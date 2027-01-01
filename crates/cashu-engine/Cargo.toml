@@ -48,6 +48,11 @@ url = { workspace = true }
 uuid = { workspace = true }
 zeroize = { workspace = true }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Enable reqwest transport for CDK on native targets so socks5h:// / Tor / onion://
+# proxies work (default bitreq backend rejects socks5h://). License: Apache-2.0 OR MIT.
+cdk-http-client = { version = "=0.18.9", default-features = false, features = ["reqwest"] }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 indexed_db_futures = { workspace = true, optional = true }
 wasm-bindgen = { workspace = true, optional = true }

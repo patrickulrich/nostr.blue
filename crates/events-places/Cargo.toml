@@ -19,6 +19,7 @@ scripture = []
 cashu = []
 marketplace = []
 nests = []
+direct_digital_payments = []
 test-support = []
 external_payment_uris = [
     "nostrblue-core/external_payment_uris",

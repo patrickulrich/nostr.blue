@@ -34,10 +34,10 @@ use crate::components::viewers::article_viewer::toc_rail::{
 };
 use crate::components::{
     CoordinateCommentsSection, Modal, Nip05Badge, NoteFollowReportBanner, PinSaveButton,
-    ProfileTrustBadge, ProfileTrustSheet, ReplyComposer, ShareModal, ShareTarget, Sheet,
-    SheetContent, SheetHeader, SheetSide, SheetTitle, UserAvatar, WikiBacklinks, WikiDownloadMenu,
-    WikiForwardLinks, WikiMetadataCard, WikiOutline, WikiPageContent, WikiPageNotFound,
-    WikiPageSkeleton, WotAuthorCue, ZapModal,
+    ProfileTrustBadge, ProfileTrustSheet, ReadAloudButton, ReplyComposer, ShareModal, ShareTarget,
+    Sheet, SheetContent, SheetHeader, SheetSide, SheetTitle, UserAvatar, WikiBacklinks,
+    WikiDownloadMenu, WikiForwardLinks, WikiMetadataCard, WikiOutline, WikiPageContent,
+    WikiPageNotFound, WikiPageSkeleton, WotAuthorCue, ZapModal,
 };
 use crate::hooks::{use_mute_block_cache, use_stale_guard};
 use crate::stores::settings_store::{AppSettingsStoreExt, SETTINGS};
@@ -640,8 +640,13 @@ pub fn WikiViewer(
                         }
                     }
 
-                    // Reading typography settings (`Aa`)
-                    if page_opt.is_some() {
+                    // Reading typography settings (`Aa`) & Read-Aloud TTS
+                    if let Some(ref p) = page_opt {
+                        ReadAloudButton {
+                            text: p.event.content.clone(),
+                            title: Some(p.article.title.clone()),
+                            compact: true,
+                        }
                         button {
                             r#type: "button",
                             title: "Reading display settings",

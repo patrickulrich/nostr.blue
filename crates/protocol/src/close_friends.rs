@@ -67,6 +67,16 @@ impl MediaEncryption {
         key_ok && nonce_ok
     }
 
+    /// Strict validation requiring the standard 12-byte (96-bit / 24-hex-char)
+    /// AES-GCM nonce used on all outgoing Close Friends media encryptions.
+    pub fn has_strict_12byte_nonce(&self) -> bool {
+        self.algorithm.eq_ignore_ascii_case("aes-gcm")
+            && self.key_hex.len() == 64
+            && self.key_hex.bytes().all(|b| b.is_ascii_hexdigit())
+            && self.nonce_hex.len() == 24
+            && self.nonce_hex.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
     /// Convert to [`Nip17FileAttachment`] for decryption with `nip17_media::decrypt_nip17_file`.
     pub fn to_nip17_attachment(
         &self,
@@ -87,6 +97,7 @@ impl MediaEncryption {
             dim: None,
             blurhash: None,
             thumbhash: None,
+            ..Default::default()
         }
     }
 }
@@ -225,8 +236,9 @@ pub fn is_close_friends_story_rumor(rumor: &UnsignedEvent) -> bool {
 /// Whether an unwrapped rumor is a private reaction (`kind 7`) targeting a
 /// Close Friends photo or story (so DM sync routes it out of DM conversations).
 ///
-/// Strictly requires `["audience", "close-friends"]` so ordinary DM reactions
-/// carrying `k=20`/`22` cannot be misrouted or abused to inject Close Friends interactions.
+/// Strictly requires `["audience", "close-friends"]` when no known Close Friends
+/// post/story IDs are supplied, so ordinary DM reactions carrying `k=20`/`22`
+/// cannot be misrouted or abused to inject Close Friends interactions.
 pub fn is_private_media_reaction_rumor(rumor: &UnsignedEvent) -> bool {
     if rumor.kind != Kind::Reaction {
         return false;
@@ -238,10 +250,30 @@ pub fn is_private_media_reaction_rumor(rumor: &UnsignedEvent) -> bool {
     has_target && has_close_friends_audience(&rumor.tags)
 }
 
+/// Whether an unwrapped `kind 7` reaction rumor targets a Close Friends post or
+/// story — admitted when `["audience", "close-friends"]` is present **OR** any
+/// `e`/`E` tag matches a known local Close Friends post/story [`EventId`].
+pub fn is_private_media_reaction_rumor_for(
+    rumor: &UnsignedEvent,
+    known_cf_ids: &HashSet<EventId>,
+) -> bool {
+    if rumor.kind != Kind::Reaction {
+        return false;
+    }
+    let has_cf_audience = has_close_friends_audience(&rumor.tags);
+    rumor.tags.iter().any(|t| {
+        (t.kind() == "e" || t.kind() == "E")
+            && t.content()
+                .and_then(|s| EventId::from_hex(s).ok())
+                .is_some_and(|id| has_cf_audience || known_cf_ids.contains(&id))
+    })
+}
+
 /// Whether an unwrapped rumor is a private NIP-22 comment (`kind 1111`) on a
 /// Close Friends photo or story.
 ///
-/// Strictly requires `["audience", "close-friends"]`.
+/// Strictly requires `["audience", "close-friends"]` when called without known
+/// local Close Friends IDs.
 pub fn is_private_media_comment_rumor(rumor: &UnsignedEvent) -> bool {
     if rumor.kind != Kind::Comment {
         return false;
@@ -251,6 +283,37 @@ pub fn is_private_media_comment_rumor(rumor: &UnsignedEvent) -> bool {
             && t.content().and_then(|s| EventId::from_hex(s).ok()).is_some()
     });
     has_target && has_close_friends_audience(&rumor.tags)
+}
+
+/// Whether an unwrapped NIP-22 comment (`kind 1111`) rumor targets a Close
+/// Friends post or story — admitted when `["audience", "close-friends"]` is
+/// present **OR** any `E`/`e` tag matches a known local Close Friends post/story
+/// [`EventId`].
+pub fn is_private_media_comment_rumor_for(
+    rumor: &UnsignedEvent,
+    known_cf_ids: &HashSet<EventId>,
+) -> bool {
+    if rumor.kind != Kind::Comment {
+        return false;
+    }
+    let has_cf_audience = has_close_friends_audience(&rumor.tags);
+    rumor.tags.iter().any(|t| {
+        (t.kind() == "E" || t.kind() == "e")
+            && t.content()
+                .and_then(|s| EventId::from_hex(s).ok())
+                .is_some_and(|id| has_cf_audience || known_cf_ids.contains(&id))
+    })
+}
+
+/// Whether an unwrapped NIP-59 `Kind::Reaction` (`7`) or `Kind::Comment` (`1111`)
+/// rumor is a Close Friends engagement — admitted when `has_close_friends_audience`
+/// holds **OR** an `e`/`E` tag matches a known local Close Friends post/story ID.
+pub fn is_close_friends_engagement_for(
+    rumor: &UnsignedEvent,
+    known_cf_ids: &HashSet<EventId>,
+) -> bool {
+    is_private_media_reaction_rumor_for(rumor, known_cf_ids)
+        || is_private_media_comment_rumor_for(rumor, known_cf_ids)
 }
 
 /// Whether an unwrapped rumor is a NIP-59 story view receipt (`kind 1417`).
@@ -603,6 +666,26 @@ pub fn private_interaction_target_id(rumor: &UnsignedEvent) -> Option<String> {
         .map(|hex| hex.to_ascii_lowercase())
 }
 
+/// Extract the target Close Friends event ID referenced by a private reaction
+/// or comment rumor, preferring any `E`/`e` tag matching `known_cf_ids` before
+/// falling back to [`private_interaction_target_id`].
+pub fn private_interaction_target_id_for(
+    rumor: &UnsignedEvent,
+    known_cf_ids: &HashSet<EventId>,
+) -> Option<String> {
+    for tag_name in ["E", "e"] {
+        for tag in rumor.tags.iter().filter(|t| t.kind() == tag_name) {
+            if let Some(hex) = tag.content()
+                && let Ok(id) = EventId::from_hex(hex)
+                && known_cf_ids.contains(&id)
+            {
+                return Some(id.to_hex());
+            }
+        }
+    }
+    private_interaction_target_id(rumor)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -808,5 +891,85 @@ mod tests {
             "hi",
         );
         assert!(!is_private_media_comment_rumor(&non_cf_comment));
+
+        // When `known_cf_ids` contains the target post/story ID, reactions and
+        // comments without `audience=close-friends` ARE admitted cleanly.
+        let mut known_cf_ids = HashSet::new();
+        known_cf_ids.insert(photo_id);
+        let story_id = story.id.unwrap();
+        known_cf_ids.insert(story_id);
+
+        assert!(is_close_friends_engagement_for(&dm_reaction, &known_cf_ids));
+        assert!(is_private_media_reaction_rumor_for(
+            &dm_reaction,
+            &known_cf_ids
+        ));
+        assert!(is_close_friends_engagement_for(
+            &non_cf_comment,
+            &known_cf_ids
+        ));
+        assert!(is_private_media_comment_rumor_for(
+            &non_cf_comment,
+            &known_cf_ids
+        ));
+
+        // A lowercase `e`-only comment targeting a known Close Friends story is also admitted.
+        let reply_to_story = UnsignedEvent::new(
+            bob,
+            ts,
+            Kind::Comment,
+            vec![Tag::event(story_id)],
+            "Love this story!",
+        );
+        assert!(is_close_friends_engagement_for(
+            &reply_to_story,
+            &known_cf_ids
+        ));
+        assert_eq!(
+            private_interaction_target_id_for(&reply_to_story, &known_cf_ids).as_deref(),
+            Some(story_id.to_hex().as_str())
+        );
+
+        // Reactions/comments targeting an UNKNOWN event ID without `audience=close-friends`
+        // stay rejected so normal DM interactions are never misrouted.
+        let unknown_id = EventId::from_slice(&[0x99u8; 32]).unwrap();
+        let unrelated_dm_reaction = UnsignedEvent::new(
+            bob,
+            ts,
+            Kind::Reaction,
+            vec![Tag::event(unknown_id)],
+            "👍",
+        );
+        assert!(!is_close_friends_engagement_for(
+            &unrelated_dm_reaction,
+            &known_cf_ids
+        ));
+
+        // Non-engagement rumors (e.g. kind 14 DM) targeting a known CF ID are never admitted.
+        let dm_message = UnsignedEvent::new(
+            bob,
+            ts,
+            Kind::PrivateDirectMessage,
+            vec![Tag::event(photo_id)],
+            "hello",
+        );
+        assert!(!is_close_friends_engagement_for(&dm_message, &known_cf_ids));
+
+        // Strict 12-byte AES-GCM nonce check accepts 24-hex nonces and rejects 32-hex legacy nonces.
+        let strict_enc = MediaEncryption {
+            algorithm: "aes-gcm".to_string(),
+            key_hex: "aa".repeat(32),
+            nonce_hex: "bb".repeat(12),
+        };
+        assert!(strict_enc.is_valid());
+        assert!(strict_enc.has_strict_12byte_nonce());
+
+        let legacy_16_enc = MediaEncryption {
+            algorithm: "aes-gcm".to_string(),
+            key_hex: "aa".repeat(32),
+            nonce_hex: "bb".repeat(16),
+        };
+        assert!(legacy_16_enc.is_valid());
+        assert!(!legacy_16_enc.has_strict_12byte_nonce());
     }
 }

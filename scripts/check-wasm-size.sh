@@ -29,6 +29,7 @@ else
         ! -path '*/cashu-sdk/*' \
         ! -path '*/marmot-sdk/*' \
         ! -path '*/bch-sdk/*' \
+        ! -path '*/btc-sdk/*' \
         ! -path '*/qr-sdk/*' \
         ! -name 'module_*.wasm' \
         ! -name 'chunk_*.wasm' \
@@ -85,6 +86,7 @@ report_sidecar "Spark Bitcoin Lightning SDK" "*/spark-sdk/*.wasm"
 report_sidecar "Cashu CDK" "*/cashu-sdk/*.wasm"
 report_sidecar "Marmot OpenMLS" "*/marmot-sdk/*.wasm"
 report_sidecar "Bitcoin Cash (BCH)" "*/bch-sdk/*.wasm"
+report_sidecar "Bitcoin L1 (BTC)" "*/btc-sdk/*.wasm"
 report_sidecar "QR fallback decoder" "*/qr-sdk/*.wasm"
 
 # Report deferred coarse wasm-split vertical chunks and run the leakage gate

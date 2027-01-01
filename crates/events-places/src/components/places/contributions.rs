@@ -1,16 +1,43 @@
 //! BTCMap writes are separate from Nostr publication and require explicit opt-in.
+#[cfg(feature = "direct_digital_payments")]
 use crate::{
     components::LightningInvoicePanel,
-    hooks::{FilePicked, FileSpec, use_file_picker},
-    services::{
-        btcmap_account as auth,
-        payments::lightning_dispatch::{self, InstantLightningOutcome},
-        places_directory,
-    },
+    services::payments::lightning_dispatch::{self, InstantLightningOutcome},
     utils::bolt11::{InvoiceExpectation, validate_invoice},
+};
+use crate::{
+    hooks::{FilePicked, FileSpec, use_file_picker},
+    services::{btcmap_account as auth, places_directory},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dioxus::prelude::*;
+
+#[cfg(feature = "direct_digital_payments")]
+const CONTRIBUTION_TABS: &[&str] = &["Verify", "Report", "Photo", "Comment", "Boost"];
+#[cfg(not(feature = "direct_digital_payments"))]
+const CONTRIBUTION_TABS: &[&str] = &["Verify", "Report", "Photo"];
+
+fn is_supported_raster_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xFF, 0xD8])
+        || bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10])
+        || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+}
+
+/// Fail-closed client-side EXIF/metadata scrubber for BTCMap photo uploads
+/// (`Photo`, `Verify`, and `Report`). Upstream image storage serves raw
+/// uploaded bytes without server-side EXIF stripping, so refuse any image
+/// whose container cannot be verified and scrubbed cleanly.
+fn sanitize_photo_for_btcmap(bytes: &[u8], mime_type: &str) -> Result<String, String> {
+    let mime = mime_type.trim().to_ascii_lowercase();
+    if !matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/webp")
+        || !is_supported_raster_magic(bytes)
+    {
+        return Err("Choose a JPEG, PNG or WebP image".to_string());
+    }
+    let cleaned = nostrblue_protocol::media_strip::strip_media_metadata_strict(bytes, &mime, false)
+        .map_err(|e| format!("Could not strip image metadata before upload: {e}"))?;
+    Ok(STANDARD.encode(cleaned))
+}
 
 const BUTTON: &str =
     "rounded-xl bg-secondary hover:bg-accent px-3 py-2 text-sm font-medium disabled:opacity-50";
@@ -116,6 +143,26 @@ fn MerchantActions(id: u64) -> Element {
     let mut tab = use_signal(|| "Verify");
     let mut pending = use_signal(|| false);
     let mut error = use_signal(String::new);
+    #[cfg(feature = "direct_digital_payments")]
+    let active_tab_view = if matches!(tab(), "Boost" | "Comment") {
+        rsx! {
+            for _ in std::iter::once(()) {
+                PaidAction { key: "{tab}", id, boost: tab() == "Boost" }
+            }
+        }
+    } else {
+        rsx! {
+            for _ in std::iter::once(()) {
+                Report { key: "{tab}", id, mode: tab() }
+            }
+        }
+    };
+    #[cfg(not(feature = "direct_digital_payments"))]
+    let active_tab_view = rsx! {
+        for _ in std::iter::once(()) {
+            Report { key: "{tab}", id, mode: tab() }
+        }
+    };
     rsx! {
         div { class: "space-y-3 text-sm",
             div { class: "flex flex-wrap gap-2",
@@ -142,7 +189,7 @@ fn MerchantActions(id: u64) -> Element {
                         }
                     }
                 }
-                for name in ["Verify", "Report", "Photo", "Comment", "Boost"] {
+                for &name in CONTRIBUTION_TABS {
                     button {
                         class: if tab() == name { ACTION } else { BUTTON },
                         onclick: move |_| tab.set(name),
@@ -153,15 +200,7 @@ fn MerchantActions(id: u64) -> Element {
             if !error().is_empty() {
                 p { class: "text-destructive", "{error}" }
             }
-            if matches!(tab(), "Boost" | "Comment") {
-                for _ in std::iter::once(()) {
-                    PaidAction { key: "{tab}", id, boost: tab() == "Boost" }
-                }
-            } else {
-                for _ in std::iter::once(()) {
-                    Report { key: "{tab}", id, mode: tab() }
-                }
-            }
+            {active_tab_view}
         }
     }
 }
@@ -183,17 +222,16 @@ fn Report(id: u64, mode: &'static str) -> Element {
         let mut photos = photos;
         let mut status = status;
         match file {
-            Ok(f)
-                if photos.peek().len() < max
-                    && matches!(
-                        f.mime_type.as_str(),
-                        "image/png" | "image/jpeg" | "image/webp"
-                    ) =>
-            {
-                photos.write().push(STANDARD.encode(f.bytes));
-                status.set(String::new())
+            Ok(f) if photos.peek().len() < max => {
+                match sanitize_photo_for_btcmap(&f.bytes, &f.mime_type) {
+                    Ok(encoded) => {
+                        photos.write().push(encoded);
+                        status.set(String::new());
+                    }
+                    Err(e) => status.set(e),
+                }
             }
-            Ok(_) => status.set("Choose a JPEG, PNG or WebP image".into()),
+            Ok(_) => status.set(format!("Up to {max} photo(s) allowed")),
             Err(e) => status.set(e),
         }
         picker.clear()
@@ -282,7 +320,10 @@ fn Report(id: u64, mode: &'static str) -> Element {
         }
     }
 }
+#[cfg(feature = "direct_digital_payments")]
 type Options = Vec<(Option<u16>, u64)>;
+
+#[cfg(feature = "direct_digital_payments")]
 async fn quotes(boost: bool) -> Result<Options, String> {
     let account = auth::account()?;
     if boost {
@@ -296,12 +337,16 @@ async fn quotes(boost: bool) -> Result<Options, String> {
         Ok(vec![(None, account.comment_quote().await?.quote_sat)])
     }
 }
+
+#[cfg(feature = "direct_digital_payments")]
 fn checked(invoice: &str, sats: u64) -> Result<(), String> {
     if sats == 0 {
         return Err("Invalid BTCMap quote".into());
     }
     validate_invoice(invoice, InvoiceExpectation::for_sats(sats)?).map(|_| ())
 }
+
+#[cfg(feature = "direct_digital_payments")]
 #[component]
 fn PaidAction(id: u64, boost: bool) -> Element {
     let options = use_resource(move || quotes(boost));
@@ -370,6 +415,7 @@ fn PaidAction(id: u64, boost: bool) -> Element {
     }
 }
 
+#[cfg(feature = "direct_digital_payments")]
 #[component]
 fn PayInvoice(bolt: String, sats: u64) -> Element {
     let mut busy = use_signal(|| false);
@@ -454,5 +500,63 @@ fn PayInvoice(bolt: String, sats: u64) -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contribution_tabs_respect_direct_digital_payments_feature() {
+        #[cfg(feature = "direct_digital_payments")]
+        assert_eq!(
+            CONTRIBUTION_TABS,
+            &["Verify", "Report", "Photo", "Comment", "Boost"]
+        );
+
+        #[cfg(not(feature = "direct_digital_payments"))]
+        {
+            assert_eq!(CONTRIBUTION_TABS, &["Verify", "Report", "Photo"]);
+            assert!(!CONTRIBUTION_TABS.contains(&"Comment"));
+            assert!(!CONTRIBUTION_TABS.contains(&"Boost"));
+        }
+    }
+
+    #[test]
+    fn btcmap_photo_upload_strips_exif_and_fails_closed_on_malformed_image() {
+        // Minimal valid JPEG carrying an APP1 EXIF segment with GPS-like PII.
+        let exif_payload = b"Exif\0\0GPS_SECRET_COORDS";
+        let app1_len = (2 + exif_payload.len()) as u16;
+        let mut jpeg = Vec::new();
+        jpeg.extend_from_slice(&[0xFF, 0xD8]); // SOI
+        jpeg.extend_from_slice(&[0xFF, 0xE1]); // APP1
+        jpeg.extend_from_slice(&app1_len.to_be_bytes());
+        jpeg.extend_from_slice(exif_payload);
+        jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]); // SOS
+        jpeg.push(0x55); // entropy-coded scan byte
+        jpeg.extend_from_slice(&[0xFF, 0xD9]); // EOI
+
+        let encoded =
+            sanitize_photo_for_btcmap(&jpeg, "image/jpeg").expect("valid jpeg must scrub cleanly");
+        let decoded = STANDARD.decode(&encoded).expect("valid base64");
+        assert!(decoded.starts_with(&[0xFF, 0xD8]));
+        assert!(decoded.ends_with(&[0xFF, 0xD9]));
+        assert!(
+            !decoded
+                .windows(b"GPS_SECRET_COORDS".len())
+                .any(|w| w == b"GPS_SECRET_COORDS"),
+            "EXIF metadata must be stripped before upload"
+        );
+
+        // Truncated/malformed JPEG must fail closed instead of uploading raw bytes.
+        let truncated_jpeg = &[0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x20, b'E', b'x'];
+        assert!(
+            sanitize_photo_for_btcmap(truncated_jpeg, "image/jpeg").is_err(),
+            "malformed JPEG must be rejected fail-closed"
+        );
+
+        // Unsupported container disguised as image/jpeg must be rejected.
+        assert!(sanitize_photo_for_btcmap(b"%PDF-1.7\n", "image/jpeg").is_err());
     }
 }

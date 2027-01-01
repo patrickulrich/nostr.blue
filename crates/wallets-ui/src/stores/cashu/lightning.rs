@@ -141,6 +141,28 @@ pub async fn check_mint_quote_status_unit(
     Ok(quote.state)
 }
 
+/// Decision on how to handle a failed `MintFromQuote` RPC based on the
+/// mint's authoritative post-failure quote state (`P1-20`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MintFailureAction {
+    /// Quote was never paid — safe to drop from CDK DB and `PENDING_MINT_QUOTES`.
+    DropQuote,
+    /// Mint already signed & marked the quote `Issued`: MUST preserve the quote
+    /// row in CDK DB for NUT-19 replay (`IssueSaga::try_replay_mint`) and run
+    /// saga recovery + restore fallback before ever pruning.
+    RecoverIssuedSaga,
+    /// Quote is still `Paid` or could not be checked — retain for retry.
+    KeepPending,
+}
+
+fn classify_mint_quote_failure(state: &Result<MintQuoteState, String>) -> MintFailureAction {
+    match state {
+        Ok(MintQuoteState::Unpaid) => MintFailureAction::DropQuote,
+        Ok(MintQuoteState::Issued) => MintFailureAction::RecoverIssuedSaga,
+        Ok(MintQuoteState::Paid) | Err(_) => MintFailureAction::KeepPending,
+    }
+}
+
 /// Mint tokens from a paid quote (returns minor-unit amount in the quote's unit).
 pub async fn mint_tokens_from_quote(mint_url: String, quote_id: String) -> Result<u64, String> {
     mint_tokens_from_quote_with_unit(mint_url, quote_id, None)
@@ -211,6 +233,19 @@ pub async fn mint_tokens_from_quote_with_unit(
         }
     }
     log::info!("Quote is paid, proceeding to mint {} tokens", quote_unit);
+    let pre_unspent_secrets: std::collections::HashSet<String> = match engine_client::call_cashu_engine_str(
+        CashuWorkerRequest::GetUnspentProofs {
+            mint_url: mint_url.clone(),
+            unit: Some(quote_unit.clone()),
+        },
+    )
+    .await
+    {
+        Ok(CashuWorkerResponse::Proofs { proofs }) => {
+            proofs.into_iter().map(|p| p.secret).collect()
+        }
+        _ => std::collections::HashSet::new(),
+    };
     let minted_dtos = match engine_client::call_cashu_engine_str(CashuWorkerRequest::MintFromQuote {
         mint_url: mint_url.clone(),
         quote_id: quote_id.clone(),
@@ -227,42 +262,91 @@ pub async fn mint_tokens_from_quote_with_unit(
         }
         Err(error_msg) => {
             log::error!("Mint failed: {}", error_msg);
-            let drop_record = match check_mint_quote_status_unit(
+            let check_res = check_mint_quote_status_unit(
                 mint_url.clone(),
                 quote_id.clone(),
                 Some(quote_unit.clone()),
             )
-            .await
-            {
-                Ok(MintQuoteState::Unpaid | MintQuoteState::Issued) => true,
-                Ok(MintQuoteState::Paid) => false,
-                Err(check_err) => {
+            .await;
+            match classify_mint_quote_failure(&check_res) {
+                MintFailureAction::DropQuote => {
+                    if let Err(cleanup_err) = remove_mint_quote_from_db(&quote_id).await {
+                        log::warn!("Failed to remove mint quote after error: {}", cleanup_err);
+                    }
+                    PENDING_MINT_QUOTES
+                        .resolve()
+                        .data()
+                        .write()
+                        .retain(|q| q.quote_id != quote_id);
+                    if error_msg.contains("missing field `signatures`") {
+                        return Err(format!(
+                            "Mint returned an error. The quote has been cleaned up. \
+                            Please generate a NEW invoice and try again. Error: {}",
+                            error_msg,
+                        ));
+                    }
+                    return Err(format!("Failed to mint tokens: {}", error_msg));
+                }
+                MintFailureAction::RecoverIssuedSaga => {
                     log::warn!(
-                        "Could not re-check mint quote {} after the failure ({}); keeping it for recovery",
-                        quote_id,
-                        check_err
+                        "Mint quote {} is Issued after MintFromQuote failure; preserving quote in CDK DB for IssueSaga NUT-19 replay / restore recovery",
+                        quote_id
                     );
-                    false
+                    if let Err(rec_err) = engine_client::call_cashu_engine_str(
+                        CashuWorkerRequest::RecoverIncompleteSagas {
+                            mint_urls: vec![mint_url.clone()],
+                        },
+                    )
+                    .await
+                    {
+                        log::warn!(
+                            "RecoverIncompleteSagas failed for issued quote {}: {}",
+                            quote_id,
+                            rec_err
+                        );
+                    }
+                    let _ = cashu_cdk_bridge::sync_wallet_state_for_mint(&mint_url).await;
+                    let newly_recovered: Vec<CashuProofDto> = match engine_client::call_cashu_engine_str(
+                        CashuWorkerRequest::GetUnspentProofs {
+                            mint_url: mint_url.clone(),
+                            unit: Some(quote_unit.clone()),
+                        },
+                    )
+                    .await
+                    {
+                        Ok(CashuWorkerResponse::Proofs { proofs }) => proofs
+                            .into_iter()
+                            .filter(|p| !pre_unspent_secrets.contains(&p.secret))
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    if !newly_recovered.is_empty() {
+                        log::info!(
+                            "Recovered {} proof(s) for Issued mint quote {} via IssueSaga replay / restore",
+                            newly_recovered.len(),
+                            quote_id
+                        );
+                        newly_recovered
+                    } else {
+                        // Keep quote row in CDK DB & PENDING_MINT_QUOTES so a subsequent
+                        // recovery cycle can still replay via NUT-19 or restore via NUT-09.
+                        return Err(format!(
+                            "Mint quote {} was marked Issued by the mint after an error ({}); kept quote for automatic proof recovery.",
+                            quote_id, error_msg
+                        ));
+                    }
                 }
-            };
-            if drop_record {
-                if let Err(cleanup_err) = remove_mint_quote_from_db(&quote_id).await {
-                    log::warn!("Failed to remove mint quote after error: {}", cleanup_err);
+                MintFailureAction::KeepPending => {
+                    if let Err(ref check_err) = check_res {
+                        log::warn!(
+                            "Could not re-check mint quote {} after the failure ({}); keeping it for recovery",
+                            quote_id,
+                            check_err
+                        );
+                    }
+                    return Err(format!("Failed to mint tokens: {}", error_msg));
                 }
-                PENDING_MINT_QUOTES
-                    .resolve()
-                    .data()
-                    .write()
-                    .retain(|q| q.quote_id != quote_id);
             }
-            if error_msg.contains("missing field `signatures`") {
-                return Err(format!(
-                    "Mint returned an error. The quote has been cleaned up. \
-                    Please generate a NEW invoice and try again. Error: {}",
-                    error_msg,
-                ));
-            }
-            return Err(format!("Failed to mint tokens: {}", error_msg));
         }
     };
     let amount_minted: u64 = minted_dtos
@@ -415,7 +499,118 @@ pub async fn create_melt_quote_unit(
     Ok(quote_info)
 }
 
+/// Cashu NUT-25 BOLT12 melts only return a 32-byte Lightning preimage (never a
+/// BOLT12 `lnp1…` payer proof), so paying an `lno1…` offer through Cashu is
+/// strictly a plain [`crate::utils::nips::dip03::ZapVisibility::NonZap`] payment
+/// and NEVER fabricates a NIP-B1 `kind:9736` zap event.
+#[cfg(feature = "cashu")]
+pub const BOLT12_NUT25_VISIBILITY: crate::utils::nips::dip03::ZapVisibility =
+    crate::utils::nips::dip03::ZapVisibility::NonZap;
+
+/// Validated NUT-25 BOLT12 melt input after mainnet, amount, and sub-sat msat checks.
+#[cfg(feature = "cashu")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedBolt12MeltInput {
+    pub canonical_offer: String,
+    pub amountless_msat: Option<u64>,
+    pub effective_msat: Option<u64>,
+    pub visibility: crate::utils::nips::dip03::ZapVisibility,
+}
+
+/// Validate a BOLT12 offer (`lno1…`) and optional amount before creating a
+/// Cashu NUT-25 melt quote.
+///
+/// Guards against `cdk 0.18.9`'s sub-satoshi msat truncation bug:
+/// - Rejects malformed or non-mainnet BOLT12 offers upfront.
+/// - Rejects fixed-amount offers whose `amount_msat` is zero or not a whole
+///   multiple of 1,000 msat (`amount_msat % 1000 != 0`).
+/// - Rejects conflicting overrides on fixed-amount offers and normalizes
+///   `amountless_msat` to `None` so CDK pays the offer's fixed amount.
+/// - Requires an explicit positive whole-satoshi `amountless_msat` for
+///   amountless BTC offers (`msat % 1000 == 0`).
+/// - Marks every NUT-25 BOLT12 melt strictly as `ZapVisibility::NonZap`.
+#[cfg(feature = "cashu")]
+pub fn validate_bolt12_nut25_melt_input(
+    offer: &str,
+    amountless_msat: Option<u64>,
+    unit: &str,
+) -> Result<ValidatedBolt12MeltInput, String> {
+    let norm_unit = normalize_cashu_unit(unit);
+    if is_auth_unit(&norm_unit) {
+        return Err("NUT-22 auth unit cannot be melted".to_string());
+    }
+    let summary = nostrblue_protocol::nips::bolt12::decode_mainnet_bolt12_offer(offer)
+        .map_err(|e| format!("Invalid mainnet BOLT12 offer: {e}"))?;
+    let canonical_offer = nostrblue_protocol::nips::bolt12::canonicalize_mainnet_bolt12_offer(offer)
+        .map_err(|e| format!("Invalid mainnet BOLT12 offer: {e}"))?;
+
+    if let Some(offer_msat) = summary.amount_msat {
+        if offer_msat == 0 {
+            return Err("BOLT12 offer amount must be greater than zero".to_string());
+        }
+        if !offer_msat.is_multiple_of(1000) {
+            return Err(format!(
+                "BOLT12 offer specifies a sub-satoshi amount ({offer_msat} msat); Cashu NUT-25 melt requires whole-satoshi amounts to avoid sub-sat truncation."
+            ));
+        }
+        if let Some(override_msat) = amountless_msat
+            && override_msat != offer_msat
+        {
+            return Err(format!(
+                "Cannot override fixed BOLT12 offer amount ({offer_msat} msat) with {override_msat} msat"
+            ));
+        }
+        return Ok(ValidatedBolt12MeltInput {
+            canonical_offer,
+            amountless_msat: None,
+            effective_msat: Some(offer_msat),
+            visibility: BOLT12_NUT25_VISIBILITY,
+        });
+    }
+
+    if summary.currency.is_some() {
+        if let Some(msat) = amountless_msat {
+            if msat == 0 {
+                return Err("BOLT12 melt amount must be greater than zero".to_string());
+            }
+            if !msat.is_multiple_of(1000) {
+                return Err(format!(
+                    "Cashu NUT-25 BOLT12 melt requires a whole-satoshi amount (received {msat} msat); sub-satoshi amounts are rejected to prevent truncation."
+                ));
+            }
+        }
+        return Ok(ValidatedBolt12MeltInput {
+            canonical_offer,
+            amountless_msat,
+            effective_msat: amountless_msat,
+            visibility: BOLT12_NUT25_VISIBILITY,
+        });
+    }
+
+    let Some(msat) = amountless_msat.filter(|&m| m > 0) else {
+        return Err(
+            "An explicit positive whole-satoshi amount is required for amountless BOLT12 offers"
+                .to_string(),
+        );
+    };
+    if !msat.is_multiple_of(1000) {
+        return Err(format!(
+            "Cashu NUT-25 BOLT12 melt requires a whole-satoshi amount (received {msat} msat); sub-satoshi amounts are rejected to prevent truncation."
+        ));
+    }
+
+    Ok(ValidatedBolt12MeltInput {
+        canonical_offer,
+        amountless_msat: Some(msat),
+        effective_msat: Some(msat),
+        visibility: BOLT12_NUT25_VISIBILITY,
+    })
+}
+
 /// Create a BOLT12 melt quote (pay a `lno1…` offer, NUT-25, `"sat"` unit).
+///
+/// Strictly executes as a plain BOLT12 `NonZap` payment (no `kind:9736` receipt
+/// is ever fabricated) and rejects sub-satoshi msat amounts upfront.
 #[cfg(feature = "cashu")]
 pub async fn create_bolt12_melt_quote(
     mint_url: String,
@@ -426,6 +621,9 @@ pub async fn create_bolt12_melt_quote(
 }
 
 /// Create a BOLT12 melt quote (pay a `lno1…` offer, NUT-25) using proofs of `unit`.
+///
+/// Strictly executes as a plain BOLT12 `NonZap` payment and rejects sub-satoshi
+/// millisatoshi amounts before invoking CDK (`cdk 0.18.9` truncation guard).
 #[cfg(feature = "cashu")]
 pub async fn create_bolt12_melt_quote_unit(
     mint_url: String,
@@ -434,18 +632,20 @@ pub async fn create_bolt12_melt_quote_unit(
     amountless_msat: Option<u64>,
 ) -> Result<MeltQuoteInfo, String> {
     let norm_unit = normalize_cashu_unit(unit);
-    if is_auth_unit(&norm_unit) {
-        return Err("NUT-22 auth unit cannot be melted".to_string());
-    }
-    log::info!("Creating {} BOLT12 melt quote at {}", norm_unit, mint_url);
+    let validated = validate_bolt12_nut25_melt_input(&offer, amountless_msat, &norm_unit)?;
+    log::info!(
+        "Creating {} plain BOLT12 NonZap melt quote (NUT-25) at {}",
+        norm_unit,
+        mint_url
+    );
     *MELT_PROGRESS.write() = Some(MeltProgress::CreatingQuote);
     ensure_mint_in_engine(&mint_url).await?;
     let quote = match engine_client::call_cashu_engine_str(CashuWorkerRequest::CreateMeltQuote {
         mint_url: normalize_mint_url(&mint_url),
         unit: norm_unit.clone(),
-        invoice: offer,
+        invoice: validated.canonical_offer,
         is_bolt12: true,
-        amountless_msat,
+        amountless_msat: validated.amountless_msat,
         mpp_amount_msat: None,
     })
     .await
@@ -479,6 +679,37 @@ pub async fn create_bolt12_melt_quote_unit(
         .write()
         .push(quote_info.clone());
     Ok(quote_info)
+}
+
+/// Outcome of paying a BOLT12 offer (`lno1…`) via Cashu NUT-25.
+///
+/// Strictly classified as plain BOLT12 [`crate::utils::nips::dip03::ZapVisibility::NonZap`]:
+/// NUT-25 mints return at most a 32-byte preimage, never a BOLT12 `lnp1…` payer proof,
+/// so no NIP-B1 `kind:9736` event is constructed or published.
+#[cfg(feature = "cashu")]
+#[derive(Clone, Debug, PartialEq)]
+pub struct CashuBolt12NonZapResult {
+    pub visibility: crate::utils::nips::dip03::ZapVisibility,
+    pub quote: MeltQuoteInfo,
+    pub outcome: MeltExecutionOutcome,
+}
+
+/// Pay a Bitcoin mainnet BOLT12 offer (`lno1…`) via Cashu NUT-25 as a plain
+/// `NonZap` Lightning melt (with sub-sat msat guard and zero `kind:9736` fabrication).
+#[cfg(feature = "cashu")]
+pub async fn pay_bolt12_offer_non_zap(
+    mint_url: String,
+    unit: &str,
+    offer: String,
+    amountless_msat: Option<u64>,
+) -> Result<CashuBolt12NonZapResult, String> {
+    let quote = create_bolt12_melt_quote_unit(mint_url.clone(), unit, offer, amountless_msat).await?;
+    let outcome = melt_tokens(mint_url, quote.quote_id.clone()).await?;
+    Ok(CashuBolt12NonZapResult {
+        visibility: BOLT12_NUT25_VISIBILITY,
+        quote,
+        outcome,
+    })
 }
 
 /// Check melt quote status.
@@ -1357,5 +1588,98 @@ mod tests {
             finalize_melt_publish_outcome(Some(real_id.clone()), del_ids.clone(), Ok(()));
         assert_eq!(ok_id.as_deref(), Some(real_id.as_str()));
         assert_eq!(ok_deleted, del_ids);
+    }
+
+    #[test]
+    fn classify_mint_quote_failure_preserves_issued_quotes_for_nut19_replay() {
+        assert_eq!(
+            classify_mint_quote_failure(&Ok(MintQuoteState::Unpaid)),
+            MintFailureAction::DropQuote
+        );
+        assert_eq!(
+            classify_mint_quote_failure(&Ok(MintQuoteState::Issued)),
+            MintFailureAction::RecoverIssuedSaga
+        );
+        assert_eq!(
+            classify_mint_quote_failure(&Ok(MintQuoteState::Paid)),
+            MintFailureAction::KeepPending
+        );
+        assert_eq!(
+            classify_mint_quote_failure(&Err("timeout".to_string())),
+            MintFailureAction::KeepPending
+        );
+    }
+
+    #[cfg(feature = "cashu")]
+    #[test]
+    fn bolt12_nut25_guard_enforces_non_zap_and_rejects_subsat_msat() {
+        fn encode_lno(payload: &[u8]) -> String {
+            const CHARSET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+            let mut acc = 0u32;
+            let mut bits = 0u32;
+            let mut out = String::from("lno1");
+            for &b in payload {
+                acc = (acc << 8) | u32::from(b);
+                bits += 8;
+                while bits >= 5 {
+                    bits -= 5;
+                    out.push(CHARSET[((acc >> bits) & 31) as usize] as char);
+                }
+            }
+            if bits > 0 {
+                out.push(CHARSET[((acc << (5 - bits)) & 31) as usize] as char);
+            }
+            out
+        }
+
+        let pk_g: [u8; 33] = [
+            0x02, 0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce,
+            0x87, 0x0b, 0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81,
+            0x5b, 0x16, 0xf8, 0x17, 0x98,
+        ];
+
+        // 1. Sub-sat fixed offer (1500 msat = 0x05dc) MUST be rejected before reaching CDK.
+        let mut subsat_tlv = vec![8, 2, 0x05, 0xdc];
+        subsat_tlv.extend_from_slice(&[10, 4, b't', b'e', b's', b't']);
+        subsat_tlv.extend_from_slice(&[22, 33]);
+        subsat_tlv.extend_from_slice(&pk_g);
+        let subsat_offer = encode_lno(&subsat_tlv);
+        let err = validate_bolt12_nut25_melt_input(&subsat_offer, None, "sat").unwrap_err();
+        assert!(err.contains("sub-satoshi"), "expected sub-sat error, got: {err}");
+
+        // 2. Whole-sat fixed offer (2000 msat = 0x07d0) succeeds and marks NonZap.
+        let mut wholesat_tlv = vec![8, 2, 0x07, 0xd0];
+        wholesat_tlv.extend_from_slice(&[10, 4, b't', b'e', b's', b't']);
+        wholesat_tlv.extend_from_slice(&[22, 33]);
+        wholesat_tlv.extend_from_slice(&pk_g);
+        let wholesat_offer = encode_lno(&wholesat_tlv);
+        let ok_fixed = validate_bolt12_nut25_melt_input(&wholesat_offer, None, "sat")
+            .expect("whole-sat fixed offer");
+        assert_eq!(ok_fixed.visibility, crate::utils::nips::dip03::ZapVisibility::NonZap);
+        assert_eq!(ok_fixed.amountless_msat, None);
+        assert_eq!(ok_fixed.effective_msat, Some(2_000));
+        // Conflicting override rejected; exact match normalized to None.
+        assert!(validate_bolt12_nut25_melt_input(&wholesat_offer, Some(3_000), "sat").is_err());
+        let ok_match = validate_bolt12_nut25_melt_input(&wholesat_offer, Some(2_000), "sat").unwrap();
+        assert_eq!(ok_match.amountless_msat, None);
+
+        // 3. Amountless offer requires positive whole-sat msat and marks NonZap.
+        let amountless_offer =
+            "lno1pgx9getnwss8vetrw3hhyuckyypwa3eyt44h6txtxquqh7lz5djge4afgfjn7k4rgrkuag0jsd5xvxg";
+        assert!(validate_bolt12_nut25_melt_input(amountless_offer, None, "sat").is_err());
+        assert!(validate_bolt12_nut25_melt_input(amountless_offer, Some(0), "sat").is_err());
+        assert!(validate_bolt12_nut25_melt_input(amountless_offer, Some(1_500), "sat").is_err());
+        let ok_amt = validate_bolt12_nut25_melt_input(amountless_offer, Some(21_000), "sat")
+            .expect("whole-sat amountless offer");
+        assert_eq!(ok_amt.visibility, crate::utils::nips::dip03::ZapVisibility::NonZap);
+        assert_eq!(ok_amt.amountless_msat, Some(21_000));
+
+        // 4. Non-mainnet (testnet) offer rejected.
+        let mut testnet_tlv = vec![2, 32];
+        testnet_tlv.extend_from_slice(&[0x43u8; 32]);
+        testnet_tlv.extend_from_slice(&[22, 33]);
+        testnet_tlv.extend_from_slice(&pk_g);
+        let testnet_offer = encode_lno(&testnet_tlv);
+        assert!(validate_bolt12_nut25_melt_input(&testnet_offer, Some(21_000), "sat").is_err());
     }
 }

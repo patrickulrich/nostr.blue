@@ -77,6 +77,47 @@ pub fn SettingsSyncBadge() -> Element {
     }
 }
 
+fn format_payments_category_badge(
+    enabled: bool,
+    btc_n: usize,
+    bch_n: usize,
+    xsl_n: usize,
+) -> (String, SettingsTone) {
+    if !enabled {
+        return ("Off".to_string(), SettingsTone::Neutral);
+    }
+    let mut active: Vec<(&'static str, usize)> = Vec::new();
+    if btc_n > 0 {
+        active.push(("BTC", btc_n));
+    }
+    if bch_n > 0 {
+        active.push(("BCH", bch_n));
+    }
+    if xsl_n > 0 {
+        active.push(("XSL", xsl_n));
+    }
+    match active.as_slice() {
+        [] => ("0 active".to_string(), SettingsTone::Neutral),
+        [(ticker, count)] => (format!("{ticker} · {count}"), SettingsTone::Amber),
+        many => {
+            let joined = many
+                .iter()
+                .map(|(ticker, _)| *ticker)
+                .collect::<Vec<_>>()
+                .join(" + ");
+            (joined, SettingsTone::Amber)
+        }
+    }
+}
+
+fn settings_search_empty_hint() -> &'static str {
+    if cfg!(feature = "cashu") {
+        "Try searching by feature name or NIP number (e.g., \"quiet hours\", \"nip-42\", \"tor\", \"wot\", \"cashu\", \"blossom\")."
+    } else {
+        "Try searching by feature name or NIP number (e.g., \"quiet hours\", \"nip-42\", \"tor\", \"wot\", \"nwc\", \"blossom\")."
+    }
+}
+
 /// Compute a short live status badge for a category tile/rail item.
 pub(super) fn live_category_badge(category: SettingsCategory) -> Option<(String, SettingsTone)> {
     let settings = settings_store::SETTINGS.read().clone();
@@ -106,31 +147,33 @@ pub(super) fn live_category_badge(category: SettingsCategory) -> Option<(String,
             }
         }
         SettingsCategory::Payments => {
-            if !settings.payments.enabled {
-                Some(("Off".to_string(), SettingsTone::Neutral))
-            } else {
-                use nostrblue_protocol::wallet_keys::PaymentAssetKind;
-                let btc_n = settings
+            use nostrblue_protocol::wallet_keys::PaymentAssetKind;
+            let btc_n = settings
+                .payments
+                .effective_ordered_rails_for_asset(PaymentAssetKind::BtcSats, &settings)
+                .len();
+            let bch_n = if cfg!(feature = "bch") {
+                settings
                     .payments
-                    .effective_ordered_rails_for_asset(PaymentAssetKind::BtcSats, &settings)
-                    .len();
-                let xsl_n = settings
+                    .effective_ordered_rails_for_asset(PaymentAssetKind::BchSats, &settings)
+                    .len()
+            } else {
+                0
+            };
+            let xsl_n = if cfg!(feature = "scruple") {
+                settings
                     .payments
                     .effective_ordered_rails_for_asset(PaymentAssetKind::ScrupleGrains, &settings)
-                    .len();
-                let label = match (btc_n > 0, xsl_n > 0) {
-                    (true, true) => "BTC + XSL".to_string(),
-                    (true, false) => format!("BTC · {btc_n}"),
-                    (false, true) => format!("XSL · {xsl_n}"),
-                    (false, false) => "0 active".to_string(),
-                };
-                let tone = if btc_n > 0 || xsl_n > 0 {
-                    SettingsTone::Amber
-                } else {
-                    SettingsTone::Neutral
-                };
-                Some((label, tone))
-            }
+                    .len()
+            } else {
+                0
+            };
+            Some(format_payments_category_badge(
+                settings.payments.enabled,
+                btc_n,
+                bch_n,
+                xsl_n,
+            ))
         }
         SettingsCategory::TrustSafety => {
             let min = settings.wot_min_score;
@@ -182,7 +225,7 @@ pub fn SettingsSearchResults(
                         "No settings match \"{query}\""
                     }
                     p { class: "text-xs text-muted-foreground max-w-sm mx-auto",
-                        "Try searching by feature name or NIP number (e.g., \"quiet hours\", \"nip-42\", \"tor\", \"wot\", \"cashu\", \"blossom\")."
+                        "{settings_search_empty_hint()}"
                     }
                 }
                 div { class: "flex items-center justify-center gap-2 flex-wrap pt-1",
@@ -515,5 +558,51 @@ pub fn SettingsShell(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn payments_category_badge_includes_bch_and_combinations() {
+        assert_eq!(
+            format_payments_category_badge(false, 2, 1, 1),
+            ("Off".to_string(), SettingsTone::Neutral)
+        );
+        assert_eq!(
+            format_payments_category_badge(true, 0, 0, 0),
+            ("0 active".to_string(), SettingsTone::Neutral)
+        );
+        assert_eq!(
+            format_payments_category_badge(true, 0, 1, 0),
+            ("BCH · 1".to_string(), SettingsTone::Amber)
+        );
+        assert_eq!(
+            format_payments_category_badge(true, 2, 0, 0),
+            ("BTC · 2".to_string(), SettingsTone::Amber)
+        );
+        assert_eq!(
+            format_payments_category_badge(true, 0, 0, 1),
+            ("XSL · 1".to_string(), SettingsTone::Amber)
+        );
+        assert_eq!(
+            format_payments_category_badge(true, 1, 1, 0),
+            ("BTC + BCH".to_string(), SettingsTone::Amber)
+        );
+        assert_eq!(
+            format_payments_category_badge(true, 1, 1, 1),
+            ("BTC + BCH + XSL".to_string(), SettingsTone::Amber)
+        );
+    }
+
+    #[test]
+    fn settings_search_empty_hint_respects_cashu_feature_gate() {
+        let hint = settings_search_empty_hint().to_ascii_lowercase();
+        assert_eq!(hint.contains("cashu"), cfg!(feature = "cashu"));
+        assert!(!hint.contains("scruple"));
+        assert!(!hint.contains("bitcoin cash"));
+        assert!(!hint.contains("funding key"));
     }
 }

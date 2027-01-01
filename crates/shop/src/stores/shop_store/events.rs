@@ -15,8 +15,8 @@ use nostrblue_protocol::nip52::{
 use nostrblue_protocol::nip99_commerce::{
     build_event_market_assignment_v2_tags, build_event_market_auth_tags,
     build_event_market_auth_v2_tags, compute_nip52_day_buckets,
-    is_assignment_product_suitable_full, parse_event_market_assignment, parse_event_market_auth,
-    parse_product_coordinate, reduce_event_market_roster_revisions,
+    is_assignment_product_suitable_for_handoff, parse_event_market_assignment,
+    parse_event_market_auth, parse_product_coordinate, reduce_event_market_roster_revisions,
     reduce_event_market_rosters_by_coord, resolve_authorized_merchants_v2_from_events,
     try_build_event_market_roster_v2_tags, DeletionCandidate, EventAssignmentInventory,
     EventAssignmentState, EventAuthReductionState, EventFulfillmentMethod, EventMarketAssignment,
@@ -45,6 +45,9 @@ pub struct EventMarketBundle {
     pub authorizations: Vec<EventMarketAuth>,
     pub auth_transitions: Vec<EventMarketAuthTransition>,
     pub auth_states: HashMap<String, EventAuthReductionState>,
+    /// Verified organizer-authored `kind 5` deletion events observed for this market
+    /// (needed to embed complete scoped deletion evidence in v2 Event Market orders).
+    pub auth_deletion_events: Vec<NostrEvent>,
     pub assignments: Vec<EventMarketAssignment>,
     /// True if the Event Market organizer has published at least one NIP-17 DM
     /// inbox relay (`kind 10050`), required for `organizer_handoff` fulfillment.
@@ -121,6 +124,101 @@ impl EventMarketBundle {
         let max_seq = tips.iter().filter_map(|t| t.seq).max().unwrap_or(0);
         let parent_ids: Vec<String> = tips.into_iter().map(|t| t.event_id.clone()).collect();
         (max_seq.saturating_add(1), parent_ids)
+    }
+
+    /// Walk ALL `kind 3841` DAG ancestry event IDs (`seq=0..tip`) for `merchant_pubkey`
+    /// starting at `tip_id` (ordered root-to-tip, deduplicated).
+    pub fn auth_dag_ancestry_ids(&self, merchant_pubkey: &str, tip_id: &str) -> Vec<String> {
+        let merch_lower = merchant_pubkey.trim().to_ascii_lowercase();
+        let org_lower = self.roster.organizer_pubkey.to_ascii_lowercase();
+        let norm_tip = tip_id.trim().to_ascii_lowercase();
+        let by_id: HashMap<&str, &EventMarketAuthTransition> = self
+            .auth_transitions
+            .iter()
+            .filter(|t| {
+                t.market_coordinate.eq_ignore_ascii_case(&self.roster.coordinate)
+                    && t.merchant_pubkey == merch_lower
+                    && (!t.is_v2 || t.author_pubkey == org_lower)
+            })
+            .map(|t| (t.event_id.as_str(), t))
+            .collect();
+
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut ordered: Vec<String> = Vec::new();
+        fn visit(
+            id: &str,
+            by_id: &HashMap<&str, &EventMarketAuthTransition>,
+            visited: &mut HashSet<String>,
+            ordered: &mut Vec<String>,
+        ) {
+            if !visited.insert(id.to_string()) {
+                return;
+            }
+            if let Some(node) = by_id.get(id) {
+                for parent_id in &node.parents {
+                    visit(parent_id.as_str(), by_id, visited, ordered);
+                }
+            }
+            ordered.push(id.to_string());
+        }
+        visit(&norm_tip, &by_id, &mut visited, &mut ordered);
+        ordered
+    }
+
+    /// Return verified organizer-authored `kind 5` deletion events scoped to
+    /// `(roster.coordinate, merchant_pubkey)` or targeting any ID in `ancestry_ids`.
+    pub fn scoped_auth_deletion_events(
+        &self,
+        merchant_pubkey: &str,
+        ancestry_ids: &[String],
+    ) -> Vec<NostrEvent> {
+        let org_lower = self.roster.organizer_pubkey.to_ascii_lowercase();
+        let merch_lower = merchant_pubkey.trim().to_ascii_lowercase();
+        let norm_market = normalize_shop_coord(&self.roster.coordinate);
+        let ancestry_set: HashSet<String> = ancestry_ids
+            .iter()
+            .map(|id| id.trim().to_ascii_lowercase())
+            .collect();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for ev in &self.auth_deletion_events {
+            if ev.kind.as_u16() != 5 || ev.verify().is_err() {
+                continue;
+            }
+            if ev.pubkey.to_hex().to_ascii_lowercase() != org_lower {
+                continue;
+            }
+            let Some(del) = nostrblue_protocol::nip99_commerce::parse_commerce_deletion(ev) else {
+                continue;
+            };
+            if !del.targeted_kinds.is_empty()
+                && !del.targeted_kinds.contains(&KIND_EVENT_MARKET_AUTH)
+            {
+                continue;
+            }
+            let targets_ancestry = del
+                .targeted_event_ids
+                .iter()
+                .any(|id| ancestry_set.contains(id));
+            let has_market = ev.tags.iter().any(|t| {
+                let s = t.as_slice();
+                s.first().map(String::as_str) == Some("a")
+                    && s.get(1)
+                        .is_some_and(|c| normalize_shop_coord(c) == norm_market)
+            });
+            let has_merchant = ev.tags.iter().any(|t| {
+                let s = t.as_slice();
+                s.first().map(String::as_str) == Some("p")
+                    && s.get(1)
+                        .is_some_and(|p| p.trim().eq_ignore_ascii_case(&merch_lower))
+            });
+            if (targets_ancestry || (has_market && has_merchant))
+                && seen.insert(ev.id.to_hex().to_ascii_lowercase())
+            {
+                out.push(ev.clone());
+            }
+        }
+        out
     }
 }
 
@@ -563,21 +661,67 @@ pub async fn fetch_event_markets() -> Result<Vec<EventMarketBundle>> {
         );
     }
 
-    let (sched_events_res, auth_events_res, ready_organizers) = futures::join!(
-        fetch_pool_and_commerce(
-            &client,
-            sched_filters,
-            &commerce_urls,
-            nostr_client::FetchProfile::Ui,
-        ),
-        fetch_pool_and_commerce(
-            &client,
-            auth_filters,
-            &commerce_urls,
-            nostr_client::FetchProfile::Ui,
-        ),
-        check_organizers_dm_inbox_batch(&client, &live_org_pks),
-    );
+    let mut all_market_coords: Vec<String> = Vec::new();
+    for r in &rosters {
+        if !all_market_coords.contains(&r.coordinate) {
+            all_market_coords.push(r.coordinate.clone());
+        }
+    }
+    let mut assign_filters: Vec<Filter> = Vec::new();
+    if !all_market_coords.is_empty() {
+        assign_filters.push(
+            Filter::new()
+                .kind(Kind::Custom(KIND_EVENT_MARKET_ASSIGNMENT))
+                .custom_tags(SingleLetterTag::from_char('a').unwrap(), all_market_coords)
+                .limit(500),
+        );
+    }
+    let mut merchant_pks: Vec<PublicKey> = Vec::new();
+    let mut seen_merch_pk: HashSet<String> = HashSet::new();
+    for r in &rosters {
+        for pk_hex in &r.merchant_pubkeys {
+            let norm = pk_hex.trim().to_ascii_lowercase();
+            if seen_merch_pk.insert(norm)
+                && let Ok(pk) = PublicKey::from_hex(pk_hex)
+            {
+                merchant_pks.push(pk);
+            }
+        }
+    }
+    let merchant_del_filters: Vec<Filter> = if merchant_pks.is_empty() {
+        Vec::new()
+    } else {
+        vec![Filter::new().kind(Kind::EventDeletion).authors(merchant_pks).limit(400)]
+    };
+
+    let (sched_events_res, auth_events_res, assign_events_res, merch_del_res, ready_organizers) =
+        futures::join!(
+            fetch_pool_and_commerce(
+                &client,
+                sched_filters,
+                &commerce_urls,
+                nostr_client::FetchProfile::Ui,
+            ),
+            fetch_pool_and_commerce(
+                &client,
+                auth_filters,
+                &commerce_urls,
+                nostr_client::FetchProfile::Ui,
+            ),
+            fetch_pool_and_commerce(
+                &client,
+                assign_filters,
+                &commerce_urls,
+                nostr_client::FetchProfile::Ui,
+            ),
+            fetch_pool_and_commerce(
+                &client,
+                merchant_del_filters,
+                &commerce_urls,
+                nostr_client::FetchProfile::Ui,
+            ),
+            check_organizers_dm_inbox_batch(&client, &live_org_pks),
+        );
 
     let folded_sched =
         fold_newest_addressable_events(sched_events_res.unwrap_or_default(), &del_index, now);
@@ -633,6 +777,10 @@ pub async fn fetch_event_markets() -> Result<Vec<EventMarketBundle>> {
     }
 
     let raw_auth_events = auth_events_res.unwrap_or_default();
+    let raw_assign_events = assign_events_res.unwrap_or_default();
+    let mut all_deletions = raw_del_events.clone();
+    all_deletions.extend(merch_del_res.unwrap_or_default());
+    let combined_del_index = ProductDeletionIndex::from_events(&all_deletions);
 
     let mut bundles = Vec::with_capacity(rosters.len());
     for mut roster in rosters {
@@ -689,6 +837,65 @@ pub async fn fetch_event_markets() -> Result<Vec<EventMarketBundle>> {
             .collect();
         let organizer_has_dm_inbox =
             ready_organizers.contains(&roster.organizer_pubkey.to_ascii_lowercase());
+        let auth_deletion_events: Vec<NostrEvent> = raw_del_events
+            .iter()
+            .filter(|ev| {
+                ev.kind.as_u16() == 5
+                    && ev.verify().is_ok()
+                    && ev
+                        .pubkey
+                        .to_hex()
+                        .eq_ignore_ascii_case(&roster.organizer_pubkey)
+            })
+            .cloned()
+            .collect();
+
+        // Fold newest verified, non-expired, non-deleted `kind 30410` assignments per
+        // `(author, d_tag)` BEFORE filtering `Removed`, matching `fetch_event_market_bundle`.
+        let mut latest_assign: HashMap<(String, String), EventMarketAssignment> = HashMap::new();
+        for ev in &raw_assign_events {
+            if ev.verify().is_err() || is_event_expired_at(ev, now) {
+                continue;
+            }
+            if !super::feeds::is_event_live_commerce(ev, now) {
+                continue;
+            }
+            let Ok(a) = parse_event_market_assignment(ev) else {
+                continue;
+            };
+            if !a.market_coordinate.eq_ignore_ascii_case(&roster.coordinate) {
+                continue;
+            }
+            if !authorized_merchants.contains(&a.merchant_pubkey) {
+                continue;
+            }
+            if combined_del_index.is_deleted(&DeletionCandidate {
+                event_id: a.event_id.clone(),
+                author_pubkey: a.author_pubkey.clone(),
+                coordinate: Some(a.coordinate.clone()),
+                created_at: a.created_at,
+            }) {
+                continue;
+            }
+            let key = (a.author_pubkey.clone(), a.d_tag.clone());
+            latest_assign
+                .entry(key)
+                .and_modify(|prev| {
+                    if super::is_newer_replaceable(
+                        a.created_at,
+                        &a.event_id,
+                        prev.created_at,
+                        &prev.event_id,
+                    ) {
+                        *prev = a.clone();
+                    }
+                })
+                .or_insert(a);
+        }
+        let assignments: Vec<EventMarketAssignment> = latest_assign
+            .into_values()
+            .filter(|a| a.state == EventAssignmentState::Active)
+            .collect();
 
         let bundle = EventMarketBundle {
             roster,
@@ -698,7 +905,8 @@ pub async fn fetch_event_markets() -> Result<Vec<EventMarketBundle>> {
             authorizations,
             auth_transitions: transitions,
             auth_states,
-            assignments: Vec::new(),
+            auth_deletion_events,
+            assignments,
             organizer_has_dm_inbox,
         };
         cache_event_market_bundle(bundle.clone());
@@ -1043,6 +1251,19 @@ async fn hydrate_event_market_bundle(
             .collect();
     }
 
+    let auth_deletion_events: Vec<NostrEvent> = all_deletions
+        .iter()
+        .filter(|ev| {
+            ev.kind.as_u16() == 5
+                && ev.verify().is_ok()
+                && ev
+                    .pubkey
+                    .to_hex()
+                    .eq_ignore_ascii_case(&roster.organizer_pubkey)
+        })
+        .cloned()
+        .collect();
+
     EventMarketBundle {
         roster,
         calendar_series,
@@ -1051,6 +1272,7 @@ async fn hydrate_event_market_bundle(
         authorizations,
         auth_transitions,
         auth_states,
+        auth_deletion_events,
         assignments,
         organizer_has_dm_inbox,
     }
@@ -1097,6 +1319,13 @@ pub async fn publish_event_market(data: EventMarketFormData) -> Result<String> {
         .as_ref()
         .map(EventMarketOrganizerFee::validate)
         .transpose()?;
+    if let Some(ref fee) = validated_fee
+        && fee.is_active()
+        && let Some(exp) = fee.expires_at
+        && exp <= now_secs()
+    {
+        return Err("Organizer fee expiry timestamp must be in the future".to_string());
+    }
 
     let mut raw_merchants = data.merchant_pubkeys.clone();
     if !raw_merchants.iter().any(|m| m.eq_ignore_ascii_case(&pubkey)) {
@@ -1115,7 +1344,15 @@ pub async fn publish_event_market(data: EventMarketFormData) -> Result<String> {
                 .merchant_booth_labels
                 .get(&lower)
                 .cloned()
-                .filter(|s| !s.trim().is_empty());
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    Some(if lower == pubkey {
+                        "Host Booth".to_string()
+                    } else {
+                        "Vendor Booth".to_string()
+                    })
+                });
             EventRosterMerchant {
                 pubkey: lower,
                 handoff_mode: mode,
@@ -1413,14 +1650,29 @@ pub async fn publish_event_market_product_assignment(
     };
 
     // Enforce full suitability (visibility/status, price evidence, non-Variable-parent,
-    // tracked stock <= product stock, digital/physical fulfillment compatibility).
+    // tracked stock <= product stock, digital/physical fulfillment compatibility, and roster handoff mode).
+    let roster_handoff_mode = if dioxus::core::Runtime::try_current().is_some() {
+        let mkt_key = normalize_shop_coord(market_coordinate);
+        EVENT_MARKETS_STORE
+            .resolve()
+            .peek_entry(&mkt_key)
+            .and_then(|b| {
+                b.roster
+                    .merchants
+                    .iter()
+                    .find(|m| m.pubkey.eq_ignore_ascii_case(&my_pk))
+                    .map(|m| m.handoff_mode)
+            })
+    } else {
+        None
+    };
     if active && let Some(prod) = get_cached_product_by_coord(product_coordinate) {
         let parent_is_variable = prod
             .parent_product
             .as_deref()
             .and_then(get_cached_product_by_coord)
             .is_some_and(|p| p.product_type == ProductType::Variable);
-        is_assignment_product_suitable_full(
+        is_assignment_product_suitable_for_handoff(
             prod.product_type.as_str(),
             prod.format.is_digital(),
             prod.listing_status(),
@@ -1430,6 +1682,7 @@ pub async fn publish_event_market_product_assignment(
             inventory,
             &methods,
             None,
+            roster_handoff_mode,
         )?;
     }
 
@@ -1448,5 +1701,82 @@ pub async fn publish_event_market_product_assignment(
     )
     .await
     .map_err(|e| format!("Failed to publish event product assignment: {e}"))?;
+    Ok(())
+}
+
+/// Publish a new v2 `kind 30409` roster revision updating/disabling/renewing the
+/// organizer fee terms (`prev` chained to `bundle.roster.event_id`).
+pub async fn publish_event_market_fee_update(
+    bundle: &EventMarketBundle,
+    organizer_fee: Option<EventMarketOrganizerFee>,
+) -> Result<()> {
+    if !*nostr_client::HAS_SIGNER.read() {
+        return Err("Sign in as the event organizer to update fee terms".to_string());
+    }
+    let my_pk = nostr_client::get_cached_pubkey()
+        .map(|p| p.to_hex().to_ascii_lowercase())
+        .map_err(|e| format!("Not authenticated: {e}"))?;
+    if !my_pk.eq_ignore_ascii_case(&bundle.roster.organizer_pubkey) {
+        return Err("Only the Event Market organizer can update organizer fee terms".to_string());
+    }
+    let schedule_coord = bundle
+        .roster
+        .schedule_coordinate
+        .as_deref()
+        .ok_or("Event Market roster is missing its NIP-52 schedule coordinate")?;
+    let validated_fee = organizer_fee
+        .as_ref()
+        .map(EventMarketOrganizerFee::validate)
+        .transpose()?;
+    if let Some(ref fee) = validated_fee
+        && fee.is_active()
+        && let Some(exp) = fee.expires_at
+        && exp <= now_secs()
+    {
+        return Err("Organizer fee expiry timestamp must be in the future".to_string());
+    }
+    let merchants: Vec<EventRosterMerchant> = bundle
+        .roster
+        .merchants
+        .iter()
+        .map(|m| {
+            let label = m
+                .assignment_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    Some(if m.pubkey.eq_ignore_ascii_case(&my_pk) {
+                        "Host Booth".to_string()
+                    } else {
+                        "Vendor Booth".to_string()
+                    })
+                });
+            EventRosterMerchant {
+                pubkey: m.pubkey.clone(),
+                handoff_mode: m.handoff_mode,
+                assignment_label: label,
+            }
+        })
+        .collect();
+    let tags = try_build_event_market_roster_v2_tags(
+        &bundle.roster.d_tag,
+        schedule_coord,
+        bundle.roster.status,
+        &merchants,
+        (!bundle.roster.title.trim().is_empty()).then_some(bundle.roster.title.as_str()),
+        bundle.roster.summary.as_deref(),
+        bundle.roster.banner.as_deref(),
+        bundle.roster.location.as_deref(),
+        bundle.roster.geohash.as_deref(),
+        bundle.roster.pickup_instructions.as_deref(),
+        Some(&bundle.roster.event_id),
+        validated_fee.as_ref(),
+        &bundle.roster.tags,
+    )?;
+    publish_commerce_builder(EventBuilder::new(Kind::Custom(KIND_EVENT_MARKET), "").tags(tags))
+        .await
+        .map_err(|e| format!("Failed to publish updated Event Market roster fee terms: {e}"))?;
     Ok(())
 }

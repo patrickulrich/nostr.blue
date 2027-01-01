@@ -18,9 +18,9 @@ use crate::components::PollCard;
 use crate::stores::auth_store;
 use crate::stores::profiles;
 use crate::stores::social::group_store::{
-    delete_group_event, delete_own_group_message, edit_group_message, is_pinned,
-    send_group_message, send_group_reaction, toggle_server_pin_message, GroupAdmin, GroupMessage,
-    KIND_POLL,
+    admin_entry_can, delete_group_event, delete_own_group_message, edit_group_message, is_pinned,
+    send_group_message, send_group_reaction, toggle_server_pin_message, GroupAdmin,
+    GroupAdminPermission, GroupMessage, KIND_POLL,
 };
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
@@ -29,12 +29,70 @@ use nostr::event::Event as NostrEvent;
 use std::collections::HashMap;
 use std::time::Duration;
 
+/// Granular NIP-29 chat capabilities for the current viewer in a group.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GroupChatCapabilities {
+    /// Allowed to pin/unpin messages (`EditMetadata` or `DeleteEvent`,
+    /// matching `toggle_server_pin_message`).
+    pub can_pin: bool,
+    /// Allowed to delete any member's message via NIP-29 `kind:9005`
+    /// (`DeleteEvent`, matching `delete_group_event`).
+    pub can_moderate_delete: bool,
+}
+
+/// How a delete action on a chat message should be dispatched on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteMessageRoute {
+    /// NIP-29 admin moderation delete (`kind:9005` via `delete_group_event`).
+    AdminDeleteEvent,
+    /// Standard NIP-09 self-delete (`kind:5` via `delete_own_group_message`).
+    SelfDeleteNip09,
+}
+
+/// Resolve granular chat moderation capabilities for `user_pubkey` from the
+/// group's `kind:39001` admin list.
+pub fn resolve_chat_capabilities(
+    admins: &[GroupAdmin],
+    user_pubkey: &str,
+) -> GroupChatCapabilities {
+    if user_pubkey.is_empty() {
+        return GroupChatCapabilities::default();
+    }
+    let can_edit_metadata =
+        admin_entry_can(admins, user_pubkey, GroupAdminPermission::EditMetadata);
+    let can_moderate_delete =
+        admin_entry_can(admins, user_pubkey, GroupAdminPermission::DeleteEvent);
+    GroupChatCapabilities {
+        can_pin: can_edit_metadata || can_moderate_delete,
+        can_moderate_delete,
+    }
+}
+
+/// Decide which wire deletion method to invoke for a message.
+///
+/// Limited admins lacking `DeleteEvent` (such as `"editor"` or `"inviter"`)
+/// can still delete their own messages via NIP-09 `delete_own_group_message`,
+/// while admins holding `DeleteEvent` moderate others' messages via `kind:9005`.
+pub fn delete_route_for_message(
+    can_moderate_delete: bool,
+    is_own: bool,
+) -> Option<DeleteMessageRoute> {
+    if can_moderate_delete && !is_own {
+        Some(DeleteMessageRoute::AdminDeleteEvent)
+    } else if is_own {
+        Some(DeleteMessageRoute::SelfDeleteNip09)
+    } else {
+        None
+    }
+}
+
 #[component]
 pub fn GroupChatView(
     /// Chronological ascending messages (oldest first, newest last).
     messages: Vec<GroupMessage>,
     admins: Vec<GroupAdmin>,
-    is_admin: bool,
+    can_pin: bool,
+    can_moderate_delete: bool,
     relay_url: String,
     group_id: String,
     loading: bool,
@@ -138,9 +196,11 @@ pub fn GroupChatView(
                             .collect();
 
                         let is_own = !my_pk.is_empty() && msg.author.eq_ignore_ascii_case(&my_pk);
+                        let is_poll = msg.event.kind.as_u16() == KIND_POLL;
+                        let delete_route = delete_route_for_message(can_moderate_delete, is_own);
+                        let has_extra_actions = can_pin || delete_route.is_some() || (is_own && !is_poll);
                         let role_badge = role_by_pk.get(&msg.author.to_ascii_lowercase()).cloned();
                         let pinned = is_pinned(&relay_url, &group_id, &msg.id);
-                        let is_poll = msg.event.kind.as_u16() == KIND_POLL;
 
                         let msg_for_reply = msg.clone();
                         let msg_for_edit = msg.clone();
@@ -175,9 +235,9 @@ pub fn GroupChatView(
                                     } else {
                                         None
                                     },
-                                    extra_actions: if is_admin || is_own {
+                                    extra_actions: if has_extra_actions {
                                         Some(rsx! {
-                                            if is_admin {
+                                            if can_pin {
                                                 button {
                                                     r#type: "button",
                                                     title: if pinned { "Unpin message (NIP-29)" } else { "Pin message (NIP-29)" },
@@ -218,39 +278,44 @@ pub fn GroupChatView(
                                                     EditIcon { class: "w-3.5 h-3.5".to_string() }
                                                 }
                                             }
-                                            button {
-                                                r#type: "button",
-                                                title: "Delete message",
-                                                aria_label: "Delete message",
-                                                class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-accent transition cursor-pointer",
-                                                onclick: move |_| {
-                                                    let r = relay_del.clone();
-                                                    let g = gid_del.clone();
-                                                    let e = eid_del.clone();
-                                                    let toast_c = toast;
-                                                    spawn(async move {
-                                                        // Fixed argument order: (relay_url, event_id, group_id)
-                                                        let res = if is_admin {
-                                                            delete_group_event(&r, &e, &g).await
-                                                        } else {
-                                                            delete_own_group_message(&r, &e, &g).await
-                                                        };
-                                                        match res {
-                                                            Ok(_) => {
-                                                                on_delete.call(e);
-                                                                toast_c.success(
-                                                                    "Message deleted".to_string(),
-                                                                    ToastOptions::new().duration(Duration::from_secs(2)),
-                                                                );
+                                            if let Some(route) = delete_route {
+                                                button {
+                                                    r#type: "button",
+                                                    title: "Delete message",
+                                                    aria_label: "Delete message",
+                                                    class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-accent transition cursor-pointer",
+                                                    onclick: move |_| {
+                                                        let r = relay_del.clone();
+                                                        let g = gid_del.clone();
+                                                        let e = eid_del.clone();
+                                                        let toast_c = toast;
+                                                        spawn(async move {
+                                                            // Fixed argument order: (relay_url, event_id, group_id)
+                                                            let res = match route {
+                                                                DeleteMessageRoute::AdminDeleteEvent => {
+                                                                    delete_group_event(&r, &e, &g).await
+                                                                }
+                                                                DeleteMessageRoute::SelfDeleteNip09 => {
+                                                                    delete_own_group_message(&r, &e, &g).await
+                                                                }
+                                                            };
+                                                            match res {
+                                                                Ok(_) => {
+                                                                    on_delete.call(e);
+                                                                    toast_c.success(
+                                                                        "Message deleted".to_string(),
+                                                                        ToastOptions::new().duration(Duration::from_secs(2)),
+                                                                    );
+                                                                }
+                                                                Err(err) => toast_c.error(
+                                                                    err,
+                                                                    ToastOptions::new().duration(Duration::from_secs(3)),
+                                                                ),
                                                             }
-                                                            Err(err) => toast_c.error(
-                                                                err,
-                                                                ToastOptions::new().duration(Duration::from_secs(3)),
-                                                            ),
-                                                        }
-                                                    });
-                                                },
-                                                TrashIcon { class: "w-3.5 h-3.5".to_string() }
+                                                        });
+                                                    },
+                                                    TrashIcon { class: "w-3.5 h-3.5".to_string() }
+                                                }
                                             }
                                         })
                                     } else {
@@ -357,5 +422,129 @@ pub fn GroupChatComposer(
             signed_out_label: "Sign in to chat in this group".to_string(),
             on_send: handle_send,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn admin_with_role(pk: &str, role: &str) -> GroupAdmin {
+        GroupAdmin {
+            pubkey: pk.to_string(),
+            role: role.to_string(),
+            roles: vec![role.to_string()],
+            permissions: Vec::new(),
+        }
+    }
+
+    fn admin_with_perms(pk: &str, perms: Vec<GroupAdminPermission>) -> GroupAdmin {
+        GroupAdmin {
+            pubkey: pk.to_string(),
+            role: "custom".to_string(),
+            roles: vec!["custom".to_string()],
+            permissions: perms,
+        }
+    }
+
+    #[test]
+    fn editor_admin_can_pin_cannot_moderate_delete_and_self_deletes_via_nip09() {
+        let pk = "aa".repeat(32);
+        let admins = vec![admin_with_role(&pk, "editor")];
+        let caps = resolve_chat_capabilities(&admins, &pk);
+        assert!(caps.can_pin);
+        assert!(!caps.can_moderate_delete);
+        assert_eq!(
+            delete_route_for_message(caps.can_moderate_delete, true),
+            Some(DeleteMessageRoute::SelfDeleteNip09)
+        );
+        assert_eq!(
+            delete_route_for_message(caps.can_moderate_delete, false),
+            None
+        );
+    }
+
+    #[test]
+    fn inviter_and_recruiter_admins_hide_pin_and_mod_delete_but_keep_self_delete() {
+        for role in ["inviter", "recruiter"] {
+            let pk = "bb".repeat(32);
+            let admins = vec![admin_with_role(&pk, role)];
+            let caps = resolve_chat_capabilities(&admins, &pk);
+            assert!(!caps.can_pin, "{role} must not pin");
+            assert!(!caps.can_moderate_delete, "{role} must not moderate-delete");
+            assert_eq!(
+                delete_route_for_message(caps.can_moderate_delete, false),
+                None
+            );
+            assert_eq!(
+                delete_route_for_message(caps.can_moderate_delete, true),
+                Some(DeleteMessageRoute::SelfDeleteNip09)
+            );
+        }
+    }
+
+    #[test]
+    fn moderator_and_janitor_have_pin_and_moderate_delete_capabilities() {
+        for role in ["moderator", "janitor", "admin"] {
+            let pk = "cc".repeat(32);
+            let admins = vec![admin_with_role(&pk, role)];
+            let caps = resolve_chat_capabilities(&admins, &pk);
+            assert!(caps.can_pin, "{role} should be able to pin");
+            assert!(
+                caps.can_moderate_delete,
+                "{role} should be able to moderate-delete"
+            );
+            assert_eq!(
+                delete_route_for_message(caps.can_moderate_delete, false),
+                Some(DeleteMessageRoute::AdminDeleteEvent)
+            );
+            assert_eq!(
+                delete_route_for_message(caps.can_moderate_delete, true),
+                Some(DeleteMessageRoute::SelfDeleteNip09)
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_granular_permissions_and_non_admins_resolve_accurately() {
+        let pk_add = "dd".repeat(32);
+        let pk_edit = "ee".repeat(32);
+        let pk_del = "ff".repeat(32);
+        let pk_member = "11".repeat(32);
+        let admins = vec![
+            admin_with_perms(&pk_add, vec![GroupAdminPermission::AddUser]),
+            admin_with_perms(&pk_edit, vec![GroupAdminPermission::EditMetadata]),
+            admin_with_perms(&pk_del, vec![GroupAdminPermission::DeleteEvent]),
+        ];
+
+        assert_eq!(
+            resolve_chat_capabilities(&admins, &pk_add),
+            GroupChatCapabilities {
+                can_pin: false,
+                can_moderate_delete: false,
+            }
+        );
+        assert_eq!(
+            resolve_chat_capabilities(&admins, &pk_edit),
+            GroupChatCapabilities {
+                can_pin: true,
+                can_moderate_delete: false,
+            }
+        );
+        assert_eq!(
+            resolve_chat_capabilities(&admins, &pk_del),
+            GroupChatCapabilities {
+                can_pin: true,
+                can_moderate_delete: true,
+            }
+        );
+        assert_eq!(
+            resolve_chat_capabilities(&admins, &pk_member),
+            GroupChatCapabilities::default()
+        );
+        assert_eq!(
+            resolve_chat_capabilities(&admins, ""),
+            GroupChatCapabilities::default()
+        );
     }
 }

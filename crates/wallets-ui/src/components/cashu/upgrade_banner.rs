@@ -102,16 +102,36 @@ pub fn LegacyWalletUpgradeBanner() -> Element {
 #[component]
 fn LegacyConversionModal(case_kind: LegacyWalletCase, on_close: EventHandler<()>) -> Element {
     let open_sig = use_signal(|| true);
+    let stage = *CONVERSION_STAGE.read();
+    let in_progress_resume = matches!(
+        stage,
+        ConversionStage::Archived | ConversionStage::LocalMigrated | ConversionStage::NostrUpdated
+    );
+    let existing_unified = if !in_progress_resume {
+        onboarding::load_funds_mnemonic()
+    } else {
+        None
+    };
+    let mut use_existing_unified = use_signal(|| existing_unified.is_some());
     #[cfg(feature = "mostro")]
-    let existing_mostro = crate::lifecycle::mostro_key_sync_port().and_then(|p| p.stored_mnemonic());
+    let existing_mostro = if !in_progress_resume {
+        crate::lifecycle::mostro_key_sync_port().and_then(|p| p.stored_mnemonic())
+    } else {
+        None
+    };
     #[cfg(not(feature = "mostro"))]
     let existing_mostro: Option<String> = None;
-    let mut use_existing_mostro = use_signal(|| existing_mostro.is_some());
+    let mut use_existing_mostro =
+        use_signal(|| existing_unified.is_none() && existing_mostro.is_some());
     let mut mode = use_signal(|| "generate"); // "generate" | "import"
     let generated_phrase = use_signal(|| {
-        onboarding::generate_funds_mnemonic()
-            .map(|m| m.0.clone())
-            .unwrap_or_default()
+        if in_progress_resume {
+            String::new()
+        } else {
+            onboarding::generate_funds_mnemonic()
+                .map(|m| m.0.clone())
+                .unwrap_or_default()
+        }
     });
     let mut import_input = use_signal(String::new);
     let mut backup_confirmed = use_signal(|| false);
@@ -143,13 +163,13 @@ fn LegacyConversionModal(case_kind: LegacyWalletCase, on_close: EventHandler<()>
     let generated_word_count = if words.is_empty() { 24 } else { words.len() };
 
     let run_upgrade = move |_| {
-        if *running.read() {
+        if *running.peek() {
             return;
         }
         error.set(None);
         running.set(true);
 
-        if matches!(case_kind, LegacyWalletCase::PromoteMostroOnly) {
+        if !in_progress_resume && matches!(case_kind, LegacyWalletCase::PromoteMostroOnly) {
             let session_gen = crate::stores::auth_store::session_generation();
             let toast_api = toast;
             spawn_forever_catch_unwind("cashu_promote_mostro_mnemonic", async move {
@@ -184,7 +204,59 @@ fn LegacyConversionModal(case_kind: LegacyWalletCase, on_close: EventHandler<()>
             return;
         }
 
-        let phrase = if *use_existing_mostro.read() {
+        if in_progress_resume {
+            let opt_in_mints: Vec<String> = sweep_opt_in.peek().iter().cloned().collect();
+            let session_gen = crate::stores::auth_store::session_generation();
+            let toast_api = toast;
+            spawn_forever_catch_unwind("cashu_resume_legacy_wallet_conversion", async move {
+                let outcome = migration::resume_legacy_wallet_conversion(opt_in_mints).await;
+                if !crate::stores::auth_store::session_current(session_gen) {
+                    return;
+                }
+                match outcome {
+                    Ok(res) => {
+                        let bal = res.new_balance_sats;
+                        let mounted = report.try_write().map(|mut w| *w = Some(res)).is_ok();
+                        let _ = running.try_write().map(|mut w| *w = false);
+                        if !mounted {
+                            toast_api.success(
+                                format!("Wallet upgrade resumed & complete ({bal} sats preserved)"),
+                                ToastOptions::new().duration(Duration::from_secs(5)),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        let mounted = error.try_write().map(|mut w| *w = Some(e.clone())).is_ok();
+                        let _ = running.try_write().map(|mut w| *w = false);
+                        if !mounted {
+                            toast_api.error(
+                                format!("Wallet upgrade resume failed: {e}"),
+                                ToastOptions::new().duration(Duration::from_secs(5)),
+                            );
+                        }
+                    }
+                }
+            });
+            return;
+        }
+
+        let phrase = if *use_existing_unified.peek() {
+            match onboarding::try_load_funds_mnemonic() {
+                Ok(Some(m)) => m.0.clone(),
+                Ok(None) => {
+                    error.set(Some(
+                        "Unified recovery phrase not available in secure storage.".to_string(),
+                    ));
+                    running.set(false);
+                    return;
+                }
+                Err(e) => {
+                    error.set(Some(e));
+                    running.set(false);
+                    return;
+                }
+            }
+        } else if *use_existing_mostro.peek() {
             #[cfg(feature = "mostro")]
             let stored = crate::lifecycle::mostro_key_sync_port().and_then(|p| p.stored_mnemonic());
             #[cfg(not(feature = "mostro"))]
@@ -197,8 +269,8 @@ fn LegacyConversionModal(case_kind: LegacyWalletCase, on_close: EventHandler<()>
                     return;
                 }
             }
-        } else if *mode.read() == "generate" {
-            if !*backup_confirmed.read() {
+        } else if *mode.peek() == "generate" {
+            if !*backup_confirmed.peek() {
                 error.set(Some(format!(
                     "Confirm you have written down the {} recovery words first.",
                     generated_word_count
@@ -206,12 +278,12 @@ fn LegacyConversionModal(case_kind: LegacyWalletCase, on_close: EventHandler<()>
                 running.set(false);
                 return;
             }
-            generated_phrase.read().clone()
+            generated_phrase.peek().clone()
         } else {
-            import_input.read().clone()
+            import_input.peek().clone()
         };
 
-        let opt_in_mints: Vec<String> = sweep_opt_in.read().iter().cloned().collect();
+        let opt_in_mints: Vec<String> = sweep_opt_in.peek().iter().cloned().collect();
         let session_gen = crate::stores::auth_store::session_generation();
         let toast_api = toast;
         spawn_forever_catch_unwind("cashu_legacy_wallet_conversion", async move {
@@ -256,7 +328,11 @@ fn LegacyConversionModal(case_kind: LegacyWalletCase, on_close: EventHandler<()>
             },
             class: "w-full max-w-xl p-6 rounded-2xl space-y-4 max-h-[85vh] overflow-y-auto scrollbar-styled",
             DialogTitle { class: "text-xl font-bold text-foreground",
-                "Upgrade to Unified Recovery Phrase"
+                if in_progress_resume {
+                    "Resume Unified Recovery Phrase Upgrade"
+                } else {
+                    "Upgrade to Unified Recovery Phrase"
+                }
             }
             DialogDescription { class: "text-sm text-muted-foreground",
                 "Your legacy Cashu keys are archived safely before cutover so late-arriving NIP-61 nutzaps and previous mint backups remain recoverable."
@@ -310,78 +386,116 @@ fn LegacyConversionModal(case_kind: LegacyWalletCase, on_close: EventHandler<()>
                     }
                 }
             } else {
-                if matches!(case_kind, LegacyWalletCase::PromoteMostroOnly) {
+                if matches!(case_kind, LegacyWalletCase::PromoteMostroOnly) && !in_progress_resume {
                     p { class: "text-sm text-foreground",
                         "Your account already has a Mostro recovery phrase and no legacy Cashu proofs. Promoting it keeps your Mostro identity, trade index, and reputation 100% untouched while enabling deterministic Cashu recovery under the same phrase."
                     }
                 } else {
-                    if existing_mostro.is_some() {
-                        div { class: "p-3 rounded-lg bg-accent/40 border border-border space-y-2",
-                            label { class: "flex items-start gap-2 text-xs text-foreground cursor-pointer",
-                                input {
-                                    r#type: "checkbox",
-                                    class: "mt-0.5 rounded border-border",
-                                    checked: *use_existing_mostro.read(),
-                                    onchange: move |evt| use_existing_mostro.set(evt.checked()),
-                                }
-                                span {
-                                    strong { "Recommended: " }
-                                    "Adopt your existing Mostro phrase so active P2P trades and reputation stay untouched."
-                                }
+                    if in_progress_resume {
+                        div { class: "p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 space-y-1 text-xs",
+                            p { class: "font-semibold text-foreground",
+                                "Resuming from Stage 1 Vaulted Recovery Phrase"
+                            }
+                            p { class: "text-muted-foreground",
+                                "Your new unified recovery phrase was already safely vaulted before the previous upgrade paused. Resuming will complete migration strictly using that same vaulted phrase so your Cashu wallet and Nostr backup stay in sync."
                             }
                         }
-                    }
-
-                    if !*use_existing_mostro.read() {
-                        div { class: "space-y-3",
-                            div { class: "flex gap-2 p-1 bg-muted rounded-lg",
-                                button {
-                                    r#type: "button",
-                                    class: if *mode.read() == "generate" {
-                                        "flex-1 py-1.5 text-xs font-medium rounded bg-background text-foreground"
-                                    } else {
-                                        "flex-1 py-1.5 text-xs font-medium rounded text-muted-foreground"
-                                    },
-                                    onclick: move |_| mode.set("generate"),
-                                    "Generate {generated_word_count} Words"
-                                }
-                                button {
-                                    r#type: "button",
-                                    class: if *mode.read() == "import" {
-                                        "flex-1 py-1.5 text-xs font-medium rounded bg-background text-foreground"
-                                    } else {
-                                        "flex-1 py-1.5 text-xs font-medium rounded text-muted-foreground"
-                                    },
-                                    onclick: move |_| mode.set("import"),
-                                    "Import Phrase"
-                                }
-                            }
-                            if *mode.read() == "generate" {
-                                div { class: "grid grid-cols-3 gap-2 p-3 rounded-lg bg-accent/40 border border-border font-mono text-xs",
-                                    for (idx, word) in words.iter().enumerate() {
-                                        div {
-                                            key: "{idx}",
-                                            class: "px-2 py-1 rounded bg-background border border-border/60",
-                                            span { class: "text-muted-foreground mr-1", "{idx + 1}." }
-                                            "{word}"
+                    } else {
+                        if let Some(ref unified_phrase) = existing_unified {
+                            {
+                                let unified_wc = unified_phrase.split_whitespace().count();
+                                rsx! {
+                                    div { class: "p-3 rounded-lg bg-accent/40 border border-border space-y-2",
+                                        label { class: "flex items-start gap-2 text-xs text-foreground cursor-pointer",
+                                            input {
+                                                r#type: "checkbox",
+                                                class: "mt-0.5 rounded border-border",
+                                                checked: *use_existing_unified.read(),
+                                                onchange: move |evt| {
+                                                    let checked = evt.checked();
+                                                    use_existing_unified.set(checked);
+                                                    if checked {
+                                                        use_existing_mostro.set(false);
+                                                    }
+                                                },
+                                            }
+                                            span {
+                                                strong { "Recommended: " }
+                                                "Migrate Cashu onto your existing {unified_wc}-word unified Funding Key."
+                                            }
                                         }
                                     }
                                 }
-                                label { class: "flex items-start gap-2 text-xs text-muted-foreground cursor-pointer",
+                            }
+                        }
+                        if existing_mostro.is_some() && !*use_existing_unified.read() {
+                            div { class: "p-3 rounded-lg bg-accent/40 border border-border space-y-2",
+                                label { class: "flex items-start gap-2 text-xs text-foreground cursor-pointer",
                                     input {
                                         r#type: "checkbox",
                                         class: "mt-0.5 rounded border-border",
-                                        checked: *backup_confirmed.read(),
-                                        onchange: move |evt| backup_confirmed.set(evt.checked()),
+                                        checked: *use_existing_mostro.read(),
+                                        onchange: move |evt| use_existing_mostro.set(evt.checked()),
                                     }
-                                    span { "I have written down these {generated_word_count} recovery words safely." }
+                                    span {
+                                        strong { "Recommended: " }
+                                        "Adopt your existing Mostro phrase so active P2P trades and reputation stay untouched."
+                                    }
                                 }
-                            } else {
-                                textarea {
-                                    class: "w-full h-20 p-2.5 text-xs font-mono rounded-lg border border-border bg-background",
-                                    placeholder: "Enter your 12 or 24 BIP-39 recovery words...",
-                                    value: "{import_input}",
-                                    oninput: move |evt| import_input.set(evt.value()),
+                            }
+                        }
+
+                        if !*use_existing_unified.read() && !*use_existing_mostro.read() {
+                            div { class: "space-y-3",
+                                div { class: "flex gap-2 p-1 bg-muted rounded-lg",
+                                    button {
+                                        r#type: "button",
+                                        class: if *mode.read() == "generate" {
+                                            "flex-1 py-1.5 text-xs font-medium rounded bg-background text-foreground"
+                                        } else {
+                                            "flex-1 py-1.5 text-xs font-medium rounded text-muted-foreground"
+                                        },
+                                        onclick: move |_| mode.set("generate"),
+                                        "Generate {generated_word_count} Words"
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: if *mode.read() == "import" {
+                                            "flex-1 py-1.5 text-xs font-medium rounded bg-background text-foreground"
+                                        } else {
+                                            "flex-1 py-1.5 text-xs font-medium rounded text-muted-foreground"
+                                        },
+                                        onclick: move |_| mode.set("import"),
+                                        "Import Phrase"
+                                    }
+                                }
+                                if *mode.read() == "generate" {
+                                    div { class: "grid grid-cols-3 gap-2 p-3 rounded-lg bg-accent/40 border border-border font-mono text-xs",
+                                        for (idx, word) in words.iter().enumerate() {
+                                            div {
+                                                key: "{idx}",
+                                                class: "px-2 py-1 rounded bg-background border border-border/60",
+                                                span { class: "text-muted-foreground mr-1", "{idx + 1}." }
+                                                "{word}"
+                                            }
+                                        }
+                                    }
+                                    label { class: "flex items-start gap-2 text-xs text-muted-foreground cursor-pointer",
+                                        input {
+                                            r#type: "checkbox",
+                                            class: "mt-0.5 rounded border-border",
+                                            checked: *backup_confirmed.read(),
+                                            onchange: move |evt| backup_confirmed.set(evt.checked()),
+                                        }
+                                        span { "I have written down these {generated_word_count} recovery words safely." }
+                                    }
+                                } else {
+                                    textarea {
+                                        class: "w-full h-20 p-2.5 text-xs font-mono rounded-lg border border-border bg-background",
+                                        placeholder: "Enter your 12 or 24 BIP-39 recovery words...",
+                                        value: "{import_input}",
+                                        oninput: move |evt| import_input.set(evt.value()),
+                                    }
                                 }
                             }
                         }
@@ -473,7 +587,13 @@ fn LegacyConversionModal(case_kind: LegacyWalletCase, on_close: EventHandler<()>
                         class: "px-4 py-2 text-sm font-semibold rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition",
                         disabled: *running.read(),
                         onclick: run_upgrade,
-                        if *running.read() { "Upgrading..." } else { "Start Upgrade" }
+                        if *running.read() {
+                            if in_progress_resume { "Resuming..." } else { "Upgrading..." }
+                        } else if in_progress_resume {
+                            "Resume Upgrade"
+                        } else {
+                            "Start Upgrade"
+                        }
                     }
                 }
             }

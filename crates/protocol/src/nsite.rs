@@ -725,17 +725,25 @@ pub fn parse_manifest_event(event: &Event) -> Option<NsiteManifest> {
             "x" => {
                 // NIP-5A canonical format: ["x", "<sha256-hex>", "aggregate"].
                 // Ignore unrelated `x` tags that carry a different marker, but
-                // still verify any unmarked 2-element `x` tag so tampered hashes
-                // cannot silently bypass verification.
+                // fail closed on any malformed, missing, empty, or conflicting
+                // aggregate (or unmarked) `x` tag so tampered manifests can
+                // never silently bypass aggregate hash verification.
                 let marker_ok = slice
                     .get(2)
                     .map(|m| m.trim().eq_ignore_ascii_case("aggregate"))
                     .unwrap_or(true);
-                if marker_ok
-                    && let Some(v) = slice.get(1).map(|s| s.trim())
-                    && is_valid_sha256_hex(v)
-                {
-                    aggregate_x = Some(v.to_ascii_lowercase());
+                if marker_ok {
+                    let v = slice.get(1).map(|s| s.trim())?;
+                    if !is_valid_sha256_hex(v) {
+                        return None;
+                    }
+                    let lower = v.to_ascii_lowercase();
+                    if let Some(existing) = aggregate_x.as_deref()
+                        && existing != lower
+                    {
+                        return None;
+                    }
+                    aggregate_x = Some(lower);
                 }
             }
             "R" => {
@@ -1146,5 +1154,100 @@ mod tests {
         // Kind 35129 napplets allow RFC 1123 single DNS labels up to 63 chars, reject >63 or hostile.
         assert!(is_valid_dns_label(&"a".repeat(63), MAX_DNS_LABEL_LEN));
         assert!(!is_valid_dns_label(&"a".repeat(64), MAX_DNS_LABEL_LEN));
+    }
+
+    #[test]
+    fn malformed_or_conflicting_aggregate_x_tags_fail_closed() {
+        let keys = Keys::generate();
+        let h_index = "11".repeat(32);
+        let valid_agg = compute_paths_aggregate_hash(&[("/index.html".to_string(), h_index.clone())]);
+        let other_valid_hex = "22".repeat(32);
+        assert_ne!(valid_agg, other_valid_hex);
+
+        // 1. Corrupted aggregate `x` tag -> rejected.
+        let ev_corrupted = EventBuilder::new(Kind::from(KIND_NSITE_ROOT), "")
+            .tag(Tag::custom("path", ["/index.html", h_index.as_str()]))
+            .tag(Tag::custom("x", ["corrupted", "aggregate"]))
+            .finalize(&keys)
+            .unwrap();
+        assert!(
+            parse_manifest_event(&ev_corrupted).is_none(),
+            "corrupted aggregate x tag must fail closed"
+        );
+
+        // 2. Empty aggregate `x` tag -> rejected.
+        let ev_empty = EventBuilder::new(Kind::from(KIND_NSITE_ROOT), "")
+            .tag(Tag::custom("path", ["/index.html", h_index.as_str()]))
+            .tag(Tag::custom("x", ["", "aggregate"]))
+            .finalize(&keys)
+            .unwrap();
+        assert!(
+            parse_manifest_event(&ev_empty).is_none(),
+            "empty aggregate x tag must fail closed"
+        );
+
+        // 3. Truncated / unmarked `x` tag -> rejected.
+        let ev_short = EventBuilder::new(Kind::from(KIND_NSITE_ROOT), "")
+            .tag(Tag::custom("path", ["/index.html", h_index.as_str()]))
+            .tag(Tag::custom("x", ["short"]))
+            .finalize(&keys)
+            .unwrap();
+        assert!(
+            parse_manifest_event(&ev_short).is_none(),
+            "short unmarked x tag must fail closed"
+        );
+
+        // 4. Bare `["x"]` tag without value -> rejected.
+        let ev_bare = EventBuilder::new(Kind::from(KIND_NSITE_ROOT), "")
+            .tag(Tag::custom("path", ["/index.html", h_index.as_str()]))
+            .tag(Tag::custom("x", Vec::<String>::new()))
+            .finalize(&keys)
+            .unwrap();
+        assert!(
+            parse_manifest_event(&ev_bare).is_none(),
+            "bare x tag without hash value must fail closed"
+        );
+
+        // 5. Conflicting duplicate aggregate `x` tags -> rejected.
+        let ev_conflict = EventBuilder::new(Kind::from(KIND_NSITE_ROOT), "")
+            .tag(Tag::custom("path", ["/index.html", h_index.as_str()]))
+            .tag(Tag::custom("x", [other_valid_hex.as_str(), "aggregate"]))
+            .tag(Tag::custom("x", [valid_agg.as_str(), "aggregate"]))
+            .finalize(&keys)
+            .unwrap();
+        assert!(
+            parse_manifest_event(&ev_conflict).is_none(),
+            "conflicting duplicate aggregate x tags must fail closed"
+        );
+
+        // 6. Identical duplicate aggregate `x` tags (case-insensitive) -> accepted & verified.
+        let ev_dup_same = EventBuilder::new(Kind::from(KIND_NSITE_ROOT), "")
+            .tag(Tag::custom("path", ["/index.html", h_index.as_str()]))
+            .tag(Tag::custom("x", [valid_agg.as_str(), "aggregate"]))
+            .tag(Tag::custom("x", [valid_agg.to_ascii_uppercase().as_str(), "aggregate"]))
+            .finalize(&keys)
+            .unwrap();
+        let parsed_same = parse_manifest_event(&ev_dup_same).expect("identical duplicates allowed");
+        assert!(parsed_same.verify_aggregate_hash());
+
+        // 7. Unrelated `x` tag with a non-aggregate marker is ignored.
+        let ev_other_marker = EventBuilder::new(Kind::from(KIND_NSITE_ROOT), "")
+            .tag(Tag::custom("path", ["/index.html", h_index.as_str()]))
+            .tag(Tag::custom("x", ["not-a-sha256", "other-marker"]))
+            .tag(Tag::custom("x", [valid_agg.as_str(), "aggregate"]))
+            .finalize(&keys)
+            .unwrap();
+        let parsed_other =
+            parse_manifest_event(&ev_other_marker).expect("unrelated marker should be ignored");
+        assert!(parsed_other.verify_aggregate_hash());
+
+        // 8. Valid-hex mismatched aggregate hash fails `verify_aggregate_hash()`.
+        let ev_mismatch = EventBuilder::new(Kind::from(KIND_NSITE_ROOT), "")
+            .tag(Tag::custom("path", ["/index.html", h_index.as_str()]))
+            .tag(Tag::custom("x", [other_valid_hex.as_str(), "aggregate"]))
+            .finalize(&keys)
+            .unwrap();
+        let parsed_mismatch = parse_manifest_event(&ev_mismatch).expect("valid hex parses");
+        assert!(!parsed_mismatch.verify_aggregate_hash());
     }
 }

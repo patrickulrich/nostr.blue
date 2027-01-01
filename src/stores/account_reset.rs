@@ -94,6 +94,8 @@ pub fn reset_all_account_state(pubkey: Option<&str>) {
         crate::routes::mostro_split::reset_mostro_storage_lightweight(pubkey);
     }
     reset_account_signals();
+    nostrblue_core::stores::call_store::reset_call_state();
+    crate::stores::privacy_lock::lock_all_scopes();
     // The device-local broadcast list and SOCKS5/Tor proxy survive logout;
     // re-seed both signals from their device-local copies.
     *relay::BROADCAST_RELAYS.write() = relay::load_broadcast_relays();
@@ -128,6 +130,8 @@ pub fn reset_all_account_state(pubkey: Option<&str>) {
 /// seamlessly upon re-unlock).
 pub fn reset_in_memory_account_state() {
     reset_account_signals();
+    nostrblue_core::stores::call_store::reset_call_state();
+    crate::stores::privacy_lock::lock_all_scopes();
     *relay::BROADCAST_RELAYS.write() = relay::load_broadcast_relays();
     use crate::stores::settings_store::AppSettingsStoreExt;
     use dioxus::signals::WritableExt;
@@ -164,12 +168,24 @@ pub async fn reset_all_account_state_async(outgoing_pubkey: Option<&str>) {
         // without statically linking `nostrblue-ai-chat` into `main.wasm`
         // (handles logout even when the `ai_chat` split chunk never mounted).
         const AI_STORAGE_KEY: &str = "nostr_blue_ai_provider_state";
-        if let Err(e) = crate::platform::secure_storage::delete_secret_async(AI_STORAGE_KEY).await
-        {
-            log::warn!("clear_local_credentials: failed to delete secure cache: {e}");
+        const AI_ANON_STORAGE_KEY: &str = "nostr_blue_ai_provider_state_anonymous";
+        let mut ai_keys_to_clear = vec![
+            AI_STORAGE_KEY.to_string(),
+            AI_ANON_STORAGE_KEY.to_string(),
+        ];
+        if let Some(pk) = outgoing_pubkey {
+            let pk_lower = pk.trim().to_ascii_lowercase();
+            if !pk_lower.is_empty() {
+                ai_keys_to_clear.push(format!("nostr_blue_ai_provider_state_{pk_lower}"));
+            }
         }
-        if let Err(e) = crate::platform::storage::delete(AI_STORAGE_KEY) {
-            log::warn!("clear_local_credentials: failed to delete local cache: {e}");
+        for key in &ai_keys_to_clear {
+            if let Err(e) = crate::platform::secure_storage::delete_secret_async(key).await {
+                log::warn!("clear_local_credentials: failed to delete secure cache ({key}): {e}");
+            }
+            if let Err(e) = crate::platform::storage::delete(key) {
+                log::warn!("clear_local_credentials: failed to delete local cache ({key}): {e}");
+            }
         }
         #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
         {
@@ -240,6 +256,10 @@ fn reset_account_signals() {
     crate::stores::social::agent_attestation_store::clear_agent_attestation_state();
     crate::stores::social::ratings_store::clear_ratings_cache();
     crate::stores::social::lists_store::clear_lists_state();
+    crate::stores::social::user_status_store::reset_user_statuses();
+    crate::stores::pow_queue::reset();
+    crate::stores::privacy_lock::reset_in_memory_session_locks();
+    *crate::services::push_notifications::PUSH_RUNTIME_STATUS.write() = Default::default();
     crate::services::brainstorm::clear_caches();
     crate::services::search::brainstorm_observer::clear_observer_cache();
     // NIP-51 lists: bookmarks (10003), pinned notes (10001) — pinned
@@ -258,7 +278,7 @@ fn reset_account_signals() {
     crate::stores::blossom_store::clear_in_memory_state();
     crate::stores::media::blossom_uri::clear_caches();
     crate::stores::media::blossom_payment::reset();
-    crate::stores::nwc_store::reset_nwc_info_memory();
+    crate::stores::nwc_store::reset_nwc_memory();
     crate::stores::wallet_balance_cache::reset_wallet_balance_cache_memory();
     #[cfg(any(
         feature = "cashu",
@@ -270,6 +290,7 @@ fn reset_account_signals() {
     // NIP-5A / NIP-5D sites & napplets: manifest cache, pinned apps, permissions, and consent broker.
     crate::stores::nsite::clear_in_memory_state();
     crate::services::nsite::broker::reset_broker_state();
+    crate::utils::url_metadata::clear_url_metadata_cache();
     crate::utils::nips::dip03::clear_private_zap_cache();
     reset_nip78_preference_signals();
     reset_user_prefs_markers();
@@ -444,6 +465,8 @@ fn reset_platform_and_prompt_state() {
     *nostrblue_core::lifecycle::MOSTRO_UNREAD_TOTAL.write() = 0;
     *nostrblue_core::lifecycle::MOSTRO_HAS_BLOCKERS.write() = false;
     *nostrblue_core::lifecycle::NEST_ROOM_ACTIVE.write() = false;
+    nostrblue_core::stores::call_store::reset_call_signals_in_memory();
+    nostrblue_core::stores::bolt12_store::reset_bolt12_store();
     *nostrblue_core::lifecycle::ACTIVE_QUICK_AI_CONTEXT.write() = None;
     nostrblue_core::lifecycle::clear_pending_commerce_rumors();
     nostrblue_core::lifecycle::set_main_prefs_settled(false);
@@ -836,6 +859,7 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("crates/core/src/stores/relay/signals.rs", "USER_RELAYS_APPLIED", "crates/core/src/stores/nostr_client/mod.rs"),
     ("crates/wallets-ui/src/stores/bch/signals.rs", "BCH_ADDRESS_CACHE", "crates/wallets-ui/src/stores/bch/signals.rs"),
     ("crates/wallets-ui/src/stores/bch/signals.rs", "BCH_WALLET", "crates/wallets-ui/src/stores/bch/signals.rs"),
+    ("crates/wallets-ui/src/stores/btc/signals.rs", "BTC_ONCHAIN_WALLET", "crates/wallets-ui/src/stores/btc/signals.rs"),
     ("crates/wallets-ui/src/stores/bch/verifier.rs", "VERIFIED_BCH_TIPS_VERSION", "crates/wallets-ui/src/stores/bch/verifier.rs"),
     ("crates/wallets-ui/src/stores/spark/signals.rs", "SPARK_WALLET", "crates/wallets-ui/src/stores/spark/signals.rs"),
     ("crates/wallets-ui/src/stores/scruple/signals.rs", "SCRUPLE_TIP_CONFIG_CACHE", "crates/wallets-ui/src/stores/scruple/signals.rs"),
@@ -854,6 +878,10 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("crates/core/src/lifecycle.rs", "MOSTRO_UNREAD_TOTAL", "stores/account_reset.rs"),
     ("crates/core/src/lifecycle.rs", "MOSTRO_HAS_BLOCKERS", "stores/account_reset.rs"),
     ("crates/core/src/lifecycle.rs", "NEST_ROOM_ACTIVE", "stores/account_reset.rs"),
+    ("crates/core/src/lifecycle.rs", "CALL_OVERLAY_ACTIVE", "crates/core/src/stores/call_store.rs"),
+    ("crates/core/src/stores/call_store.rs", "ACTIVE_CALL", "crates/core/src/stores/call_store.rs"),
+    ("crates/core/src/stores/call_store.rs", "CALL_WATCHER_INIT_SECS", "crates/core/src/stores/call_store.rs"),
+    ("crates/core/src/stores/bolt12_store.rs", "BOLT12_OFFERS_CACHE", "crates/core/src/stores/bolt12_store.rs"),
     ("crates/shop/src/stores/shop_store/mod.rs", "CART_ITEMS", "crates/shop/src/stores/shop_store/mod.rs"),
     ("crates/shop/src/stores/shop_store/mod.rs", "CART_TOTAL_BCH_SATS", "crates/shop/src/stores/shop_store/mod.rs"),
     ("crates/shop/src/stores/shop_store/mod.rs", "CART_TOTAL_GRAINS", "crates/shop/src/stores/shop_store/mod.rs"),
@@ -926,6 +954,10 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("crates/core/src/stores/social/lists_store.rs", "SUBSCRIBED_MUTE_SETS", "crates/core/src/stores/social/lists_store.rs"),
     ("crates/core/src/stores/social/lists_store.rs", "SUBSCRIBED_MUTE_SET_COORDS", "crates/core/src/stores/social/lists_store.rs"),
     ("crates/core/src/stores/social/lists_store.rs", "USER_LISTS_STORE", "crates/core/src/stores/social/lists_store.rs"),
+    ("crates/core/src/stores/social/user_status_store.rs", "USER_GENERAL_STATUSES", "crates/core/src/stores/social/user_status_store.rs"),
+    ("crates/core/src/stores/pow_queue.rs", "POW_QUEUE_JOBS", "crates/core/src/stores/pow_queue.rs"),
+    ("crates/core/src/stores/privacy_lock.rs", "PRIVACY_LOCK_STATE", "crates/core/src/stores/privacy_lock.rs"),
+    ("services/push_notifications.rs", "PUSH_RUNTIME_STATUS", "stores/account_reset.rs"),
     ("stores/social/ratings_store.rs", "RATINGS_BY_TARGET", "stores/social/ratings_store.rs"),
     ("crates/events-places/src/stores/trip_companion_store.rs", "TRAVEL_PASSPORT", "crates/events-places/src/stores/trip_companion_store.rs"),
     ("crates/events-places/src/stores/trip_companion_store.rs", "TRAVEL_PASSPORT_HYDRATED", "crates/events-places/src/stores/trip_companion_store.rs"),
@@ -1034,6 +1066,7 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("crates/shared-ui/src/components/media/lightbox.rs", "VIEWPORT_SIZE"),
     ("components/web_vault_modal.rs", "WEB_VAULT_LOCKED"),
     ("components/web_vault_modal.rs", "WEB_VAULT_PASSPHRASE_ENABLED"),
+    ("crates/core/src/stores/privacy_lock.rs", "PRIVACY_LOCK_CONFIG"),
     ("crates/core/src/hooks/use_global_interaction.rs", "INTERACTION_QUEUE"),
     ("crates/core/src/services/nip05.rs", "NIP05_CACHE"),
     ("crates/core/src/services/payments/btc_price.rs", "BCH_PRICES"),
@@ -1082,6 +1115,7 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("stores/games/live_feed.rs", "GAMING_LIVE_STREAMS"),
     ("crates/core/src/stores/nostr_client/signals.rs", "CLIENT_INITIALIZED"),
     ("crates/core/src/stores/nostr_client/signals.rs", "CONTACTS_VERSION"),
+    ("crates/core/src/stores/nwc_store.rs", "NWC_CONNECTION_GEN"),
     ("crates/core/src/stores/payto_targets_cache.rs", "PAYTO_TARGETS_VERSION"),
     ("crates/events-places/src/stores/places_store.rs", "BTCMAP_CATALOG"),
     ("crates/events-places/src/stores/places_store.rs", "BTCMAP_CATALOG_KEY"),
@@ -1706,6 +1740,26 @@ mod tests {
             "search_history, mention_mru, gif_store, CHESS_LOBBY, deflock/places viewports",
             seed_session_aux_stores,
             session_aux_stores_cleared,
+        ),
+        (
+            "pow_queue::POW_QUEUE_JOBS, user_status_store::USER_GENERAL_STATUSES",
+            seed_wave5_stores,
+            wave5_stores_cleared,
+        ),
+        (
+            "privacy_lock::PRIVACY_LOCK_STATE, push_notifications::PUSH_RUNTIME_STATUS",
+            seed_wave6_stores,
+            wave6_stores_cleared,
+        ),
+        (
+            "call_store::ACTIVE_CALL, CALL_WATCHER_INIT_SECS; lifecycle::CALL_OVERLAY_ACTIVE",
+            seed_wave7_call_store,
+            wave7_call_store_cleared,
+        ),
+        (
+            "bolt12_store::BOLT12_OFFERS_CACHE",
+            seed_wave8_bolt12_store,
+            wave8_bolt12_store_cleared,
         ),
     ];
 
@@ -2388,6 +2442,88 @@ mod tests {
             && *crate::stores::notifications::NOTIFICATIONS_CHECKED_AT.peek() == 0
             && *crate::stores::notifications::PREVIOUS_CHECKED_AT.peek() == 0
             && *crate::stores::notifications::LAST_PUBLISHED_AT.peek() == 0
+    }
+
+    fn seed_wave5_stores() {
+        use crate::stores::entity_store::EntityStoreExt;
+        crate::stores::pow_queue::POW_QUEUE_JOBS
+            .write()
+            .push(crate::stores::pow_queue::PowJobSnapshot {
+                id: "test-job".to_string(),
+                label: "Test PoW".to_string(),
+                target_difficulty: 12,
+                status: crate::stores::pow_queue::PowJobStatus::Mining,
+                hashes_computed: 42,
+                hashes_per_sec: 1000,
+                eta_secs: Some(1),
+                started_at_secs: 1_700_000_000,
+                finished_at_secs: None,
+            });
+        crate::stores::social::user_status_store::USER_GENERAL_STATUSES
+            .resolve()
+            .insert_entry(
+                "aa".repeat(32),
+                Some(crate::stores::social::user_status_store::UserGeneralStatus {
+                    content: "Testing".to_string(),
+                    url: None,
+                    expiration: None,
+                    created_at: 1_700_000_000,
+                }),
+            );
+    }
+
+    fn wave5_stores_cleared() -> bool {
+        use crate::stores::entity_store::EntityStoreExt;
+        crate::stores::pow_queue::POW_QUEUE_JOBS.peek().is_empty()
+            && crate::stores::social::user_status_store::USER_GENERAL_STATUSES
+                .resolve()
+                .peek_entry(&"aa".repeat(32))
+                .is_none()
+    }
+
+    fn seed_wave6_stores() {
+        crate::stores::privacy_lock::PRIVACY_LOCK_STATE
+            .write()
+            .app_unlocked_at_secs = Some(1_700_000_000);
+        crate::services::push_notifications::PUSH_RUNTIME_STATUS
+            .write()
+            .last_error = Some("seed error".to_string());
+    }
+
+    fn wave6_stores_cleared() -> bool {
+        crate::stores::privacy_lock::PRIVACY_LOCK_STATE
+            .peek()
+            .app_unlocked_at_secs
+            .is_none()
+            && crate::services::push_notifications::PUSH_RUNTIME_STATUS
+                .peek()
+                .last_error
+                .is_none()
+    }
+
+    fn seed_wave7_call_store() {
+        crate::stores::call_store::ACTIVE_CALL.write().phase =
+            crate::stores::call_store::CallPhase::IncomingCall;
+        *crate::stores::call_store::CALL_WATCHER_INIT_SECS.write() = 1_770_000_000;
+        *nostrblue_core::lifecycle::CALL_OVERLAY_ACTIVE.write() = true;
+    }
+
+    fn wave7_call_store_cleared() -> bool {
+        crate::stores::call_store::ACTIVE_CALL.peek().phase
+            == crate::stores::call_store::CallPhase::Idle
+            && *crate::stores::call_store::CALL_WATCHER_INIT_SECS.peek() == 0
+            && !*nostrblue_core::lifecycle::CALL_OVERLAY_ACTIVE.peek()
+    }
+
+    fn seed_wave8_bolt12_store() {
+        crate::stores::bolt12_store::store_cached_bolt12_offers(
+            &"a".repeat(64),
+            vec!["lno1qqqq".to_string()],
+        );
+    }
+
+    fn wave8_bolt12_store_cleared() -> bool {
+        crate::stores::bolt12_store::peek_cached_bolt12_offers(&"a".repeat(64)).is_none()
     }
 
     fn seed_user_prefs_markers() {

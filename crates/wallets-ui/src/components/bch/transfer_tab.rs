@@ -143,7 +143,7 @@ pub fn BchTransferTab(
                 }
                 BchPrefillAction::SweepWif { wif, from_stamp_qr } => {
                     sub_tab.set(TransferSubTab::Sweep);
-                    wif_input.set(Zeroizing::new(wif));
+                    wif_input.set(wif);
                     wif_from_stamp.set(from_stamp_qr);
                     sweep_result.set(None);
                 }
@@ -676,7 +676,7 @@ pub fn BchTransferTab(
                             oninput: move |evt| {
                                 let v = Zeroizing::new(evt.value());
                                 if let Ok(ParsedBchInput::WifPrivateKey { wif, from_stamp_qr, .. }) = parse_bch_input(&v) {
-                                    wif_input.set(Zeroizing::new(wif));
+                                    wif_input.set(wif);
                                     wif_from_stamp.set(from_stamp_qr);
                                 } else {
                                     wif_input.set(v);

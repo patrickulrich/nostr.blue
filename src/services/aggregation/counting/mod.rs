@@ -7,13 +7,21 @@ mod batch;
 mod fetch;
 mod local_db;
 mod nip45;
+pub mod onchain_zap_verify;
 mod zap_polls;
 mod zap_verify;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use attribution::{verify_live_bch_tip, verify_live_scruple_tip};
+pub(crate) use attribution::{
+    record_live_onchain_zap, verify_live_bch_tip, verify_live_bolt12_zap, verify_live_scruple_tip,
+};
 pub(super) use attribution::attribute_referenced_events;
+pub use onchain_zap_verify::{
+    is_onchain_zap_verification_enabled, OnchainZapStatus, OnchainZapVerifier,
+};
+#[cfg(test)]
+pub use onchain_zap_verify::verify_esplora_tx_json;
 pub use batch::{
     fetch_interaction_counts_batch, fetch_interaction_counts_batch_first_load,
     fetch_interaction_counts_batch_micro, fetch_interaction_counts_batch_partitioned,
@@ -116,13 +124,15 @@ pub const COUNTS_FIRST_LOAD_BACKFILL: bool = false;
 /// callers. Kind 16 (NIP-18 generic repost) is included alongside kind 6
 /// and counted as a repost: reshares of non-text notes
 /// only exist as kind 16, so excluding it under-counts reshares.
-pub(super) const ALL_COUNT_KINDS: [Kind; 9] = [
+pub(super) const ALL_COUNT_KINDS: [Kind; 11] = [
     Kind::TextNote,
     Kind::Comment,
     Kind::Reaction,
     Kind::Repost,
     Kind::GenericRepost,
     Kind::ZapReceipt,
+    Kind::Custom(nostrblue_protocol::nips::nip_b1::KIND_BOLT12_ZAP),
+    Kind::Custom(nostrblue_protocol::nips::nip_bc::KIND_ONCHAIN_ZAP),
     Kind::Custom(nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP),
     Kind::Custom(nostrblue_protocol::bch_tips::KIND_BCH_TIP),
     Kind::Custom(1010),
@@ -131,11 +141,13 @@ pub(super) const ALL_COUNT_KINDS: [Kind; 9] = [
 /// bodies — the heavy payloads) are dropped; reply counts remain served by
 /// the local DB (`fetch_local_db_counts` counts them via db.count) and the
 /// live stream (which subscribes to all kinds).
-pub(super) const FIRST_LOAD_COUNT_KINDS: [Kind; 7] = [
+pub(super) const FIRST_LOAD_COUNT_KINDS: [Kind; 9] = [
     Kind::Reaction,
     Kind::Repost,
     Kind::GenericRepost,
     Kind::ZapReceipt,
+    Kind::Custom(nostrblue_protocol::nips::nip_b1::KIND_BOLT12_ZAP),
+    Kind::Custom(nostrblue_protocol::nips::nip_bc::KIND_ONCHAIN_ZAP),
     Kind::Custom(nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP),
     Kind::Custom(nostrblue_protocol::bch_tips::KIND_BCH_TIP),
     Kind::Custom(1010),

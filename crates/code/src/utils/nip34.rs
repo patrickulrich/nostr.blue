@@ -1387,10 +1387,12 @@ impl Bounty {
             return None;
         }
         let mut e_tags: Vec<(String, Option<String>)> = Vec::new();
-        let mut claimer_pubkey = None;
+        let mut claimed_by_pubkey: Option<String> = None;
+        let mut unmarked_p_pubkey: Option<String> = None;
         let mut amount_sats = 0u64;
-        let mut status = BountyStatus::Pending;
-        let mut repository_coord = None;
+        let mut status_from_tag: Option<BountyStatus> = None;
+        let mut a_repository_coord: Option<String> = None;
+        let mut repo_tag_coord: Option<String> = None;
 
         for tag in event.tags.iter() {
             let v = tag.as_slice();
@@ -1399,15 +1401,41 @@ impl Bounty {
                 e_tags.push((v[1].clone(), marker));
                 continue;
             }
-            if let Ok(Nip01Tag::PublicKey { public_key, .. }) = Nip01Tag::try_from(tag)
-                && claimer_pubkey.is_none()
+            if v.len() >= 2
+                && v[0] == "p"
+                && let Ok(pk) = PublicKey::parse(v[1].trim())
             {
-                claimer_pubkey = Some(public_key.to_hex());
+                let hex = pk.to_hex();
+                let role = v
+                    .get(3)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        v.get(2)
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty() && !s.contains("://"))
+                    })
+                    .map(str::to_ascii_lowercase);
+                match role.as_deref() {
+                    Some("claimed_by") | Some("claimer") => {
+                        if claimed_by_pubkey.is_none() {
+                            claimed_by_pubkey = Some(hex);
+                        }
+                    }
+                    Some("creator") | Some("author") | Some("issuer") | Some("owner") => {}
+                    _ => {
+                        if unmarked_p_pubkey.is_none() {
+                            unmarked_p_pubkey = Some(hex);
+                        }
+                    }
+                }
+                continue;
             }
             if let Ok(Nip01Tag::Coordinate { coordinate, .. }) = Nip01Tag::try_from(tag)
                 && coordinate.kind == Kind::GitRepoAnnouncement
             {
-                repository_coord = Some(coordinate.to_string());
+                a_repository_coord = Some(coordinate.to_string());
+                continue;
             }
             match tag.kind() {
                 "amount" => {
@@ -1417,20 +1445,62 @@ impl Bounty {
                 }
                 "status" => {
                     if let Some(s) = tag.content() {
-                        status = BountyStatus::from_str(s);
+                        status_from_tag = Some(BountyStatus::from_str(s));
+                    }
+                }
+                "repo" if repo_tag_coord.is_none() && v.len() >= 2 => {
+                    let first = v[1].trim();
+                    if !first.is_empty() {
+                        if let Ok(coord) = Coordinate::parse(first)
+                            && coord.kind == Kind::GitRepoAnnouncement
+                        {
+                            repo_tag_coord = Some(coord.to_string());
+                        } else if let Some(name) =
+                            v.get(2).map(|s| s.trim()).filter(|s| !s.is_empty())
+                            && let Ok(pk) = PublicKey::parse(first)
+                        {
+                            repo_tag_coord = Some(
+                                Coordinate::new(Kind::GitRepoAnnouncement, pk)
+                                    .identifier(name)
+                                    .to_string(),
+                            );
+                        } else if let Some((owner, name)) = first.split_once('/')
+                            && !name.trim().is_empty()
+                            && let Ok(pk) = PublicKey::parse(owner.trim())
+                        {
+                            repo_tag_coord = Some(
+                                Coordinate::new(Kind::GitRepoAnnouncement, pk)
+                                    .identifier(name.trim())
+                                    .to_string(),
+                            );
+                        } else {
+                            repo_tag_coord = Some(first.to_string());
+                        }
                     }
                 }
                 _ => {}
             }
         }
 
-        // Also support JSON content payloads (`{ amount, ... }`) from interoperable clients.
-        if amount_sats == 0 && event.content.trim().starts_with('{')
+        // Also support JSON content payloads (`{ amount, status, ... }`) from interoperable clients.
+        if event.content.trim().starts_with('{')
             && let Ok(val) = serde_json::from_str::<serde_json::Value>(event.content.trim())
-            && let Some(amt) = val.get("amount").and_then(|v| v.as_u64())
         {
-            amount_sats = amt;
+            if amount_sats == 0
+                && let Some(amt) = val.get("amount").and_then(|v| v.as_u64())
+            {
+                amount_sats = amt;
+            }
+            if status_from_tag.is_none()
+                && let Some(s) = val.get("status").and_then(|v| v.as_str())
+            {
+                status_from_tag = Some(BountyStatus::from_str(s));
+            }
         }
+
+        let status = status_from_tag.unwrap_or(BountyStatus::Pending);
+        let repository_coord = a_repository_coord.or(repo_tag_coord);
+        let claimer_pubkey = claimed_by_pubkey.or(unmarked_p_pubkey);
 
         // First `e` tag (or marker "issue") is the target issue; second `e` tag
         // (or marker "root") is the root bounty being updated.
@@ -2594,5 +2664,75 @@ mod tests {
         let pr = PullRequest::from_event(&ev).expect("valid patch");
         assert!(pr.is_cover_letter);
         assert_eq!(pr.labels, vec!["security".to_string()]);
+    }
+
+    #[test]
+    fn test_bounty_from_event_parses_p_markers_repo_fallback_and_json_content() {
+        let creator = Keys::generate();
+        let claimer = Keys::generate();
+        let repo_owner = Keys::generate();
+        let issue = EventBuilder::new(Kind::GitIssue, "issue")
+            .finalize(&creator)
+            .unwrap();
+        let expected_coord =
+            Coordinate::new(Kind::GitRepoAnnouncement, repo_owner.public_key()).identifier("core");
+
+        // 1. Creator `p` tag before `claimed_by` `p` tag must NOT misidentify creator as claimer,
+        //    and `["repo", coord]` must populate `repository_coord` when `a` is absent.
+        let claimed_ev = EventBuilder::new(
+            Kind::Custom(Bounty::KIND),
+            r#"{"amount":12000,"status":"claimed"}"#,
+        )
+        .tags([
+            Tag::custom("e", [issue.id.to_hex(), String::new(), "issue".to_string()]),
+            Tag::custom("p", [creator.public_key().to_hex(), "creator".to_string()]),
+            Tag::custom("p", [claimer.public_key().to_hex(), "claimed_by".to_string()]),
+            Tag::custom("repo", [expected_coord.to_string()]),
+        ])
+        .finalize(&claimer)
+        .unwrap();
+        let parsed = Bounty::from_event(&claimed_ev).expect("parses interoperable bounty");
+        assert_eq!(parsed.amount_sats, 12_000);
+        assert_eq!(parsed.status, BountyStatus::Claimed);
+        assert_eq!(parsed.claimer, Some(claimer.public_key().to_hex()));
+        assert_eq!(parsed.repository_coord, Some(expected_coord.to_string()));
+
+        // 2. Pending bounty with ONLY a `"creator"` `p` tag must leave `claimer = None`,
+        //    and `["repo", owner, name]` fallback resolves into canonical `30617:<hex>:<name>`.
+        let pending_ev = EventBuilder::new(Kind::Custom(Bounty::KIND), "")
+            .tags([
+                Tag::event(issue.id),
+                Tag::custom(
+                    "p",
+                    [
+                        creator.public_key().to_hex(),
+                        "wss://relay.example.com".to_string(),
+                        "creator".to_string(),
+                    ],
+                ),
+                Tag::custom("amount", ["5000"]),
+                Tag::custom("status", ["pending"]),
+                Tag::custom("repo", [repo_owner.public_key().to_hex(), "core".to_string()]),
+            ])
+            .finalize(&creator)
+            .unwrap();
+        let pending = Bounty::from_event(&pending_ev).expect("parses pending bounty");
+        assert_eq!(pending.claimer, None);
+        assert_eq!(pending.repository_coord, Some(expected_coord.to_string()));
+
+        // 3. Explicit `a` tag takes precedence over fallback `repo` tag.
+        let other_coord =
+            Coordinate::new(Kind::GitRepoAnnouncement, creator.public_key()).identifier("primary");
+        let precedence_ev = EventBuilder::new(Kind::Custom(Bounty::KIND), "")
+            .tags([
+                Tag::event(issue.id),
+                Tag::custom("repo", [expected_coord.to_string()]),
+                Tag::coordinate(other_coord.clone(), None),
+                Tag::custom("amount", ["1000"]),
+            ])
+            .finalize(&creator)
+            .unwrap();
+        let prec = Bounty::from_event(&precedence_ev).expect("parses bounty with a+repo");
+        assert_eq!(prec.repository_coord, Some(other_coord.to_string()));
     }
 }

@@ -340,6 +340,13 @@ fn LoadingSkeleton() -> Element {
 }
 
 const COMMIT_CACHE_MAX: usize = 50;
+/// Hard ceiling for GitHub commit JSON responses (commits with large diffs
+/// fall back cleanly rather than exhausting browser/native memory).
+const MAX_GITHUB_COMMIT_JSON_BYTES: usize = 8 * 1024 * 1024;
+
+fn is_valid_commit_sha(sha: &str) -> bool {
+    (7..=64).contains(&sha.len()) && sha.chars().all(|c| c.is_ascii_hexdigit())
+}
 
 thread_local! {
     static COMMIT_CACHE: RefCell<HashMap<String, CommitDetail>> = RefCell::new(HashMap::new());
@@ -347,7 +354,7 @@ thread_local! {
 }
 
 async fn fetch_commit_detail(owner: &str, repo: &str, sha: &str) -> Result<CommitDetail, String> {
-    if sha.len() < 7 || sha.len() > 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+    if !is_valid_commit_sha(sha) {
         return Err(format!("Invalid commit SHA: {sha}"));
     }
     let cache_key = format!("{owner}/{repo}/{sha}");
@@ -368,21 +375,22 @@ async fn fetch_commit_detail(owner: &str, repo: &str, sha: &str) -> Result<Commi
         urlencoding::encode(repo),
         urlencoding::encode(sha),
     );
-    let meta_resp = http_client()
+    let req = http_client()
         .map_err(|e| format!("HTTP client init failed: {e}"))?
         .get(&api_url)
         .header("Accept", "application/vnd.github.v3+json")
-        .header("User-Agent", "nostr-blue")
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {e}"))?;
+        .header("User-Agent", "nostr-blue");
+    let meta_resp =
+        crate::platform::http::send_with_timeout(req, "fetch GitHub commit detail").await?;
     if !meta_resp.status().is_success() {
         return Err(format!("GitHub API error: {}", meta_resp.status()));
     }
-    let json: GitHubCommitResponse = meta_resp
-        .json()
-        .await
-        .map_err(|e| format!("Parse error: {e}"))?;
+    let json: GitHubCommitResponse = crate::platform::http::read_response_json_bounded(
+        meta_resp,
+        MAX_GITHUB_COMMIT_JSON_BYTES,
+    )
+    .await
+    .map_err(|e| format!("Parse error: {e}"))?;
 
     let (diff, diff_error) = if let Some(ref files) = json.files {
         let mut parts = Vec::new();
@@ -459,4 +467,19 @@ async fn fetch_commit_detail(owner: &str, repo: &str, sha: &str) -> Result<Commi
     });
 
     Ok(detail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_commit_sha_validation_and_response_bound() {
+        assert!(is_valid_commit_sha("0123456"));
+        assert!(is_valid_commit_sha("0123456789abcdef0123456789abcdef01234567"));
+        assert!(!is_valid_commit_sha("short"));
+        assert!(!is_valid_commit_sha("0123456/../../etc"));
+        assert!(!is_valid_commit_sha("zzzzzzz"));
+        assert_eq!(MAX_GITHUB_COMMIT_JSON_BYTES, 8 * 1024 * 1024);
+    }
 }

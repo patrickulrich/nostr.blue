@@ -18,18 +18,21 @@ static RECEIVE_POLL_GEN: AtomicU64 = AtomicU64::new(0);
 /// Maps live SDK events directly onto reactive `SPARK_WALLET` fields and schedules
 /// a coalesced background snapshot refresh so balance/history stay current without
 /// redundant network churn.
-pub(crate) fn build_event_listener(session_gen: u64) -> Arc<dyn Fn(SparkEventSummary) + Send + Sync> {
+pub(crate) fn build_event_listener(
+    session_gen: u64,
+    engine_gen: u64,
+) -> Arc<dyn Fn(SparkEventSummary) + Send + Sync> {
     Arc::new(move |event: SparkEventSummary| {
-        if !auth_store::session_current(session_gen) {
+        if !super::init::is_engine_still_current(session_gen, engine_gen) {
             return;
         }
         crate::platform::spawn::spawn_forever_catch_unwind("spark_event_dispatch", async move {
-            if !auth_store::session_current(session_gen) {
+            if !super::init::is_engine_still_current(session_gen, engine_gen) {
                 return;
             }
             let needs_snapshot = handle_event_on_ui_thread(event);
             if needs_snapshot {
-                schedule_debounced_refresh(session_gen);
+                schedule_debounced_refresh(session_gen, engine_gen);
             }
         });
     })
@@ -80,7 +83,7 @@ fn handle_event_on_ui_thread(event: SparkEventSummary) -> bool {
     }
 }
 
-fn schedule_debounced_refresh(session_gen: u64) {
+fn schedule_debounced_refresh(session_gen: u64, engine_gen: u64) {
     if REFRESH_DEBOUNCE_SCHEDULED
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -90,7 +93,7 @@ fn schedule_debounced_refresh(session_gen: u64) {
     crate::platform::spawn::spawn_forever_catch_unwind("spark_debounced_refresh", async move {
         crate::platform::timer::sleep_ms(350).await;
         REFRESH_DEBOUNCE_SCHEDULED.store(false, Ordering::SeqCst);
-        if !auth_store::session_current(session_gen) {
+        if !super::init::is_engine_still_current(session_gen, engine_gen) {
             return;
         }
         refresh_snapshot_nonblocking(false).await;

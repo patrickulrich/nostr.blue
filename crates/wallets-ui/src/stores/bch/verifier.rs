@@ -73,6 +73,26 @@ pub struct VerifiedBchTipRecord {
     /// Wall-clock unix seconds when this record was last verified on Fulcrum.
     #[serde(default)]
     pub last_checked_secs: u64,
+    /// All contributing `(vout, value_sats)` outputs bound and covered by this record.
+    #[serde(default)]
+    pub covered_outputs: Vec<(u32, u64)>,
+    /// True when produced by an aggregate (`expected_vout == None`) scan of all recipient outputs.
+    #[serde(default)]
+    pub from_aggregate_scan: bool,
+}
+
+impl VerifiedBchTipRecord {
+    fn effective_covered_outputs(&self) -> Vec<(u32, u64)> {
+        if !self.covered_outputs.is_empty() {
+            self.covered_outputs.clone()
+        } else {
+            vec![(self.vout, self.paid_sats)]
+        }
+    }
+
+    fn covers_vout(&self, vout: u32) -> bool {
+        self.vout == vout || self.covered_outputs.iter().any(|&(v, _)| v == vout)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -168,14 +188,18 @@ fn apply_dsproof_revocation(
     if let Some(op_keys) = st.verified_by_tx_recipient.remove(&key) {
         for op_key in op_keys {
             if let Some(old) = st.verified.remove(&op_key) {
-                st.outpoint_binding.remove(&outpoint_binding_key(
-                    &old.txid,
-                    old.vout,
-                    &old.recipient_pubkey,
-                ));
+                let covered = old.effective_covered_outputs();
+                for (v, _) in &covered {
+                    st.outpoint_binding
+                        .remove(&outpoint_binding_key(&old.txid, *v, &old.recipient_pubkey));
+                }
                 if let Some(eid) = old.bound_target_event_id {
-                    remove_credited_outpoint_if_unused(st, &eid, &old.txid, old.vout);
-                    revoked_targets.push(eid);
+                    for (v, _) in &covered {
+                        remove_credited_outpoint_if_unused(st, &eid, &old.txid, *v);
+                    }
+                    if !revoked_targets.contains(&eid) {
+                        revoked_targets.push(eid);
+                    }
                 }
             }
         }
@@ -191,7 +215,7 @@ fn remove_credited_outpoint_if_unused(
     vout: u32,
 ) {
     let still_bound = st.verified.values().any(|rec| {
-        rec.vout == vout
+        rec.covers_vout(vout)
             && rec.txid.eq_ignore_ascii_case(txid)
             && rec
                 .bound_target_event_id
@@ -204,6 +228,54 @@ fn remove_credited_outpoint_if_unused(
             txid.trim().to_ascii_lowercase(),
             vout,
         ));
+    }
+}
+
+/// Detach a single superseded `vout` from any existing verified record for `(txid, recipient_pubkey)`.
+fn detach_vout_from_existing_records(
+    st: &mut VerifierState,
+    txid: &str,
+    vout: u32,
+    recipient_pubkey: &str,
+) {
+    let tx_rec_key = cache_key(txid, recipient_pubkey);
+    let Some(op_keys) = st.verified_by_tx_recipient.get(&tx_rec_key).cloned() else {
+        return;
+    };
+    let mut reinsert: Vec<VerifiedBchTipRecord> = Vec::new();
+    for op_key in op_keys {
+        let covers = st
+            .verified
+            .get(&op_key)
+            .is_some_and(|rec| rec.covers_vout(vout));
+        if !covers {
+            continue;
+        }
+        if let Some(mut rec) = st.verified.remove(&op_key) {
+            st.verified_order.retain(|k| k != &op_key);
+            if let Some(bucket) = st.verified_by_tx_recipient.get_mut(&tx_rec_key) {
+                bucket.retain(|k| k != &op_key);
+                if bucket.is_empty() {
+                    st.verified_by_tx_recipient.remove(&tx_rec_key);
+                }
+            }
+            let remaining: Vec<(u32, u64)> = rec
+                .effective_covered_outputs()
+                .into_iter()
+                .filter(|&(v, _)| v != vout)
+                .collect();
+            if !remaining.is_empty() {
+                rec.vout = remaining[0].0;
+                rec.paid_sats = remaining
+                    .iter()
+                    .fold(0u64, |acc, &(_, s)| acc.saturating_add(s));
+                rec.covered_outputs = remaining;
+                reinsert.push(rec);
+            }
+        }
+    }
+    for rec in reinsert {
+        insert_verified_record(st, rec);
     }
 }
 
@@ -270,7 +342,7 @@ pub fn load_persisted_verified_tips(pubkey: &str) {
 }
 
 fn persist_verified_tips_for_active_account(st: &VerifierState) {
-    let Some(pk) = auth_store::get_pubkey() else {
+    let Some(pk) = super::init::active_pubkey_hex() else {
         return;
     };
     // Only persist confirmed on-chain tips permanently; 0-conf tips stay in-memory
@@ -441,15 +513,45 @@ pub fn get_verified_bch_tip(
     let st = VERIFIER_STATE.lock().unwrap_or_else(|e| e.into_inner());
     let op_keys = st.verified_by_tx_recipient.get(&key)?;
     if let Some(req_target) = target_event_id {
-        op_keys
+        let matches: Vec<&VerifiedBchTipRecord> = op_keys
             .iter()
             .filter_map(|op_k| st.verified.get(op_k))
-            .find(|rec| {
+            .filter(|rec| {
                 rec.bound_target_event_id
                     .as_deref()
                     .is_some_and(|bound| bound.eq_ignore_ascii_case(req_target))
             })
-            .cloned()
+            .collect();
+        if matches.is_empty() {
+            return None;
+        }
+        if matches.len() == 1 {
+            return Some(matches[0].clone());
+        }
+        // Multiple disjoint outputs of the same tx bound to the same target (e.g. explicit
+        // vout=1 arrived first, then vout=None claimed vout=0): aggregate uniquely by vout so
+        // attribution counts the exact on-chain total once under the lowest vout.
+        let mut combined = matches[0].clone();
+        let mut by_vout: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
+        for rec in &matches {
+            combined.confirmed = combined.confirmed || rec.confirmed;
+            combined.op_return_bound = combined.op_return_bound || rec.op_return_bound;
+            combined.earliest_receipt_ts = combined.earliest_receipt_ts.min(rec.earliest_receipt_ts);
+            combined.last_checked_secs = combined.last_checked_secs.max(rec.last_checked_secs);
+            if combined.block_time.is_none() {
+                combined.block_time = rec.block_time;
+            }
+            for (v, sats) in rec.effective_covered_outputs() {
+                by_vout.entry(v).or_insert(sats);
+            }
+        }
+        let covered_outputs: Vec<(u32, u64)> = by_vout.into_iter().collect();
+        combined.vout = covered_outputs[0].0;
+        combined.paid_sats = covered_outputs
+            .iter()
+            .fold(0u64, |acc, &(_, s)| acc.saturating_add(s));
+        combined.covered_outputs = covered_outputs;
+        Some(combined)
     } else {
         op_keys
             .iter()
@@ -469,12 +571,31 @@ pub fn get_verified_bch_tip_for_vout(
 ) -> Option<VerifiedBchTipRecord> {
     let op_key = outpoint_binding_key(txid, vout, recipient_pubkey);
     let st = VERIFIER_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let rec = st.verified.get(&op_key)?.clone();
+    let mut rec = if let Some(direct) = st.verified.get(&op_key) {
+        direct.clone()
+    } else {
+        let key = cache_key(txid, recipient_pubkey);
+        let ops = st.verified_by_tx_recipient.get(&key)?;
+        ops.iter()
+            .filter_map(|k| st.verified.get(k))
+            .find(|r| r.covers_vout(vout))?
+            .clone()
+    };
     if let Some(req_target) = target_event_id {
         match rec.bound_target_event_id {
             Some(ref bound) if bound.eq_ignore_ascii_case(req_target) => {}
             _ => return None,
         }
+    }
+    if rec.vout != vout
+        && let Some((_, out_sats)) = rec
+            .effective_covered_outputs()
+            .into_iter()
+            .find(|&(v, _)| v == vout)
+    {
+        rec.vout = vout;
+        rec.paid_sats = out_sats;
+        rec.covered_outputs = vec![(vout, out_sats)];
     }
     Some(rec)
 }
@@ -576,6 +697,8 @@ pub fn record_locally_sent_verified_tip_with_op_return(
         earliest_receipt_ts: now,
         on_chain_op_return,
         last_checked_secs: now,
+        covered_outputs: vec![(vout, paid_sats)],
+        from_aggregate_scan: false,
     };
     let should_apply_delta = {
         let mut st = VERIFIER_STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -625,16 +748,29 @@ pub fn enqueue_bch_tip_verification(events: &[(Event, Vec<String>)]) {
                         &parsed.recipient_pubkey,
                     ))
                     .cloned()
-            } else {
-                st.verified_by_tx_recipient
-                    .get(&key)
-                    .and_then(|ops| {
-                        ops.iter()
-                            .filter_map(|op_k| st.verified.get(op_k))
-                            .find(|r| r.bound_target_event_id == target_norm)
-                            .or_else(|| ops.first().and_then(|op_k| st.verified.get(op_k)))
+                    .or_else(|| {
+                        st.verified_by_tx_recipient.get(&key).and_then(|ops| {
+                            ops.iter()
+                                .filter_map(|op_k| st.verified.get(op_k))
+                                .find(|r| r.covers_vout(vout))
+                                .cloned()
+                        })
                     })
-                    .cloned()
+            } else {
+                // Only treat an existing cache entry as covering a `vout=None` receipt if we
+                // already ran an aggregate scan of all recipient outputs for `(txid, recipient)`.
+                st.verified_by_tx_recipient.get(&key).and_then(|ops| {
+                    ops.iter()
+                        .filter_map(|op_k| st.verified.get(op_k))
+                        .filter(|r| r.from_aggregate_scan)
+                        .find(|r| r.bound_target_event_id == target_norm)
+                        .or_else(|| {
+                            ops.iter()
+                                .filter_map(|op_k| st.verified.get(op_k))
+                                .find(|r| r.from_aggregate_scan)
+                        })
+                        .cloned()
+                })
             };
 
             if let Some(existing) = existing_opt {
@@ -663,30 +799,38 @@ pub fn enqueue_bch_tip_verification(events: &[(Event, Vec<String>)]) {
                         updated.bound_target_event_id = target_norm.clone();
                         updated.op_return_bound = cand_op_bound;
                         updated.earliest_receipt_ts = parsed.created_at;
-                        let is_me = auth_store::get_pubkey().is_some_and(|me| {
+                        let covered = updated.effective_covered_outputs();
+                        let is_me = super::init::active_pubkey_hex().is_some_and(|me| {
                             me.eq_ignore_ascii_case(&ev.pubkey.to_hex())
                         });
                         insert_verified_record(&mut st, updated.clone());
                         if let Some(ref old_eid) = old_target {
-                            remove_credited_outpoint_if_unused(
-                                &mut st,
-                                old_eid,
-                                &updated.txid,
-                                updated.vout,
-                            );
+                            for &(v, _) in &covered {
+                                remove_credited_outpoint_if_unused(
+                                    &mut st,
+                                    old_eid,
+                                    &updated.txid,
+                                    v,
+                                );
+                            }
                         }
-                        let should_credit = target_norm.as_ref().is_some_and(|eid| {
-                            st.credited_registry_outpoints.insert((
-                                eid.clone(),
-                                updated.txid.clone(),
-                                updated.vout,
-                            ))
-                        });
+                        let mut credited_sats = 0u64;
+                        if let Some(ref eid) = target_norm {
+                            for &(v, out_sats) in &covered {
+                                if st.credited_registry_outpoints.insert((
+                                    eid.clone(),
+                                    updated.txid.clone(),
+                                    v,
+                                )) {
+                                    credited_sats = credited_sats.saturating_add(out_sats);
+                                }
+                            }
+                        }
                         persist_verified_tips_for_active_account(&st);
                         superseded_updates.push((
                             old_target,
                             target_norm.clone(),
-                            should_credit.then_some((updated.paid_sats, is_me)),
+                            (credited_sats > 0).then_some((credited_sats, is_me)),
                         ));
                     }
                 }
@@ -795,7 +939,7 @@ async fn run_verifier_queue(session_gen: u64) {
 
         let now = crate::platform::timestamp::now_secs();
         let mut verified_target_to_invalidate: Option<String> = None;
-        let mut superseded_prev_target: Option<String> = None;
+        let mut superseded_prev_targets: Vec<String> = Vec::new();
         let mut delta_to_apply: Option<(u64, bool)> = None;
         let mut newly_verified = false;
         let mut dsproof_flagged = false;
@@ -819,12 +963,14 @@ async fn run_verifier_queue(session_gen: u64) {
                     if ver.confirmed {
                         st.dsproof_revoked.remove(&key);
                     }
-                    let Some((final_bound_target, prev_superseded, should_credit)) =
+                    let Some((final_bound_target, prev_superseded, newly_credited_sats)) =
                         apply_verified_outpoint_resolution(
                             &mut st,
                             &ver.txid,
                             ver.matched_vout,
+                            &ver.matched_outputs,
                             ver.paid_sats,
+                            item.expected_vout.is_none(),
                             &item.recipient_pubkey,
                             item.target_event_id.clone(),
                             item.target_coordinate.as_deref(),
@@ -839,11 +985,11 @@ async fn run_verifier_queue(session_gen: u64) {
                             .insert(req_key, now.saturating_add(NEGATIVE_COOLDOWN_SECS));
                         continue;
                     };
-                    superseded_prev_target = prev_superseded;
-                    if should_credit {
-                        let is_me = auth_store::get_pubkey()
+                    superseded_prev_targets = prev_superseded;
+                    if newly_credited_sats > 0 {
+                        let is_me = super::init::active_pubkey_hex()
                             .is_some_and(|me| me.eq_ignore_ascii_case(&item.sender_pubkey));
-                        delta_to_apply = Some((ver.paid_sats, is_me));
+                        delta_to_apply = Some((newly_credited_sats, is_me));
                     }
                     persist_verified_tips_for_active_account(&st);
                     verified_target_to_invalidate = final_bound_target;
@@ -856,10 +1002,10 @@ async fn run_verifier_queue(session_gen: u64) {
             }
         }
 
-        if let Some(prev_eid) = superseded_prev_target
-            && let Some(port) = crate::lifecycle::engagement_port()
-        {
-            port.invalidate_interaction_counts(&prev_eid);
+        for prev_eid in superseded_prev_targets {
+            if let Some(port) = crate::lifecycle::engagement_port() {
+                port.invalidate_interaction_counts(&prev_eid);
+            }
         }
         if dsproof_flagged {
             if revoked_targets.is_empty() {
@@ -887,7 +1033,9 @@ fn apply_verified_outpoint_resolution(
     st: &mut VerifierState,
     txid: &str,
     vout: u32,
+    matched_outputs: &[(u32, u64)],
     paid_sats: u64,
+    from_aggregate_scan: bool,
     recipient_pubkey: &str,
     target_event_id: Option<String>,
     target_coordinate: Option<&str>,
@@ -896,7 +1044,7 @@ fn apply_verified_outpoint_resolution(
     block_time: Option<u64>,
     on_chain_op_return: Option<Vec<u8>>,
     now_secs: u64,
-) -> Option<(Option<String>, Option<String>, bool)> {
+) -> Option<(Option<String>, Vec<String>, u64)> {
     let norm_txid = txid.trim().to_ascii_lowercase();
     let norm_pk = recipient_pubkey.trim().to_ascii_lowercase();
     let norm_target = target_event_id.map(|s| s.trim().to_ascii_lowercase());
@@ -920,60 +1068,134 @@ fn apply_verified_outpoint_resolution(
         return None;
     }
 
-    // Enforce recipient-scoped single-target binding per `(txid, vout, recipient_pubkey)`:
-    // cryptographic `NBT1` match supersedes unbound first-seen binding, while competing
-    // non-`NBT1` receipts can NEVER hijack an existing binding via backdated `created_at`.
-    let op_key = outpoint_binding_key(&norm_txid, vout, &norm_pk);
-    let mut final_bound_target = norm_target;
-    let mut final_op_bound = op_return_bound;
-    let mut final_ts = receipt_created_at;
-    let mut superseded_prev_target = None;
-
-    if let Some((prev_target, prev_op, prev_ts)) = st.outpoint_binding.get(&op_key) {
-        let new_wins = op_return_bound && !*prev_op;
-        if !new_wins {
-            final_bound_target = prev_target.clone();
-            final_op_bound = *prev_op;
-            final_ts = *prev_ts;
-        } else if *prev_target != final_bound_target {
-            superseded_prev_target = prev_target.clone();
+    // Deduplicate contributing `(vout, value_sats)` outputs while preserving order.
+    let mut effective_outputs: Vec<(u32, u64)> = Vec::new();
+    let mut seen_vouts: HashSet<u32> = HashSet::new();
+    if matched_outputs.is_empty() {
+        effective_outputs.push((vout, paid_sats));
+    } else {
+        for &(out_vout, out_sats) in matched_outputs {
+            if seen_vouts.insert(out_vout) {
+                effective_outputs.push((out_vout, out_sats));
+            }
         }
     }
 
+    // Enforce recipient-scoped single-target binding across EVERY matched `(txid, vout, recipient)`:
+    // - Unclaimed vouts are bound and credited strictly once.
+    // - Cryptographic `NBT1` match supersedes unbound first-seen bindings (detaching superseded
+    //   vouts from prior multi-vout records so totals never inflate).
+    // - Already-locked vouts (`!new_wins`) are excluded from new claims in BOTH arrival orders
+    //   (`vout=None` -> explicit `vout=k`, and explicit `vout=k` -> `vout=None`), eliminating
+    //   multi-output double-counting.
+    let mut claimed_outputs: Vec<(u32, u64)> = Vec::new();
+    let mut superseded_prev_targets: Vec<String> = Vec::new();
+    let mut first_locked_target: Option<Option<String>> = None;
+
+    for &(out_vout, out_sats) in &effective_outputs {
+        let op_key = outpoint_binding_key(&norm_txid, out_vout, &norm_pk);
+        match st.outpoint_binding.get(&op_key).cloned() {
+            None => {
+                claimed_outputs.push((out_vout, out_sats));
+            }
+            Some((prev_target, prev_op, _prev_ts)) => {
+                let new_wins = op_return_bound && !prev_op;
+                if new_wins {
+                    detach_vout_from_existing_records(st, &norm_txid, out_vout, &norm_pk);
+                    if prev_target != norm_target
+                        && let Some(old_eid) = prev_target
+                    {
+                        remove_credited_outpoint_if_unused(st, &old_eid, &norm_txid, out_vout);
+                        if !superseded_prev_targets.contains(&old_eid) {
+                            superseded_prev_targets.push(old_eid);
+                        }
+                    }
+                    claimed_outputs.push((out_vout, out_sats));
+                } else if first_locked_target.is_none() {
+                    first_locked_target = Some(prev_target);
+                }
+            }
+        }
+    }
+
+    if claimed_outputs.is_empty() {
+        // All matched outputs are already locked (and not superseded): refresh confirmation
+        // metadata on existing owning records without altering bound targets or credited sats.
+        let tx_rec_key = cache_key(&norm_txid, &norm_pk);
+        if let Some(op_keys) = st.verified_by_tx_recipient.get(&tx_rec_key).cloned() {
+            for op_key in op_keys {
+                if let Some(existing) = st.verified.get_mut(&op_key)
+                    && effective_outputs
+                        .iter()
+                        .any(|&(ov, _)| existing.covers_vout(ov))
+                {
+                    existing.confirmed = existing.confirmed || confirmed;
+                    if existing.block_time.is_none() {
+                        existing.block_time = block_time;
+                    }
+                    if existing.on_chain_op_return.is_none() {
+                        existing.on_chain_op_return = on_chain_op_return.clone();
+                    }
+                    existing.last_checked_secs = existing.last_checked_secs.max(now_secs);
+                    if from_aggregate_scan {
+                        existing.from_aggregate_scan = true;
+                    }
+                }
+            }
+        }
+        return Some((first_locked_target.flatten(), Vec::new(), 0));
+    }
+
+    let primary_vout = claimed_outputs[0].0;
+    let claimed_sats = claimed_outputs
+        .iter()
+        .fold(0u64, |acc, &(_, s)| acc.saturating_add(s));
+
     let rec = VerifiedBchTipRecord {
         txid: norm_txid.clone(),
-        vout,
-        paid_sats,
+        vout: primary_vout,
+        paid_sats: claimed_sats,
         recipient_pubkey: norm_pk,
-        bound_target_event_id: final_bound_target.clone(),
+        bound_target_event_id: norm_target.clone(),
         confirmed,
         block_time,
-        op_return_bound: final_op_bound,
-        earliest_receipt_ts: final_ts,
+        op_return_bound,
+        earliest_receipt_ts: receipt_created_at,
         on_chain_op_return,
         last_checked_secs: now_secs,
+        covered_outputs: claimed_outputs.clone(),
+        from_aggregate_scan,
     };
     insert_verified_record(st, rec);
-    if let Some(ref old_eid) = superseded_prev_target {
-        remove_credited_outpoint_if_unused(st, old_eid, &norm_txid, vout);
+
+    let mut newly_credited_sats = 0u64;
+    if let Some(ref eid) = norm_target {
+        for &(out_vout, out_sats) in &claimed_outputs {
+            if st
+                .credited_registry_outpoints
+                .insert((eid.clone(), norm_txid.clone(), out_vout))
+            {
+                newly_credited_sats = newly_credited_sats.saturating_add(out_sats);
+            }
+        }
     }
-    let should_credit = final_bound_target
-        .as_ref()
-        .is_some_and(|eid| st.credited_registry_outpoints.insert((eid.clone(), norm_txid, vout)));
-    Some((final_bound_target, superseded_prev_target, should_credit))
+    Some((norm_target, superseded_prev_targets, newly_credited_sats))
 }
 
 fn insert_verified_record(st: &mut VerifierState, rec: VerifiedBchTipRecord) {
     let tx_rec_key = cache_key(&rec.txid, &rec.recipient_pubkey);
     let op_key = outpoint_binding_key(&rec.txid, rec.vout, &rec.recipient_pubkey);
-    st.outpoint_binding.insert(
-        op_key.clone(),
-        (
-            rec.bound_target_event_id.clone(),
-            rec.op_return_bound,
-            rec.earliest_receipt_ts,
-        ),
-    );
+    for (cov_vout, _) in rec.effective_covered_outputs() {
+        let cov_key = outpoint_binding_key(&rec.txid, cov_vout, &rec.recipient_pubkey);
+        st.outpoint_binding.insert(
+            cov_key,
+            (
+                rec.bound_target_event_id.clone(),
+                rec.op_return_bound,
+                rec.earliest_receipt_ts,
+            ),
+        );
+    }
     if !st.verified.contains_key(&op_key) {
         st.verified_order.push_back(op_key.clone());
         let bucket = st.verified_by_tx_recipient.entry(tx_rec_key).or_default();
@@ -986,11 +1208,13 @@ fn insert_verified_record(st: &mut VerifierState, rec: VerifiedBchTipRecord) {
         if let Some(oldest) = st.verified_order.pop_front()
             && let Some(evicted) = st.verified.remove(&oldest)
         {
-            st.outpoint_binding.remove(&outpoint_binding_key(
-                &evicted.txid,
-                evicted.vout,
-                &evicted.recipient_pubkey,
-            ));
+            for (cov_vout, _) in evicted.effective_covered_outputs() {
+                st.outpoint_binding.remove(&outpoint_binding_key(
+                    &evicted.txid,
+                    cov_vout,
+                    &evicted.recipient_pubkey,
+                ));
+            }
             let ev_tx_rec = cache_key(&evicted.txid, &evicted.recipient_pubkey);
             if let Some(bucket) = st.verified_by_tx_recipient.get_mut(&ev_tx_rec) {
                 bucket.retain(|k| k != &oldest);
@@ -1091,6 +1315,8 @@ mod tests {
                     earliest_receipt_ts: 1_700_000_000,
                     on_chain_op_return: None,
                     last_checked_secs: 1_700_000_000,
+                    covered_outputs: vec![(0, 10_000)],
+                    from_aggregate_scan: false,
                 },
             );
         }
@@ -1197,7 +1423,9 @@ mod tests {
             &mut st,
             &txid,
             0,
+            &[(0, 10_000)],
             10_000,
+            false,
             &alice,
             Some(note_a.clone()),
             None,
@@ -1209,7 +1437,7 @@ mod tests {
         )
         .expect("initial Alice tip accepted");
         assert_eq!(res_a.0.as_deref(), Some(note_a.as_str()));
-        assert!(res_a.2);
+        assert_eq!(res_a.2, 10_000);
 
         // 2. Attacker submits a competing non-NBT1 receipt for Alice targeting note_b with an
         //    EARLIER backdated created_at (`bt - 100`) -> MUST NOT hijack note_a!
@@ -1217,7 +1445,9 @@ mod tests {
             &mut st,
             &txid,
             0,
+            &[(0, 10_000)],
             10_000,
+            false,
             &alice,
             Some(note_b.clone()),
             None,
@@ -1233,7 +1463,8 @@ mod tests {
             Some(note_a.as_str()),
             "backdated created_at must never hijack an already-bound outpoint"
         );
-        assert!(res_hijack.1.is_none());
+        assert!(res_hijack.1.is_empty());
+        assert_eq!(res_hijack.2, 0);
 
         // 3. Cross-recipient isolation: Bob verifying `(txid, 0)` on note_c MUST NOT collide
         //    with or overwrite Alice's binding to note_a!
@@ -1241,7 +1472,9 @@ mod tests {
             &mut st,
             &txid,
             0,
+            &[(0, 10_000)],
             10_000,
+            false,
             &bob,
             Some(note_c.clone()),
             None,
@@ -1267,7 +1500,9 @@ mod tests {
             &mut st,
             &txid,
             0,
+            &[(0, 10_000)],
             10_000,
+            false,
             &alice,
             Some(note_b.clone()),
             None,
@@ -1279,7 +1514,8 @@ mod tests {
         )
         .expect("NBT1 match supersedes non-NBT1");
         assert_eq!(res_nbt1.0.as_deref(), Some(note_b.as_str()));
-        assert_eq!(res_nbt1.1.as_deref(), Some(note_a.as_str()));
+        assert_eq!(res_nbt1.1, vec![note_a.clone()]);
+        assert_eq!(res_nbt1.2, 10_000);
         assert!(
             st.verified
                 .get(&outpoint_binding_key(&txid, 0, &alice))
@@ -1430,5 +1666,217 @@ mod tests {
         let key = cache_key(&txid, &recipient);
         st.dsproof_revoked.remove(&key);
         st.dsproof_revoked_order.retain(|k| k != &key);
+    }
+
+    #[test]
+    fn multi_vout_aggregate_and_explicit_receipts_never_double_count_in_either_arrival_order() {
+        let recipient = "91".repeat(32);
+        let note_a = "a1".repeat(32);
+        let note_b = "b2".repeat(32);
+        let now = 1_750_000_000u64;
+        let bt = now - 600;
+        let outputs = [(0u32, 2_000u64), (1u32, 5_000u64)];
+
+        // --- Arrival Order A: `vout=None` arrives FIRST, explicit `vout=1` / `vout=0` SECOND ---
+        let mut st_a = VerifierState::default();
+        let tx_a = "aa".repeat(32);
+
+        let r1 = apply_verified_outpoint_resolution(
+            &mut st_a,
+            &tx_a,
+            0,
+            &outputs,
+            7_000,
+            true,
+            &recipient,
+            Some(note_a.clone()),
+            None,
+            bt + 30,
+            true,
+            Some(bt),
+            None,
+            now,
+        )
+        .expect("aggregate receipt accepted");
+        assert_eq!(r1.0.as_deref(), Some(note_a.as_str()));
+        assert_eq!(r1.2, 7_000);
+        assert!(st_a.outpoint_binding.contains_key(&outpoint_binding_key(&tx_a, 0, &recipient)));
+        assert!(st_a.outpoint_binding.contains_key(&outpoint_binding_key(&tx_a, 1, &recipient)));
+
+        // Same-note explicit vout=1 arrives second -> 0 additional sats credited!
+        let r2 = apply_verified_outpoint_resolution(
+            &mut st_a,
+            &tx_a,
+            1,
+            &[(1, 5_000)],
+            5_000,
+            false,
+            &recipient,
+            Some(note_a.clone()),
+            None,
+            bt + 35,
+            true,
+            Some(bt),
+            None,
+            now,
+        )
+        .expect("locked sibling returns existing binding with zero delta");
+        assert_eq!(r2.0.as_deref(), Some(note_a.as_str()));
+        assert_eq!(r2.2, 0);
+
+        // Cross-note explicit vout=1 targeting note_b -> MUST stay locked to note_a with 0 delta!
+        let r3 = apply_verified_outpoint_resolution(
+            &mut st_a,
+            &tx_a,
+            1,
+            &[(1, 5_000)],
+            5_000,
+            false,
+            &recipient,
+            Some(note_b.clone()),
+            None,
+            bt + 40,
+            true,
+            Some(bt),
+            None,
+            now,
+        )
+        .expect("cross-note sibling stays locked to note_a");
+        assert_eq!(r3.0.as_deref(), Some(note_a.as_str()));
+        assert_eq!(r3.2, 0);
+
+        // Cryptographic NBT1 on vout=1 for note_b CAN supersede vout=1 while shrinking note_a to 2_000.
+        let nbt1_b = compute_bch_tip_op_return(&recipient, Some(&note_b), None).unwrap();
+        let r4 = apply_verified_outpoint_resolution(
+            &mut st_a,
+            &tx_a,
+            1,
+            &[(1, 5_000)],
+            5_000,
+            false,
+            &recipient,
+            Some(note_b.clone()),
+            None,
+            bt + 45,
+            true,
+            Some(bt),
+            Some(nbt1_b.to_vec()),
+            now,
+        )
+        .expect("NBT1 match detaches vout=1 cleanly");
+        assert_eq!(r4.0.as_deref(), Some(note_b.as_str()));
+        assert_eq!(r4.1, vec![note_a.clone()]);
+        assert_eq!(r4.2, 5_000);
+        assert_eq!(
+            st_a.verified
+                .get(&outpoint_binding_key(&tx_a, 0, &recipient))
+                .map(|r| r.paid_sats),
+            Some(2_000)
+        );
+        assert_eq!(
+            st_a.verified
+                .get(&outpoint_binding_key(&tx_a, 1, &recipient))
+                .map(|r| r.paid_sats),
+            Some(5_000)
+        );
+
+        // --- Arrival Order B1: explicit `vout=1` FIRST, then `vout=None` SECOND (same note) ---
+        let mut st_b1 = VerifierState::default();
+        let tx_b1 = "bb".repeat(32);
+
+        let b1_first = apply_verified_outpoint_resolution(
+            &mut st_b1,
+            &tx_b1,
+            1,
+            &[(1, 5_000)],
+            5_000,
+            false,
+            &recipient,
+            Some(note_a.clone()),
+            None,
+            bt + 30,
+            true,
+            Some(bt),
+            None,
+            now,
+        )
+        .expect("explicit vout=1 accepted");
+        assert_eq!(b1_first.2, 5_000);
+
+        let b1_second = apply_verified_outpoint_resolution(
+            &mut st_b1,
+            &tx_b1,
+            0,
+            &outputs,
+            7_000,
+            true,
+            &recipient,
+            Some(note_a.clone()),
+            None,
+            bt + 35,
+            true,
+            Some(bt),
+            None,
+            now,
+        )
+        .expect("aggregate receipt claims only unclaimed vout=0");
+        assert_eq!(b1_second.0.as_deref(), Some(note_a.as_str()));
+        assert_eq!(
+            b1_second.2, 2_000,
+            "aggregate receipt must credit ONLY unclaimed vout=0 (2_000), never double-crediting vout=1"
+        );
+        assert_eq!(b1_first.2 + b1_second.2, 7_000);
+
+        // --- Arrival Order B2: explicit `vout=1` on note_b FIRST, then `vout=None` on note_a SECOND ---
+        let mut st_b2 = VerifierState::default();
+        let tx_b2 = "cc".repeat(32);
+
+        let b2_first = apply_verified_outpoint_resolution(
+            &mut st_b2,
+            &tx_b2,
+            1,
+            &[(1, 5_000)],
+            5_000,
+            false,
+            &recipient,
+            Some(note_b.clone()),
+            None,
+            bt + 30,
+            true,
+            Some(bt),
+            None,
+            now,
+        )
+        .expect("explicit vout=1 on note_b accepted");
+        assert_eq!(b2_first.2, 5_000);
+
+        let b2_second = apply_verified_outpoint_resolution(
+            &mut st_b2,
+            &tx_b2,
+            0,
+            &outputs,
+            7_000,
+            true,
+            &recipient,
+            Some(note_a.clone()),
+            None,
+            bt + 35,
+            true,
+            Some(bt),
+            None,
+            now,
+        )
+        .expect("aggregate receipt on note_a claims only unclaimed vout=0");
+        assert_eq!(b2_second.0.as_deref(), Some(note_a.as_str()));
+        assert_eq!(b2_second.2, 2_000);
+        assert_eq!(b2_first.2 + b2_second.2, 7_000);
+        assert_eq!(
+            st_b2
+                .outpoint_binding
+                .get(&outpoint_binding_key(&tx_b2, 1, &recipient))
+                .and_then(|b| b.0.as_deref()),
+            Some(note_b.as_str()),
+            "vout=1 must remain bound to note_b"
+        );
     }
 }

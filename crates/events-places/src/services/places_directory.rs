@@ -78,7 +78,8 @@ impl Place {
 pub fn photos(tags: &[Vec<String>]) -> impl Iterator<Item = &str> {
     tags.iter()
         .filter_map(|tag| tag.iter().find_map(|s| s.strip_prefix("url ")))
-        .filter(|s| crate::utils::validation::is_valid_http_url(s))
+        .map(str::trim)
+        .filter(|s| crate::utils::validation::is_public_media_url(s))
 }
 pub fn merchant_place(row: &BtcMapPlace) -> Option<Place> {
     let osm = row.osm_id.as_ref()?.parse::<OsmId>().ok()?.to_string();

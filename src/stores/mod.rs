@@ -78,6 +78,7 @@ pub mod games;
 pub mod account_reset;
 pub use nostrblue_core::stores::account_roster;
 pub use nostrblue_core::stores::auth_store;
+pub use nostrblue_core::stores::bolt12_store;
 #[cfg(all(test, feature = "scripture"))]
 pub use nostrblue_faith::stores::bible_store;
 #[cfg(all(test, feature = "scripture"))]
@@ -85,6 +86,7 @@ pub use nostrblue_faith::stores::faith_store;
 #[cfg(all(test, feature = "scripture"))]
 pub use nostrblue_faith::stores::quran_store;
 pub use nostrblue_core::stores::bookmarks;
+pub use nostrblue_core::stores::call_store;
 #[cfg(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "spark"))]
 pub use nostrblue_core::stores::clink_store;
 pub use nostrblue_events_places::stores::calendar_store;
@@ -141,6 +143,8 @@ pub use nostrblue_core::stores::memory_trim;
 pub mod webbookmarks;
 pub mod workout_template_cache;
 pub use nostrblue_core::stores::payto_targets_cache;
+pub use nostrblue_core::stores::pow_queue;
+pub use nostrblue_core::stores::privacy_lock;
 #[cfg(feature = "places")]
 pub use nostrblue_events_places::stores::places_store;
 #[cfg(feature = "places")]

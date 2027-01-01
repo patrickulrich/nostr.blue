@@ -74,6 +74,11 @@ fn main() {
         }
         crate::platform::desktop_linux::start_single_instance_listener();
 
+        // Synchronously hydrate device-local Tor/SOCKS5/HTTP proxy BEFORE
+        // `LaunchBuilder::new()...launch(App)` creates the WebView or any early
+        // network client (closes cold-boot clearnet IP/DNS leaks).
+        settings_store::init_device_proxy_from_storage();
+
         let mut window_builder = dioxus::desktop::WindowBuilder::new().with_title("nostr.blue");
         if let Some(geom) = crate::platform::desktop_linux::load_window_geometry() {
             window_builder = window_builder
@@ -113,6 +118,13 @@ fn main() {
     }
     #[cfg(feature = "mobile_platform")]
     {
+        // Synchronously hydrate device-local Tor/SOCKS5/HTTP proxy BEFORE
+        // `LaunchBuilder::new()...launch(App)` creates `RustWebView`.
+        // `tao::android_binding!` initializes `ndk_context` before `main()`, so
+        // `set_http_proxy` applies OkHttp + Chromium `ProxyController` overrides
+        // (waiting up to 2s on the main Looper) before any WebView network load.
+        settings_store::init_device_proxy_from_storage();
+
         let cfg = dioxus::mobile::Config::default()
             // Never call `std::process::exit(0)` when the Android Activity window
             // closes: active foreground services (MediaPlaybackService,
@@ -386,8 +398,135 @@ fn spawn_unified_prefs_load_retry() {
     });
 }
 
+#[cfg(any(all(feature = "desktop", target_os = "linux"), test))]
+fn is_trusted_desktop_media_uri(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    if scheme.eq_ignore_ascii_case("dioxus") {
+        return true;
+    }
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    let host = authority
+        .split_once(':')
+        .map_or(authority, |(h, _)| h)
+        .to_ascii_lowercase();
+    matches!(host.as_str(), "dioxus.localhost" | "localhost" | "127.0.0.1")
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn configure_desktop_webview_webrtc() {
+    #[cfg(target_os = "linux")]
+    {
+        use dioxus::desktop::wry::WebViewExtUnix;
+        use webkit2gtk::glib::object::ObjectExt;
+        use webkit2gtk::{
+            DeviceInfoPermissionRequest, PermissionRequestExt, SettingsExt,
+            UserMediaPermissionRequest, WebViewExt,
+        };
+
+        let ctx = dioxus::desktop::window();
+        let wk_view = ctx.webview.webview();
+        if let Some(settings) = wk_view.settings() {
+            settings.set_enable_media_stream(true);
+            settings.set_enable_webrtc(true);
+            log::info!("Enabled WebKitGTK media stream and WebRTC support");
+        } else {
+            log::warn!("WebKitGTK settings unavailable; cannot enable media stream / WebRTC");
+        }
+
+        static PERMISSION_HANDLER_INSTALLED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !PERMISSION_HANDLER_INSTALLED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            wk_view.connect_permission_request(|view, req| {
+                let is_media_req = req.is::<UserMediaPermissionRequest>()
+                    || req.is::<DeviceInfoPermissionRequest>();
+                if !is_media_req {
+                    return false;
+                }
+                let uri = view.uri().map(|u| u.to_string()).unwrap_or_default();
+                if is_trusted_desktop_media_uri(&uri) {
+                    req.allow();
+                    true
+                } else {
+                    log::warn!("Denied WebKitGTK media permission request from untrusted URI");
+                    req.deny();
+                    true
+                }
+            });
+        }
+    }
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn apply_desktop_webview_proxy(proxy_url: Option<&str>) {
+    #[cfg(target_os = "linux")]
+    {
+        use dioxus::desktop::wry::WebViewExtUnix;
+        use webkit2gtk::{
+            NetworkProxyMode, NetworkProxySettings, WebViewExt, WebsiteDataManagerExt,
+        };
+
+        let ctx = dioxus::desktop::window();
+        let wk_view = ctx.webview.webview();
+        let Some(data_manager) = wk_view.website_data_manager() else {
+            log::warn!("WebKitGTK website_data_manager unavailable; cannot apply WebView proxy");
+            return;
+        };
+        match proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(url) => {
+                let mut settings = NetworkProxySettings::new(
+                    Some(url),
+                    &[
+                        "localhost",
+                        "*.localhost",
+                        "127.0.0.1",
+                        "::1",
+                        "dioxus.localhost",
+                        "nsite.localhost",
+                    ],
+                );
+                data_manager
+                    .set_network_proxy_settings(NetworkProxyMode::Custom, Some(&mut settings));
+                let safe_url = crate::platform::http::redact_proxy_url(url);
+                log::info!("Applied WebKitGTK WebView proxy via {safe_url}");
+            }
+            None => {
+                data_manager.set_network_proxy_settings(NetworkProxyMode::Default, None);
+                log::info!("Cleared WebKitGTK WebView proxy (default mode)");
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = proxy_url;
+    }
+}
+
 #[component]
 fn App() -> Element {
+    // Hydrate device-local privacy lock state synchronously BEFORE `<Router>`
+    // mounts so deep links never flash unlocked content on cold start.
+    use_hook(|| {
+        stores::privacy_lock::init_privacy_lock_sync();
+    });
+    // Apply any pre-hydrated desktop WebView proxy synchronously during the
+    // initial VirtualDom rebuild (which runs strictly before
+    // `wry_queue.send_edits()` mounts `<Router>` or loads external media).
+    #[cfg(feature = "desktop")]
+    use_hook(|| {
+        if let Some(proxy_url) = crate::platform::webview_proxy::current_webview_proxy_url() {
+            apply_desktop_webview_proxy(Some(&proxy_url));
+        }
+        configure_desktop_webview_webrtc();
+    });
     services::scheduler::use_background_scheduler();
     services::sync::use_sync_service();
     #[cfg(feature = "native")]
@@ -494,6 +633,8 @@ fn App() -> Element {
         relay::init_local_relays_from_cache();
         // Initialize app-wide display locale (saved preference or system/browser auto-detect).
         stores::ui::i18n::init_locale();
+        #[cfg(feature = "native")]
+        stores::downloads::store::init_downloads();
         spawn(async move {
             let vault_status = crate::platform::secure_storage::init_web_vault().await;
             let vault_locked = vault_status
@@ -550,6 +691,8 @@ fn App() -> Element {
                     if !vault_locked
                         && auth_store::is_authenticated()
                         && *nostr_client::HAS_SIGNER.peek()
+                        && !auth_store::PASSWORD_PROMPT.peek().required
+                        && !nwc_store::is_connected_or_connecting()
                     {
                         nwc_store::restore_connection().await;
                     }
@@ -608,7 +751,11 @@ fn App() -> Element {
         }
         hooks::GlobalInteractionProcessor {}
         ToastProvider {
-            Router::<routes::Route> {}
+            components::PrivacyLockGate {
+                scope: stores::privacy_lock::LockScope::App,
+                label: Some("nostr.blue".to_string()),
+                Router::<routes::Route> {}
+            }
             components::password_modal::PasswordModal {}
             components::web_vault_modal::WebVaultUnlockModal {}
             {
@@ -637,5 +784,25 @@ fn App() -> Element {
             components::MediaLightbox {}
             components::GlobalToastDrainer {}
         }
+    }
+}
+
+#[cfg(test)]
+mod desktop_media_origin_tests {
+    use super::is_trusted_desktop_media_uri;
+
+    #[test]
+    fn allows_only_trusted_local_app_origins() {
+        assert!(is_trusted_desktop_media_uri("dioxus://index.html/dms"));
+        assert!(is_trusted_desktop_media_uri("https://dioxus.localhost/dms"));
+        assert!(is_trusted_desktop_media_uri("http://localhost:8080/dms"));
+        assert!(is_trusted_desktop_media_uri("http://127.0.0.1:8080/"));
+
+        assert!(!is_trusted_desktop_media_uri("nsite://s-0123456789abcdef0123456789abcdef/"));
+        assert!(!is_trusted_desktop_media_uri("https://nsite.localhost/s-0123/"));
+        assert!(!is_trusted_desktop_media_uri("https://nsite.s-0123.localhost/"));
+        assert!(!is_trusted_desktop_media_uri("http://localhost@evil.example/"));
+        assert!(!is_trusted_desktop_media_uri("https://evil.example/"));
+        assert!(!is_trusted_desktop_media_uri(""));
     }
 }

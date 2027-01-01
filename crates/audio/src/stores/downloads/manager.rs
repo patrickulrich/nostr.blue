@@ -222,6 +222,13 @@ where
 
 /// Called once at boot: hydrate the store from the DB and start the worker.
 pub fn spawn_loader() {
+    if WORKER_STARTED.get().is_some()
+        && (ACTIVE_COUNT.load(Ordering::SeqCst) > 0
+            || !super::store::DOWNLOADS.peek().items.is_empty())
+    {
+        wake_worker();
+        return;
+    }
     spawn_engine("downloads-loader", async move {
         match super::db::get_items().await {
             Ok(mut items) => {
@@ -412,6 +419,7 @@ pub fn run_cleanup_pass() {
                 delete(&id);
             }
         }
+        sweep_orphaned_artwork().await;
     });
 }
 
@@ -492,7 +500,7 @@ pub fn resume_all() {
 /// Delete every downloaded file and row (settings page "Clear all").
 pub fn delete_all() {
     let ids: Vec<String> = super::store::DOWNLOADS
-        .read()
+        .peek()
         .items
         .iter()
         .map(|i| i.id.clone())
@@ -500,6 +508,10 @@ pub fn delete_all() {
     for id in ids {
         delete(&id);
     }
+    spawn_engine("downloads-delete-all-art-sweep", async move {
+        sweep_orphaned_artwork().await;
+        refresh_storage_used().await;
+    });
 }
 
 /// Nudge the worker (e.g. after settings changed).
@@ -548,15 +560,102 @@ fn request_cancel(id: &str, mode: u8) -> bool {
     })
 }
 
+/// Atomically check whether `CANCEL_DELETE` arrived for `id` before committing
+/// completion. Returns `true` when deletion was requested (caller must abort
+/// completion and clean up); otherwise removes `id` from `CANCEL_FLAGS` so any
+/// subsequent `delete(id)` takes the immediate `delete_now(id)` path.
+fn take_cancel_if_not_deleted(id: &str, flag: &CancelFlag) -> bool {
+    with_cancel_registry(|registry| {
+        if flag.load(Ordering::SeqCst) == CANCEL_DELETE {
+            return true;
+        }
+        registry.remove(id);
+        false
+    })
+}
+
+/// Return `Some(art_rel)` when no remaining item in `remaining_items` references
+/// `artwork_path`, indicating the cached artwork file can be unlinked safely.
+fn unreferenced_artwork_path(
+    artwork_path: Option<&str>,
+    remaining_items: &[DownloadItem],
+) -> Option<String> {
+    let art = artwork_path?;
+    let still_referenced = remaining_items
+        .iter()
+        .any(|item| item.artwork_path.as_deref() == Some(art));
+    if still_referenced {
+        None
+    } else {
+        Some(art.to_string())
+    }
+}
+
+/// Find files inside `media/artwork/` that are no longer referenced by any
+/// download item (skipping in-flight `.tmp` writes).
+fn find_orphaned_artwork_files(
+    artwork_dir: &std::path::Path,
+    referenced_rel_paths: &std::collections::HashSet<String>,
+) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(artwork_dir) else {
+        return Vec::new();
+    };
+    let mut orphans = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.ends_with(".tmp") {
+            continue;
+        }
+        let rel = format!("artwork/{name}");
+        if !referenced_rel_paths.contains(&rel) {
+            orphans.push(path);
+        }
+    }
+    orphans
+}
+
+async fn sweep_orphaned_artwork() {
+    // Never sweep while downloads are in flight: an active transfer may have
+    // just written a show's artwork file before attaching `item.artwork_path`.
+    if ACTIVE_COUNT.load(Ordering::SeqCst) > 0 {
+        return;
+    }
+    let referenced: std::collections::HashSet<String> = super::store::DOWNLOADS
+        .peek()
+        .items
+        .iter()
+        .filter_map(|i| i.artwork_path.clone())
+        .collect();
+    let art_dir = super::resolver::media_dir().join("artwork");
+    let orphans = tokio::task::spawn_blocking(move || {
+        find_orphaned_artwork_files(&art_dir, &referenced)
+    })
+    .await
+    .unwrap_or_default();
+    for path in orphans {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+}
+
 fn delete_now(id: &str) {
     let removed = {
-        let state = super::store::DOWNLOADS.read();
+        let state = super::store::DOWNLOADS.peek();
         state.items.iter().find(|i| i.id == id).cloned()
     };
     let Some(item) = removed else {
         return;
     };
     super::store::remove_item_from_store(id);
+    let unreferenced_art = {
+        let state = super::store::DOWNLOADS.peek();
+        unreferenced_artwork_path(item.artwork_path.as_deref(), &state.items)
+    };
     let rel = item.file_path.clone();
     let id_for_db = id.to_string();
     // Touches signals at the tail (refresh_storage_used + browse cache), so
@@ -568,6 +667,9 @@ fn delete_now(id: &str) {
             let _ = tokio::fs::remove_file(absolute_media_path(&rel)).await;
             let _ = tokio::fs::remove_file(tmp_path_for(&rel)).await;
             let _ = tokio::fs::remove_file(validator_path_for(&rel)).await;
+        }
+        if let Some(art_rel) = unreferenced_art {
+            let _ = tokio::fs::remove_file(absolute_media_path(&art_rel)).await;
         }
         refresh_storage_used().await;
         refresh_downloads_browse_cache();
@@ -1056,8 +1158,13 @@ async fn run_download(id: &str, flag: CancelFlag) {
         return;
     }
     let _ = tokio::fs::remove_file(&validator_path).await;
+    if flag.load(Ordering::SeqCst) == CANCEL_DELETE {
+        let _ = tokio::fs::remove_file(&final_path).await;
+        delete_now(id);
+        return;
+    }
     let completed_at = now_secs();
-    let settings = super::store::DOWNLOADS.read().settings.clone();
+    let settings = super::store::DOWNLOADS.peek().settings.clone();
     let cached_art = if settings.include_offline_artwork {
         cache_offline_artwork(&item.track).await
     } else {
@@ -1066,7 +1173,27 @@ async fn run_download(id: &str, flag: CancelFlag) {
     if settings.include_offline_extras {
         cache_offline_extras(id, &item.track).await;
     }
-    update_item(id, |stored| {
+    if take_cancel_if_not_deleted(id, &flag) {
+        let _ = tokio::fs::remove_file(&final_path).await;
+        if let Some(art_rel) = cached_art.as_deref() {
+            let unreferenced = {
+                let state = super::store::DOWNLOADS.peek();
+                let others: Vec<DownloadItem> = state
+                    .items
+                    .iter()
+                    .filter(|i| i.id != id)
+                    .cloned()
+                    .collect();
+                unreferenced_artwork_path(Some(art_rel), &others)
+            };
+            if let Some(rel) = unreferenced {
+                let _ = tokio::fs::remove_file(absolute_media_path(&rel)).await;
+            }
+        }
+        delete_now(id);
+        return;
+    }
+    let committed = update_item(id, |stored| {
         stored.status = DownloadStatus::Completed;
         stored.bytes_downloaded = downloaded;
         stored.completed_at = Some(completed_at);
@@ -1075,6 +1202,10 @@ async fn run_download(id: &str, flag: CancelFlag) {
         }
         stored.error = None;
     });
+    if !committed {
+        let _ = tokio::fs::remove_file(&final_path).await;
+        return;
+    }
     flush_item_to_db(id);
     let id_owned = id.to_string();
     crate::platform::spawn::spawn_detached(async move {
@@ -1178,13 +1309,16 @@ fn finish_with_error(id: &str, message: String) {
     flush_item_to_db(id);
 }
 
-fn update_item(id: &str, mut apply: impl FnMut(&mut DownloadItem)) {
+fn update_item(id: &str, mut apply: impl FnMut(&mut DownloadItem)) -> bool {
     let mut state = super::store::DOWNLOADS.write();
+    let mut matched = false;
     for item in state.items.iter_mut() {
         if item.id == id {
             apply(item);
+            matched = true;
         }
     }
+    matched
 }
 
 fn flush_item_to_db(id: &str) {
@@ -1331,5 +1465,122 @@ mod tests {
             classify_resume_response(reqwest::StatusCode::INTERNAL_SERVER_ERROR, 0, true),
             ResumeAction::Fail("HTTP 500 Internal Server Error".to_string())
         );
+    }
+
+    fn dummy_download_item(id: &str, artwork_path: Option<&str>) -> DownloadItem {
+        DownloadItem {
+            id: id.to_string(),
+            kind: MediaKind::Podcast,
+            status: DownloadStatus::Completed,
+            remote_url: format!("https://cdn.example/{id}.mp3"),
+            file_path: Some(format!("podcasts/show/{id}.mp3")),
+            artwork_path: artwork_path.map(str::to_string),
+            bytes_downloaded: 1024,
+            bytes_total: Some(1024),
+            error: None,
+            auto: false,
+            created_at: 1,
+            completed_at: Some(2),
+            last_played_at: None,
+            play_completed: false,
+            track: MusicTrack {
+                id: id.to_string(),
+                title: id.to_string(),
+                artist: "Show".to_string(),
+                album: None,
+                media_url: format!("https://cdn.example/{id}.mp3"),
+                album_art_url: None,
+                artist_art_url: None,
+                duration: Some(60),
+                artist_id: None,
+                album_id: None,
+                artist_npub: None,
+                source: crate::stores::nostr_music::TrackSource::RssPodcast {
+                    feed_url: "https://show.example/rss.xml".to_string(),
+                    podcast_id: None,
+                    episode_guid: id.to_string(),
+                    podcast_title: "Show".to_string(),
+                },
+                msat_total: None,
+                created_at: None,
+                is_podcast: true,
+                is_live_stream: false,
+                value_block: None,
+                chapters_url: None,
+                transcripts: Vec::new(),
+                description: None,
+                alternate_enclosures: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn late_cancel_delete_aborts_completion_commit_and_non_deleted_clears_registry() {
+        let deleted_id = format!("test-late-del-{}", std::process::id());
+        let flag = std::sync::Arc::new(AtomicU8::new(CANCEL_RUN));
+        with_cancel_registry(|reg| {
+            reg.insert(deleted_id.clone(), flag.clone());
+        });
+        assert!(request_cancel(&deleted_id, CANCEL_DELETE));
+        assert!(
+            take_cancel_if_not_deleted(&deleted_id, &flag),
+            "CANCEL_DELETE arriving during artwork/extras fetch must abort Completed commit"
+        );
+        cleanup_cancel(&deleted_id);
+
+        let ok_id = format!("test-complete-ok-{}", std::process::id());
+        let ok_flag = std::sync::Arc::new(AtomicU8::new(CANCEL_RUN));
+        with_cancel_registry(|reg| {
+            reg.insert(ok_id.clone(), ok_flag.clone());
+        });
+        assert!(!take_cancel_if_not_deleted(&ok_id, &ok_flag));
+        // Registry entry was atomically removed, so subsequent delete() takes immediate delete_now().
+        assert!(!request_cancel(&ok_id, CANCEL_DELETE));
+    }
+
+    #[test]
+    fn artwork_ref_counting_preserves_shared_and_cleans_unreferenced() {
+        let shared_art = "artwork/show-abc.jpg";
+        let ep2 = dummy_download_item("ep-2", Some(shared_art));
+        let other = dummy_download_item("ep-other", Some("artwork/other.jpg"));
+
+        // Deleting ep-1 while ep-2 still references the show artwork must preserve it.
+        assert_eq!(
+            unreferenced_artwork_path(Some(shared_art), &[ep2.clone(), other.clone()]),
+            None
+        );
+
+        // Once ep-2 is also removed, the artwork is unreferenced and eligible for deletion.
+        assert_eq!(
+            unreferenced_artwork_path(Some(shared_art), &[other]),
+            Some(shared_art.to_string())
+        );
+
+        // Missing artwork path is always None.
+        assert_eq!(unreferenced_artwork_path(None, &[ep2]), None);
+    }
+
+    #[test]
+    fn find_orphaned_artwork_files_sweeps_only_unreferenced_non_tmp_files() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nostrblue-dl-art-sweep-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp artwork dir");
+        let keep = tmp.join("keep.jpg");
+        let orphan = tmp.join("orphan.jpg");
+        let in_flight = tmp.join("writing.jpg.tmp");
+        std::fs::write(&keep, b"keep").unwrap();
+        std::fs::write(&orphan, b"orphan").unwrap();
+        std::fs::write(&in_flight, b"tmp").unwrap();
+
+        let mut referenced = std::collections::HashSet::new();
+        referenced.insert("artwork/keep.jpg".to_string());
+
+        let found = find_orphaned_artwork_files(&tmp, &referenced);
+        assert_eq!(found, vec![orphan]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

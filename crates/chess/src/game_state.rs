@@ -292,7 +292,7 @@ impl GameState {
         let mut white_val = "?".to_string();
         let mut black_val = "?".to_string();
         let mut result_val = result_tag;
-        let mut supplemental_tags = Vec::new();
+        let mut supplemental_tags = std::collections::BTreeMap::new();
         for (k, v) in extra_tags {
             if k.eq_ignore_ascii_case("Event") {
                 event_val = v;
@@ -307,24 +307,64 @@ impl GameState {
             } else if k.eq_ignore_ascii_case("Black") {
                 black_val = v;
             } else if k.eq_ignore_ascii_case("Result") {
-                result_val = v;
+                result_val = v.trim().to_string();
+            } else if k.eq_ignore_ascii_case("SetUp") || k.eq_ignore_ascii_case("FEN") {
+                // `SetUp` and `FEN` are emitted authoritatively from the board's starting position.
             } else {
-                supplemental_tags.push((k, v));
+                if !is_valid_pgn_tag_name(&k) {
+                    return Err(format!("Invalid PGN tag name: '{k}'"));
+                }
+                supplemental_tags.insert(k, v);
             }
         }
-        let mut all_tags = vec![
-            ("Event".to_string(), event_val),
-            ("Site".to_string(), site_val),
-            ("Date".to_string(), date_val),
-            ("Round".to_string(), round_val),
-            ("White".to_string(), white_val),
-            ("Black".to_string(), black_val),
-            ("Result".to_string(), result_val),
-        ];
-        all_tags.extend(supplemental_tags);
-        let pgn = rschess::pgn::Pgn::from_board(board, all_tags)
-            .map_err(|e| format!("PGN generation error: {:?}", e))?;
-        Ok(format!("{}", pgn))
+        if !is_valid_pgn_result(&result_val) {
+            return Err(format!(
+                "Invalid PGN Result '{}': expected 1-0, 0-1, 1/2-1/2, or *",
+                result_val
+            ));
+        }
+
+        let mut pgn = String::new();
+        for (name, val) in [
+            ("Event", event_val.as_str()),
+            ("Site", site_val.as_str()),
+            ("Date", date_val.as_str()),
+            ("Round", round_val.as_str()),
+            ("White", white_val.as_str()),
+            ("Black", black_val.as_str()),
+            ("Result", result_val.as_str()),
+        ] {
+            pgn.push('[');
+            pgn.push_str(name);
+            pgn.push_str(" \"");
+            pgn.push_str(&escape_pgn_tag_value(val));
+            pgn.push_str("\"]\n");
+        }
+
+        let initial_fen = board.initial_fen().to_string();
+        if initial_fen != STANDARD_START_FEN {
+            pgn.push_str("[SetUp \"1\"]\n");
+            pgn.push_str("[FEN \"");
+            pgn.push_str(&escape_pgn_tag_value(&initial_fen));
+            pgn.push_str("\"]\n");
+        }
+
+        for (name, val) in supplemental_tags {
+            pgn.push('[');
+            pgn.push_str(&name);
+            pgn.push_str(" \"");
+            pgn.push_str(&escape_pgn_tag_value(&val));
+            pgn.push_str("\"]\n");
+        }
+
+        pgn.push('\n');
+        let movetext = board.gen_movetext();
+        if !movetext.is_empty() {
+            pgn.push_str(&movetext);
+            pgn.push(' ');
+        }
+        pgn.push_str(&result_val);
+        Ok(pgn)
     }
 
     pub fn game_result(&self) -> Option<GameResult> {
@@ -403,6 +443,31 @@ impl GameState {
         }
         None
     }
+}
+
+const STANDARD_START_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+
+fn is_valid_pgn_tag_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn escape_pgn_tag_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '"' => out.push_str(r#"\""#),
+            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn is_valid_pgn_result(val: &str) -> bool {
+    matches!(val, "1-0" | "0-1" | "1/2-1/2" | "*")
 }
 
 /// Parse leading PGN `[Key "Value"]` header tag pairs without panicking on
@@ -723,6 +788,133 @@ Be7 1-0"#;
         // Default `to_pgn` succeeds using UTC timestamp helper.
         let pgn_now = gs.to_pgn(vec![]).expect("to_pgn");
         assert!(pgn_now.contains("[Date \""), "got: {pgn_now}");
+    }
+
+    #[test]
+    fn to_pgn_preserves_explicit_result_override_in_header_and_movetext() {
+        let mut gs = GameState::new_game();
+        gs.make_move_san("e4").unwrap();
+        gs.make_move_san("e5").unwrap();
+
+        for res in ["1-0", "0-1", "1/2-1/2", "*"] {
+            let pgn = gs
+                .to_pgn_at(
+                    1_736_899_200,
+                    vec![
+                        ("White".to_string(), "Alice".to_string()),
+                        ("Black".to_string(), "Bob".to_string()),
+                        ("Result".to_string(), res.to_string()),
+                        ("Termination".to_string(), "resignation".to_string()),
+                    ],
+                )
+                .expect("pgn with explicit result");
+
+            assert!(pgn.contains(&format!("[Result \"{res}\"]")), "got: {pgn}");
+            assert!(pgn.ends_with(&format!("1. e4 e5 {res}")), "got: {pgn}");
+            // Standard starting position must NOT emit SetUp/FEN tags.
+            assert!(!pgn.contains("[SetUp "), "got: {pgn}");
+            assert!(!pgn.contains("[FEN "), "got: {pgn}");
+
+            // Seven Tag Roster must be emitted in exact canonical order.
+            let lines: Vec<&str> = pgn.lines().collect();
+            assert!(lines[0].starts_with("[Event "));
+            assert!(lines[1].starts_with("[Site "));
+            assert!(lines[2].starts_with("[Date "));
+            assert!(lines[3].starts_with("[Round "));
+            assert!(lines[4].starts_with("[White "));
+            assert!(lines[5].starts_with("[Black "));
+            assert!(lines[6].starts_with("[Result "));
+
+            // Round-trip through `GameState::from_pgn`.
+            let (parsed, tags) = GameState::from_pgn(&pgn).expect("round-trip pgn");
+            assert_eq!(parsed.san_list(), &["e4", "e5"]);
+            assert!(tags.iter().any(|(k, v)| k == "Result" && v == res));
+            assert!(
+                tags.iter()
+                    .any(|(k, v)| k == "Termination" && v == "resignation")
+            );
+        }
+
+        // Invalid Result overrides fail closed.
+        assert!(
+            gs.to_pgn_at(0, vec![("Result".to_string(), "2-0".to_string())])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn to_pgn_escapes_quotes_backslashes_and_blocks_header_injection() {
+        let mut gs = GameState::new_game();
+        gs.make_move_san("e4").unwrap();
+
+        let malicious_white = "Alice \"GM\" \\ path\r\n[Result \"1-0\"]\n[Black \"Spoof\"]";
+        let malicious_black = "Bob\\The\"Player\"\0\t";
+        let pgn = gs
+            .to_pgn_at(
+                1_736_899_200,
+                vec![
+                    ("White".to_string(), malicious_white.to_string()),
+                    ("Black".to_string(), malicious_black.to_string()),
+                ],
+            )
+            .expect("escaped pgn");
+
+        // Must have exact 7 STR header lines + blank line + movetext line (no injected lines).
+        let header_lines: Vec<&str> = pgn.lines().take_while(|l| !l.is_empty()).collect();
+        assert_eq!(header_lines.len(), 7, "got headers: {header_lines:?}");
+        assert!(
+            header_lines[4].contains(r#"\"GM\" \\ path[Result \"1-0\"][Black \"Spoof\"]"#),
+            "got White header: {}",
+            header_lines[4]
+        );
+
+        let (parsed, tags) = GameState::from_pgn(&pgn).expect("round-trip escaped pgn");
+        assert_eq!(parsed.san_list(), &["e4"]);
+        assert_eq!(tags.len(), 7, "no extra injected tags: {tags:?}");
+        assert_eq!(
+            tags.iter().find(|(k, _)| k == "White").map(|(_, v)| v.as_str()),
+            Some("Alice \"GM\" \\ path[Result \"1-0\"][Black \"Spoof\"]")
+        );
+        assert_eq!(
+            tags.iter().find(|(k, _)| k == "Black").map(|(_, v)| v.as_str()),
+            Some("Bob\\The\"Player\"")
+        );
+        assert_eq!(
+            tags.iter().find(|(k, _)| k == "Result").map(|(_, v)| v.as_str()),
+            Some("*")
+        );
+
+        // Malicious tag names are rejected.
+        assert!(
+            gs.to_pgn_at(0, vec![("Bad] [Tag".to_string(), "x".to_string())])
+                .is_err()
+        );
+        assert!(
+            gs.to_pgn_at(0, vec![("".to_string(), "x".to_string())])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn to_pgn_emits_setup_and_fen_only_for_non_standard_start_positions() {
+        let custom_fen = "4k3/8/8/8/8/8/4P3/4K3 w - - 0 1";
+        let mut gs = GameState::from_fen(Some(custom_fen)).unwrap();
+        gs.make_move_san("e4").unwrap();
+        gs.make_move_san("Kf7").unwrap();
+
+        let pgn = gs
+            .to_pgn_at(1_736_899_200, vec![("Result".to_string(), "1-0".to_string())])
+            .expect("custom fen pgn");
+        assert!(pgn.contains("[SetUp \"1\"]\n"), "got: {pgn}");
+        assert!(pgn.contains(&format!("[FEN \"{custom_fen}\"]\n")), "got: {pgn}");
+        assert!(pgn.ends_with("1. e4 Kf7 1-0"), "got: {pgn}");
+
+        let (parsed, tags) = GameState::from_pgn(&pgn).expect("round-trip custom fen");
+        assert_eq!(parsed.san_list(), &["e4", "Kf7"]);
+        assert!(tags.iter().any(|(k, v)| k == "SetUp" && v == "1"));
+        assert!(tags.iter().any(|(k, v)| k == "FEN" && v == custom_fen));
+        assert!(parsed.occupant('e', '4').is_some());
+        assert!(parsed.occupant('f', '7').is_some());
     }
 }
 

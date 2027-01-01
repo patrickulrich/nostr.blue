@@ -50,6 +50,8 @@ pub(super) enum NotificationType {
     Repost(NostrEvent),
     Quote(NostrEvent),
     Zap(NostrEvent),
+    Bolt12Zap(NostrEvent),
+    OnchainZap(NostrEvent),
     #[cfg(feature = "cashu")]
     Nutzap(NostrEvent),
     #[cfg(feature = "scruple")]
@@ -106,7 +108,12 @@ impl NotificationFilter {
                 NotificationType::Repost(_) | NotificationType::Quote(_)
             ),
             Self::Zaps => {
-                let is_zap = matches!(notification, NotificationType::Zap(_));
+                let is_zap = matches!(
+                    notification,
+                    NotificationType::Zap(_)
+                        | NotificationType::Bolt12Zap(_)
+                        | NotificationType::OnchainZap(_)
+                );
                 #[cfg(feature = "scruple")]
                 let is_zap = is_zap || matches!(notification, NotificationType::ScrupleTip(_));
                 #[cfg(feature = "bch")]
@@ -242,7 +249,12 @@ fn is_notification_muted(
 /// Whether a notification represents a verified zap/tip (exempt from anti-spam / anonymous WoT gate).
 /// Unverified NIP-61 Nutzaps remain subject to WoT and anti-spam filtering.
 fn is_zap_notification(notif: &NotificationType) -> bool {
-    let z = matches!(notif, NotificationType::Zap(_));
+    let z = matches!(
+        notif,
+        NotificationType::Zap(_)
+            | NotificationType::Bolt12Zap(_)
+            | NotificationType::OnchainZap(_)
+    );
     #[cfg(feature = "scruple")]
     let z = z || matches!(notif, NotificationType::ScrupleTip(_));
     #[cfg(feature = "bch")]
@@ -296,9 +308,44 @@ pub fn Notifications() -> Element {
     let mut perm_banner_dismissed =
         use_signal(settings_store::is_notif_perm_banner_dismissed);
     let mut perm_state = use_signal(os_notify::permission_state);
+    let mut onchain_verify_refresh = use_signal(|| 0u64);
 
     let load_generation = use_stale_guard();
     let feed_reset_generation = use_stale_guard();
+
+    // When on-chain NIP-BC zap verification is opted-in, asynchronously verify
+    // uncached `kind:8333` notifications via Esplora and trigger a memo refresh.
+    use_effect(move || {
+        let enabled = SETTINGS.read().payments.enable_onchain_zap_verification;
+        if !enabled {
+            return;
+        }
+        let pending: Vec<NostrEvent> = notifications
+            .read()
+            .iter()
+            .filter_map(|n| match n {
+                NotificationType::OnchainZap(ev)
+                    if crate::services::aggregation::OnchainZapVerifier::peek_verified(ev)
+                        .is_none() =>
+                {
+                    Some(ev.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        let session_gen = auth_store::session_generation();
+        spawn(async move {
+            let verified =
+                crate::services::aggregation::OnchainZapVerifier::verify_events_batch(&pending)
+                    .await;
+            if !verified.is_empty() && auth_store::session_current(session_gen) {
+                onchain_verify_refresh.with_mut(|n| *n = n.wrapping_add(1));
+            }
+        });
+    });
 
     // Re-attach infinite scroll sentinel whenever filter/scope/unread mode changes.
     use_effect(move || {
@@ -844,6 +891,7 @@ pub fn Notifications() -> Element {
     let processed_feed = use_memo(move || {
         let _lnurl_ver = *crate::services::payments::lnurl::LNURL_PUBKEY_VERSION.read();
         let _wot_ver = *wot_store::WOT_VERSION.read();
+        let _onchain_tick = *onchain_verify_refresh.read();
         #[cfg(feature = "bch")]
         let _bch_ver = *crate::stores::bch::VERIFIED_BCH_TIPS_VERSION.read();
         let my_pk = auth_store::get_pubkey()
@@ -851,6 +899,7 @@ pub fn Notifications() -> Element {
         let settings_snap = SETTINGS.read();
         let notif_prefs = settings_snap.notifications.clone();
         let anti_spam_global = settings_snap.anti_spam_enabled;
+        let onchain_verify_enabled = settings_snap.payments.enable_onchain_zap_verification;
         drop(settings_snap);
 
         let blocked = cached_blocked_users.read();
@@ -876,6 +925,8 @@ pub fn Notifications() -> Element {
         let mut clean_items: Vec<NotificationType> = Vec::with_capacity(raw.len());
         let mut spam_items: Vec<NotificationType> = Vec::new();
         let mut spam_window = DuplicateSpamWindow::default();
+        let mut seen_bolt12_payment_hashes: HashSet<String> = HashSet::new();
+        let mut seen_onchain_txids: HashSet<String> = HashSet::new();
         #[cfg(feature = "bch")]
         let mut seen_bch_tip_outpoints: HashSet<(String, u32)> = HashSet::new();
 
@@ -920,6 +971,46 @@ pub fn Notifications() -> Element {
                     crate::services::aggregation::verified_zap_for_profile(ev, pk).is_some()
                 });
                 if !verified {
+                    continue;
+                }
+            }
+            // Fail closed on unverified/forged NIP-B1 `kind:9736` BOLT12 zaps and
+            // deduplicate strictly by `payment_hash_hex`.
+            if let NotificationType::Bolt12Zap(ev) = notif {
+                let Some(ref pk) = my_pk else {
+                    continue;
+                };
+                let Ok(verified) = nostrblue_protocol::nips::nip_b1::verify_bolt12_zap_event(ev) else {
+                    continue;
+                };
+                if !verified.recipient_pubkey.eq_ignore_ascii_case(&pk.to_hex()) {
+                    continue;
+                }
+                if !seen_bolt12_payment_hashes.insert(verified.payment_hash_hex.to_ascii_lowercase())
+                {
+                    continue;
+                }
+            }
+            // Fail closed on unverified/unconfirmed NIP-BC `kind:8333` on-chain BTC zaps
+            // (strictly gated on opt-in Esplora verification) and deduplicate by `txid`.
+            if let NotificationType::OnchainZap(ev) = notif {
+                if !onchain_verify_enabled {
+                    continue;
+                }
+                let Some(ref pk) = my_pk else {
+                    continue;
+                };
+                let Some(verified) =
+                    crate::services::aggregation::OnchainZapVerifier::peek_verified(ev)
+                else {
+                    continue;
+                };
+                if !verified.status.is_confirmed()
+                    || !verified.recipient_pubkey.eq_ignore_ascii_case(&pk.to_hex())
+                {
+                    continue;
+                }
+                if !seen_onchain_txids.insert(verified.txid.to_ascii_lowercase()) {
                     continue;
                 }
             }

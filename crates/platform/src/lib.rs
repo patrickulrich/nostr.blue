@@ -25,6 +25,7 @@ pub mod media_session;
 pub mod memory_pressure;
 pub mod os_notify;
 pub mod payto;
+pub mod privacy_lock;
 pub mod secure_storage;
 pub mod spawn;
 pub mod storage;
@@ -36,6 +37,7 @@ pub mod wake_lock;
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
 pub mod web_image;
 pub mod web_share_target;
+pub mod webrtc;
 
 pub use lightning::{open_lightning_invoice, pay_webln, webln_available};
 

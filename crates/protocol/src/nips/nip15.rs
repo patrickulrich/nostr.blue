@@ -352,6 +352,9 @@ pub fn parse_stall(event: &Event) -> Result<Nip15Stall, String> {
             event.kind.as_u16()
         ));
     }
+    event
+        .verify()
+        .map_err(|e| format!("Invalid NIP-15 stall event signature: {e}"))?;
     let raw: RawStallContent = serde_json::from_str(&event.content)
         .map_err(|e| format!("Invalid NIP-15 stall JSON: {e}"))?;
     let d_tag = tag_value(event, "d")
@@ -412,6 +415,9 @@ pub fn parse_product(event: &Event) -> Result<Nip15Product, String> {
             event.kind.as_u16()
         ));
     }
+    event
+        .verify()
+        .map_err(|e| format!("Invalid NIP-15 product event signature: {e}"))?;
     let raw: RawProductContent = serde_json::from_str(&event.content)
         .map_err(|e| format!("Invalid NIP-15 product JSON: {e}"))?;
     let d_tag = tag_value(event, "d")
@@ -478,6 +484,9 @@ pub fn parse_marketplace(event: &Event) -> Result<Nip15Marketplace, String> {
             event.kind.as_u16()
         ));
     }
+    event
+        .verify()
+        .map_err(|e| format!("Invalid NIP-15 marketplace event signature: {e}"))?;
     let raw: RawMarketplaceContent = serde_json::from_str(&event.content)
         .map_err(|e| format!("Invalid NIP-15 marketplace JSON: {e}"))?;
     let d_tag = tag_value(event, "d").unwrap_or_default();
@@ -523,6 +532,9 @@ pub fn parse_auction(event: &Event) -> Result<Nip15Auction, String> {
             event.kind.as_u16()
         ));
     }
+    event
+        .verify()
+        .map_err(|e| format!("Invalid NIP-15 auction event signature: {e}"))?;
     let raw: RawAuctionContent = serde_json::from_str(&event.content)
         .map_err(|e| format!("Invalid NIP-15 auction JSON: {e}"))?;
     let d_tag = tag_value(event, "d")
@@ -590,6 +602,9 @@ pub fn parse_bid(event: &Event) -> Result<Nip15Bid, String> {
             event.kind.as_u16()
         ));
     }
+    event
+        .verify()
+        .map_err(|e| format!("Invalid NIP-15 bid event signature: {e}"))?;
     let auction_event_id = tag_value(event, "e").ok_or("Missing auction 'e' tag on bid")?;
     let amount_sats = event
         .content
@@ -613,6 +628,9 @@ pub fn parse_bid_status(event: &Event) -> Result<Nip15BidStatus, String> {
             event.kind.as_u16()
         ));
     }
+    event
+        .verify()
+        .map_err(|e| format!("Invalid NIP-15 bid status event signature: {e}"))?;
     let e_tags = tag_values(event, "e");
     let bid_event_id = e_tags
         .first()
@@ -636,6 +654,59 @@ pub fn parse_bid_status(event: &Event) -> Result<Nip15BidStatus, String> {
     })
 }
 
+/// Resolve the authoritative latest merchant-signed `kind 1022` bid status for each
+/// valid `kind 1021` bid on `auction`, enforcing:
+/// - `status.merchant_pubkey == auction.pubkey` (case-insensitive)
+/// - `status.auction_event_id == Some(auction.event_id)` (bound to this auction)
+/// - `status.bid_event_id` matches a valid `kind 1021` bid bound to `auction.event_id`
+/// - Deterministic tie-breaking by `(created_at, event_id)` (highest wins).
+pub fn latest_verified_bid_statuses<'a>(
+    auction: &Nip15Auction,
+    bids: &[Nip15Bid],
+    statuses: &'a [Nip15BidStatus],
+) -> HashMap<String, &'a Nip15BidStatus> {
+    let valid_bid_ids: std::collections::HashSet<String> = bids
+        .iter()
+        .filter(|b| b.auction_event_id.eq_ignore_ascii_case(&auction.event_id))
+        .map(|b| b.event_id.to_ascii_lowercase())
+        .collect();
+
+    let mut latest_by_bid: HashMap<String, &'a Nip15BidStatus> = HashMap::new();
+    let mut seen_status_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for st in statuses {
+        if !st.merchant_pubkey.eq_ignore_ascii_case(&auction.pubkey) {
+            continue;
+        }
+        if !st
+            .auction_event_id
+            .as_deref()
+            .is_some_and(|aid| aid.eq_ignore_ascii_case(&auction.event_id))
+        {
+            continue;
+        }
+        let bid_key = st.bid_event_id.to_ascii_lowercase();
+        if !valid_bid_ids.contains(&bid_key) {
+            continue;
+        }
+        if !seen_status_ids.insert(st.event_id.to_ascii_lowercase()) {
+            continue;
+        }
+        latest_by_bid
+            .entry(bid_key)
+            .and_modify(|prev| {
+                let cand_key = (st.created_at, st.event_id.to_ascii_lowercase());
+                let prev_key = (prev.created_at, prev.event_id.to_ascii_lowercase());
+                if cand_key > prev_key {
+                    *prev = st;
+                }
+            })
+            .or_insert(st);
+    }
+
+    latest_by_bid
+}
+
 /// Compute an auction's current phase, end time (including merchant extensions),
 /// and highest confirmed / unconfirmed bids.
 pub fn summarize_auction(
@@ -644,25 +715,50 @@ pub fn summarize_auction(
     statuses: &[Nip15BidStatus],
     now_secs: u64,
 ) -> Nip15AuctionSummary {
-    // Only trust confirmations authored by the auction merchant.
-    let mut latest_status_by_bid: HashMap<&str, &Nip15BidStatus> = HashMap::new();
-    let mut total_extension: u64 = 0;
-
-    for st in statuses {
-        if st.merchant_pubkey != auction.pubkey {
+    // Deduplicate valid bids bound to this auction by event_id.
+    let mut seen_bid_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut valid_bids: Vec<&Nip15Bid> = Vec::new();
+    for bid in bids {
+        if !bid.auction_event_id.eq_ignore_ascii_case(&auction.event_id) {
             continue;
         }
-        if let Some(ext) = st.duration_extended {
+        if seen_bid_ids.insert(bid.event_id.to_ascii_lowercase()) {
+            valid_bids.push(bid);
+        }
+    }
+
+    let latest_status_by_bid = latest_verified_bid_statuses(auction, bids, statuses);
+
+    // Sum `duration_extended` only from deduplicated, author-verified, auction-bound,
+    // valid-bid-bound `kind 1022` statuses (deduplicated per status event ID AND per bid
+    // using the latest authoritative status for each bid to prevent replay inflation).
+    let mut total_extension: u64 = 0;
+    let mut seen_status_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for st in statuses {
+        if !st.merchant_pubkey.eq_ignore_ascii_case(&auction.pubkey) {
+            continue;
+        }
+        if !st
+            .auction_event_id
+            .as_deref()
+            .is_some_and(|aid| aid.eq_ignore_ascii_case(&auction.event_id))
+        {
+            continue;
+        }
+        let bid_key = st.bid_event_id.to_ascii_lowercase();
+        if !seen_bid_ids.contains(&bid_key) {
+            continue;
+        }
+        if !seen_status_ids.insert(st.event_id.to_ascii_lowercase()) {
+            continue;
+        }
+        if latest_status_by_bid
+            .get(&bid_key)
+            .is_some_and(|latest| latest.event_id.eq_ignore_ascii_case(&st.event_id))
+            && let Some(ext) = st.duration_extended
+        {
             total_extension = total_extension.saturating_add(ext);
         }
-        latest_status_by_bid
-            .entry(st.bid_event_id.as_str())
-            .and_modify(|prev| {
-                if st.created_at >= prev.created_at {
-                    *prev = st;
-                }
-            })
-            .or_insert(st);
     }
 
     let mut bid_count = 0usize;
@@ -670,11 +766,9 @@ pub fn summarize_auction(
     let mut highest_unconfirmed: Option<u64> = None;
     let mut winner_pubkey: Option<String> = None;
 
-    for bid in bids {
-        if bid.auction_event_id != auction.event_id {
-            continue;
-        }
-        match latest_status_by_bid.get(bid.event_id.as_str()) {
+    for bid in valid_bids {
+        let bid_key = bid.event_id.to_ascii_lowercase();
+        match latest_status_by_bid.get(&bid_key) {
             Some(st) if st.status == Nip15BidStatusKind::Rejected => continue,
             Some(st) if st.status == Nip15BidStatusKind::Winner => {
                 bid_count += 1;
@@ -859,5 +953,152 @@ mod tests {
         assert_eq!(summary.bid_count, 1);
         assert_eq!(summary.highest_confirmed_bid, Some(60_000));
         assert_eq!(summary.highest_unconfirmed_bid, None);
+    }
+
+    #[test]
+    fn test_nip15_signature_verification_and_bid_status_integrity() {
+        let merchant = Keys::generate();
+        let attacker = Keys::generate();
+        let bidder = Keys::generate();
+
+        // Tampered event content fails signature verification across NIP-15 parsers
+        let stall_ev = sign(
+            &merchant,
+            KIND_STALL,
+            r#"{"id":"s1","name":"Legit Stall","currency":"USD","shipping":[]}"#,
+            vec![Tag::identifier("s1")],
+        );
+        let mut forged_stall_val = serde_json::to_value(&stall_ev).unwrap();
+        forged_stall_val["content"] =
+            serde_json::Value::String(r#"{"id":"s1","name":"Hacked Stall"}"#.to_string());
+        let forged_stall: Event = serde_json::from_value(forged_stall_val).unwrap();
+        assert!(parse_stall(&forged_stall).is_err());
+
+        let auction_ev = sign(
+            &merchant,
+            KIND_AUCTION,
+            r#"{"id":"a1","stall_id":"s1","name":"Print","starting_bid":1000,"start_date":1700000000,"duration":3600}"#,
+            vec![Tag::identifier("a1")],
+        );
+        let auction = parse_auction(&auction_ev).unwrap();
+        let mut forged_auction_val = serde_json::to_value(&auction_ev).unwrap();
+        forged_auction_val["content"] =
+            serde_json::Value::String(r#"{"id":"a1","name":"Fake"}"#.to_string());
+        let forged_auction: Event = serde_json::from_value(forged_auction_val).unwrap();
+        assert!(parse_auction(&forged_auction).is_err());
+
+        let bid_ev = sign(
+            &bidder,
+            KIND_AUCTION_BID,
+            "5000",
+            vec![Tag::parse(["e", &auction.event_id]).unwrap()],
+        );
+        let bid = parse_bid(&bid_ev).unwrap();
+
+        // 1) Spoofed status from attacker MUST be ignored
+        let spoof_st_ev = sign(
+            &attacker,
+            KIND_AUCTION_BID_STATUS,
+            r#"{"status":"rejected","duration_extended":99999}"#,
+            vec![
+                Tag::parse(["e", &bid.event_id]).unwrap(),
+                Tag::parse(["e", &auction.event_id]).unwrap(),
+            ],
+        );
+        let spoof_st = parse_bid_status(&spoof_st_ev).unwrap();
+
+        // 2) Status missing/wrong auction_event_id MUST be ignored
+        let wrong_auction_st_ev = sign(
+            &merchant,
+            KIND_AUCTION_BID_STATUS,
+            r#"{"status":"accepted","duration_extended":999}"#,
+            vec![
+                Tag::parse(["e", &bid.event_id]).unwrap(),
+                Tag::parse(["e", &"f".repeat(64)]).unwrap(),
+            ],
+        );
+        let wrong_auction_st = parse_bid_status(&wrong_auction_st_ev).unwrap();
+
+        // 3) Status targeting nonexistent bid MUST be ignored (no fake extension!)
+        let ghost_bid_st_ev = sign(
+            &merchant,
+            KIND_AUCTION_BID_STATUS,
+            r#"{"status":"accepted","duration_extended":888}"#,
+            vec![
+                Tag::parse(["e", &"a".repeat(64)]).unwrap(),
+                Tag::parse(["e", &auction.event_id]).unwrap(),
+            ],
+        );
+        let ghost_bid_st = parse_bid_status(&ghost_bid_st_ev).unwrap();
+
+        // 4) Valid status delivered twice MUST NOT double-count duration_extended
+        let valid_st_ev = sign(
+            &merchant,
+            KIND_AUCTION_BID_STATUS,
+            r#"{"status":"accepted","duration_extended":300}"#,
+            vec![
+                Tag::parse(["e", &bid.event_id]).unwrap(),
+                Tag::parse(["e", &auction.event_id]).unwrap(),
+            ],
+        );
+        let valid_st = parse_bid_status(&valid_st_ev).unwrap();
+
+        let summary = summarize_auction(
+            &auction,
+            &[bid.clone(), bid.clone()],
+            &[
+                spoof_st,
+                wrong_auction_st,
+                ghost_bid_st,
+                valid_st.clone(),
+                valid_st.clone(),
+            ],
+            1_700_003_700,
+        );
+        assert_eq!(summary.bid_count, 1);
+        assert_eq!(summary.ends_at, Some(1_700_003_900));
+        assert_eq!(summary.highest_confirmed_bid, Some(5_000));
+
+        // 5) Same-timestamp tie-break MUST be deterministic by event_id regardless of input order
+        let tie_low = Nip15BidStatus {
+            event_id: "1".repeat(64),
+            merchant_pubkey: auction.pubkey.clone(),
+            bid_event_id: bid.event_id.clone(),
+            auction_event_id: Some(auction.event_id.clone()),
+            status: Nip15BidStatusKind::Accepted,
+            message: None,
+            duration_extended: None,
+            created_at: 1_700_000_500,
+        };
+        let tie_high = Nip15BidStatus {
+            event_id: "f".repeat(64),
+            merchant_pubkey: auction.pubkey.clone(),
+            bid_event_id: bid.event_id.clone(),
+            auction_event_id: Some(auction.event_id.clone()),
+            status: Nip15BidStatusKind::Rejected,
+            message: None,
+            duration_extended: None,
+            created_at: 1_700_000_500,
+        };
+        let ab_statuses = [tie_low.clone(), tie_high.clone()];
+        let map_ab = latest_verified_bid_statuses(
+            &auction,
+            std::slice::from_ref(&bid),
+            &ab_statuses,
+        );
+        let ba_statuses = [tie_high, tie_low];
+        let map_ba = latest_verified_bid_statuses(
+            &auction,
+            std::slice::from_ref(&bid),
+            &ba_statuses,
+        );
+        assert_eq!(
+            map_ab.get(&bid.event_id.to_ascii_lowercase()).unwrap().status,
+            Nip15BidStatusKind::Rejected
+        );
+        assert_eq!(
+            map_ba.get(&bid.event_id.to_ascii_lowercase()).unwrap().status,
+            Nip15BidStatusKind::Rejected
+        );
     }
 }

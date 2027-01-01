@@ -53,46 +53,56 @@ pub fn ensure_background_monitors_started() {
             tick = tick.wrapping_add(1);
 
             // Every 15s: poll actively watchable eCash mint quotes, melts, & sends
-            // (serialized via try_acquire_operation so background ticks never race user ops).
-            if let Some(_op) = try_acquire_operation("Syncing Scruple wallet…")
-                && let Some(owner_pk) =
+            // (serialized via try_acquire_operation so background ticks never race user ops
+            // or sibling tabs).
+            if let Some(_op) = try_acquire_operation("Syncing Scruple wallet…").await {
+                if !auth_store::session_current(session_gen)
+                    || MONITOR_GENERATION.load(Ordering::SeqCst) != monitor_gen
+                {
+                    break;
+                }
+                if let Some(owner_pk) =
                     auth_store::get_pubkey().map(|s| s.trim().to_ascii_lowercase())
-            {
-                if has_active_pending_ecash_ops(&owner_pk) {
-                    let (skip_ids, active_watch) = build_active_recovery_inputs(&owner_pk, true);
-                    if let ScrupleWorkerOutcome::Ok {
-                        response:
-                            ScrupleWorkerResponse::RecoveryWithSnapshot {
-                                summary, snapshot, ..
-                            },
-                    } = call_scruple_engine(ScrupleWorkerRequest::RecoverPending {
-                        skip_mint_quote_ids: skip_ids,
-                        active_watch_quote_ids: active_watch,
-                    })
-                    .await
-                    {
-                        record_blocked_mint_failures_from_recovery(&owner_pk, &summary);
-                        if auth_store::session_current(session_gen) {
+                {
+                    if has_active_pending_ecash_ops(&owner_pk) {
+                        let (skip_ids, active_watch) =
+                            build_active_recovery_inputs(&owner_pk, true);
+                        if let ScrupleWorkerOutcome::Ok {
+                            response:
+                                ScrupleWorkerResponse::RecoveryWithSnapshot {
+                                    summary, snapshot, ..
+                                },
+                        } = call_scruple_engine(ScrupleWorkerRequest::RecoverPending {
+                            skip_mint_quote_ids: skip_ids,
+                            active_watch_quote_ids: active_watch,
+                        })
+                        .await
+                            && auth_store::session_current(session_gen)
+                            && snapshot.owner_pubkey.eq_ignore_ascii_case(&owner_pk)
+                        {
+                            record_blocked_mint_failures_from_recovery(&owner_pk, &summary);
                             apply_snapshot_to_signals(*snapshot);
                         }
                     }
-                }
 
-                // L1 Electrum sync cadence: 120s safety net when live WS push is connected,
-                // 60s when running in HTTP polling fallback mode.
-                let ws_live = matches!(
-                    *SCRUPLE_WALLET.resolve().electrum_transport_mode().peek(),
-                    ElectrumTransportMode::LiveWebSocket
-                        | ElectrumTransportMode::LiveWebSocketTor
-                );
-                let l1_interval_ticks = if ws_live { 8 } else { 4 };
-                if tick.is_multiple_of(l1_interval_ticks)
-                    && let ScrupleWorkerOutcome::Ok {
-                        response: ScrupleWorkerResponse::Snapshot { snapshot },
-                    } = call_scruple_engine(ScrupleWorkerRequest::SyncOnchain).await
-                    && auth_store::session_current(session_gen)
-                {
-                    apply_snapshot_to_signals(*snapshot);
+                    // L1 Electrum sync cadence: 120s safety net when live WS push is connected,
+                    // 60s when running in HTTP polling fallback mode.
+                    let ws_live = matches!(
+                        *SCRUPLE_WALLET.resolve().electrum_transport_mode().peek(),
+                        ElectrumTransportMode::LiveWebSocket
+                            | ElectrumTransportMode::LiveWebSocketTor
+                    );
+                    let l1_interval_ticks = if ws_live { 8 } else { 4 };
+                    if tick.is_multiple_of(l1_interval_ticks)
+                        && auth_store::session_current(session_gen)
+                        && let ScrupleWorkerOutcome::Ok {
+                            response: ScrupleWorkerResponse::Snapshot { snapshot },
+                        } = call_scruple_engine(ScrupleWorkerRequest::SyncOnchain).await
+                        && auth_store::session_current(session_gen)
+                        && snapshot.owner_pubkey.eq_ignore_ascii_case(&owner_pk)
+                    {
+                        apply_snapshot_to_signals(*snapshot);
+                    }
                 }
             }
 

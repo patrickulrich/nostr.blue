@@ -15,7 +15,7 @@
 //! Strictly gated to FOSS builds (`cashu | scruple | bch | spark`) — compiled
 //! out completely on `playstore`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -51,6 +51,7 @@ const DEBIT_BUDGET_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_OFFER_REDIRECT_HOPS: u8 = 1;
 
 static IN_FLIGHT_K1S: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static CONSUMED_K1S_MEMORY: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
 
 struct InFlightK1Guard {
     k1: String,
@@ -166,8 +167,12 @@ pub static NIP05_CLINK_OFFER_CACHE: GlobalEntityStore<String, Option<String>> =
     Global::new(|| EntityMap::new(256));
 
 fn current_pubkey_lower() -> Option<String> {
-    auth_store::get_pubkey()
-        .map(|s| s.trim().to_ascii_lowercase())
+    let raw = if dioxus::core::Runtime::try_current().is_some() {
+        auth_store::AUTH_STATE.peek().pubkey.clone()
+    } else {
+        auth_store::mirrored_pubkey()
+    };
+    raw.map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
 }
 
@@ -200,8 +205,16 @@ pub fn load_for_current_account() {
     if store.loaded_pubkey().peek().as_deref() == Some(pk_lower.as_str()) {
         return;
     }
-    let persisted: PersistedClinkDebits =
+    let mut persisted: PersistedClinkDebits =
         crate::platform::storage::get(&debits_storage_key(&pk_lower)).unwrap_or_default();
+    if let Some(mem_k1s) = CONSUMED_K1S_MEMORY
+        .get()
+        .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).get(&pk_lower).cloned())
+    {
+        for k1 in mem_k1s {
+            record_consumed_k1_in_list(&mut persisted.consumed_k1s, &k1);
+        }
+    }
     store.set(ClinkDebitsStore {
         entries: persisted.entries,
         active_id: persisted.active_id,
@@ -364,38 +377,84 @@ pub fn set_active_debit_id(id: &str) {
     }
 }
 
-fn is_k1_consumed(k1: &str) -> bool {
-    if dioxus::core::Runtime::try_current().is_none() {
+fn record_consumed_k1_in_list(list: &mut Vec<String>, k1: &str) -> bool {
+    let trimmed = k1.trim();
+    if trimmed.is_empty() || list.iter().any(|seen| seen == trimmed) {
         return false;
     }
-    load_for_current_account();
-    CLINK_DEBITS
-        .resolve()
-        .consumed_k1s()
-        .peek()
-        .iter()
-        .any(|seen| seen == k1)
+    list.push(trimmed.to_string());
+    if list.len() > MAX_CONSUMED_K1S {
+        let excess = list.len() - MAX_CONSUMED_K1S;
+        list.drain(0..excess);
+    }
+    true
 }
 
-fn mark_k1_consumed(k1: &str) {
-    if dioxus::core::Runtime::try_current().is_none() {
+fn is_k1_consumed_for_account(pk_lower: &str, k1: &str) -> bool {
+    let pk = pk_lower.trim().to_ascii_lowercase();
+    let k1_trimmed = k1.trim();
+    if pk.is_empty() || k1_trimmed.is_empty() {
+        return false;
+    }
+    if let Some(map) = CONSUMED_K1S_MEMORY.get() {
+        let guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .get(&pk)
+            .is_some_and(|list| list.iter().any(|seen| seen == k1_trimmed))
+        {
+            return true;
+        }
+    }
+    if dioxus::core::Runtime::try_current().is_some() {
+        let store = CLINK_DEBITS.resolve();
+        if store.loaded_pubkey().peek().as_deref() == Some(pk.as_str())
+            && store
+                .consumed_k1s()
+                .peek()
+                .iter()
+                .any(|seen| seen == k1_trimmed)
+        {
+            return true;
+        }
+    }
+    let persisted: PersistedClinkDebits =
+        crate::platform::storage::get(&debits_storage_key(&pk)).unwrap_or_default();
+    persisted.consumed_k1s.iter().any(|seen| seen == k1_trimmed)
+}
+
+/// Persist a consumed single-use CLINK Debit `k1` directly against `pk_lower`'s
+/// storage slot (`clink_debits_v1/{pk_lower}`) and per-account memory cache,
+/// independent of whether the user has since logged out or switched accounts.
+///
+/// Updates in-memory `CLINK_DEBITS` only if `pk_lower` is still the active account.
+pub fn mark_k1_consumed_for_account(pk_lower: &str, k1: &str) {
+    let pk = pk_lower.trim().to_ascii_lowercase();
+    let k1_trimmed = k1.trim();
+    if pk.is_empty() || k1_trimmed.is_empty() {
         return;
     }
-    let Some(pk_lower) = current_pubkey_lower() else {
-        return;
-    };
-    load_for_current_account();
-    let mut store = CLINK_DEBITS.resolve();
-    let mut state = store.peek().clone();
-    if !state.consumed_k1s.iter().any(|seen| seen == k1) {
-        state.consumed_k1s.push(k1.to_string());
-        if state.consumed_k1s.len() > MAX_CONSUMED_K1S {
-            let excess = state.consumed_k1s.len() - MAX_CONSUMED_K1S;
-            state.consumed_k1s.drain(0..excess);
+    {
+        let map = CONSUMED_K1S_MEMORY.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(pk.clone()).or_default();
+        record_consumed_k1_in_list(entry, k1_trimmed);
+    }
+    let storage_key = debits_storage_key(&pk);
+    let mut persisted: PersistedClinkDebits =
+        crate::platform::storage::get(&storage_key).unwrap_or_default();
+    if record_consumed_k1_in_list(&mut persisted.consumed_k1s, k1_trimmed) {
+        let _ = crate::platform::storage::set(&storage_key, &persisted);
+    }
+    if dioxus::core::Runtime::try_current().is_some()
+        && current_pubkey_lower().as_deref() == Some(pk.as_str())
+    {
+        let mut store = CLINK_DEBITS.resolve();
+        if store.loaded_pubkey().peek().as_deref() == Some(pk.as_str()) {
+            let mut state = store.peek().clone();
+            if record_consumed_k1_in_list(&mut state.consumed_k1s, k1_trimmed) {
+                store.set(state);
+            }
         }
-        state.loaded_pubkey = Some(pk_lower.clone());
-        store.set(state.clone());
-        persist_store(&pk_lower, &state);
     }
 }
 
@@ -837,12 +896,16 @@ pub enum ClinkDebitPayOutcome {
     Ambiguous(String),
 }
 
-async fn execute_debit_rpc(
+async fn execute_debit_rpc<P>(
     debit: &NDebit,
     request: &DebitRequest,
     timeout: Duration,
     context: &str,
-) -> Result<DebitResponse, EphemeralRpcError> {
+    on_published: P,
+) -> Result<DebitResponse, EphemeralRpcError>
+where
+    P: FnOnce(),
+{
     if !*nostr_client::HAS_SIGNER.peek() {
         return Err(EphemeralRpcError::PublishFailed(
             "Sign in with a Nostr signer to use CLINK Debits.".to_string(),
@@ -894,12 +957,13 @@ async fn execute_debit_rpc(
 
     let req_id = req_event.id;
     let signer_for_cb = blue_signer.clone();
-    ephemeral_request_response(
+    nostr_client::ephemeral::ephemeral_request_response_with_on_published(
         &relays,
         &req_event,
         response_filter,
         timeout,
         context,
+        on_published,
         move |ev| {
             let s = signer_for_cb.clone();
             async move {
@@ -927,53 +991,8 @@ fn should_consume_k1_after_rpc(res: &Result<DebitResponse, EphemeralRpcError>) -
     }
 }
 
-/// Pay a BOLT11 Lightning invoice through a CLINK Debit (`ndebit1…`) connection.
-///
-/// Enforces single-use `k1` pointer replay protection: blocks concurrent
-/// in-flight reuse and marks `k1` consumed only after the Nostr request event
-/// is actually accepted by relays (leaving `k1` retryable if signing, relay
-/// connection, or publish fails before broadcast). Maps post-publish timeouts
-/// strictly to [`ClinkDebitPayOutcome::Ambiguous`] so callers never double-pay.
-pub async fn pay_invoice_via_clink_debit(
-    debit: &NDebit,
-    bolt11: &str,
-    amount_sats: Option<u64>,
-    description: Option<String>,
-) -> ClinkDebitPayOutcome {
-    let _k1_guard = if let Some(ref k1) = debit.k1 {
-        if is_k1_consumed(k1) {
-            return ClinkDebitPayOutcome::Failed {
-                before_publish: true,
-                reason: "This single-use CLINK debit pointer (k1) has already been used."
-                    .to_string(),
-            };
-        }
-        match InFlightK1Guard::try_acquire(k1) {
-            Some(guard) => Some(guard),
-            None => {
-                return ClinkDebitPayOutcome::Failed {
-                    before_publish: true,
-                    reason: "A payment with this single-use CLINK debit pointer (k1) is already in progress."
-                        .to_string(),
-                };
-            }
-        }
-    } else {
-        None
-    };
-
-    let request = DebitRequest::pay_invoice(debit, bolt11.to_string(), amount_sats, description);
-
-    let rpc_res =
-        execute_debit_rpc(debit, &request, DEBIT_PAY_RPC_TIMEOUT, "clink_debit_pay").await;
-
-    if should_consume_k1_after_rpc(&rpc_res)
-        && let Some(ref k1) = debit.k1
-    {
-        mark_k1_consumed(k1);
-    }
-
-    match rpc_res {
+fn map_debit_rpc_outcome(res: Result<DebitResponse, EphemeralRpcError>) -> ClinkDebitPayOutcome {
+    match res {
         Ok(resp) => {
             if resp.is_ok() {
                 ClinkDebitPayOutcome::Paid {
@@ -1009,6 +1028,106 @@ pub async fn pay_invoice_via_clink_debit(
     }
 }
 
+/// Pay a BOLT11 Lightning invoice through a CLINK Debit (`ndebit1…`) connection.
+///
+/// Enforces single-use `k1` pointer replay protection: blocks concurrent
+/// in-flight reuse, runs the RPC and `InFlightK1Guard` inside a detached task
+/// so UI unmount/cancellation never drops replay protection or leaks the
+/// ephemeral client, and persists `k1` directly against the originating account
+/// pubkey even if the user logs out or switches accounts mid-flight.
+pub async fn pay_invoice_via_clink_debit(
+    debit: &NDebit,
+    bolt11: &str,
+    amount_sats: Option<u64>,
+    description: Option<String>,
+) -> ClinkDebitPayOutcome {
+    let Some(origin_pk) = current_pubkey_lower() else {
+        return ClinkDebitPayOutcome::Failed {
+            before_publish: true,
+            reason: "Sign in with a Nostr signer to use CLINK Debits.".to_string(),
+        };
+    };
+
+    let k1_guard = if let Some(ref k1) = debit.k1 {
+        if is_k1_consumed_for_account(&origin_pk, k1) {
+            return ClinkDebitPayOutcome::Failed {
+                before_publish: true,
+                reason: "This single-use CLINK debit pointer (k1) has already been used."
+                    .to_string(),
+            };
+        }
+        match InFlightK1Guard::try_acquire(k1) {
+            Some(guard) => Some(guard),
+            None => {
+                return ClinkDebitPayOutcome::Failed {
+                    before_publish: true,
+                    reason: "A payment with this single-use CLINK debit pointer (k1) is already in progress."
+                        .to_string(),
+                };
+            }
+        }
+    } else {
+        None
+    };
+
+    let request = DebitRequest::pay_invoice(debit, bolt11.to_string(), amount_sats, description);
+    let debit_owned = debit.clone();
+    let k1_owned = debit_owned.k1.clone();
+    let origin_pk_owned = origin_pk.clone();
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<ClinkDebitPayOutcome>();
+    let run_body = async move {
+        // Keep `_k1_guard` alive inside the detached task until both the RPC
+        // and per-account `k1` persistence finish, even if the UI unmounts.
+        let _k1_guard = k1_guard;
+        let origin_pk_on_pub = origin_pk_owned.clone();
+        let k1_on_pub = k1_owned.clone();
+        let rpc_res = execute_debit_rpc(
+            &debit_owned,
+            &request,
+            DEBIT_PAY_RPC_TIMEOUT,
+            "clink_debit_pay",
+            move || {
+                // Persist `k1` replay protection immediately once a relay accepts
+                // the debit request so a hard page reload or crash during the
+                // 60s response wait cannot allow the single-use pointer to be
+                // reused.
+                if let Some(ref k1) = k1_on_pub {
+                    mark_k1_consumed_for_account(&origin_pk_on_pub, k1);
+                }
+            },
+        )
+        .await;
+
+        if should_consume_k1_after_rpc(&rpc_res)
+            && let Some(ref k1) = k1_owned
+        {
+            mark_k1_consumed_for_account(&origin_pk_owned, k1);
+        }
+
+        let _ = tx.send(map_debit_rpc_outcome(rpc_res));
+    };
+
+    if dioxus::core::Runtime::try_current().is_some() {
+        crate::platform::spawn::spawn_forever_catch_unwind("clink_debit_pay", run_body);
+        match rx.await {
+            Ok(outcome) => outcome,
+            Err(_) => ClinkDebitPayOutcome::Ambiguous(
+                "CLINK debit payment task ended unexpectedly. Check your CLINK wallet before retrying to avoid paying twice."
+                    .to_string(),
+            ),
+        }
+    } else {
+        run_body.await;
+        rx.await.unwrap_or_else(|_| {
+            ClinkDebitPayOutcome::Ambiguous(
+                "CLINK debit payment task ended unexpectedly. Check your CLINK wallet before retrying to avoid paying twice."
+                    .to_string(),
+            )
+        })
+    }
+}
+
 /// Request a spending budget authorization (`day` / `week` / `month` or one-time)
 /// from a CLINK Debit (`ndebit1…`) wallet.
 pub async fn request_clink_budget(
@@ -1017,6 +1136,11 @@ pub async fn request_clink_budget(
     frequency: Option<DebitFrequency>,
     description: Option<String>,
 ) -> Result<(), String> {
+    if debit.is_session() {
+        return Err(
+            "Single-use CLINK session pointers (k1) do not support budget requests.".to_string(),
+        );
+    }
     if amount_sats == 0 {
         return Err("Budget amount must be greater than 0 sats.".to_string());
     }
@@ -1026,6 +1150,7 @@ pub async fn request_clink_budget(
         &request,
         DEBIT_BUDGET_RPC_TIMEOUT,
         "clink_debit_budget",
+        || {},
     )
     .await
     {
@@ -1344,5 +1469,54 @@ mod tests {
         // Disambiguates if somehow already present
         let id1_dup = build_debit_connection_id(&pk, &b1, &[id1.as_str()]);
         assert_ne!(id1, id1_dup);
+    }
+
+    #[test]
+    fn mark_k1_consumed_for_account_is_scoped_and_survives_logout_or_switch() {
+        let pk_a = "11".repeat(32);
+        let pk_b = "22".repeat(32);
+        let k1 = "k1-account-isolation-unique-test";
+
+        assert!(!is_k1_consumed_for_account(&pk_a, k1));
+        assert!(!is_k1_consumed_for_account(&pk_b, k1));
+
+        // Works even off-runtime / after logout (when active pubkey is None).
+        mark_k1_consumed_for_account(&pk_a, k1);
+        assert!(is_k1_consumed_for_account(&pk_a, k1));
+        assert!(
+            !is_k1_consumed_for_account(&pk_b, k1),
+            "Account A consumed k1 must never bleed into Account B"
+        );
+
+        // Dedup & cap enforcement on persisted list.
+        let mut list = Vec::new();
+        assert!(record_consumed_k1_in_list(&mut list, "k1-a"));
+        assert!(!record_consumed_k1_in_list(&mut list, "k1-a"));
+        assert!(!record_consumed_k1_in_list(&mut list, "   "));
+        for i in 0..(MAX_CONSUMED_K1S + 5) {
+            record_consumed_k1_in_list(&mut list, &format!("k1-{i}"));
+        }
+        assert_eq!(list.len(), MAX_CONSUMED_K1S);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn request_clink_budget_rejects_session_pointers() {
+        let session_debit = NDebit {
+            relays: vec!["wss://relay.example.com".to_string()],
+            pubkey: "aa".repeat(32),
+            pointer: Some("session-ptr".to_string()),
+            k1: Some("single-use-nonce-123".to_string()),
+        };
+        assert!(session_debit.is_session());
+        let err = request_clink_budget(&session_debit, 50_000, None, None)
+            .await
+            .expect_err("session pointer must be rejected for budget requests");
+        assert!(
+            err.to_ascii_lowercase().contains("single-use")
+                || err.to_ascii_lowercase().contains("session")
+                || err.to_ascii_lowercase().contains("k1"),
+            "unexpected error message: {err}"
+        );
     }
 }

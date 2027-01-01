@@ -43,3 +43,6 @@
             <category android:name="android.intent.category.BROWSABLE" />
             <data android:scheme="spark" />
         </intent>
+        <intent>
+            <action android:name="org.unifiedpush.android.distributor.REGISTER" />
+        </intent>

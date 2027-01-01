@@ -16,7 +16,7 @@ use super::shell::SettingsShell;
 #[cfg(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "spark"))]
 use crate::components::icons::ExternalLinkIcon;
 #[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch", feature = "spark"))]
-use crate::components::icons::{KeyIcon, ShieldIcon};
+use crate::components::icons::KeyIcon;
 #[cfg(feature = "bch")]
 use crate::components::icons::BchIcon;
 #[cfg(feature = "scruple")]
@@ -24,24 +24,30 @@ use crate::components::icons::ScrupleIcon;
 #[cfg(feature = "cashu")]
 use crate::components::icons::WalletIcon;
 use crate::components::icons::{
-    BitcoinIcon, BoltIcon, CheckCircleIcon, ChevronDownIcon, ChevronUpIcon, GlobeIcon,
+    BitcoinIcon, BoltIcon, CheckCircleIcon, ChevronDownIcon, ChevronUpIcon, GlobeIcon, PlusIcon,
+    RefreshIcon, ShieldIcon, XIcon,
 };
 #[cfg(feature = "mostro")]
 use crate::components::SettingsNavRow;
 use crate::components::{NwcSetupModal, SettingsStatusPill, SettingsTone};
+use crate::hooks::use_stale_guard;
 #[cfg(feature = "web")]
 use crate::platform::lightning;
 #[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch", feature = "spark"))]
 use crate::routes::Route;
 #[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch", feature = "spark"))]
 use crate::stores::onboarding;
-use crate::stores::{nwc_store, settings_store};
+use crate::services::payments::quick_zap;
+use crate::stores::{auth_store, bolt12_store, nostr_client, nwc_store, relay, settings_store};
+use crate::utils::nips::dip03::ZapVisibility;
 use dioxus::prelude::*;
 #[cfg(feature = "bch")]
 use nostrblue_protocol::bch_tips::format_bch_auto;
 use nostrblue_protocol::nip99_commerce::format_sats_exact;
+use nostrblue_protocol::nips::bolt12;
 #[cfg(feature = "scruple")]
 use nostrblue_protocol::scruple_tips::format_scruple_auto;
+use nostrblue_protocol::validation::validate_user_configured_http_url;
 #[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch", feature = "spark"))]
 use nostrblue_protocol::wallet_keys::derivation_paths;
 use nostrblue_protocol::wallet_keys::{find_rail_spec, rail_ids, PaymentAssetKind};
@@ -58,6 +64,130 @@ const CURRENCY_OPTIONS: &[(&str, &str)] = &[
     ("MXN", "MXN (MX$)"),
 ];
 
+fn format_nwc_badge(balance_msats: Option<u64>, hide_balances: bool) -> String {
+    match balance_msats {
+        Some(_) if hide_balances => "••••".to_string(),
+        Some(bal_msats) => format_sats_exact(bal_msats / 1000),
+        None => "Connected".to_string(),
+    }
+}
+
+fn format_nwc_tx_amount(is_in: bool, sats: u64, hide_balances: bool) -> String {
+    if hide_balances {
+        "••••".to_string()
+    } else {
+        let sign = if is_in { "+" } else { "-" };
+        format!("{sign}{}", format_sats_exact(sats))
+    }
+}
+
+#[cfg(feature = "spark")]
+fn format_spark_ready_badge(sats: u64, fiat: Option<&str>, hide_balances: bool) -> String {
+    if hide_balances {
+        "••••".to_string()
+    } else {
+        match fiat {
+            Some(fiat) => format!("{} · ≈ {fiat}", format_sats_exact(sats)),
+            None => format_sats_exact(sats),
+        }
+    }
+}
+
+#[cfg(feature = "cashu")]
+fn format_cashu_badge(sats: u64, mint_count: usize, hide_balances: bool) -> String {
+    if hide_balances {
+        format!("•••• · {mint_count} mints")
+    } else {
+        format!("{} · {mint_count} mints", format_sats_exact(sats))
+    }
+}
+
+#[cfg(feature = "scruple")]
+fn format_scruple_badge(grains: u64, fed_count: usize, hide_balances: bool) -> String {
+    if hide_balances {
+        format!("•••• · {fed_count} fed(s)")
+    } else {
+        format!("{} · {fed_count} fed(s)", format_scruple_auto(grains))
+    }
+}
+
+#[cfg(feature = "bch")]
+fn format_bch_badge(
+    sats: u64,
+    fiat: Option<&str>,
+    utxo_count: usize,
+    hide_balances: bool,
+) -> String {
+    if hide_balances {
+        format!("•••• · {utxo_count} UTXO(s)")
+    } else if let Some(fiat) = fiat {
+        format!("{} ({fiat}) · {utxo_count} UTXO(s)", format_bch_auto(sats))
+    } else {
+        format!("{} · {utxo_count} UTXO(s)", format_bch_auto(sats))
+    }
+}
+
+/// Validate an optional custom Bitcoin L1 Esplora HTTP API endpoint.
+///
+/// Empty input clears the override (`Ok(None)`). Non-empty input must be an
+/// `https://` clearnet URL, an `http://*.onion` URL (for Tor/SOCKS5h), or a
+/// local/LAN `http(s)://` self-hosted Esplora URL without embedded credentials.
+fn validate_esplora_endpoint_input(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed = validate_user_configured_http_url(trimmed, true)?;
+    Ok(Some(parsed.as_str().trim_end_matches('/').to_string()))
+}
+
+/// Validate, canonicalize, and append a Bitcoin mainnet BOLT12 offer (`lno1…`)
+/// into the editable `kind:10058` list while rejecting duplicates.
+fn add_validated_bolt12_offer(existing: &mut Vec<String>, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a BOLT12 offer starting with lno1…".to_string());
+    }
+    let canonical = bolt12::canonicalize_mainnet_bolt12_offer(trimmed)?;
+    if existing
+        .iter()
+        .any(|item| item.eq_ignore_ascii_case(&canonical))
+    {
+        return Err("This BOLT12 offer is already in your list.".to_string());
+    }
+    existing.push(canonical.clone());
+    Ok(canonical)
+}
+
+/// Format a compact amount/currency badge for a decoded BOLT12 offer.
+fn format_bolt12_offer_badge(offer: &str) -> String {
+    match bolt12::decode_bolt12_offer(offer) {
+        Ok(summary) => {
+            if let Some(msats) = summary.amount_msat {
+                if msats.is_multiple_of(1_000) {
+                    format_sats_exact(msats / 1_000)
+                } else {
+                    format!("{msats} msat")
+                }
+            } else if let (Some(curr), Some(raw_amt)) = (summary.currency, summary.raw_amount) {
+                format!("{raw_amt} {curr}")
+            } else {
+                "Amountless".to_string()
+            }
+        }
+        Err(_) => "Offer".to_string(),
+    }
+}
+
+/// Shorten a long `lno1…` string for readable display.
+fn shorten_bolt12_offer(offer: &str) -> String {
+    if offer.is_ascii() && offer.len() > 38 {
+        format!("{}…{}", &offer[..22], &offer[offer.len() - 12..])
+    } else {
+        offer.to_string()
+    }
+}
+
 #[component]
 pub fn SettingsPayments() -> Element {
     let mut show_nwc_modal = use_signal(|| false);
@@ -67,6 +197,87 @@ pub fn SettingsPayments() -> Element {
     let mut transactions = use_signal(Vec::<nwc::prelude::LookupInvoiceResponse>::new);
     let mut mempool_input = use_signal(|| settings_store::SETTINGS.peek().mempool_endpoint.clone());
     let mut mempool_saved = use_signal(|| false);
+    let mut esplora_input = use_signal(|| {
+        settings_store::SETTINGS
+            .peek()
+            .payments
+            .esplora_endpoint
+            .clone()
+            .unwrap_or_default()
+    });
+    let mut esplora_dirty = use_signal(|| false);
+    let mut esplora_error = use_signal(|| None::<String>);
+    let mut esplora_saved = use_signal(|| false);
+    let mut bolt12_offers = use_signal(Vec::<String>::new);
+    let mut bolt12_saved_offers = use_signal(Vec::<String>::new);
+    let mut bolt12_input = use_signal(String::new);
+    let mut bolt12_input_error = use_signal(|| None::<String>);
+    let mut bolt12_loading = use_signal(|| false);
+    let mut bolt12_saving = use_signal(|| false);
+    let mut bolt12_status = use_signal(|| None::<Result<String, String>>);
+    let bolt12_stale = use_stale_guard();
+    let mut zap_presets_input = use_signal(|| {
+        quick_zap::format_presets_csv(&settings_store::SETTINGS.peek().payments.zap_preset_amounts)
+    });
+    let mut zap_presets_dirty = use_signal(|| false);
+    let mut zap_presets_error = use_signal(|| None::<String>);
+    let mut zap_presets_saved = use_signal(|| false);
+    use_effect(move || {
+        let synced_presets = quick_zap::current_zap_presets_tracked();
+        if !*zap_presets_dirty.peek() {
+            zap_presets_input.set(quick_zap::format_presets_csv(&synced_presets));
+        }
+    });
+    use_effect(move || {
+        let synced_esplora = settings_store::SETTINGS
+            .read()
+            .payments
+            .esplora_endpoint
+            .clone()
+            .unwrap_or_default();
+        if !*esplora_dirty.peek() {
+            esplora_input.set(synced_esplora);
+        }
+    });
+    use_effect(move || {
+        let pubkey_opt = auth_store::AUTH_STATE.read().pubkey.clone();
+        let has_signer_now = *nostr_client::HAS_SIGNER.read();
+        let relays_ready = *relay::USER_RELAYS_APPLIED.read();
+        let stamp = bolt12_stale.bump();
+        let Some(pubkey) = pubkey_opt else {
+            bolt12_offers.set(Vec::new());
+            bolt12_saved_offers.set(Vec::new());
+            bolt12_loading.set(false);
+            bolt12_status.set(None);
+            return;
+        };
+        if let Some(cached) = bolt12_store::peek_cached_bolt12_offers(&pubkey) {
+            let cur = bolt12_offers.peek().clone();
+            let saved = bolt12_saved_offers.peek().clone();
+            if cur == saved {
+                bolt12_offers.set(cached.clone());
+            }
+            bolt12_saved_offers.set(cached);
+        }
+        if !has_signer_now || !relays_ready {
+            bolt12_loading.set(false);
+            return;
+        }
+        bolt12_loading.set(true);
+        spawn(async move {
+            let fetched = bolt12_store::fetch_recipient_bolt12_offers(&pubkey).await;
+            if bolt12_stale.is_stale(stamp) {
+                return;
+            }
+            let cur = bolt12_offers.peek().clone();
+            let saved = bolt12_saved_offers.peek().clone();
+            if cur == saved {
+                bolt12_offers.set(fetched.clone());
+            }
+            bolt12_saved_offers.set(fetched);
+            bolt12_loading.set(false);
+        });
+    });
     // Remember previously enabled providers per asset within this session so
     // toggling an entire currency off and back on restores the user's exact setup.
     let mut asset_rail_memory = use_signal(HashMap::<PaymentAssetKind, Vec<String>>::new);
@@ -86,8 +297,12 @@ pub fn SettingsPayments() -> Element {
 
     let settings = settings_store::SETTINGS.read().clone();
     let payments = settings.payments.clone();
+    let hide_balances = payments.hide_wallet_balances;
     let nwc_status = nwc_store::NWC_STATUS.read().clone();
     let nwc_balance = *nwc_store::NWC_BALANCE.read();
+    let nwc_bolt12_ready = nwc_store::supports_bolt12_pay_tracked();
+    let auth_pubkey = auth_store::AUTH_STATE.read().pubkey.clone();
+    let has_signer_global = *nostr_client::HAS_SIGNER.read();
     #[cfg(feature = "web")]
     let has_webln = lightning::webln_available();
 
@@ -215,9 +430,7 @@ pub fn SettingsPayments() -> Element {
             total_active_providers
         )
     };
-    let nwc_badge_text = nwc_balance
-        .map(|bal_msats| format_sats_exact(bal_msats / 1000))
-        .unwrap_or_else(|| "Connected".to_string());
+    let nwc_badge_text = format_nwc_badge(nwc_balance, hide_balances);
 
     let page_subtitle = if cfg!(all(feature = "scruple", feature = "bch")) {
         "Bitcoin, Bitcoin Cash & Scruple providers, priority order, display currency, and funding key"
@@ -403,10 +616,11 @@ pub fn SettingsPayments() -> Element {
                                     let spark_on = is_effective_rail(rail_ids::SPARK);
                                     let spark_ready = spark_status == SparkWalletStatus::Ready;
                                     let spark_badge = match &spark_status {
-                                        SparkWalletStatus::Ready => match &spark_fiat_text {
-                                            Some(fiat) => format!("{} · ≈ {fiat}", format_sats_exact(spark_balance_sats)),
-                                            None => format_sats_exact(spark_balance_sats),
-                                        },
+                                        SparkWalletStatus::Ready => format_spark_ready_badge(
+                                            spark_balance_sats,
+                                            spark_fiat_text.as_deref(),
+                                            hide_balances,
+                                        ),
                                         SparkWalletStatus::Loading => "Connecting…".to_string(),
                                         SparkWalletStatus::NeedsKey => "Needs Key".to_string(),
                                         SparkWalletStatus::NeedsApiKey => "Needs API Key".to_string(),
@@ -561,7 +775,7 @@ pub fn SettingsPayments() -> Element {
                                                                 "Cashu eCash"
                                                             }
                                                             span { class: "text-[11px] font-medium px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300",
-                                                                "{format_sats_exact(cashu_balance_sats)} · {cashu_mint_count} mints"
+                                                                "{format_cashu_badge(cashu_balance_sats, cashu_mint_count, hide_balances)}"
                                                             }
                                                         }
                                                         p { class: "text-xs text-muted-foreground",
@@ -731,7 +945,7 @@ pub fn SettingsPayments() -> Element {
                                                                     Some(nwc::prelude::TransactionType::Incoming)
                                                                 );
                                                                 let sats = tx.amount / 1000;
-                                                                let sign = if is_in { "+" } else { "-" };
+                                                                let amount_text = format_nwc_tx_amount(is_in, sats, hide_balances);
                                                                 let color = if is_in {
                                                                     "text-emerald-600 dark:text-emerald-400"
                                                                 } else {
@@ -748,7 +962,7 @@ pub fn SettingsPayments() -> Element {
                                                                         class: "py-2 flex items-center justify-between gap-2 text-xs",
                                                                         span { class: "truncate text-foreground", "{desc}" }
                                                                         span { class: "font-mono font-semibold shrink-0 {color}",
-                                                                            "{sign}{format_sats_exact(sats)}"
+                                                                            "{amount_text}"
                                                                         }
                                                                     }
                                                                 }
@@ -922,7 +1136,7 @@ pub fn SettingsPayments() -> Element {
                                                         "XSL · ℈"
                                                     }
                                                     span { class: "text-[11px] font-medium px-2 py-0.5 rounded-full bg-muted text-muted-foreground",
-                                                        "{format_scruple_auto(scruple_total_grains)} · {scruple_fed_count} fed(s)"
+                                                        "{format_scruple_badge(scruple_total_grains, scruple_fed_count, hide_balances)}"
                                                     }
                                                 }
                                                 p { class: "text-xs text-muted-foreground mt-0.5",
@@ -1129,20 +1343,12 @@ pub fn SettingsPayments() -> Element {
                             let recv_for_publish = bch_receive_addr.clone();
                             let published_for_view = bch_published_addr.clone();
                             let has_signer = *crate::stores::nostr_client::HAS_SIGNER.read();
-                            let balance_badge = if let Some(ref fiat) = bch_fiat_text {
-                                format!(
-                                    "{} ({}) · {} UTXO(s)",
-                                    format_bch_auto(bch_spendable_sats),
-                                    fiat,
-                                    bch_utxo_count
-                                )
-                            } else {
-                                format!(
-                                    "{} · {} UTXO(s)",
-                                    format_bch_auto(bch_spendable_sats),
-                                    bch_utxo_count
-                                )
-                            };
+                            let balance_badge = format_bch_badge(
+                                bch_spendable_sats,
+                                bch_fiat_text.as_deref(),
+                                bch_utxo_count,
+                                hide_balances,
+                            );
                             rsx! {
                                 div { class: "rounded-xl border border-border/80 bg-muted/15 p-4 space-y-3.5",
                                     div { class: "flex items-start justify-between gap-3",
@@ -1324,7 +1530,251 @@ pub fn SettingsPayments() -> Element {
                     }
                 }
 
-                // ── 3. Cross-Asset & Checkout Options ──
+                // ── 3. Zaps & Quick-Zap ──
+                {
+                    let sanitized_presets = quick_zap::sanitize_zap_presets(&payments.zap_preset_amounts);
+                    let first_preset = sanitized_presets
+                        .first()
+                        .copied()
+                        .unwrap_or(quick_zap::DEFAULT_ZAP_PRESETS[0]);
+                    let active_vis = payments.default_zap_visibility;
+                    let active_vis_desc = match active_vis {
+                        ZapVisibility::Public => "Everyone can see your identity and message.",
+                        ZapVisibility::Anonymous => "Your identity is hidden from everyone.",
+                        ZapVisibility::Private => {
+                            "Only the recipient can decrypt your identity and message (DIP-03)."
+                        }
+                        ZapVisibility::NonZap => {
+                            "Plain Lightning payment with no public or private Nostr receipt (best for DM tips)."
+                        }
+                    };
+                    rsx! {
+                        section { class: "rounded-2xl border border-border bg-card p-5 space-y-5",
+                            div { class: "flex items-start justify-between gap-3",
+                                div { class: "flex items-start gap-2.5 min-w-0",
+                                    div { class: "w-9 h-9 rounded-xl bg-amber-500/12 border border-amber-500/25 flex items-center justify-center shrink-0",
+                                        BoltIcon { class: "w-4.5 h-4.5 text-amber-500" }
+                                    }
+                                    div { class: "space-y-0.5 min-w-0",
+                                        div { class: "flex flex-wrap items-center gap-2",
+                                            h2 { class: "text-base font-semibold text-foreground",
+                                                "Zaps & Quick-Zap"
+                                            }
+                                            span {
+                                                class: if payments.enabled && payments.quick_zap_enabled {
+                                                    "text-[11px] font-medium px-2 py-0.5 rounded-full bg-amber-500/12 text-amber-700 dark:text-amber-300"
+                                                } else {
+                                                    "text-[11px] font-medium px-2 py-0.5 rounded-full bg-muted text-muted-foreground"
+                                                },
+                                                if payments.enabled && payments.quick_zap_enabled {
+                                                    "1-Tap · {first_preset} sats"
+                                                } else {
+                                                    "Dialog mode"
+                                                }
+                                            }
+                                        }
+                                        p { class: "text-xs text-muted-foreground",
+                                            "Configure 1-tap Quick-Zap, default zap privacy, and custom satoshi presets (synced encrypted across devices)."
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 1-Tap Quick-Zap Toggle
+                            div { class: "flex items-start justify-between gap-4 border-t border-border/60 pt-4",
+                                div { class: "space-y-0.5",
+                                    span { class: "text-sm font-medium text-foreground block",
+                                        "1-Tap Quick-Zap"
+                                    }
+                                    span { class: "text-xs text-muted-foreground leading-relaxed block",
+                                        "Tap the zap icon once to send {first_preset} sats immediately via your top ready automated wallet (falls back to the Zap dialog if none is ready). Right-click, long-press, or tap the chevron for presets."
+                                    }
+                                }
+                                label { class: "relative inline-flex items-center cursor-pointer shrink-0 mt-0.5",
+                                    input {
+                                        r#type: "checkbox",
+                                        class: "sr-only peer",
+                                        checked: payments.quick_zap_enabled,
+                                        disabled: !payments.enabled,
+                                        onchange: move |evt| {
+                                            let next = evt.checked();
+                                            spawn(async move {
+                                                let mut prefs = settings_store::SETTINGS.peek().payments.clone();
+                                                prefs.quick_zap_enabled = next;
+                                                settings_store::update_payment_preferences(prefs).await;
+                                            });
+                                        },
+                                    }
+                                    div { class: "w-10 h-5 bg-muted rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-background after:border after:border-border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-primary peer-disabled:opacity-50" }
+                                }
+                            }
+
+                            // Default Zap Visibility
+                            div { class: "space-y-2 pt-3 border-t border-border/60",
+                                span { class: "text-sm font-medium text-foreground block",
+                                    "Default Zap Visibility"
+                                }
+                                div { class: "grid grid-cols-2 sm:grid-cols-4 gap-2",
+                                    for (mode, label) in [
+                                        (ZapVisibility::Public, "Public"),
+                                        (ZapVisibility::Anonymous, "Anonymous"),
+                                        (ZapVisibility::Private, "Private"),
+                                        (ZapVisibility::NonZap, "Non-Zap"),
+                                    ] {
+                                        button {
+                                            key: "default-vis-{label}",
+                                            r#type: "button",
+                                            disabled: !payments.enabled,
+                                            class: if active_vis == mode {
+                                                "px-3 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-semibold transition cursor-pointer disabled:opacity-50"
+                                            } else {
+                                                "px-3 py-1.5 rounded-lg bg-secondary text-secondary-foreground hover:bg-secondary/80 text-xs font-medium transition cursor-pointer disabled:opacity-50"
+                                            },
+                                            onclick: move |_| {
+                                                spawn(async move {
+                                                    let mut prefs = settings_store::SETTINGS.peek().payments.clone();
+                                                    prefs.default_zap_visibility = mode;
+                                                    settings_store::update_payment_preferences(prefs).await;
+                                                });
+                                            },
+                                            "{label}"
+                                        }
+                                    }
+                                }
+                                p { class: "text-xs text-muted-foreground", "{active_vis_desc}" }
+                            }
+
+                            // Custom Zap Preset Amounts
+                            div { class: "space-y-2.5 pt-3 border-t border-border/60",
+                                div { class: "space-y-0.5",
+                                    span { class: "text-sm font-medium text-foreground block",
+                                        "Zap Preset Amounts (sats)"
+                                    }
+                                    span { class: "text-xs text-muted-foreground block",
+                                        "Sorted automatically (1–21,000,000 sats, up to {quick_zap::MAX_ZAP_PRESET_COUNT} chips). The first preset is used for 1-Tap Quick-Zap."
+                                    }
+                                }
+
+                                div { class: "flex flex-wrap gap-1.5",
+                                    for (idx, preset) in sanitized_presets.iter().copied().enumerate() {
+                                        {
+                                            let can_remove = sanitized_presets.len() > 1;
+                                            let presets_for_remove = sanitized_presets.clone();
+                                            rsx! {
+                                                span {
+                                                    key: "zap-preset-chip-{preset}",
+                                                    class: if idx == 0 && payments.quick_zap_enabled {
+                                                        "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-500/15 border border-amber-500/30 text-amber-700 dark:text-amber-300 tabular-nums"
+                                                    } else {
+                                                        "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-muted border border-border text-foreground tabular-nums"
+                                                    },
+                                                    "{format_sats_exact(preset)}"
+                                                    if idx == 0 && payments.quick_zap_enabled {
+                                                        span { class: "text-[10px] font-semibold uppercase tracking-wide opacity-80",
+                                                            "1-tap"
+                                                        }
+                                                    }
+                                                    if can_remove {
+                                                        button {
+                                                            r#type: "button",
+                                                            disabled: !payments.enabled,
+                                                            aria_label: "Remove {preset} sats preset",
+                                                            class: "ml-0.5 text-muted-foreground hover:text-destructive transition cursor-pointer disabled:opacity-40",
+                                                            onclick: move |_| {
+                                                                let next_list: Vec<u64> = presets_for_remove
+                                                                    .iter()
+                                                                    .copied()
+                                                                    .filter(|&v| v != preset)
+                                                                    .collect();
+                                                                let sanitized = quick_zap::sanitize_zap_presets(&next_list);
+                                                                zap_presets_dirty.set(false);
+                                                                zap_presets_error.set(None);
+                                                                zap_presets_saved.set(true);
+                                                                zap_presets_input.set(quick_zap::format_presets_csv(&sanitized));
+                                                                spawn(async move {
+                                                                    let mut prefs = settings_store::SETTINGS.peek().payments.clone();
+                                                                    prefs.zap_preset_amounts = sanitized;
+                                                                    settings_store::update_payment_preferences(prefs).await;
+                                                                });
+                                                            },
+                                                            "×"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                div { class: "flex flex-wrap sm:flex-nowrap gap-2",
+                                    input {
+                                        r#type: "text",
+                                        disabled: !payments.enabled,
+                                        class: "flex-1 min-w-0 px-3 py-2 rounded-xl border border-border bg-background text-sm font-mono text-foreground disabled:opacity-50",
+                                        placeholder: "21, 100, 500, 1000, 5000",
+                                        value: "{zap_presets_input}",
+                                        oninput: move |evt| {
+                                            zap_presets_input.set(evt.value());
+                                            zap_presets_dirty.set(true);
+                                            zap_presets_saved.set(false);
+                                            zap_presets_error.set(None);
+                                        },
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        disabled: !payments.enabled,
+                                        class: "px-4 py-2 rounded-xl text-xs font-semibold bg-secondary text-secondary-foreground hover:bg-secondary/80 transition cursor-pointer disabled:opacity-50 shrink-0",
+                                        onclick: move |_| {
+                                            let raw = zap_presets_input.peek().clone();
+                                            match quick_zap::parse_preset_csv(&raw) {
+                                                Ok(parsed) => {
+                                                    zap_presets_error.set(None);
+                                                    zap_presets_dirty.set(false);
+                                                    zap_presets_saved.set(true);
+                                                    zap_presets_input.set(quick_zap::format_presets_csv(&parsed));
+                                                    spawn(async move {
+                                                        let mut prefs = settings_store::SETTINGS.peek().payments.clone();
+                                                        prefs.zap_preset_amounts = parsed;
+                                                        settings_store::update_payment_preferences(prefs).await;
+                                                    });
+                                                }
+                                                Err(err) => {
+                                                    zap_presets_error.set(Some(err));
+                                                    zap_presets_saved.set(false);
+                                                }
+                                            }
+                                        },
+                                        if *zap_presets_saved.read() { "Saved" } else { "Save" }
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        disabled: !payments.enabled,
+                                        class: "px-3 py-2 rounded-xl text-xs font-medium border border-border bg-background hover:bg-accent text-foreground transition cursor-pointer disabled:opacity-50 shrink-0",
+                                        onclick: move |_| {
+                                            let defaults = settings_store::default_zap_preset_amounts();
+                                            zap_presets_error.set(None);
+                                            zap_presets_dirty.set(false);
+                                            zap_presets_saved.set(true);
+                                            zap_presets_input.set(quick_zap::format_presets_csv(&defaults));
+                                            spawn(async move {
+                                                let mut prefs = settings_store::SETTINGS.peek().payments.clone();
+                                                prefs.zap_preset_amounts = defaults;
+                                                settings_store::update_payment_preferences(prefs).await;
+                                            });
+                                        },
+                                        "Reset"
+                                    }
+                                }
+
+                                if let Some(ref err) = *zap_presets_error.read() {
+                                    p { class: "text-xs text-destructive", "{err}" }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ── 4. Cross-Asset & Checkout Options ──
                 section { class: "rounded-2xl border border-border bg-card p-5 space-y-4",
                     div { class: "space-y-1",
                         h2 { class: "text-base font-semibold text-foreground",
@@ -1539,7 +1989,368 @@ pub fn SettingsPayments() -> Element {
                     }
                 }
 
-                // ── 5. Bitcoin Explorer / Mempool Endpoint ──
+                // ── 5. BOLT12 Offers (NIP-B1 kind:10058 — all builds incl. playstore) ──
+                {
+                    let current_offers = bolt12_offers.read().clone();
+                    let saved_offers = bolt12_saved_offers.read().clone();
+                    let offers_dirty = current_offers != saved_offers
+                        || !bolt12_input.read().trim().is_empty();
+                    let offer_count = current_offers.len();
+                    let count_label = if offer_count == 1 {
+                        "1 offer".to_string()
+                    } else {
+                        format!("{offer_count} offers")
+                    };
+                    let refresh_pubkey = auth_pubkey.clone();
+                    rsx! {
+                        section { class: "rounded-2xl border border-border bg-card p-5 space-y-4",
+                            div { class: "flex flex-wrap items-start justify-between gap-3",
+                                div { class: "space-y-1 min-w-0",
+                                    div { class: "flex flex-wrap items-center gap-2",
+                                        BoltIcon { class: "w-4.5 h-4.5 text-amber-500 shrink-0" }
+                                        h2 { class: "text-sm font-semibold text-foreground",
+                                            "BOLT12 Offers (kind:10058)"
+                                        }
+                                        SettingsStatusPill {
+                                            label: count_label,
+                                            tone: if offer_count > 0 {
+                                                SettingsTone::Amber
+                                            } else {
+                                                SettingsTone::Neutral
+                                            },
+                                        }
+                                        if nwc_bolt12_ready {
+                                            SettingsStatusPill {
+                                                label: "NWC BOLT12 Pay Ready".to_string(),
+                                                tone: SettingsTone::Emerald,
+                                            }
+                                        }
+                                    }
+                                    p { class: "text-xs text-muted-foreground leading-relaxed",
+                                        "Manage your published Bitcoin mainnet BOLT12 offer list (NIP-B1) so Nostr zappers and BOLT12-capable NWC wallets can pay you without static invoices."
+                                    }
+                                }
+                                if let Some(pk_for_refresh) = refresh_pubkey {
+                                    button {
+                                        r#type: "button",
+                                        class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-border bg-background hover:bg-accent text-foreground disabled:opacity-50 transition cursor-pointer shrink-0",
+                                        disabled: *bolt12_loading.read() || *bolt12_saving.read(),
+                                        onclick: move |_| {
+                                            let pk = pk_for_refresh.clone();
+                                            let stamp = bolt12_stale.bump();
+                                            bolt12_loading.set(true);
+                                            bolt12_status.set(None);
+                                            spawn(async move {
+                                                let refreshed =
+                                                    bolt12_store::refresh_recipient_bolt12_offers(&pk).await;
+                                                if bolt12_stale.is_stale(stamp) {
+                                                    return;
+                                                }
+                                                bolt12_offers.set(refreshed.clone());
+                                                bolt12_saved_offers.set(refreshed);
+                                                bolt12_loading.set(false);
+                                            });
+                                        },
+                                        RefreshIcon { class: "w-3.5 h-3.5" }
+                                        if *bolt12_loading.read() { "Refreshing…" } else { "Refresh" }
+                                    }
+                                }
+                            }
+
+                            if current_offers.is_empty() {
+                                div { class: "rounded-xl border border-dashed border-border/80 bg-muted/15 px-3.5 py-3 text-xs text-muted-foreground",
+                                    if *bolt12_loading.read() {
+                                        "Loading your published kind:10058 BOLT12 offers…"
+                                    } else {
+                                        "No BOLT12 offers published yet. Add a Bitcoin mainnet lno1… offer below to receive NIP-B1 BOLT12 zaps."
+                                    }
+                                }
+                            } else {
+                                div { class: "space-y-2",
+                                    for offer in current_offers.iter() {
+                                        {
+                                            let offer_str = offer.clone();
+                                            let offer_remove = offer.clone();
+                                            let short = shorten_bolt12_offer(&offer_str);
+                                            let badge = format_bolt12_offer_badge(&offer_str);
+                                            let desc = bolt12::decode_bolt12_offer(&offer_str)
+                                                .ok()
+                                                .and_then(|s| s.description);
+                                            rsx! {
+                                                div {
+                                                    key: "{offer_str}",
+                                                    class: "flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl border border-border/80 bg-muted/15",
+                                                    div { class: "min-w-0 flex-1 space-y-0.5",
+                                                        div { class: "flex items-center gap-2 min-w-0",
+                                                            span {
+                                                                class: "font-mono text-xs text-foreground truncate",
+                                                                title: "{offer_str}",
+                                                                "{short}"
+                                                            }
+                                                            span { class: "text-[10px] font-medium px-1.5 py-0.5 rounded bg-muted text-muted-foreground shrink-0",
+                                                                "{badge}"
+                                                            }
+                                                        }
+                                                        if let Some(d) = desc {
+                                                            p { class: "text-[11px] text-muted-foreground truncate",
+                                                                "{d}"
+                                                            }
+                                                        }
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer shrink-0",
+                                                        title: "Remove BOLT12 offer",
+                                                        aria_label: "Remove BOLT12 offer",
+                                                        onclick: move |_| {
+                                                            let target = offer_remove.clone();
+                                                            bolt12_offers.with_mut(|list| {
+                                                                list.retain(|item| !item.eq_ignore_ascii_case(&target));
+                                                            });
+                                                            bolt12_status.set(None);
+                                                        },
+                                                        XIcon { class: "w-4 h-4" }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            div { class: "flex flex-wrap sm:flex-nowrap gap-2",
+                                input {
+                                    r#type: "text",
+                                    class: "flex-1 min-w-0 px-3 py-2 rounded-xl border border-border bg-background text-xs font-mono text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-primary/40",
+                                    placeholder: "lno1… (Bitcoin mainnet BOLT12 offer)",
+                                    value: "{bolt12_input}",
+                                    oninput: move |evt| {
+                                        bolt12_input.set(evt.value());
+                                        bolt12_input_error.set(None);
+                                        bolt12_status.set(None);
+                                    },
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-secondary text-secondary-foreground hover:bg-secondary/80 transition cursor-pointer shrink-0",
+                                    onclick: move |_| {
+                                        let raw = bolt12_input.peek().clone();
+                                        let mut next = bolt12_offers.peek().clone();
+                                        match add_validated_bolt12_offer(&mut next, &raw) {
+                                            Ok(_) => {
+                                                bolt12_offers.set(next);
+                                                bolt12_input.set(String::new());
+                                                bolt12_input_error.set(None);
+                                                bolt12_status.set(None);
+                                            }
+                                            Err(msg) => {
+                                                bolt12_input_error.set(Some(msg));
+                                            }
+                                        }
+                                    },
+                                    PlusIcon { class: "w-3.5 h-3.5" }
+                                    "Add Offer"
+                                }
+                            }
+
+                            if let Some(err_msg) = bolt12_input_error.read().as_ref() {
+                                p { class: "text-xs text-destructive", "{err_msg}" }
+                            }
+
+                            if let Some(status) = bolt12_status.read().as_ref() {
+                                match status {
+                                    Ok(msg) => rsx! {
+                                        p { class: "text-xs text-emerald-600 dark:text-emerald-400", "{msg}" }
+                                    },
+                                    Err(msg) => rsx! {
+                                        p { class: "text-xs text-destructive", "{msg}" }
+                                    },
+                                }
+                            }
+
+                            div { class: "flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-border/60",
+                                span { class: "text-[11px] text-muted-foreground",
+                                    if !has_signer_global {
+                                        "Sign in with a Nostr signer to publish your kind:10058 offer list."
+                                    } else if offers_dirty {
+                                        "You have unpublished changes to your kind:10058 BOLT12 offer list."
+                                    } else {
+                                        "Synced with your Nostr profile (kind:10058)."
+                                    }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "px-4 py-2 rounded-xl text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition cursor-pointer shrink-0",
+                                    disabled: !has_signer_global || *bolt12_saving.read() || !offers_dirty,
+                                    onclick: move |_| {
+                                        let pending = bolt12_input.peek().trim().to_string();
+                                        let mut list = bolt12_offers.peek().clone();
+                                        if !pending.is_empty() {
+                                            match add_validated_bolt12_offer(&mut list, &pending) {
+                                                Ok(_) => {
+                                                    bolt12_offers.set(list.clone());
+                                                    bolt12_input.set(String::new());
+                                                    bolt12_input_error.set(None);
+                                                }
+                                                Err(msg) => {
+                                                    bolt12_input_error.set(Some(msg));
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                        bolt12_saving.set(true);
+                                        bolt12_status.set(None);
+                                        spawn(async move {
+                                            match bolt12_store::publish_bolt12_offer_list(list.clone()).await {
+                                                Ok(_) => {
+                                                    bolt12_saved_offers.set(list);
+                                                    bolt12_status.set(Some(Ok(
+                                                        "Published BOLT12 Offer List (kind:10058) to your relays."
+                                                            .to_string(),
+                                                    )));
+                                                }
+                                                Err(e) => {
+                                                    bolt12_status.set(Some(Err(e)));
+                                                }
+                                            }
+                                            bolt12_saving.set(false);
+                                        });
+                                    },
+                                    if *bolt12_saving.read() {
+                                        "Publishing…"
+                                    } else {
+                                        "Publish Offer List"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ── 6. Bitcoin L1 On-Chain & Verification (all builds incl. playstore) ──
+                section { class: "rounded-2xl border border-border bg-card p-5 space-y-4",
+                    div { class: "flex flex-wrap items-center justify-between gap-2",
+                        div { class: "flex items-center gap-2",
+                            ShieldIcon { class: "w-4.5 h-4.5 text-amber-500" }
+                            h2 { class: "text-sm font-semibold text-foreground",
+                                "Bitcoin L1 On-Chain & Verification"
+                            }
+                        }
+                        SettingsStatusPill {
+                            label: if payments.enable_onchain_zap_verification {
+                                "Verification On".to_string()
+                            } else {
+                                "Opt-In Off".to_string()
+                            },
+                            tone: if payments.enable_onchain_zap_verification {
+                                SettingsTone::Emerald
+                            } else {
+                                SettingsTone::Neutral
+                            },
+                        }
+                    }
+
+                    // Esplora HTTP API Endpoint
+                    div { class: "space-y-2",
+                        label { class: "block text-xs font-semibold text-foreground",
+                            "Esplora API Endpoint (Optional)"
+                        }
+                        p { class: "text-xs text-muted-foreground leading-relaxed",
+                            "Custom Esplora-compatible Bitcoin HTTP API for on-chain lookups and NIP-BC verification. Leave blank to fall back to your Mempool Explorer endpoint. Self-hosted LAN/localhost and http://*.onion endpoints are supported (configure Tor / SOCKS5h in Settings → Network for .onion routing)."
+                        }
+                        div { class: "flex flex-wrap sm:flex-nowrap gap-2",
+                            input {
+                                r#type: "url",
+                                class: "flex-1 min-w-0 px-3 py-2 rounded-xl border border-border bg-background text-sm font-mono text-foreground placeholder:text-muted-foreground",
+                                value: "{esplora_input}",
+                                oninput: move |evt| {
+                                    esplora_input.set(evt.value());
+                                    esplora_dirty.set(true);
+                                    esplora_error.set(None);
+                                    esplora_saved.set(false);
+                                },
+                                placeholder: "https://blockstream.info/api or http://<host>.onion/api",
+                            }
+                            button {
+                                r#type: "button",
+                                class: "px-4 py-2 rounded-xl text-xs font-semibold bg-secondary text-secondary-foreground hover:bg-secondary/80 transition cursor-pointer shrink-0",
+                                onclick: move |_| {
+                                    let raw = esplora_input.peek().clone();
+                                    match validate_esplora_endpoint_input(&raw) {
+                                        Ok(validated) => {
+                                            esplora_error.set(None);
+                                            esplora_input.set(validated.clone().unwrap_or_default());
+                                            esplora_dirty.set(false);
+                                            spawn(async move {
+                                                let mut prefs =
+                                                    settings_store::SETTINGS.peek().payments.clone();
+                                                prefs.esplora_endpoint = validated;
+                                                settings_store::update_payment_preferences(prefs).await;
+                                                esplora_saved.set(true);
+                                            });
+                                        }
+                                        Err(msg) => {
+                                            esplora_error.set(Some(msg));
+                                            esplora_saved.set(false);
+                                        }
+                                    }
+                                },
+                                if *esplora_saved.read() { "Saved" } else { "Save" }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "px-3 py-2 rounded-xl text-xs font-medium border border-border bg-background hover:bg-accent text-foreground transition cursor-pointer shrink-0",
+                                onclick: move |_| {
+                                    esplora_input.set(String::new());
+                                    esplora_dirty.set(false);
+                                    esplora_error.set(None);
+                                    spawn(async move {
+                                        let mut prefs =
+                                            settings_store::SETTINGS.peek().payments.clone();
+                                        prefs.esplora_endpoint = None;
+                                        settings_store::update_payment_preferences(prefs).await;
+                                        esplora_saved.set(true);
+                                    });
+                                },
+                                "Reset"
+                            }
+                        }
+                        if let Some(err_msg) = esplora_error.read().as_ref() {
+                            p { class: "text-xs text-destructive", "{err_msg}" }
+                        }
+                    }
+
+                    // Opt-in kind:8333 On-Chain Zap Verification Toggle
+                    div { class: "pt-3 border-t border-border/60 flex items-start justify-between gap-4",
+                        div { class: "space-y-1",
+                            span { class: "text-xs font-semibold text-foreground block",
+                                "Verify On-Chain Bitcoin Zaps (kind:8333)"
+                            }
+                            p { class: "text-xs text-muted-foreground leading-relaxed",
+                                "Opt in to verify NIP-BC on-chain Bitcoin zap receipts against your Esplora endpoint (confirmations and recipient output amounts). Off by default so third-party explorers are never queried without consent."
+                            }
+                        }
+                        label { class: "relative inline-flex items-center cursor-pointer shrink-0 mt-0.5",
+                            input {
+                                r#type: "checkbox",
+                                class: "sr-only peer",
+                                checked: payments.enable_onchain_zap_verification,
+                                onchange: move |evt| {
+                                    let enabled = evt.checked();
+                                    spawn(async move {
+                                        let mut prefs =
+                                            settings_store::SETTINGS.peek().payments.clone();
+                                        prefs.enable_onchain_zap_verification = enabled;
+                                        settings_store::update_payment_preferences(prefs).await;
+                                    });
+                                },
+                            }
+                            div { class: "w-11 h-6 bg-muted peer-focus:outline-hidden rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-background after:border after:border-border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-primary" }
+                        }
+                    }
+                }
+
+                // ── 7. Bitcoin Explorer / Mempool Endpoint ──
                 section { class: "rounded-2xl border border-border bg-card p-5 space-y-3",
                     div { class: "flex items-center gap-2",
                         BitcoinIcon { class: "w-4.5 h-4.5 text-orange-500" }
@@ -1737,5 +2548,134 @@ fn RailToggleTile(
             }
             p { class: "text-[11px] text-muted-foreground leading-snug", "{subtitle}" }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nwc_balance_and_history_formatters_respect_privacy_eye() {
+        assert_eq!(format_nwc_badge(Some(21_000_000), true), "••••");
+        assert_eq!(
+            format_nwc_badge(Some(21_000_000), false),
+            format_sats_exact(21_000)
+        );
+        assert_eq!(format_nwc_badge(None, true), "Connected");
+        assert_eq!(format_nwc_badge(None, false), "Connected");
+
+        assert_eq!(format_nwc_tx_amount(true, 1_500, true), "••••");
+        assert_eq!(format_nwc_tx_amount(false, 1_500, true), "••••");
+        assert_eq!(
+            format_nwc_tx_amount(true, 1_500, false),
+            format!("+{}", format_sats_exact(1_500))
+        );
+        assert_eq!(
+            format_nwc_tx_amount(false, 1_500, false),
+            format!("-{}", format_sats_exact(1_500))
+        );
+    }
+
+    #[cfg(feature = "spark")]
+    #[test]
+    fn spark_badge_formatter_respects_privacy_eye() {
+        assert_eq!(format_spark_ready_badge(10_000, Some("$9.00"), true), "••••");
+        assert_eq!(format_spark_ready_badge(10_000, None, true), "••••");
+        assert_eq!(
+            format_spark_ready_badge(10_000, Some("$9.00"), false),
+            format!("{} · ≈ $9.00", format_sats_exact(10_000))
+        );
+        assert_eq!(
+            format_spark_ready_badge(10_000, None, false),
+            format_sats_exact(10_000)
+        );
+    }
+
+    #[cfg(feature = "cashu")]
+    #[test]
+    fn cashu_badge_formatter_respects_privacy_eye() {
+        assert_eq!(format_cashu_badge(5_000, 2, true), "•••• · 2 mints");
+        assert_eq!(
+            format_cashu_badge(5_000, 2, false),
+            format!("{} · 2 mints", format_sats_exact(5_000))
+        );
+    }
+
+    #[cfg(feature = "scruple")]
+    #[test]
+    fn scruple_badge_formatter_respects_privacy_eye() {
+        assert_eq!(format_scruple_badge(100_000, 1, true), "•••• · 1 fed(s)");
+        assert_eq!(
+            format_scruple_badge(100_000, 1, false),
+            format!("{} · 1 fed(s)", format_scruple_auto(100_000))
+        );
+    }
+
+    #[cfg(feature = "bch")]
+    #[test]
+    fn bch_badge_formatter_respects_privacy_eye() {
+        assert_eq!(
+            format_bch_badge(250_000, Some("$1.25"), 3, true),
+            "•••• · 3 UTXO(s)"
+        );
+        assert_eq!(
+            format_bch_badge(250_000, Some("$1.25"), 3, false),
+            format!("{} ($1.25) · 3 UTXO(s)", format_bch_auto(250_000))
+        );
+        assert_eq!(
+            format_bch_badge(250_000, None, 3, false),
+            format!("{} · 3 UTXO(s)", format_bch_auto(250_000))
+        );
+    }
+
+    #[test]
+    fn esplora_endpoint_validation_allows_https_onion_lan_and_rejects_unsafe() {
+        assert_eq!(validate_esplora_endpoint_input("   ").unwrap(), None);
+        assert_eq!(
+            validate_esplora_endpoint_input("https://blockstream.info/api/").unwrap(),
+            Some("https://blockstream.info/api".to_string())
+        );
+        assert_eq!(
+            validate_esplora_endpoint_input(
+                "http://explorerzydxu5ecjrkwceayqybizmpjjznk5izmitf2modhcusuqlid.onion/api/"
+            )
+            .unwrap(),
+            Some(
+                "http://explorerzydxu5ecjrkwceayqybizmpjjznk5izmitf2modhcusuqlid.onion/api"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            validate_esplora_endpoint_input("http://127.0.0.1:3000/api").unwrap(),
+            Some("http://127.0.0.1:3000/api".to_string())
+        );
+
+        // Plain HTTP on clearnet public host is rejected.
+        assert!(validate_esplora_endpoint_input("http://blockstream.info/api").is_err());
+        // Embedded credentials are rejected.
+        assert!(
+            validate_esplora_endpoint_input("https://user:pass@blockstream.info/api").is_err()
+        );
+        // Link-local metadata IPs are rejected.
+        assert!(validate_esplora_endpoint_input("http://169.254.169.254/latest").is_err());
+        // Non-HTTP schemes are rejected.
+        assert!(validate_esplora_endpoint_input("javascript:alert(1)").is_err());
+    }
+
+    #[test]
+    fn settings_bolt12_offer_list_validates_and_deduplicates() {
+        const AMOUNTLESS_OFFER: &str =
+            "lno1pgx9getnwss8vetrw3hhyuckyypwa3eyt44h6txtxquqh7lz5djge4afgfjn7k4rgrkuag0jsd5xvxg";
+        let mut offers = Vec::new();
+        assert!(add_validated_bolt12_offer(&mut offers, "").is_err());
+        assert!(add_validated_bolt12_offer(&mut offers, "noffer1invalid").is_err());
+
+        let canon = add_validated_bolt12_offer(&mut offers, &AMOUNTLESS_OFFER.to_uppercase())
+            .expect("valid mainnet offer");
+        assert_eq!(canon, AMOUNTLESS_OFFER);
+        assert_eq!(format_bolt12_offer_badge(&canon), "Amountless");
+        assert!(shorten_bolt12_offer(&canon).contains('…'));
+        assert!(add_validated_bolt12_offer(&mut offers, AMOUNTLESS_OFFER).is_err());
     }
 }

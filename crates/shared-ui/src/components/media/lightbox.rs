@@ -1,4 +1,5 @@
 use super::GalleryIndicator;
+use crate::components::icons::{DownloadIcon, ShareIcon, SpinnerIcon};
 use crate::stores::media;
 use dioxus::prelude::*;
 #[cfg(feature = "web")]
@@ -60,6 +61,137 @@ fn normalized_alt_text(alt: Option<&str>, index: usize) -> String {
         .unwrap_or_else(|| format!("Image {}", index + 1))
 }
 
+fn detect_image_mime_and_ext(bytes: &[u8], url: &str) -> (&'static str, &'static str) {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return ("image/png", "png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return ("image/jpeg", "jpg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return ("image/gif", "gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return ("image/webp", "webp");
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        if brand == b"avif" || brand == b"avis" {
+            return ("image/avif", "avif");
+        }
+    }
+    let path = url
+        .split('#')
+        .next()
+        .unwrap_or(url)
+        .split('?')
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
+    if path.ends_with(".png") {
+        ("image/png", "png")
+    } else if path.ends_with(".webp") {
+        ("image/webp", "webp")
+    } else if path.ends_with(".gif") {
+        ("image/gif", "gif")
+    } else if path.ends_with(".avif") {
+        ("image/avif", "avif")
+    } else {
+        ("image/jpeg", "jpg")
+    }
+}
+
+fn derive_download_filename(url: &str, ext: &str) -> String {
+    let raw_seg = url::Url::parse(url)
+        .ok()
+        .and_then(|u| {
+            u.path()
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    let cleaned: String = raw_seg
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(64)
+        .collect();
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() {
+        return format!("nostr-image.{ext}");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".png")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".avif")
+    {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.{ext}")
+    }
+}
+
+fn decode_data_uri_image(uri: &str) -> Option<(Vec<u8>, String)> {
+    let rest = uri.strip_prefix("data:")?;
+    let (header, payload) = rest.split_once(',')?;
+    let mime = header
+        .split(';')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("image/jpeg")
+        .to_string();
+    if !header.to_ascii_lowercase().contains(";base64") {
+        return None;
+    }
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(payload.trim())
+        .ok()?;
+    Some((bytes, mime))
+}
+
+async fn fetch_lightbox_image_bytes(
+    src: &str,
+    sha256: Option<&str>,
+) -> Result<(Vec<u8>, String, String), String> {
+    if src.starts_with("data:") {
+        let (bytes, mime) =
+            decode_data_uri_image(src).ok_or_else(|| "Unable to decode image data".to_string())?;
+        let (_, ext) = detect_image_mime_and_ext(&bytes, "");
+        return Ok((bytes, mime, format!("nostr-image.{ext}")));
+    }
+    if src.starts_with("blob:") {
+        #[cfg(feature = "web")]
+        {
+            let client =
+                crate::platform::http::http_client().map_err(|e| format!("http client: {e}"))?;
+            let resp = client
+                .get(src)
+                .send()
+                .await
+                .map_err(|e| format!("Failed to read image blob: {e}"))?;
+            let bytes =
+                crate::platform::http::read_response_bytes_bounded(resp, 25 * 1024 * 1024).await?;
+            let (mime, ext) = detect_image_mime_and_ext(&bytes, "");
+            return Ok((bytes, mime.to_string(), format!("nostr-image.{ext}")));
+        }
+        #[cfg(not(feature = "web"))]
+        {
+            return Err("Local blob URLs are not readable on this platform".to_string());
+        }
+    }
+
+    let bytes = media::blossom_store::download_public_blob_unauthenticated(src, sha256).await?;
+    let (mime, ext) = detect_image_mime_and_ext(&bytes, src);
+    let filename = derive_download_filename(src, ext);
+    Ok((bytes, mime.to_string(), filename))
+}
+
 #[cfg(feature = "web")]
 fn update_image_intrinsic_size(
     element: &web_sys::HtmlElement,
@@ -109,6 +241,8 @@ pub fn MediaLightbox() -> Element {
     let mut active_image_src = use_signal(String::new);
     let mut failover_idx = use_signal(|| 0usize);
     let mut report_feedback = use_signal(|| None::<String>);
+    let mut saving_image = use_signal(|| false);
+    let mut action_feedback = use_signal(|| None::<String>);
     #[cfg(feature = "web")]
     let mut viewport_resize_listeners = use_signal(|| None::<(EventListener, EventListener)>);
     #[cfg(feature = "web")]
@@ -126,6 +260,8 @@ pub fn MediaLightbox() -> Element {
             active_image_src.set(String::new());
             failover_idx.set(0);
             report_feedback.set(None);
+            saving_image.set(false);
+            action_feedback.set(None);
         },
     ));
 
@@ -329,14 +465,121 @@ pub fn MediaLightbox() -> Element {
                         rsx! {}
                     }
                 }
-                button {
-                    class: "absolute right-0 top-0 z-10 rounded-full bg-black/60 px-3 py-2 text-xl text-white hover:bg-black/80 transition",
-                    onclick: move |evt: MouseEvent| {
-                        evt.stop_propagation();
-                        media::close_lightbox();
-                    },
-                    "aria-label": "Close image viewer",
-                    "×"
+                {
+                    let toolbar_src = {
+                        let override_src = active_image_src.read().clone();
+                        if override_src.is_empty() {
+                            current_image.url.clone()
+                        } else {
+                            override_src
+                        }
+                    };
+                    let toolbar_sha = current_image.sha256.clone();
+                    let toolbar_alt = current_alt.clone();
+                    let can_share_url = toolbar_src.starts_with("https://")
+                        || toolbar_src.starts_with("http://");
+                    let save_url = toolbar_src.clone();
+                    let share_url = toolbar_src;
+                    rsx! {
+                        div { class: "absolute right-0 top-0 z-10 flex items-center gap-2",
+                            if let Some(msg) = action_feedback.read().as_ref() {
+                                span { class: "rounded-full bg-black/75 px-3 py-1.5 text-xs font-medium text-white backdrop-blur-sm",
+                                    "{msg}"
+                                }
+                            }
+                            button {
+                                r#type: "button",
+                                disabled: *saving_image.read(),
+                                title: "Save image",
+                                "aria-label": "Save image",
+                                class: "inline-flex items-center justify-center rounded-full bg-black/60 p-2.5 text-white hover:bg-black/80 disabled:opacity-50 transition cursor-pointer",
+                                onclick: move |evt: MouseEvent| {
+                                    evt.stop_propagation();
+                                    if *saving_image.peek() {
+                                        return;
+                                    }
+                                    saving_image.set(true);
+                                    action_feedback.set(Some("Saving…".to_string()));
+                                    let url = save_url.clone();
+                                    let sha = toolbar_sha.clone();
+                                    spawn(async move {
+                                        match fetch_lightbox_image_bytes(&url, sha.as_deref()).await {
+                                            Ok((bytes, mime, filename)) => {
+                                                match crate::platform::download::save_bytes(
+                                                    &filename, &bytes, &mime,
+                                                ) {
+                                                    Ok(()) => {
+                                                        action_feedback
+                                                            .set(Some("Saved".to_string()));
+                                                    }
+                                                    Err(err) => {
+                                                        action_feedback
+                                                            .set(Some(format!("Save failed: {err}")));
+                                                    }
+                                                }
+                                            }
+                                            Err(err) => {
+                                                action_feedback
+                                                    .set(Some(format!("Save failed: {err}")));
+                                            }
+                                        }
+                                        saving_image.set(false);
+                                        crate::platform::timer::sleep_ms(2500).await;
+                                        if action_feedback.peek().as_deref() == Some("Saved") {
+                                            action_feedback.set(None);
+                                        }
+                                    });
+                                },
+                                if *saving_image.read() {
+                                    SpinnerIcon { class: "w-4 h-4 animate-spin".to_string() }
+                                } else {
+                                    DownloadIcon { class: "w-4 h-4".to_string() }
+                                }
+                            }
+                            if can_share_url {
+                                button {
+                                    r#type: "button",
+                                    title: "Share image",
+                                    "aria-label": "Share image",
+                                    class: "inline-flex items-center justify-center rounded-full bg-black/60 p-2.5 text-white hover:bg-black/80 transition cursor-pointer",
+                                    onclick: move |evt: MouseEvent| {
+                                        evt.stop_propagation();
+                                        let url = share_url.clone();
+                                        let alt = toolbar_alt.clone();
+                                        spawn(async move {
+                                            let feedback = match crate::platform::external_nav::share(
+                                                &alt, &alt, &url,
+                                            )
+                                            .await
+                                            {
+                                                Ok(()) => "Shared".to_string(),
+                                                Err(_) => match crate::platform::clipboard::copy_to_clipboard(&url).await {
+                                                    Ok(()) => "Link copied".to_string(),
+                                                    Err(_) => "Share unavailable".to_string(),
+                                                },
+                                            };
+                                            action_feedback.set(Some(feedback.clone()));
+                                            crate::platform::timer::sleep_ms(2500).await;
+                                            if action_feedback.peek().as_deref() == Some(feedback.as_str()) {
+                                                action_feedback.set(None);
+                                            }
+                                        });
+                                    },
+                                    ShareIcon { class: "w-4 h-4".to_string() }
+                                }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "rounded-full bg-black/60 px-3 py-2 text-xl leading-none text-white hover:bg-black/80 transition cursor-pointer",
+                                onclick: move |evt: MouseEvent| {
+                                    evt.stop_propagation();
+                                    media::close_lightbox();
+                                },
+                                "aria-label": "Close image viewer",
+                                "×"
+                            }
+                        }
+                    }
                 }
                 if current_index > 0 {
                     button {
@@ -641,5 +884,38 @@ pub fn MediaLightbox() -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lightbox_image_mime_filename_and_data_uri_helpers() {
+        assert_eq!(
+            detect_image_mime_and_ext(b"\x89PNG\r\n\x1a\nrest", "https://cdn.example/hash"),
+            ("image/png", "png")
+        );
+        assert_eq!(
+            detect_image_mime_and_ext(&[0xFF, 0xD8, 0xFF, 0xE0], "https://cdn.example/hash"),
+            ("image/jpeg", "jpg")
+        );
+        assert_eq!(
+            detect_image_mime_and_ext(b"RIFF1234WEBP", "https://cdn.example/hash"),
+            ("image/webp", "webp")
+        );
+        assert_eq!(
+            derive_download_filename("https://cdn.example/abc123", "png"),
+            "abc123.png"
+        );
+        assert_eq!(
+            derive_download_filename("https://cdn.example/sunset.jpg?w=800", "jpg"),
+            "sunset.jpg"
+        );
+        let decoded = decode_data_uri_image("data:image/png;base64,iVBORw0KGgo=")
+            .expect("decodes data URI");
+        assert_eq!(decoded.1, "image/png");
+        assert!(decoded.0.starts_with(b"\x89PNG"));
     }
 }

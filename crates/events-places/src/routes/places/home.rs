@@ -10,7 +10,7 @@ use crate::components::places::amenity_filter::AmenityFilter;
 use crate::components::places::editor::PlaceEditorModal;
 use crate::components::places::location_prompt::{LocationResult, PlacesLocationSearch};
 use crate::components::places::place_card::PlaceCard;
-use crate::components::{DomainBoardsRail, PublishQueueIndicator};
+use crate::components::{DomainBoardsRail, PublishQueueIndicator, ResilientImage};
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::routes::sidebar::MobileMenuAvatarTrigger;
 use crate::{
@@ -1225,6 +1225,15 @@ fn PlacesFullMapView(
     }
 }
 
+fn trip_board_cover_url(image: Option<&str>, full_proxy_active: bool) -> Option<&str> {
+    if full_proxy_active {
+        return None;
+    }
+    image
+        .map(str::trim)
+        .filter(|s| crate::utils::validation::is_public_media_url(s))
+}
+
 #[component]
 fn TripBoardsBrowser() -> Element {
     let mut boards = use_signal(Vec::<crate::lifecycle::PinboardSummary>::new);
@@ -1251,6 +1260,7 @@ fn TripBoardsBrowser() -> Element {
     });
 
     let items = boards.read().clone();
+    let full_proxy_active = crate::platform::http::is_full_proxy_active();
 
     rsx! {
         section { class: "max-w-6xl w-full mx-auto px-3 sm:px-5 py-5 space-y-5",
@@ -1316,12 +1326,14 @@ fn TripBoardsBrowser() -> Element {
                             to: crate::route_paths::pinboard_detail(&board.naddr),
                             class: "group rounded-2xl border border-border/60 bg-card shadow-xs overflow-hidden hover:border-blue-500/40 hover:shadow-md transition flex flex-col",
                             div { class: "relative h-36 bg-muted overflow-hidden",
-                                if let Some(ref img) = board.image {
-                                    img {
-                                        src: "{img}",
-                                        alt: "{board.title}",
-                                        class: "w-full h-full object-cover group-hover:scale-105 transition-transform duration-300",
-                                        loading: "lazy",
+                                if let Some(img) = trip_board_cover_url(board.image.as_deref(), full_proxy_active) {
+                                    ResilientImage {
+                                        url: img.to_string(),
+                                        alt: board.title.clone(),
+                                        class: "w-full h-full object-cover group-hover:scale-105 transition-transform duration-300".to_string(),
+                                        container_class: "w-full h-full".to_string(),
+                                        reserve_aspect: false,
+                                        loading: "lazy".to_string(),
                                     }
                                 } else {
                                     div { class: "w-full h-full bg-gradient-to-br from-blue-500/15 via-muted to-emerald-500/15 flex items-center justify-center",
@@ -1976,6 +1988,48 @@ fn CommunityRanking() -> Element {
                     }
                 },
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::trip_board_cover_url;
+
+    #[test]
+    fn trip_board_cover_url_blocks_full_proxy_and_unsafe_urls() {
+        assert_eq!(
+            trip_board_cover_url(Some("https://cdn.example.com/trip.jpg"), false),
+            Some("https://cdn.example.com/trip.jpg")
+        );
+        assert_eq!(
+            trip_board_cover_url(Some("  https://cdn.example.com/trip.jpg  "), false),
+            Some("https://cdn.example.com/trip.jpg")
+        );
+        assert_eq!(
+            trip_board_cover_url(Some("https://cdn.example.com/trip.jpg"), true),
+            None
+        );
+        assert_eq!(trip_board_cover_url(None, false), None);
+
+        for rejected in [
+            "http://cdn.example.com/trip.jpg",
+            "file:///etc/passwd",
+            "data:image/svg+xml,<svg/>",
+            "javascript:alert(1)",
+            "blob:https://cdn.example.com/uuid",
+            "https://localhost/trip.jpg",
+            "https://127.0.0.1/trip.jpg",
+            "https://[::1]/trip.jpg",
+            "https://192.168.1.5/trip.jpg",
+            "https://user:pass@cdn.example.com/trip.jpg",
+            "",
+        ] {
+            assert_eq!(
+                trip_board_cover_url(Some(rejected), false),
+                None,
+                "{rejected} must be rejected"
+            );
         }
     }
 }

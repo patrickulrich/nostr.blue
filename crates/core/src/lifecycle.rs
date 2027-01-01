@@ -544,6 +544,7 @@ pub struct AudioTrackRequest {
     pub source_label: Option<String>,
     pub source: AudioSourceMeta,
     pub is_podcast: bool,
+    pub stop_at_end: bool,
 }
 
 /// Reactive field-granular snapshot of global audio playback mirrored by
@@ -884,6 +885,116 @@ pub fn register_cashu_ecash_port(port: Arc<dyn CashuEcashPort>) {
 
 pub fn cashu_ecash_port() -> Option<Arc<dyn CashuEcashPort>> {
     CASHU_ECASH_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Summary returned by [`BtcOnChainPort::preview_onchain_send`] for `PreSendReviewModal`
+/// and `FEE_ABOVE_PREVIEW` fee-spike verification inside `ZapModal`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BtcOnChainSendPreview {
+    pub plan_id: String,
+    pub mode: crate::stores::ui::settings_store::OnchainBtcWalletMode,
+    pub total_input_sats: u64,
+    pub recipient_total_sats: u64,
+    pub change_sats: u64,
+    pub fee_sats: u64,
+    pub vbytes: u64,
+    pub effective_fee_rate: f64,
+    pub absorbed_dust_sats: u64,
+    pub uses_silent_payment: bool,
+    pub unsigned_psbt_base64: Option<String>,
+}
+
+/// Outcome returned by [`BtcOnChainPort::execute_onchain_send`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BtcOnChainSendOutcome {
+    pub txid: String,
+    pub ambiguous: bool,
+    pub fee_sats: u64,
+    pub recipient_total_sats: u64,
+    pub uses_silent_payment: bool,
+}
+
+/// Live fee tier recommendations (sat/vB) from the configured Esplora endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BtcFeeTiers {
+    pub slow_sat_vb: f64,
+    pub normal_sat_vb: f64,
+    pub fast_sat_vb: f64,
+}
+
+impl Default for BtcFeeTiers {
+    fn default() -> Self {
+        Self {
+            slow_sat_vb: 2.0,
+            normal_sat_vb: 6.0,
+            fast_sat_vb: 15.0,
+        }
+    }
+}
+
+/// Minimal Bitcoin L1 On-Chain wallet port implemented by `crates/wallets-ui`
+/// (strictly excluded from `playstore` & `main.wasm`) so `ZapModal` can preview
+/// and execute Funding Key SegWit (default) or NIP-BC Taproot on-chain zaps
+/// without statically linking `nostrblue-wallets-ui` or `nostrblue-btc`.
+pub trait BtcOnChainPort: Send + Sync {
+    fn balances(&self) -> (Option<u64>, Option<u64>);
+    fn active_mode(&self) -> crate::stores::ui::settings_store::OnchainBtcWalletMode;
+    fn fetch_fee_tiers(&self) -> LocalBoxFuture<'static, Result<BtcFeeTiers, String>>;
+    fn preview_onchain_send(
+        &self,
+        mode: crate::stores::ui::settings_store::OnchainBtcWalletMode,
+        outputs: Vec<(String, u64)>,
+        fee_rate_sat_vb: f64,
+    ) -> LocalBoxFuture<'static, Result<BtcOnChainSendPreview, String>>;
+    fn execute_onchain_send(
+        &self,
+        mode: crate::stores::ui::settings_store::OnchainBtcWalletMode,
+        outputs: Vec<(String, u64)>,
+        fee_rate_sat_vb: f64,
+        approved_max_fee_sats: u64,
+    ) -> LocalBoxFuture<'static, Result<BtcOnChainSendOutcome, String>>;
+}
+
+static BTC_ONCHAIN_PORT: LazyLock<Mutex<Option<Arc<dyn BtcOnChainPort>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_btc_onchain_port(port: Arc<dyn BtcOnChainPort>) {
+    *BTC_ONCHAIN_PORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(port);
+}
+
+pub fn btc_onchain_port() -> Option<Arc<dyn BtcOnChainPort>> {
+    BTC_ONCHAIN_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Minimal Cashu NUT-25 plain BOLT12 `NonZap` payment port implemented by
+/// `crates/wallets-ui` so `ZapModal` can pay `lno1…` offers via Cashu without
+/// statically importing `crates/wallets-ui` into `main.wasm`.
+pub trait CashuBolt12PayPort: Send + Sync {
+    fn has_spendable_balance(&self) -> bool;
+    fn pay_bolt12_non_zap(
+        &self,
+        offer: String,
+        amount_msat: Option<u64>,
+    ) -> LocalBoxFuture<'static, Result<(Option<String>, u64), String>>;
+}
+
+static CASHU_BOLT12_PAY_PORT: LazyLock<Mutex<Option<Arc<dyn CashuBolt12PayPort>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_cashu_bolt12_pay_port(port: Arc<dyn CashuBolt12PayPort>) {
+    *CASHU_BOLT12_PAY_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(port);
+}
+
+pub fn cashu_bolt12_pay_port() -> Option<Arc<dyn CashuBolt12PayPort>> {
+    CASHU_BOLT12_PAY_PORT
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
@@ -1346,6 +1457,7 @@ pub trait MostroHostPort: Send + Sync {
         _external_sigs: Vec<(String, String)>,
         _trade_secret_hex: String,
         _mint_url_hint: Option<String>,
+        _expected_sats: Option<u64>,
     ) -> LocalBoxFuture<'static, Result<u64, String>> {
         Box::pin(async {
             Err("Built-in Cashu wallet is disabled in this build. Copy the token and signatures to sweep with an external Cashu wallet.".to_string())
@@ -2157,6 +2269,11 @@ pub static MOSTRO_HAS_BLOCKERS: GlobalSignal<bool> = Signal::global(|| false);
 /// mount `NestMiniBar` / `NestSessionHost` lazily without statically linking
 /// `nests` / `services::nests_audio` into `main.wasm`).
 pub static NEST_ROOM_ACTIVE: GlobalSignal<bool> = Signal::global(|| false);
+
+/// Whether a WebRTC NIP-AC audio/video call is currently ringing, connecting,
+/// or connected so `Layout` only lazy-loads `ActiveCallOverlay` inside the
+/// `marmot` split chunk when a call is active (0 KB in `main.wasm` when idle).
+pub static CALL_OVERLAY_ACTIVE: GlobalSignal<bool> = Signal::global(|| false);
 
 /// Optional dismiss-topmost-overlay hook registered by `chunk:mostro`.
 pub type BoolUnitHook = fn() -> bool;

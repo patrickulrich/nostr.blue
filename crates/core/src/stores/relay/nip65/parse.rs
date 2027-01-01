@@ -295,6 +295,7 @@ pub fn load_broadcast_relays() -> Vec<String> {
 /// Save local relays to browser LocalStorage (web-only)
 #[cfg(feature = "web")]
 pub fn save_local_relays(relays: &[String]) {
+    crate::services::admission_policy::set_local_relays_mirror(relays);
     if let Err(e) = storage::set(LOCAL_RELAYS_KEY, &relays) {
         log::error!("Failed to save local relays: {}", e);
     }
@@ -307,6 +308,7 @@ pub fn save_broadcast_relays(relays: &[String]) -> Result<(), String> {
 }
 #[cfg(feature = "native")]
 pub fn save_local_relays(relays: &[String]) {
+    crate::services::admission_policy::set_local_relays_mirror(relays);
     let Some(config_dir) = crate::platform::storage::config_dir().map(|p| p.join("nostr_blue"))
     else {
         log::error!("Could not determine config directory for local relays");

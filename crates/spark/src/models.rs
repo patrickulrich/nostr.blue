@@ -705,3 +705,92 @@ pub struct SparkCheckRecoverFundsResult {
     pub recovery: SparkRecoverFundsResult,
     pub verdict: SparkRecoveryVerdict,
 }
+
+const CLAIM_DEFERRED_PREFIX: &str = "Claim deferred: required fee (";
+const CLAIM_DEFERRED_MID: &str = " sats) exceeds ceiling (";
+const CLAIM_DEFERRED_SUFFIX: &str = " sats)";
+
+/// Format the canonical error message when a deposit claim is deferred because the
+/// required fee exceeds the approved ceiling.
+pub fn format_claim_deferred_max_fee(required_fee_sats: u64, max_fee_sats: u64) -> String {
+    format!(
+        "{CLAIM_DEFERRED_PREFIX}{required_fee_sats}{CLAIM_DEFERRED_MID}{max_fee_sats}{CLAIM_DEFERRED_SUFFIX}"
+    )
+}
+
+/// Parse `(required_fee_sats, max_fee_sats)` from a deferred-claim max-fee error string
+/// (with or without a `"Spark SDK error: "` wrapper prefix).
+pub fn parse_claim_deferred_max_fee(msg: &str) -> Option<(u64, u64)> {
+    let trimmed = msg.trim();
+    let body = trimmed
+        .strip_prefix("Spark SDK error:")
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    let rest = body.strip_prefix(CLAIM_DEFERRED_PREFIX)?;
+    let (req_str, tail) = rest.split_once(CLAIM_DEFERRED_MID)?;
+    let max_str = tail.strip_suffix(CLAIM_DEFERRED_SUFFIX)?;
+    let required_fee_sats = req_str.parse::<u64>().ok()?;
+    let max_fee_sats = max_str.parse::<u64>().ok()?;
+    Some((required_fee_sats, max_fee_sats))
+}
+
+/// Resolve the outcome of `claim_deposit` when the user explicitly chose Standard Claim
+/// (`ClaimPath::Mature`) on an immature deposit with a fee ceiling strictly below the
+/// Early Claim fee.
+///
+/// The underlying SDK persists `approved_cap_sats` on the deposit row before attempting
+/// early claim, which then defers with `MaxFeeExceeded` when `required_fee > approved_cap`.
+/// That expected deferral is converted into a clear informational confirmation message,
+/// while all genuine failures remain `Err`.
+pub fn resolve_maturity_cap_claim_result(
+    result: Result<String, String>,
+    approved_cap_sats: u64,
+    confirmations_required: u32,
+) -> Result<String, String> {
+    match result {
+        Ok(msg) => Ok(msg),
+        Err(err) => {
+            if let Some((required_fee_sats, max_fee_sats)) = parse_claim_deferred_max_fee(&err)
+                && max_fee_sats == approved_cap_sats
+                && required_fee_sats > approved_cap_sats
+            {
+                Ok(format!(
+                    "Saved {approved_cap_sats} sats fee ceiling — deposit will auto-claim at {confirmations_required} confirmations."
+                ))
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferred_max_fee_format_parse_and_maturity_resolution_roundtrip() {
+        let raw = format_claim_deferred_max_fee(2_500, 600);
+        assert_eq!(parse_claim_deferred_max_fee(&raw), Some((2_500, 600)));
+
+        let wrapped = crate::SparkError::Sdk(raw.clone()).to_string();
+        assert_eq!(parse_claim_deferred_max_fee(&wrapped), Some((2_500, 600)));
+        assert_eq!(parse_claim_deferred_max_fee("Early claim declined: busy"), None);
+
+        let ok_notice = resolve_maturity_cap_claim_result(Err(wrapped), 600, 3)
+            .expect("maturity deferral below early fee should become informational Ok");
+        assert!(ok_notice.contains("Saved 600 sats fee ceiling"));
+        assert!(ok_notice.contains("3 confirmations"));
+
+        // Unrelated errors or mismatched ceiling stay Err.
+        assert!(resolve_maturity_cap_claim_result(Err("network timeout".into()), 600, 3).is_err());
+        assert!(
+            resolve_maturity_cap_claim_result(
+                Err(format_claim_deferred_max_fee(2_500, 500)),
+                600,
+                3
+            )
+            .is_err()
+        );
+    }
+}

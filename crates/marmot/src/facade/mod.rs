@@ -28,10 +28,14 @@ use cgka_engine::account_identity_proof::{
 use cgka_engine::engine::{Ciphersuite, Engine, EngineBuilder, OsEntropy, SystemWallClock};
 use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::group_lifecycle::PreparedFoundingCreate;
+use cgka_engine::reinit::PreparedReInitPhase2;
 use cgka_engine::key_package::{durably_owned_key_packages_with_validity, key_package_metadata};
 use cgka_engine::private_key_packages::{
     PrivateKeyPackageHandOff, PrivateKeyPackageRequest, SiblingWelcome, partition_hand_off_batches,
     validate_received_private_key_package_for_ciphersuite,
+};
+use cgka_engine::push_v2::{
+    GroupPushV2Context, PushRecordV2VerificationInput, SignedPushRecordV2, VerifiedPushRecordV2,
 };
 use cgka_engine::ratchet_tree_blob::{RatchetTreeBlobKey, decrypt_and_verify_ratchet_tree_blob};
 use cgka_engine::{RatchetTreeFetchInspection, is_post_quantum_ciphersuite_id};
@@ -94,6 +98,9 @@ use cgka_traits::transport_adapter::{
 };
 use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
 use cgka_traits::welcome::SiblingWelcomeJoin;
+use cgka_traits::push_notifications::{
+    PUSH_NOTIFICATIONS_V2_CAPABILITY, PUSH_NOTIFICATIONS_V2_FEATURE, PushSignedRecordV2Payload,
+};
 use cgka_traits::{
     RATCHET_TREE_REFERENCE_CAPABILITY, RATCHET_TREE_REFERENCE_FEATURE, WallClock,
 };
@@ -157,6 +164,31 @@ const ACCOUNT_IDENTITY_PROOF_V2_FEATURE: Feature = Feature("account-identity-pro
 const ACCOUNT_IDENTITY_PROOF_V3_FEATURE: Feature = Feature("account-identity-proof-v3");
 const KEY_PACKAGE_CLIENT_NAME: &str = "nostr.blue";
 const DEVICE_LINK_WELCOME_WINDOW_SECS: u64 = 10 * 60;
+/// Clock-skew grace added to `RatchetTreeReference::available_until` deadlines,
+/// matching MDK `RatchetTreeFetchBudgets::default().clock_skew_secs`.
+pub(super) const RATCHET_TREE_DEADLINE_CLOCK_SKEW_SECS: u64 = 300;
+
+pub(super) fn is_ratchet_tree_deadline_expired(available_until: u64, now_secs: u64) -> bool {
+    now_secs > available_until.saturating_add(RATCHET_TREE_DEADLINE_CLOCK_SKEW_SECS)
+}
+
+pub(super) fn is_permanent_welcome_rejection(err: &EngineError) -> bool {
+    matches!(
+        err,
+        EngineError::InvalidWelcome
+            | EngineError::WelcomeNotAddressedToThisDevice
+            | EngineError::MissingWelcomeKeyPackage
+            | EngineError::WelcomeAuthorBlocked
+            | EngineError::UnsupportedCiphersuite { .. }
+            | EngineError::InvalidAccountIdentityProof(_)
+            | EngineError::InvalidCredentialIdentity(_)
+            | EngineError::UnexpectedDeviceGroupWelcome
+            | EngineError::SiblingWelcomePredatesForget
+            | EngineError::ReInitPredecessorMismatch
+            | EngineError::ReInitLeafMismatch
+            | EngineError::ReInitAuthorizationFailed(_)
+    )
+}
 
 pub type PairingStepOutcome = (
     Option<MarmotPairingStatus>,
@@ -236,7 +268,7 @@ fn extract_relays_from_rumor_json(rumor_json: &str) -> Vec<String> {
     relays
 }
 
-fn app_feature_registry() -> FeatureRegistry {
+pub(crate) fn app_feature_registry() -> FeatureRegistry {
     let mut registry = FeatureRegistry::new();
     registry.register(
         Feature("self-remove"),
@@ -252,6 +284,14 @@ fn app_feature_registry() -> FeatureRegistry {
             requires: RATCHET_TREE_REFERENCE_CAPABILITY,
             level: RequirementLevel::Optional,
             description: "external ratchet-tree reference receive support",
+        },
+    );
+    registry.register(
+        PUSH_NOTIFICATIONS_V2_FEATURE,
+        CapabilityRequirement {
+            requires: PUSH_NOTIFICATIONS_V2_CAPABILITY,
+            level: RequirementLevel::Optional,
+            description: "MIP-05 marmot-push-v2 (0xF2E3) per-leaf push notification capability",
         },
     );
     registry.register(
@@ -275,8 +315,8 @@ fn app_feature_registry() -> FeatureRegistry {
 
 fn supported_app_component_ids() -> Vec<u16> {
     // Only advertise components whose rules and runtime handlers this client
-    // implements. Unimplemented optional components (such as 0x8006, QUIC,
-    // PushV2) remain withheld.
+    // implements. Unimplemented optional components (such as 0x8006, QUIC)
+    // remain withheld.
     let mut ids: BTreeSet<u16> = default_group_components();
     for extra in [
         GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
@@ -589,6 +629,7 @@ pub struct MdkAccountSession {
     primary_kp_slot: [u8; 32],
     pending_ratchet_tree_welcomes: HashMap<String, PendingRatchetTreeWelcome>,
     prepared_founding_creates: HashMap<String, PreparedFoundingCreate<MarmotEngineStorage>>,
+    prepared_reinit_phase2: HashMap<String, PreparedReInitPhase2<MarmotEngineStorage>>,
     commit_timestamps: HashMap<Vec<u8>, u64>,
     last_group_activity_secs: HashMap<Vec<u8>, u64>,
     pairing_new: Option<NewDevicePairing>,
@@ -614,12 +655,17 @@ impl MdkAccountSession {
         &self.storage
     }
 
+    pub(super) fn effective_now_secs(&self) -> u64 {
+        self.last_known_now_secs.max(SystemWallClock.now().0)
+    }
+
     /// True when in-memory staged MLS operations (`PreparedFoundingCreate`,
-    /// staged external-tree invite Welcomes, or any live group in
-    /// `EpochState::PendingPublish`) cannot be safely discarded by a
-    /// cross-tab partition reload.
+    /// `PreparedReInitPhase2`, staged external-tree invite Welcomes, or any
+    /// live group in `EpochState::PendingPublish`) cannot be safely discarded
+    /// by a cross-tab partition reload.
     pub fn has_blocking_staged_state(&self) -> bool {
         if !self.prepared_founding_creates.is_empty()
+            || !self.prepared_reinit_phase2.is_empty()
             || self.storage.has_staged_external_invite_welcomes()
         {
             return true;
@@ -654,7 +700,9 @@ impl MdkAccountSession {
                     .to_string(),
             );
         }
-        let (mut fresh, init_res) = Self::init(&self.pubkey_hex, loaded, now_secs)?;
+        let min_export_seq = self.storage.current_export_seq();
+        let (mut fresh, init_res) =
+            Self::init_with_min_export_seq(&self.pubkey_hex, loaded, now_secs, min_export_seq)?;
         if self.engine.is_some() && !init_res.ready {
             return Err(
                 "Reloaded Marmot partitions are missing account identity proofs; keeping live session"
@@ -716,13 +764,23 @@ impl MdkAccountSession {
         loaded: &LoadedMarmotPartitions,
         now_secs: u64,
     ) -> Result<(Self, MarmotInitResult), String> {
+        Self::init_with_min_export_seq(pubkey_hex, loaded, now_secs, 0)
+    }
+
+    fn init_with_min_export_seq(
+        pubkey_hex: &str,
+        loaded: &LoadedMarmotPartitions,
+        now_secs: u64,
+        min_export_seq: u64,
+    ) -> Result<(Self, MarmotInitResult), String> {
         let normalized_pk = pubkey_hex.trim().to_ascii_lowercase();
         let pk_bytes = parse_hex_32("pubkey_hex", &normalized_pk)?;
         let pubkey = PublicKey::from_slice(&pk_bytes)
             .map_err(|e| format!("invalid account pubkey: {e}"))?;
 
-        let storage = MarmotEngineStorage::from_loaded_partitions(loaded)
-            .map_err(|e| format!("failed to restore Marmot partitions: {e}"))?;
+        let storage =
+            MarmotEngineStorage::from_loaded_partitions_with_seq(loaded, min_export_seq)
+                .map_err(|e| format!("failed to restore Marmot partitions: {e}"))?;
         let ml_dsa_seed = storage
             .get_or_create_ml_dsa_seed()
             .map_err(|e| format!("failed to initialize ML-DSA-44 seed: {e}"))?;
@@ -739,6 +797,7 @@ impl MdkAccountSession {
             primary_kp_slot,
             pending_ratchet_tree_welcomes: HashMap::new(),
             prepared_founding_creates: HashMap::new(),
+            prepared_reinit_phase2: HashMap::new(),
             commit_timestamps: HashMap::new(),
             last_group_activity_secs: HashMap::new(),
             pairing_new: None,
@@ -1272,12 +1331,19 @@ impl MdkAccountSession {
     }
 
     pub fn list_pending_welcomes(&self) -> Vec<MarmotPendingWelcomeInfo> {
+        let now_secs = self.effective_now_secs();
         let mut out = Vec::new();
         for pw in self.pending_ratchet_tree_welcomes.values() {
+            if is_ratchet_tree_deadline_expired(pw.reference.available_until, now_secs) {
+                continue;
+            }
             out.push(pw.info.clone());
         }
         if let Ok(persisted_rt) = self.storage.list_pending_ratchet_tree_welcomes() {
             for entry in persisted_rt {
+                if is_ratchet_tree_deadline_expired(entry.reference.available_until, now_secs) {
+                    continue;
+                }
                 if !out
                     .iter()
                     .any(|existing| existing.welcome_id_hex == entry.info.welcome_id_hex)
@@ -1377,20 +1443,14 @@ impl MdkAccountSession {
     }
 
 
-    pub(super) fn drain_effects(&mut self, now_secs: u64) -> Result<MarmotDrainedEffects, String> {
-        let (events, auto_publishes_raw, auto_proposals_raw, pending_conv) = {
-            let engine = self.engine_mut()?;
-            (
-                engine.drain_events(),
-                engine.drain_auto_publish(),
-                engine.drain_auto_proposals(),
-                engine.drain_pending_convergence_groups(),
-            )
-        };
-
-        let mut effects = MarmotDrainedEffects::default();
-        let mut worker_ack_ids: Vec<MessageId> = Vec::new();
-        let mut pq_scans: Vec<(GroupId, bool)> = Vec::new();
+    pub(super) fn project_group_events(
+        &mut self,
+        events: Vec<GroupEvent>,
+        now_secs: u64,
+        effects: &mut MarmotDrainedEffects,
+        worker_ack_ids: &mut Vec<MessageId>,
+        pq_scans: &mut Vec<(GroupId, bool)>,
+    ) {
         let mut note_pq_scan = |gid: &GroupId, is_join: bool| {
             if let Some((_, existing_join)) = pq_scans.iter_mut().find(|(g, _)| g == gid) {
                 if is_join {
@@ -1472,7 +1532,7 @@ impl MdkAccountSession {
                                     inner_kind,
                                     &app_ev,
                                     now_secs,
-                                    &mut effects,
+                                    effects,
                                 )
                             } else {
                                 true
@@ -1534,6 +1594,7 @@ impl MdkAccountSession {
                     origin_commit_id,
                 } => {
                     effects.epoch_or_state_changed = true;
+                    note_pq_scan(&group_id, false);
                     if let Ok(mat) =
                         group_system_event_material(&group_id, epoch.0, actor.as_ref(), &change)
                     {
@@ -1584,6 +1645,7 @@ impl MdkAccountSession {
                     invalidated_commit_id,
                     ..
                 } => {
+                    note_pq_scan(&group_id, false);
                     effects.system_invalidations.push(MarmotSystemRowInvalidation {
                         mls_group_id_hex: hex::encode(group_id.as_slice()),
                         commit_id_hex: hex::encode(invalidated_commit_id.as_slice()),
@@ -1595,6 +1657,7 @@ impl MdkAccountSession {
                     revalidated_commit_id,
                     ..
                 } => {
+                    note_pq_scan(&group_id, false);
                     effects.system_invalidations.push(MarmotSystemRowInvalidation {
                         mls_group_id_hex: hex::encode(group_id.as_slice()),
                         commit_id_hex: hex::encode(revalidated_commit_id.as_slice()),
@@ -1609,8 +1672,13 @@ impl MdkAccountSession {
                     forwarded,
                 } => {
                     effects.epoch_or_state_changed = true;
+                    // Activate any freshly joined `0x800e` device group BEFORE
+                    // `flush_owed_sibling_welcomes` runs at the end of `drain_effects`.
+                    self.activate_joined_device_group_if_needed(&group_id);
                     let gid_hex = hex::encode(group_id.as_slice());
-                    effects.joined_group_ids.push(gid_hex.clone());
+                    if !effects.joined_group_ids.contains(&gid_hex) {
+                        effects.joined_group_ids.push(gid_hex.clone());
+                    }
                     let welcome_id_hex = hex::encode(via_welcome.as_slice());
                     if !effects.pending_app_event_ids.contains(&welcome_id_hex) {
                         effects.pending_app_event_ids.push(welcome_id_hex.clone());
@@ -1631,6 +1699,20 @@ impl MdkAccountSession {
                                 .app_components
                                 .contains(DEVICE_ROSTER_COMPONENT_ID)
                         });
+                    // Enforce `0x8011` PQ key pinning BEFORE clearing `pending_confirmation`
+                    // on `explicitly_confirmed`, `ReInitAutoAccepted`, or `inherited_accepted`.
+                    let has_pq_conflict = if is_device_group {
+                        false
+                    } else {
+                        match self.peer_pq_leaves(&group_id) {
+                            Ok(leaves) => self
+                                .storage
+                                .pq_key_conflicts_for_leaves(&leaves)
+                                .map(|c| !c.is_empty())
+                                .unwrap_or(true),
+                            Err(_) => true,
+                        }
+                    };
                     let inherited_accepted = forwarded.confirmed
                         || self
                             .storage
@@ -1644,6 +1726,12 @@ impl MdkAccountSession {
                             == Some(true);
                     let projection = if is_device_group {
                         crate::mdk_storage::partitions::GroupConfirmationProjection::Accepted
+                    } else if has_pq_conflict {
+                        crate::mdk_storage::partitions::GroupConfirmationProjection::Welcome {
+                            explicitly_confirmed: false,
+                            via_welcome_message_id_hex: welcome_id_hex,
+                            welcomer_account_id_hex: welcomer_hex,
+                        }
                     } else if explicitly_confirmed {
                         crate::mdk_storage::partitions::GroupConfirmationProjection::Welcome {
                             explicitly_confirmed: true,
@@ -1664,20 +1752,19 @@ impl MdkAccountSession {
                             welcomer_account_id_hex: welcomer_hex,
                         }
                     };
-                    if let Ok(should_unarchive) = self
-                        .storage
-                        .apply_group_confirmation(&group_id, projection)
-                        && should_unarchive
+                    let record_gen_decision = explicitly_confirmed && !has_pq_conflict;
+                    if let Ok(should_unarchive) = self.storage.with_transaction(|tx| {
+                        let unarchive = tx.apply_group_confirmation(&group_id, projection)?;
+                        if record_gen_decision
+                            && let Some(adm) = tx.invitation_admission(&group_id)?
+                        {
+                            tx.set_invitation_generation_decision(adm.generation, true)?;
+                        }
+                        Ok::<bool, StorageError>(unarchive)
+                    }) && should_unarchive
                         && !effects.unarchive_group_ids.contains(&gid_hex)
                     {
                         effects.unarchive_group_ids.push(gid_hex);
-                    }
-                    if explicitly_confirmed
-                        && let Ok(Some(adm)) = self.storage.invitation_admission(&group_id)
-                    {
-                        let _ = self
-                            .storage
-                            .set_invitation_generation_decision(adm.generation, true);
                     }
                     note_pq_scan(&group_id, true);
                 }
@@ -1700,6 +1787,7 @@ impl MdkAccountSession {
                 }
                 GroupEvent::GroupUnrecoverable { group_id } => {
                     effects.epoch_or_state_changed = true;
+                    note_pq_scan(&group_id, false);
                     let gid_hex = hex::encode(group_id.as_slice());
                     if !effects.unrecoverable_group_ids.contains(&gid_hex) {
                         effects.unrecoverable_group_ids.push(gid_hex.clone());
@@ -1764,15 +1852,16 @@ impl MdkAccountSession {
                 GroupEvent::GroupCreated { group_id } => {
                     effects.epoch_or_state_changed = true;
                     note_pq_scan(&group_id, false);
-                    let _ = self.storage.apply_group_confirmation(
-                        &group_id,
-                        crate::mdk_storage::partitions::GroupConfirmationProjection::Accepted,
-                    );
-                    if let Ok(Some(adm)) = self.storage.invitation_admission(&group_id) {
-                        let _ = self
-                            .storage
-                            .set_invitation_generation_decision(adm.generation, true);
-                    }
+                    let _ = self.storage.with_transaction(|tx| {
+                        tx.apply_group_confirmation(
+                            &group_id,
+                            crate::mdk_storage::partitions::GroupConfirmationProjection::Accepted,
+                        )?;
+                        if let Some(adm) = tx.invitation_admission(&group_id)? {
+                            tx.set_invitation_generation_decision(adm.generation, true)?;
+                        }
+                        Ok::<(), StorageError>(())
+                    });
                 }
                 GroupEvent::EpochChanged { group_id, .. }
                 | GroupEvent::CommitRolledBack { group_id, .. }
@@ -1832,6 +1921,29 @@ impl MdkAccountSession {
                 }
             }
         }
+    }
+
+    pub(super) fn drain_effects(&mut self, now_secs: u64) -> Result<MarmotDrainedEffects, String> {
+        let (events, auto_publishes_raw, auto_proposals_raw, pending_conv) = {
+            let engine = self.engine_mut()?;
+            (
+                engine.drain_events(),
+                engine.drain_auto_publish(),
+                engine.drain_auto_proposals(),
+                engine.drain_pending_convergence_groups(),
+            )
+        };
+
+        let mut effects = MarmotDrainedEffects::default();
+        let mut worker_ack_ids: Vec<MessageId> = Vec::new();
+        let mut pq_scans: Vec<(GroupId, bool)> = Vec::new();
+        self.project_group_events(
+            events,
+            now_secs,
+            &mut effects,
+            &mut worker_ack_ids,
+            &mut pq_scans,
+        );
 
         for ap in auto_publishes_raw {
             if let Ok(commit_event) = transport_message_to_nostr_event(&ap.msg) {
@@ -1889,18 +2001,25 @@ impl MdkAccountSession {
             .map(|gid| hex::encode(gid.as_slice()))
             .collect();
 
-        if !worker_ack_ids.is_empty() {
-            let _ = self
-                .storage
-                .delete_pending_application_events(&worker_ack_ids);
-        }
-
-        // Pre-compromise `0x8011` peer PQ identity key pinning scan for all
-        // groups joined, created, or changed in this batch (and forget terminal ones).
-        for (scan_gid, is_join) in pq_scans {
-            if self.scan_peer_pq_keys_for_group(&scan_gid, is_join, now_secs) {
-                effects.peer_pq_key_alerts_changed = true;
-            }
+        // Persist acks and pre-compromise `0x8011` peer PQ key scans atomically
+        // within one storage transaction so partial projection never persists.
+        let pq_changed = self
+            .storage
+            .with_transaction(|tx| -> Result<bool, StorageError> {
+                if !worker_ack_ids.is_empty() {
+                    tx.delete_pending_application_events(&worker_ack_ids)?;
+                }
+                let mut alerts_changed = false;
+                for (scan_gid, is_join) in &pq_scans {
+                    if self.scan_peer_pq_keys_for_group(scan_gid, *is_join, now_secs) {
+                        alerts_changed = true;
+                    }
+                }
+                Ok(alerts_changed)
+            })
+            .unwrap_or(false);
+        if pq_changed {
+            effects.peer_pq_key_alerts_changed = true;
         }
 
         // If any chat group transitioned to removed or unrecoverable, retry
@@ -1927,6 +2046,84 @@ impl MdkAccountSession {
         }
 
         Ok(effects)
+    }
+
+    // -----------------------------------------------------------------------
+    // MIP-05 marmot-push-v2 MLS leaf signing, verification & group policy
+    // -----------------------------------------------------------------------
+
+    /// Read canonical ratchet-tree push-v2 context (`is_pq_ciphersuite`,
+    /// `requires_account_identity_proof_v3`, `0x8013` leaf instances, `0xF2E3`
+    /// leaf advertisement) for a live group.
+    pub fn group_push_v2_context(
+        &self,
+        mls_group_id_hex: &str,
+    ) -> Result<GroupPushV2Context, String> {
+        let gid = parse_group_id(mls_group_id_hex)?;
+        self.engine()?
+            .group_push_v2_context(&gid)
+            .map_err(|e| format!("group_push_v2_context failed: {e}"))
+    }
+
+    /// Check whether MIP-05 push token gossip (`447–449`) is permitted for this
+    /// group. Refuses groups awaiting invitation acceptance (`pending_confirmation`),
+    /// disbanded groups, or removed groups.
+    pub fn can_gossip_push_tokens_for_group(&self, mls_group_id_hex: &str) -> Result<bool, String> {
+        let gid = parse_group_id(mls_group_id_hex)?;
+        let group = self
+            .storage
+            .get_group(&gid)
+            .map_err(|e| format!("unknown group: {e}"))?;
+        let conf = self.storage.get_group_confirmation(&gid);
+        Ok(crate::push_v2::ensure_gossip_allowed_for_group(
+            conf.pending_confirmation,
+            group.disbanded.is_some(),
+            group.removed,
+        )
+        .is_ok())
+    }
+
+    /// Sign a `PushSignedRecordV2` using the active own MLS leaf signature key
+    /// via RFC 9420 §5.1.2 `SignWithLabel("MarmotPushRecordV2", ...)` (zero
+    /// Nostr signer prompts). Refuses while `pending_confirmation` is active.
+    pub fn sign_push_record_v2(
+        &self,
+        mls_group_id_hex: &str,
+        platform: u8,
+        server_pubkey_hex: &str,
+        token_fingerprint: [u8; 12],
+        owner_ts: u64,
+        payload: PushSignedRecordV2Payload<'_>,
+    ) -> Result<SignedPushRecordV2, String> {
+        let gid = parse_group_id(mls_group_id_hex)?;
+        let group = self
+            .storage
+            .get_group(&gid)
+            .map_err(|e| format!("unknown group: {e}"))?;
+        let conf = self.storage.get_group_confirmation(&gid);
+        crate::push_v2::ensure_gossip_allowed_for_group(
+            conf.pending_confirmation,
+            group.disbanded.is_some(),
+            group.removed,
+        )?;
+        let server_pubkey = parse_hex_32("server_pubkey_hex", server_pubkey_hex)?;
+        self.engine()?
+            .sign_push_record_v2(&gid, platform, server_pubkey, token_fingerprint, owner_ts, payload)
+            .map_err(|e| format!("Engine::sign_push_record_v2 failed: {e}"))
+    }
+
+    /// Verify an inbound `marmot-push-v2` record signature against the group's
+    /// current canonical ratchet tree and `LeafNode[0x8013]`.
+    pub fn verify_push_record_v2(
+        &self,
+        mls_group_id_hex: &str,
+        input: &PushRecordV2VerificationInput<'_>,
+        signature: &[u8],
+    ) -> Result<Option<VerifiedPushRecordV2>, String> {
+        let gid = parse_group_id(mls_group_id_hex)?;
+        self.engine()?
+            .verify_push_record_v2(&gid, input, signature)
+            .map_err(|e| format!("Engine::verify_push_record_v2 failed: {e}"))
     }
 
 }

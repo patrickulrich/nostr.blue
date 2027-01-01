@@ -8,13 +8,21 @@ pub use nostrblue_core::stores::{
     subscription_coordinator, subscription_manager, sync_store, theme_store, ui, user_prefs,
     wallet_balance_cache, wot_store,
 };
-#[cfg(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "spark"))]
+#[cfg(any(
+    feature = "cashu",
+    feature = "scruple",
+    feature = "bch",
+    feature = "spark",
+    feature = "btc"
+))]
 pub use nostrblue_core::stores::clink_store;
 #[cfg(feature = "native")]
 pub use nostrblue_core::stores::ndb;
 
 #[cfg(feature = "bch")]
 pub mod bch;
+#[cfg(feature = "btc")]
+pub mod btc;
 #[cfg(feature = "cashu")]
 pub mod cashu;
 #[cfg(feature = "cashu")]

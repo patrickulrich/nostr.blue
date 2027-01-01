@@ -2,6 +2,7 @@
 //! and Restore Entry Point for `/scruplewallet`.
 
 use dioxus::prelude::*;
+use nostrblue_protocol::scruple_types::ScrupleCompartmentRef;
 
 use super::SubSeedImportModal;
 use crate::components::icons::{
@@ -19,6 +20,8 @@ pub fn ScrupleSetupCard(
     let auth = auth_store::AUTH_STATE.read();
     let status = SCRUPLE_WALLET.resolve().status().read().clone();
     let terms = *SCRUPLE_WALLET.resolve().terms_accepted().read();
+    let active_compartment = SCRUPLE_WALLET.resolve().active_compartment().read().clone();
+    let has_legacy_12w = onboarding::funds_mnemonic_word_count() == Some(12);
 
     let mut show_standalone = use_signal(|| false);
     let mut standalone_phrase = use_signal(String::new);
@@ -108,7 +111,11 @@ pub fn ScrupleSetupCard(
                             "24-Word Post-Quantum Funding Key Required"
                         }
                         p { class: "text-xs text-muted-foreground leading-relaxed",
-                            "Your account currently uses a legacy 12-word phrase. Scruple's post-quantum SQIsign & SIP-0002 key derivation requires 256-bit entropy (24 BIP-39 words)."
+                            if has_legacy_12w {
+                                "Your account currently uses a legacy 12-word phrase. Scruple's post-quantum SQIsign & SIP-0002 key derivation requires 256-bit entropy (24 BIP-39 words)."
+                            } else {
+                                "Scruple's post-quantum SQIsign & SIP-0002 key derivation requires a 24-word BIP-39 phrase. Create or import a key explicitly below — no seed phrase is ever generated silently."
+                            }
                         }
                     }
                 }
@@ -120,7 +127,11 @@ pub fn ScrupleSetupCard(
                                 "Recommended"
                             }
                             h3 { class: "text-sm font-semibold text-foreground",
-                                "Upgrade Unified Funding Key"
+                                if has_legacy_12w {
+                                    "Upgrade Unified Funding Key"
+                                } else {
+                                    "Set Up Unified 24-Word Funding Key"
+                                }
                             }
                             p { class: "text-xs text-muted-foreground leading-relaxed",
                                 "Use one 24-word phrase for Cashu, Scruple, and future wallets while preserving your existing identity."
@@ -133,7 +144,7 @@ pub fn ScrupleSetupCard(
                                 *onboarding::FUNDS_KEY_MODAL_OPEN.write() = true;
                             },
                             KeyIcon { class: "w-3.5 h-3.5".to_string() }
-                            "Upgrade to 24 Words"
+                            if has_legacy_12w { "Upgrade to 24 Words" } else { "Set Up 24-Word Key" }
                         }
                     }
 
@@ -146,7 +157,7 @@ pub fn ScrupleSetupCard(
                                 "Standalone 24-Word Scruple Phrase"
                             }
                             p { class: "text-xs text-muted-foreground leading-relaxed",
-                                "Keep your existing 12-word phrase for Cashu and generate or import a dedicated 24-word phrase for Scruple."
+                                "Keep your unified Funding Key unchanged and generate or import a dedicated device-local 24-word phrase for Scruple."
                             }
                         }
                         button {
@@ -220,6 +231,7 @@ pub fn ScrupleSetupCard(
                                     spawn(async move {
                                         match onboarding::store_standalone_scruple_mnemonic(&words) {
                                             Ok(()) => {
+                                                let _ = crate::platform::secure_storage::flush_web_vault().await;
                                                 if let Some(cb) = on_activated {
                                                     cb.call(());
                                                 }
@@ -260,16 +272,31 @@ pub fn ScrupleSetupCard(
                         p { class: "text-xs text-destructive break-words", "{err}" }
                     }
                 }
-                button {
-                    r#type: "button",
-                    class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 transition cursor-pointer",
-                    onclick: move |_| {
-                        spawn(async move {
-                            let _ = scruple::init_wallet().await;
-                        });
-                    },
-                    RefreshIcon { class: "w-3.5 h-3.5".to_string() }
-                    "Retry Initialization"
+                div { class: "flex flex-wrap items-center gap-2",
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 transition cursor-pointer",
+                        onclick: move |_| {
+                            spawn(async move {
+                                let _ = scruple::init_wallet().await;
+                            });
+                        },
+                        RefreshIcon { class: "w-3.5 h-3.5".to_string() }
+                        "Retry Initialization"
+                    }
+                    if active_compartment.is_sub_seed() {
+                        button {
+                            r#type: "button",
+                            class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-border bg-background hover:bg-accent text-foreground text-xs font-semibold transition cursor-pointer",
+                            onclick: move |_| {
+                                spawn(async move {
+                                    let _ = scruple::switch_compartment(ScrupleCompartmentRef::Root).await;
+                                });
+                            },
+                            KeyIcon { class: "w-3.5 h-3.5".to_string() }
+                            "Switch to Root"
+                        }
+                    }
                 }
             }
         },

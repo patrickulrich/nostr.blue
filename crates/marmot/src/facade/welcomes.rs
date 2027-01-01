@@ -433,16 +433,17 @@ impl MdkAccountSession {
             );
         }
         self.storage
-            .apply_group_confirmation(
-                &gid,
-                crate::mdk_storage::partitions::GroupConfirmationProjection::Accepted,
-            )
+            .with_transaction(|tx| {
+                tx.apply_group_confirmation(
+                    &gid,
+                    crate::mdk_storage::partitions::GroupConfirmationProjection::Accepted,
+                )?;
+                if let Some(adm) = tx.invitation_admission(&gid)? {
+                    tx.set_invitation_generation_decision(adm.generation, true)?;
+                }
+                Ok::<(), StorageError>(())
+            })
             .map_err(|e| format!("failed clearing pending_confirmation: {e}"))?;
-        if let Ok(Some(adm)) = self.storage.invitation_admission(&gid) {
-            let _ = self
-                .storage
-                .set_invitation_generation_decision(adm.generation, true);
-        }
         let effects = self.drain_effects(now)?;
         let summary = self.extract_group_summary(&gid)?;
         let groups = self.list_groups();
@@ -490,16 +491,17 @@ impl MdkAccountSession {
         let step_down_if_admin = is_admin && summary_before.admin_pubkeys.len() > 1;
 
         self.storage
-            .apply_group_confirmation(
-                &gid,
-                crate::mdk_storage::partitions::GroupConfirmationProjection::Accepted,
-            )
+            .with_transaction(|tx| {
+                tx.apply_group_confirmation(
+                    &gid,
+                    crate::mdk_storage::partitions::GroupConfirmationProjection::Accepted,
+                )?;
+                if let Some(adm) = tx.invitation_admission(&gid)? {
+                    tx.set_invitation_generation_decision(adm.generation, false)?;
+                }
+                Ok::<(), StorageError>(())
+            })
             .map_err(|e| format!("failed clearing pending_confirmation on decline: {e}"))?;
-        if let Ok(Some(adm)) = self.storage.invitation_admission(&gid) {
-            let _ = self
-                .storage
-                .set_invitation_generation_decision(adm.generation, false);
-        }
 
         match self.leave_group(&resolved_hex, step_down_if_admin, now) {
             Ok(staged) => Ok(staged),
@@ -535,7 +537,51 @@ impl MdkAccountSession {
         welcome_id_hex: &str,
     ) -> Result<MarmotMutationResult, String> {
         let normalized = welcome_id_hex.trim().to_ascii_lowercase();
-        self.pending_ratchet_tree_welcomes.remove(&normalized);
+        let pending_rt = self
+            .pending_ratchet_tree_welcomes
+            .remove(&normalized)
+            .or_else(|| {
+                let stored = self
+                    .storage
+                    .get_pending_ratchet_tree_welcome(&normalized)
+                    .ok()
+                    .flatten()?;
+                let gift_wrap = Event::from_json(&stored.gift_wrap_json).ok()?;
+                let seal_content = Event::from_json(&stored.seal_json).ok().map(|ev| ev.content);
+                let msg = nostr_event_to_transport_message(&gift_wrap).ok()?;
+                let pre_signer = Arc::new(PreDecryptedMarmotSigner::for_gift_wrap(
+                    self.pubkey,
+                    gift_wrap.content.clone(),
+                    stored.seal_json.clone(),
+                    seal_content,
+                    stored.rumor_json.clone(),
+                ));
+                let clock: Arc<dyn WallClock> =
+                    Arc::new(PinnableWallClock::pinned(self.effective_now_secs()));
+                let sealer = NostrInboxSealer::new(pre_signer, clock)
+                    .with_welcome_wrap_key_source(Arc::new(self.storage.clone()))
+                    .with_welcome_receive_policy(WelcomeReceivePolicy::Transitional);
+                let opened = futures::executor::block_on(sealer.open_account_gift_wrap(&msg)).ok()?;
+                let AccountGiftWrap::Welcome(peeled, _) = opened else {
+                    return None;
+                };
+                Some(PendingRatchetTreeWelcome {
+                    msg,
+                    peeled: *peeled,
+                    tree_key: RatchetTreeBlobKey::from_bytes(stored.tree_key),
+                    reference: stored.reference.clone(),
+                    info: stored.info.clone(),
+                })
+            });
+        if let Some(pending) = pending_rt
+            && let Ok(engine) = self.engine_mut()
+        {
+            let _ = engine.settle_rejected_welcome_delivery(
+                &pending.msg,
+                Some(&pending.peeled),
+                EngineError::WelcomeAuthorBlocked,
+            );
+        }
         let _ = self.storage.remove_pending_ratchet_tree_welcome(&normalized);
         if let Ok(bytes) = hex::decode(&normalized)
             && !bytes.is_empty()
@@ -636,10 +682,60 @@ impl MdkAccountSession {
                     _ => None,
                 };
                 if let Some(rt_ref) = rt_ref_opt {
-                    let inspection = self
+                    if rt_ref.validate().is_err() {
+                        if let Ok(engine) = self.engine_mut() {
+                            let _ = engine.settle_rejected_welcome_delivery(
+                                &transport_msg,
+                                Some(&peeled),
+                                EngineError::InvalidWelcome,
+                            );
+                        }
+                        let effects = self.drain_effects(now_secs)?;
+                        let partition_ops =
+                            self.storage.take_dirty_partition_ops().unwrap_or_default();
+                        return Ok(MarmotInboxIngestResult {
+                            outcome: "rejected_invalid_welcome".to_string(),
+                            welcome: None,
+                            auto_joined_group: None,
+                            groups: None,
+                            pending_welcomes: self.list_pending_welcomes(),
+                            partition_ops,
+                            effects,
+                        });
+                    }
+                    let inspection = match self
                         .engine()?
                         .inspect_welcome_for_ratchet_tree_fetch(&transport_msg, &peeled)
-                        .map_err(|e| format!("inspect_welcome_for_ratchet_tree_fetch failed: {e}"))?;
+                    {
+                        Ok(insp) => insp,
+                        Err(EngineError::ReInitDeferred) => {
+                            if is_ratchet_tree_deadline_expired(rt_ref.available_until, now_secs) {
+                                return Ok(MarmotInboxIngestResult {
+                                    outcome: "expired_ratchet_tree_welcome".to_string(),
+                                    welcome: None,
+                                    auto_joined_group: None,
+                                    groups: None,
+                                    pending_welcomes: self.list_pending_welcomes(),
+                                    partition_ops: Vec::new(),
+                                    effects: MarmotDrainedEffects::default(),
+                                });
+                            }
+                            return Ok(MarmotInboxIngestResult {
+                                outcome: "reinit_deferred".to_string(),
+                                welcome: None,
+                                auto_joined_group: None,
+                                groups: None,
+                                pending_welcomes: self.list_pending_welcomes(),
+                                partition_ops: Vec::new(),
+                                effects: MarmotDrainedEffects::default(),
+                            });
+                        }
+                        Err(e) => {
+                            return Err(format!(
+                                "inspect_welcome_for_ratchet_tree_fetch failed: {e}"
+                            ));
+                        }
+                    };
                     match inspection {
                         RatchetTreeFetchInspection::Ready {
                             group_id,
@@ -648,6 +744,17 @@ impl MdkAccountSession {
                             unverified_group_description,
                             ..
                         } => {
+                            if is_ratchet_tree_deadline_expired(rt_ref.available_until, now_secs) {
+                                return Ok(MarmotInboxIngestResult {
+                                    outcome: "expired_ratchet_tree_welcome".to_string(),
+                                    welcome: None,
+                                    auto_joined_group: None,
+                                    groups: None,
+                                    pending_welcomes: self.list_pending_welcomes(),
+                                    partition_ops: Vec::new(),
+                                    effects: MarmotDrainedEffects::default(),
+                                });
+                            }
                             let is_pq = matches!(
                                 &peeled.content,
                                 PeeledContent::Welcome {
@@ -746,23 +853,50 @@ impl MdkAccountSession {
                             });
                         }
                         RatchetTreeFetchInspection::Rejected(err) => {
-                            return Err(format!("Welcome rejected before ratchet-tree fetch: {err}"));
+                            if let Ok(engine) = self.engine_mut() {
+                                let _ = engine.settle_rejected_welcome_delivery(
+                                    &transport_msg,
+                                    Some(&peeled),
+                                    err,
+                                );
+                            }
+                            let effects = self.drain_effects(now_secs)?;
+                            let partition_ops =
+                                self.storage.take_dirty_partition_ops().unwrap_or_default();
+                            return Ok(MarmotInboxIngestResult {
+                                outcome: "rejected_welcome".to_string(),
+                                welcome: None,
+                                auto_joined_group: None,
+                                groups: None,
+                                pending_welcomes: self.list_pending_welcomes(),
+                                partition_ops,
+                                effects,
+                            });
                         }
                     }
                 }
 
                 // Inline ratchet tree: let MDK ingest & join (or park rejoin for confirmation).
-                let ingest_outcome = self
+                let ingest_outcome = match self
                     .engine_mut()?
                     .ingest_unsealed(transport_msg, Ok(*peeled))
-                    .map_err(|e| format!("MDK Welcome ingest failed: {e}"))?;
+                {
+                    Ok(outcome) => outcome,
+                    Err(EngineError::ReInitDeferred) => {
+                        return Ok(MarmotInboxIngestResult {
+                            outcome: "reinit_deferred".to_string(),
+                            welcome: None,
+                            auto_joined_group: None,
+                            groups: None,
+                            pending_welcomes: self.list_pending_welcomes(),
+                            partition_ops: Vec::new(),
+                            effects: MarmotDrainedEffects::default(),
+                        });
+                    }
+                    Err(e) => return Err(format!("MDK Welcome ingest failed: {e}")),
+                };
 
                 let effects = self.drain_effects(now_secs)?;
-                for joined_hex in &effects.joined_group_ids {
-                    if let Ok(joined_gid) = parse_group_id(joined_hex) {
-                        self.activate_joined_device_group_if_needed(&joined_gid);
-                    }
-                }
                 let auto_joined_group = effects
                     .joined_group_ids
                     .first()
@@ -961,18 +1095,53 @@ impl MdkAccountSession {
         };
 
         if let Some(pending) = pending_rt_opt {
+            let now = self.effective_now_secs();
+            if pending.reference.validate().is_err() {
+                if let Ok(engine) = self.engine_mut() {
+                    let _ = engine.settle_rejected_welcome_delivery(
+                        &pending.msg,
+                        Some(&pending.peeled),
+                        EngineError::InvalidWelcome,
+                    );
+                }
+                self.pending_ratchet_tree_welcomes.remove(&normalized);
+                let _ = self.storage.remove_pending_ratchet_tree_welcome(&normalized);
+                return Err("External ratchet-tree Welcome reference is invalid".to_string());
+            }
+            if is_ratchet_tree_deadline_expired(pending.reference.available_until, now) {
+                self.pending_ratchet_tree_welcomes.remove(&normalized);
+                let _ = self.storage.remove_pending_ratchet_tree_welcome(&normalized);
+                return Err("External ratchet-tree Welcome expired past available_until".to_string());
+            }
             let blob_b64 = ratchet_tree_blob_b64.ok_or_else(|| {
                 "ratchet_tree_blob_b64 is required for external ratchet-tree Welcome".to_string()
             })?;
             let blob_bytes = BASE64_STANDARD
                 .decode(blob_b64.as_bytes())
                 .map_err(|e| format!("invalid ratchet_tree_blob_b64: {e}"))?;
-            let tree_tls = decrypt_and_verify_ratchet_tree_blob(
+            let tree_tls = match decrypt_and_verify_ratchet_tree_blob(
                 &blob_bytes,
                 &pending.reference,
                 &pending.tree_key,
-            )
-            .map_err(|e| format!("ratchet-tree blob verification failed: {e}"))?;
+            ) {
+                Ok(tls) => tls,
+                Err(e) => {
+                    if Sha256::digest(&blob_bytes).as_slice()
+                        == pending.reference.blob_sha256.as_slice()
+                    {
+                        if let Ok(engine) = self.engine_mut() {
+                            let _ = engine.settle_rejected_welcome_delivery(
+                                &pending.msg,
+                                Some(&pending.peeled),
+                                EngineError::InvalidWelcome,
+                            );
+                        }
+                        self.pending_ratchet_tree_welcomes.remove(&normalized);
+                        let _ = self.storage.remove_pending_ratchet_tree_welcome(&normalized);
+                    }
+                    return Err(format!("ratchet-tree blob verification failed: {e}"));
+                }
+            };
 
             let join_res = self.engine_mut()?.join_welcome_with_ratchet_tree(
                 pending.msg.clone(),
@@ -981,6 +1150,12 @@ impl MdkAccountSession {
             );
             let gid = match join_res {
                 Ok(gid) => gid,
+                Err(EngineError::ReInitDeferred) => {
+                    return Err(
+                        "reinit_deferred: external ratchet-tree Welcome is waiting for its predecessor group to settle"
+                            .to_string(),
+                    );
+                }
                 Err(EngineError::InvalidTransition(ref t))
                     if t.from == "ActiveMember" && t.to == "JoinWelcome" =>
                 {
@@ -1007,25 +1182,80 @@ impl MdkAccountSession {
                         .map_err(|e| format!("confirm_group_rejoin_with_ratchet_tree failed: {e}"))?
                 }
                 Err(e) => {
-                    return Err(format!("join_welcome_with_ratchet_tree failed: {e}"));
+                    let msg = format!("join_welcome_with_ratchet_tree failed: {e}");
+                    if is_permanent_welcome_rejection(&e) {
+                        if let Ok(engine) = self.engine_mut() {
+                            let _ = engine.settle_rejected_welcome_delivery(
+                                &pending.msg,
+                                Some(&pending.peeled),
+                                e,
+                            );
+                        }
+                        self.pending_ratchet_tree_welcomes.remove(&normalized);
+                        let _ = self.storage.remove_pending_ratchet_tree_welcome(&normalized);
+                    }
+                    return Err(msg);
                 }
             };
             self.pending_ratchet_tree_welcomes.remove(&normalized);
             let _ = self.storage.remove_pending_ratchet_tree_welcome(&normalized);
             let _ = self.storage.mark_welcome_handled(normalized);
-            self.activate_joined_device_group_if_needed(&gid);
-            let effects = self.drain_effects(self.last_known_now_secs)?;
-            // User explicitly clicked Accept on this 0xF2E1 external-tree Welcome,
-            // so clear `pending_confirmation` (preserving archive standing) and
-            // record the generation decision for sibling devices.
-            let _ = self.storage.apply_group_confirmation(
-                &gid,
-                crate::mdk_storage::partitions::GroupConfirmationProjection::Accepted,
-            );
-            if let Ok(Some(adm)) = self.storage.invitation_admission(&gid) {
-                let _ = self
-                    .storage
-                    .set_invitation_generation_decision(adm.generation, true);
+            let mut effects = self.drain_effects(now)?;
+
+            // Enforce `0x8011` PQ key pinning (Hole 1): even though the user
+            // tapped Accept on this `0xF2E1` Welcome, keep `pending_confirmation = true`
+            // and raise conflict alerts whenever any peer leaf conflicts with its
+            // pinned ML-DSA-44 key until explicitly confirmed.
+            let is_device_group = self
+                .storage
+                .trusted_device_group_id()
+                .ok()
+                .flatten()
+                .as_ref()
+                == Some(&gid)
+                || self.storage.get_group(&gid).ok().is_some_and(|g| {
+                    g.required_capabilities
+                        .app_components
+                        .contains(DEVICE_ROSTER_COMPONENT_ID)
+                });
+            let leaves_res = self.peer_pq_leaves(&gid);
+            let has_pq_conflict = if is_device_group {
+                false
+            } else {
+                match &leaves_res {
+                    Ok(leaves) => self
+                        .storage
+                        .pq_key_conflicts_for_leaves(leaves)
+                        .map(|c| !c.is_empty())
+                        .unwrap_or(true),
+                    Err(_) => true,
+                }
+            };
+            if has_pq_conflict {
+                let gid_hex = hex::encode(gid.as_slice());
+                let _ = self.storage.apply_group_confirmation(
+                    &gid,
+                    crate::mdk_storage::partitions::GroupConfirmationProjection::PendingWithoutWelcome,
+                );
+                if let Ok(leaves) = leaves_res
+                    && self
+                        .storage
+                        .record_group_pq_keys(&gid_hex, &leaves, true, now)
+                        .unwrap_or(false)
+                {
+                    effects.peer_pq_key_alerts_changed = true;
+                }
+            } else {
+                let _ = self.storage.with_transaction(|tx| {
+                    tx.apply_group_confirmation(
+                        &gid,
+                        crate::mdk_storage::partitions::GroupConfirmationProjection::Accepted,
+                    )?;
+                    if let Some(adm) = tx.invitation_admission(&gid)? {
+                        tx.set_invitation_generation_decision(adm.generation, true)?;
+                    }
+                    Ok::<(), StorageError>(())
+                });
             }
             let summary = self.extract_group_summary(&gid)?;
             let groups = self.list_groups();
@@ -1096,6 +1326,7 @@ impl MdkAccountSession {
             _ => return Err("stored rejoin gift wrap did not unseal as a Welcome".to_string()),
         };
 
+        let now = self.effective_now_secs();
         let tree_tls_opt = if let Some(blob_b64) = ratchet_tree_blob_b64 {
             let rt_ref = match &peeled.content {
                 PeeledContent::Welcome {
@@ -1109,6 +1340,12 @@ impl MdkAccountSession {
                     );
                 }
             };
+            if rt_ref.validate().is_err() {
+                return Err("Rejoin external ratchet-tree reference is invalid".to_string());
+            }
+            if is_ratchet_tree_deadline_expired(rt_ref.available_until, now) {
+                return Err("Rejoin external ratchet-tree Welcome expired past available_until".to_string());
+            }
             let inspection = self
                 .engine()?
                 .inspect_rejoin_welcome_for_ratchet_tree_fetch(&stored_msg, &peeled)
@@ -1144,9 +1381,49 @@ impl MdkAccountSession {
             )
             .map_err(|e| format!("confirm_group_rejoin failed: {e}"))?;
         let _ = self.storage.mark_welcome_handled(normalized);
-        self.activate_joined_device_group_if_needed(&gid);
+        // Drain effects BEFORE `extract_group_summary` (`P2-39`) so device-group
+        // activation, confirmation projection, and `0x8011` PQ key conflict gating
+        // (Hole 2) are applied before the returned summary is materialized.
+        let mut effects = self.drain_effects(now)?;
+        let is_device_group = self
+            .storage
+            .trusted_device_group_id()
+            .ok()
+            .flatten()
+            .as_ref()
+            == Some(&gid)
+            || self.storage.get_group(&gid).ok().is_some_and(|g| {
+                g.required_capabilities
+                    .app_components
+                    .contains(DEVICE_ROSTER_COMPONENT_ID)
+            });
+        if !is_device_group {
+            let leaves_res = self.peer_pq_leaves(&gid);
+            let has_pq_conflict = match &leaves_res {
+                Ok(leaves) => self
+                    .storage
+                    .pq_key_conflicts_for_leaves(leaves)
+                    .map(|c| !c.is_empty())
+                    .unwrap_or(true),
+                Err(_) => true,
+            };
+            if has_pq_conflict {
+                let gid_hex = hex::encode(gid.as_slice());
+                let _ = self.storage.apply_group_confirmation(
+                    &gid,
+                    crate::mdk_storage::partitions::GroupConfirmationProjection::PendingWithoutWelcome,
+                );
+                if let Ok(leaves) = leaves_res
+                    && self
+                        .storage
+                        .record_group_pq_keys(&gid_hex, &leaves, true, now)
+                        .unwrap_or(false)
+                {
+                    effects.peer_pq_key_alerts_changed = true;
+                }
+            }
+        }
         let summary = self.extract_group_summary(&gid)?;
-        let effects = self.drain_effects(self.last_known_now_secs)?;
         let groups = self.list_groups();
         let partition_ops = self
             .storage

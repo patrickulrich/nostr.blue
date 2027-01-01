@@ -299,6 +299,7 @@ pub fn DMs() -> Element {
     let mut show_history_modal = use_signal(|| false);
     let mut report_target = use_signal(|| None::<ReportTarget>);
     let mut welcome_busy = use_signal(|| false);
+    let mut jump_to_msg = use_signal(|| Option::<(String, nostr::prelude::EventId)>::None);
 
     // Close login modal automatically once authentication succeeds.
     use_effect(move || {
@@ -388,6 +389,9 @@ pub fn DMs() -> Element {
             }
             spawn(async move {
                 crate::stores::social::wot_store::refresh_local_wot_from_db().await;
+            });
+            spawn(async move {
+                let _ = dms::hydrate_cloud_dm_drafts_once().await;
             });
             let already_synced = dms::LAST_DM_SYNC.resolve().data().peek().as_secs() > 0;
             if already_synced {
@@ -519,6 +523,7 @@ pub fn DMs() -> Element {
             _ => {}
         }
         selected_chat.set(Some(chosen));
+        jump_to_msg.set(None);
         new_dm_mode.set(false);
     });
 
@@ -809,8 +814,51 @@ pub fn DMs() -> Element {
     };
 
     let current_bucket = *active_bucket.read();
-    let q_lower = search_query.read().trim().to_ascii_lowercase();
+    let search_query_trimmed = search_query.read().trim().to_string();
+    let q_lower = search_query_trimmed.to_ascii_lowercase();
     let rows_store = UNIFIED_CHAT_ROWS.resolve();
+
+    // Global decrypted full-text DM search across synced NIP-17 & decrypted
+    // NIP-04 messages, kind-15 captions/filenames, and partner names/npubs.
+    let dm_fulltext_hits: Vec<dms::DmMessageSearchHit> = if !search_query_trimmed.is_empty()
+        && has_direct_feed
+        && matches!(current_filter, ProtocolFilter::All | ProtocolFilter::Direct)
+    {
+        dms::search_loaded_decrypted_dms(&search_query_trimmed)
+    } else {
+        Vec::new()
+    };
+    let direct_bucket_by_convo: HashMap<String, UnifiedChatBucket> = index_entries
+        .iter()
+        .filter_map(|entry| match &entry.id {
+            UnifiedChatId::Direct(pk) => Some((pk.to_ascii_lowercase(), entry.bucket)),
+            _ => None,
+        })
+        .collect();
+    let mut dm_hit_preview_by_convo: HashMap<String, String> = HashMap::new();
+    let mut dm_message_hits: Vec<dms::DmMessageSearchHit> = Vec::new();
+    for hit in dm_fulltext_hits {
+        let key_lc = hit.conversation_key.to_ascii_lowercase();
+        let hit_bucket = direct_bucket_by_convo
+            .get(&key_lc)
+            .copied()
+            .unwrap_or(UnifiedChatBucket::Known);
+        if hit_bucket != current_bucket {
+            continue;
+        }
+        if hit.matched_message_body {
+            dm_hit_preview_by_convo
+                .entry(key_lc)
+                .or_insert_with(|| hit.snippet.clone());
+            if hit.message_id.is_some() && dm_message_hits.len() < 20 {
+                dm_message_hits.push(hit);
+            }
+        } else {
+            dm_hit_preview_by_convo
+                .entry(key_lc)
+                .or_insert_with(|| hit.snippet.clone());
+        }
+    }
 
     let mut known_count = 0usize;
     let mut known_unread = 0u32;
@@ -850,10 +898,13 @@ pub fn DMs() -> Element {
             let title_match = row.title.to_ascii_lowercase().contains(&q_lower);
             let prev_match = row.preview.to_ascii_lowercase().contains(&q_lower);
             let direct_prev_match = match &entry.id {
-                UnifiedChatId::Direct(pk) => previews
-                    .peek()
-                    .get(pk)
-                    .is_some_and(|p| p.to_ascii_lowercase().contains(&q_lower)),
+                UnifiedChatId::Direct(pk) => {
+                    dm_hit_preview_by_convo.contains_key(&pk.to_ascii_lowercase())
+                        || previews
+                            .peek()
+                            .get(pk)
+                            .is_some_and(|p| p.to_ascii_lowercase().contains(&q_lower))
+                }
                 _ => false,
             };
             let rk_match = row.room_key.to_ascii_lowercase().contains(&q_lower);
@@ -892,8 +943,8 @@ pub fn DMs() -> Element {
                 SearchIcon { class: "w-4 h-4 text-muted-foreground absolute left-3 pointer-events-none".to_string() }
                 input {
                     r#type: "text",
-                    aria_label: "Filter conversations",
-                    placeholder: "Search conversations…",
+                    aria_label: "Search conversations and decrypted messages",
+                    placeholder: "Search chats & decrypted messages…",
                     value: "{search_query}",
                     class: "w-full pl-9 pr-8 py-1.5 rounded-full bg-muted/55 border border-border/70 text-xs sm:text-sm text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500/40",
                     oninput: move |e| search_query.set(e.value()),
@@ -1004,7 +1055,7 @@ pub fn DMs() -> Element {
                         "Open Messages Settings"
                     }
                 }
-            } else if visible_ids.is_empty() && !is_new_dm {
+            } else if visible_ids.is_empty() && dm_message_hits.is_empty() && !is_new_dm {
                 div { class: "text-center py-14 px-5 space-y-3",
                     div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface text-muted-foreground flex items-center justify-center",
                         MailIcon { class: "w-6 h-6".to_string() }
@@ -1021,7 +1072,7 @@ pub fn DMs() -> Element {
                         match current_bucket {
                             UnifiedChatBucket::Requests => "Direct requests and incoming Marmot invitations land here for review.",
                             UnifiedChatBucket::Archived => "Archived threads stay quiet here until you unarchive them.",
-                            UnifiedChatBucket::Known if !q_lower.is_empty() => "Try a different name, npub, or snippet.",
+                            UnifiedChatBucket::Known if !q_lower.is_empty() => "Try a different name, npub, or decrypted message text.",
                             UnifiedChatBucket::Known => "Start a NIP-17 chat or post-quantum Marmot group using the New button.",
                         }
                     }
@@ -1032,7 +1083,16 @@ pub fn DMs() -> Element {
                         {
                             let stable = cid.stable_key();
                             let direct_prev = match &cid {
-                                UnifiedChatId::Direct(pk) => previews.read().get(pk).cloned(),
+                                UnifiedChatId::Direct(pk) => {
+                                    if !q_lower.is_empty() {
+                                        dm_hit_preview_by_convo
+                                            .get(&pk.to_ascii_lowercase())
+                                            .cloned()
+                                            .or_else(|| previews.read().get(pk).cloned())
+                                    } else {
+                                        previews.read().get(pk).cloned()
+                                    }
+                                }
                                 _ => None,
                             };
                             let is_selected = cur_selected.as_ref() == Some(&cid);
@@ -1044,6 +1104,75 @@ pub fn DMs() -> Element {
                                     direct_preview_override: direct_prev,
                                     on_select: on_select_chat,
                                     on_report_direct: on_report_direct_chat,
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Decrypted full-text DM message search hits
+                if !dm_message_hits.is_empty() {
+                    div { class: "border-t border-border/70",
+                        div { class: "px-3.5 py-2 bg-muted/40 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wide text-muted-foreground",
+                            span { "Matching Messages" }
+                            span { "{dm_message_hits.len()}" }
+                        }
+                        div { class: "divide-y divide-border/50",
+                            for hit in dm_message_hits {
+                                {
+                                    let convo_key = hit.conversation_key.clone();
+                                    let msg_id_opt = hit.message_id;
+                                    let key_id = msg_id_opt
+                                        .map(|id| id.to_hex())
+                                        .unwrap_or_else(|| convo_key.clone());
+                                    let title = dms::CONVERSATIONS
+                                        .resolve()
+                                        .peek_entry(&convo_key)
+                                        .map(|c| conversation_display_name(&c))
+                                        .unwrap_or_else(|| format_npub_short(&convo_key));
+                                    let rel_time = if hit.created_at > 0 {
+                                        crate::utils::time::format_relative_time(
+                                            nostr::types::Timestamp::from(hit.created_at),
+                                        )
+                                    } else {
+                                        String::new()
+                                    };
+                                    let sent_by_me = !my_pk_hex.is_empty()
+                                        && !hit.sender_hex.is_empty()
+                                        && hit.sender_hex.eq_ignore_ascii_case(&my_pk_hex);
+                                    rsx! {
+                                        button {
+                                            key: "dm-hit-{convo_key}-{key_id}",
+                                            r#type: "button",
+                                            class: "w-full px-3.5 py-2.5 text-left hover:bg-accent/60 transition cursor-pointer flex flex-col gap-0.5",
+                                            onclick: move |_| {
+                                                dms::mark_conversation_read(&convo_key);
+                                                jump_to_msg.set(
+                                                    msg_id_opt.map(|mid| (convo_key.clone(), mid)),
+                                                );
+                                                selected_chat.set(Some(UnifiedChatId::Direct(
+                                                    convo_key.clone(),
+                                                )));
+                                                new_dm_mode.set(false);
+                                            },
+                                            div { class: "flex items-center justify-between gap-2 min-w-0",
+                                                span { class: "text-xs font-semibold text-foreground truncate",
+                                                    "{title}"
+                                                }
+                                                if !rel_time.is_empty() {
+                                                    span { class: "text-[10px] text-muted-foreground shrink-0",
+                                                        "{rel_time}"
+                                                    }
+                                                }
+                                            }
+                                            p { class: "text-xs text-muted-foreground line-clamp-2 break-words",
+                                                if sent_by_me {
+                                                    span { class: "font-medium text-foreground/80", "You: " }
+                                                }
+                                                "{hit.snippet}"
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1117,27 +1246,34 @@ pub fn DMs() -> Element {
         }
     } else if let Some(sel) = cur_selected {
         match sel {
-            UnifiedChatId::Direct(pubkey) => rsx! {
-                ConversationView {
-                    pubkey,
-                    is_request: selected_is_request,
-                    loading_older: *loading_older.read(),
-                    staged_files: staged_convo_files,
-                    on_load_older: move |_| trigger_load_older.call(()),
-                    on_inspect_history: move |_| show_history_modal.set(true),
-                    on_back: move |_| selected_chat.set(None),
-                    on_report: move |target: ReportTarget| report_target.set(Some(target)),
-                    on_preview_update: move |(k, text): (String, String)| {
-                        let preview = if text.chars().count() > 60 {
-                            let truncated: String = text.chars().take(60).collect();
-                            format!("{truncated}…")
-                        } else {
-                            text
-                        };
-                        previews.write().insert(k, preview);
-                    },
+            UnifiedChatId::Direct(pubkey) => {
+                let jump_id = jump_to_msg
+                    .read()
+                    .as_ref()
+                    .and_then(|(k, mid)| k.eq_ignore_ascii_case(&pubkey).then_some(*mid));
+                rsx! {
+                    ConversationView {
+                        pubkey,
+                        is_request: selected_is_request,
+                        loading_older: *loading_older.read(),
+                        staged_files: staged_convo_files,
+                        initial_jump_msg_id: jump_id,
+                        on_load_older: move |_| trigger_load_older.call(()),
+                        on_inspect_history: move |_| show_history_modal.set(true),
+                        on_back: move |_| selected_chat.set(None),
+                        on_report: move |target: ReportTarget| report_target.set(Some(target)),
+                        on_preview_update: move |(k, text): (String, String)| {
+                            let preview = if text.chars().count() > 60 {
+                                let truncated: String = text.chars().take(60).collect();
+                                format!("{truncated}…")
+                            } else {
+                                text
+                            };
+                            previews.write().insert(k, preview);
+                        },
+                    }
                 }
-            },
+            }
             UnifiedChatId::Marmot(gid) => {
                 if let Some(wid) = gid.strip_prefix("welcome:").map(str::to_string) {
                     let welcome = MARMOT_PENDING_WELCOMES

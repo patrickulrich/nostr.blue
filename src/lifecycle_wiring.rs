@@ -518,6 +518,17 @@ pub fn register_all() {
         });
 
         lifecycle::register_playback_port(Arc::new(LazyPlaybackPort));
+        #[cfg(feature = "native")]
+        {
+            // On native builds (Desktop / Android), register the audio downloads
+            // runtime port and hydrate persisted download settings at startup so
+            // `/maps` offline tile serving and Android Wi-Fi-only policy checks
+            // work on cold boot before any audio route mounts. Kept strictly
+            // under `#[cfg(feature = "native")]` so Web `main.wasm` remains
+            // isolated from `nostrblue-audio`.
+            nostrblue_audio::init();
+            nostrblue_audio::stores::downloads::store::init_downloads();
+        }
         nostrblue_shared_ui::register_mini_map_renderer(|props| {
             rsx! {
                 crate::routes::events_places_split::MiniMapLazy {
@@ -562,7 +573,14 @@ pub fn register_all() {
             feature = "bch",
             feature = "spark"
         ))]
-        nostrblue_wallets_ui::register_store_ports();
+        {
+            nostrblue_wallets_ui::register_store_ports();
+            nostrblue_shared_ui::register_clink_offer_renderer(|offer_bech32| {
+                rsx! {
+                    ClinkOfferCardLazy { offer_bech32 }
+                }
+            });
+        }
 
         #[cfg(feature = "cashu")]
         {
@@ -2233,14 +2251,15 @@ impl lifecycle::AiClientPort for LazyAiClientPort {
         {
             return true;
         }
-        const KEY: &str = "nostr_blue_ai_provider_state";
-        let raw = crate::platform::secure_storage::get_secret(KEY).or_else(|| {
-            crate::platform::storage::get::<serde_json::Value>(KEY)
-                .ok()
-                .and_then(|v| serde_json::to_string(&v).ok())
-        });
-        let Some(json) = raw else {
-            return false;
+        let scoped_key = crate::stores::auth_store::get_pubkey()
+            .map(|pk| pk.trim().to_ascii_lowercase())
+            .filter(|pk| !pk.is_empty())
+            .map(|pk| format!("nostr_blue_ai_provider_state_{pk}"))
+            .unwrap_or_else(|| "nostr_blue_ai_provider_state_anonymous".to_string());
+        let json = match crate::platform::secure_storage::lookup_secret(&scoped_key) {
+            crate::platform::secure_storage::SecretLookup::Found(secret) => secret,
+            crate::platform::secure_storage::SecretLookup::NotFound
+            | crate::platform::secure_storage::SecretLookup::Error(_) => return false,
         };
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&json) else {
             return false;
@@ -2699,6 +2718,97 @@ impl lifecycle::ShopWalletSettlementPort for RootShopWalletSettlementPort {
                 Err("Scruple wallet is not enabled".to_string())
             }
         })
+    }
+}
+
+#[cfg(any(
+    feature = "cashu",
+    feature = "scruple",
+    feature = "bch",
+    feature = "spark"
+))]
+fn truncate_clink_offer_middle(s: &str, head: usize, tail: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= head + tail + 1 {
+        return s.to_string();
+    }
+    let left: String = chars[..head].iter().collect();
+    let right: String = chars[chars.len().saturating_sub(tail)..].iter().collect();
+    format!("{left}…{right}")
+}
+
+/// Zero-wallets-chunk inline renderer for `noffer1…` CLINK Offer pointers in feeds,
+/// DMs, and articles. Renders immediately before `/wallet` loads and mounts
+/// [`crate::routes::wallets_split::ClinkOfferPaySheetLazy`] on click so
+/// `nostrblue-wallets-ui` UI code is never linked into `main.wasm`.
+#[cfg(any(
+    feature = "cashu",
+    feature = "scruple",
+    feature = "bch",
+    feature = "spark"
+))]
+#[component]
+fn ClinkOfferCardLazy(offer_bech32: String) -> Element {
+    use nostrblue_protocol::clink::{ClinkPointerParser, OfferPriceType};
+    use nostrblue_protocol::nip99_commerce::format_sats_exact;
+
+    let mut sheet_open = use_signal(|| false);
+    let parsed = ClinkPointerParser::parse_offer(offer_bech32.trim());
+
+    let (title, badge) = match parsed.as_ref() {
+        Some(offer) => match (offer.price_type, offer.price_sats) {
+            (OfferPriceType::Fixed, Some(sats)) => ("CLINK Lightning Offer", format_sats_exact(sats)),
+            (OfferPriceType::Fixed, None) => ("CLINK Lightning Offer", "Fixed".to_string()),
+            (OfferPriceType::Variable, _) => ("CLINK Lightning Offer", "Variable".to_string()),
+            (OfferPriceType::Spontaneous, _) => ("CLINK Lightning Tip", "Any amount".to_string()),
+        },
+        None => ("CLINK Offer", "Invalid".to_string()),
+    };
+
+    rsx! {
+        div {
+            class: "my-2 rounded-2xl border border-orange-500/25 bg-card/85 p-3.5 flex flex-wrap items-center justify-between gap-3",
+            onclick: move |evt| evt.stop_propagation(),
+            div { class: "flex items-center gap-3 min-w-0",
+                div { class: "w-9 h-9 rounded-full bg-orange-500/12 text-orange-600 dark:text-orange-400 flex items-center justify-center shrink-0",
+                    crate::components::icons::BoltIcon { class: "w-4 h-4".to_string() }
+                }
+                div { class: "min-w-0",
+                    div { class: "flex flex-wrap items-center gap-1.5",
+                        span { class: "text-sm font-semibold text-foreground", "{title}" }
+                        span { class: "px-2 py-0.5 rounded-full bg-orange-500/12 text-orange-700 dark:text-orange-300 text-[11px] font-semibold font-mono tabular-nums",
+                            "{badge}"
+                        }
+                    }
+                    div { class: "text-xs font-mono text-muted-foreground truncate",
+                        "{truncate_clink_offer_middle(&offer_bech32, 14, 8)}"
+                    }
+                }
+            }
+
+            div { class: "flex items-center gap-1.5 shrink-0",
+                nostrblue_shared_ui::components::copy_button::CopyButton {
+                    value: offer_bech32.clone(),
+                    label: Some("Copy".to_string()),
+                }
+                if parsed.is_some() {
+                    button {
+                        r#type: "button",
+                        class: "px-3 py-1.5 rounded-xl bg-orange-600 hover:bg-orange-500 text-white text-xs font-semibold transition cursor-pointer",
+                        onclick: move |_| sheet_open.set(true),
+                        "Pay Offer"
+                    }
+                }
+            }
+
+            if *sheet_open.read() {
+                crate::routes::wallets_split::ClinkOfferPaySheetLazy {
+                    open: sheet_open,
+                    offer_bech32: offer_bech32.clone(),
+                    on_close: move |_| sheet_open.set(false),
+                }
+            }
+        }
     }
 }
 
@@ -3366,13 +3476,15 @@ impl lifecycle::MostroHostPort for RootMostroHostPort {
         external_sigs: Vec<(String, String)>,
         trade_secret_hex: String,
         mint_url_hint: Option<String>,
+        expected_sats: Option<u64>,
     ) -> lifecycle::LocalBoxFuture<'static, Result<u64, String>> {
         Box::pin(async move {
-            crate::stores::cashu::receive::sweep_escrow_token(
+            crate::stores::cashu::receive::sweep_escrow_token_checked(
                 token_str,
                 external_sigs,
                 trade_secret_hex,
                 mint_url_hint,
+                expected_sats,
             )
             .await
         })
@@ -3515,5 +3627,15 @@ mod lifecycle_wiring_tests {
             "custom_providers": [{ "api_key": "sk-custom", "base_url": "https://api.example.com/v1" }]
         });
         assert!(ai_credentials_value_is_configured(&custom_valid));
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn register_all_registers_downloads_runtime_port_on_native_boot() {
+        register_all();
+        assert!(
+            nostrblue_core::lifecycle::downloads_runtime_port().is_some(),
+            "native boot register_all() must register AudioDownloadsRuntimePort before any audio route mounts"
+        );
     }
 }

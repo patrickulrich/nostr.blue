@@ -308,10 +308,13 @@ pub fn apply_scruple_prefs(prefs: ScruplePrefsData) {
                     return;
                 }
                 let Some(_op) =
-                    super::operation_gate::try_acquire_operation("Syncing preferences…")
+                    super::operation_gate::try_acquire_operation("Syncing preferences…").await
                 else {
                     return;
                 };
+                if !auth_store::session_current(session_gen) {
+                    return;
+                }
                 let _ = call_scruple_engine(ScrupleWorkerRequest::ApplyPrefs {
                     allow_onion_http: crate::platform::http::is_proxy_active(),
                     default_cors_proxy_url: global_proxy,
@@ -383,50 +386,38 @@ pub fn update_scruple_prefs<F: FnOnce(&mut ScruplePrefsData)>(f: F) {
     );
 }
 
-/// Resolve the 24-word BIP-39 phrase powering the Scruple wallet.
-pub fn resolve_scruple_mnemonic() -> Result<Option<ZeroizeString>, String> {
-    if let Some(funds) = onboarding::load_funds_mnemonic() {
-        if onboarding::is_24_word_phrase(&funds) {
-            return Ok(Some(funds));
-        }
-        if let Some(standalone) = onboarding::load_standalone_scruple_mnemonic()
-            && onboarding::is_24_word_phrase(&standalone)
-        {
-            return Ok(Some(standalone));
-        }
-        return Ok(None);
-    }
-    if let Some(standalone) = onboarding::load_standalone_scruple_mnemonic()
-        && onboarding::is_24_word_phrase(&standalone)
+/// Pure precedence resolver for Scruple 24-word mnemonics (`P0-13`):
+/// 1. Active standalone `scruple_mnemonic_{pk}` ALWAYS takes precedence over `funds_mnemonic_{pk}`
+///    so a subsequent 12w -> 24w Funding Key upgrade never silently switches away from a funded
+///    standalone Scruple wallet.
+/// 2. Falls back to a 24-word unified `funds_mnemonic_{pk}` when no standalone phrase is set.
+/// 3. Never silently auto-generates a key — returns `None` so the UI prompts explicit setup/upgrade.
+fn resolve_scruple_mnemonic_from_sources(
+    standalone: Option<ZeroizeString>,
+    funds: Option<ZeroizeString>,
+) -> Option<ZeroizeString> {
+    if let Some(s) = standalone
+        && onboarding::is_24_word_phrase(&s)
     {
-        return Ok(Some(standalone));
+        return Some(s);
     }
-    #[cfg(feature = "cashu")]
-    let has_legacy_cashu = *onboarding::FUNDS_SCHEMA_VERSION.peek() < onboarding::FUNDS_SCHEMA_V2
-        && crate::stores::cashu::WALLET_STATE
-            .peek()
-            .as_ref()
-            .is_some_and(|w| w.initialized);
-    #[cfg(not(feature = "cashu"))]
-    let has_legacy_cashu = false;
+    if let Some(f) = funds
+        && onboarding::is_24_word_phrase(&f)
+    {
+        return Some(f);
+    }
+    None
+}
 
-    let fresh = onboarding::generate_funds_mnemonic()?;
-    if has_legacy_cashu {
-        onboarding::store_standalone_scruple_mnemonic(&fresh)?;
-    } else {
-        onboarding::store_funds_mnemonic(&fresh)?;
-        onboarding::set_funds_schema_version(onboarding::FUNDS_SCHEMA_V3);
-    }
-    crate::platform::spawn::spawn_forever_catch_unwind("scruple_vault_flush", async {
-        if let Err(e) = crate::platform::secure_storage::flush_web_vault().await {
-            log::warn!("Failed to flush Web vault after Scruple mnemonic creation: {e}");
-        }
-    });
-    crate::platform::spawn::spawn_forever_catch_unwind(
-        "scruple_funds_v3_enqueue",
-        crate::lifecycle::run_prefs_enqueue_main_hooks(),
-    );
-    Ok(Some(fresh))
+/// Resolve the 24-word BIP-39 phrase powering the Scruple wallet (`P0-13`).
+///
+/// Fails closed on secure storage backend errors and NEVER silently auto-generates a new
+/// mnemonic (returns `Ok(None)` so the user explicitly chooses unified 24-word setup/upgrade
+/// or standalone 24-word creation).
+pub fn resolve_scruple_mnemonic() -> Result<Option<ZeroizeString>, String> {
+    let standalone = onboarding::try_load_standalone_scruple_mnemonic()?;
+    let funds = onboarding::try_load_funds_mnemonic()?;
+    Ok(resolve_scruple_mnemonic_from_sources(standalone, funds))
 }
 
 /// Record CORS warning or generic error cleanly onto `SCRUPLE_WALLET` signals.
@@ -837,11 +828,24 @@ pub async fn init_wallet_for_compartment(target: ScrupleCompartmentRef) -> Resul
 
     let (mnemonic_str, req_subseed_index, req_subseed_token) = match &target {
         ScrupleCompartmentRef::Imported { compartment_id, .. } => {
-            let tok = onboarding::load_imported_scruple_subseed(&owner_pubkey, compartment_id)?
-                .ok_or_else(|| {
-                    "Imported SIP-0003 sub-seed secret was not found in secure storage on this device."
-                        .to_string()
-                })?;
+            let tok_res = onboarding::load_imported_scruple_subseed(&owner_pubkey, compartment_id)
+                .and_then(|opt| {
+                    opt.ok_or_else(|| {
+                        "Imported SIP-0003 sub-seed secret was not found in secure storage on this device."
+                            .to_string()
+                    })
+                });
+            let tok = match tok_res {
+                Ok(t) => t,
+                Err(e) => {
+                    if auth_store::session_current(session_gen) {
+                        let store = SCRUPLE_WALLET.resolve();
+                        store.last_error().set(Some(e.clone()));
+                        store.status().set(ScrupleWalletStatus::Error(e.clone()));
+                    }
+                    return Err(e);
+                }
+            };
             (String::new(), None, Some(tok.to_string()))
         }
         ScrupleCompartmentRef::Root | ScrupleCompartmentRef::Derived { .. } => {
@@ -2709,6 +2713,17 @@ pub async fn full_wallet_restore(
     run_detached_wallet_op("scruple_full_wallet_restore", async move {
         let _op = acquire_operation("Restoring Scruple wallet from 24-word key…").await;
         ensure_session_current(session_gen, "full_wallet_restore")?;
+        if SCRUPLE_WALLET
+            .resolve()
+            .active_compartment()
+            .peek()
+            .is_sub_seed()
+        {
+            return Err(
+                "Full 24-word wallet restore is only available in the Root compartment. Switch back to Root first."
+                    .to_string(),
+            );
+        }
         clear_error_banners();
 
         let owner_pk = active_pubkey_hex()
@@ -2807,7 +2822,7 @@ pub async fn full_wallet_restore(
         drop(_op);
         ensure_session_current(session_gen, "full_wallet_restore")?;
 
-        // Post-commit non-fatal steps
+        // Post-commit non-fatal steps (re-guarded by session, Root compartment, and operation gate)
         match super::tips::sweep_historical_tip_history(
             &owner_pk,
             &owned_sqisign_pks,
@@ -2817,21 +2832,37 @@ pub async fn full_wallet_restore(
         .await
         {
             Ok((hist_records, _)) if !hist_records.is_empty() => {
-                match call_scruple_engine_result(
-                    ScrupleWorkerRequest::MergeHistoricalTipActivity {
-                        records: hist_records,
-                    },
-                    |_| {},
-                )
-                .await
+                let _merge_op = acquire_operation("Merging historical tip activity…").await;
+                if !auth_store::session_current(session_gen)
+                    || SCRUPLE_WALLET
+                        .resolve()
+                        .active_compartment()
+                        .peek()
+                        .is_sub_seed()
                 {
-                    Ok(ScrupleWorkerResponse::Snapshot { snapshot }) => {
-                        if auth_store::session_current(session_gen) {
-                            apply_snapshot_to_signals(*snapshot);
+                    warnings.push(
+                        "Skipped historical tip merge because session or compartment changed."
+                            .to_string(),
+                    );
+                } else {
+                    match call_scruple_engine_result(
+                        ScrupleWorkerRequest::MergeHistoricalTipActivity {
+                            records: hist_records,
+                        },
+                        |_| {},
+                    )
+                    .await
+                    {
+                        Ok(ScrupleWorkerResponse::Snapshot { snapshot }) => {
+                            if auth_store::session_current(session_gen) {
+                                apply_snapshot_to_signals(*snapshot);
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            warnings.push(format!("Could not merge historical tip activity: {e}"))
                         }
                     }
-                    Ok(_) => {}
-                    Err(e) => warnings.push(format!("Could not merge historical tip activity: {e}")),
                 }
             }
             Ok(_) => {}
@@ -2839,29 +2870,47 @@ pub async fn full_wallet_restore(
         }
 
         let mut tips_recovered = 0usize;
-        match super::tips::fetch_and_claim_incoming_tips_with_options(true).await {
-            Ok(claimed) => tips_recovered = claimed,
-            Err(e) => warnings.push(format!("Incoming Nostr tip recovery warning: {e}")),
+        if auth_store::session_current(session_gen)
+            && !SCRUPLE_WALLET
+                .resolve()
+                .active_compartment()
+                .peek()
+                .is_sub_seed()
+        {
+            match super::tips::fetch_and_claim_incoming_tips_with_options(true).await {
+                Ok(claimed) => tips_recovered = claimed,
+                Err(e) => warnings.push(format!("Incoming Nostr tip recovery warning: {e}")),
+            }
         }
 
-        let (skip_ids, _) = build_active_recovery_inputs(&owner_pk, false);
-        if let ScrupleWorkerOutcome::Ok {
-            response:
-                ScrupleWorkerResponse::RecoveryWithSnapshot {
-                    summary, snapshot, ..
-                },
-        } = call_scruple_engine(ScrupleWorkerRequest::RecoverPending {
-            skip_mint_quote_ids: skip_ids,
-            active_watch_quote_ids: None,
-        })
-        .await
         {
-            record_blocked_mint_failures_from_recovery(&owner_pk, &summary);
-            for err in summary.errors {
-                warnings.push(format!("Pending recovery warning: {err}"));
-            }
-            if auth_store::session_current(session_gen) {
-                apply_snapshot_to_signals(*snapshot);
+            let _rec_op = acquire_operation("Recovering pending Scruple operations…").await;
+            if auth_store::session_current(session_gen)
+                && !SCRUPLE_WALLET
+                    .resolve()
+                    .active_compartment()
+                    .peek()
+                    .is_sub_seed()
+            {
+                let (skip_ids, _) = build_active_recovery_inputs(&owner_pk, false);
+                if let ScrupleWorkerOutcome::Ok {
+                    response:
+                        ScrupleWorkerResponse::RecoveryWithSnapshot {
+                            summary, snapshot, ..
+                        },
+                } = call_scruple_engine(ScrupleWorkerRequest::RecoverPending {
+                    skip_mint_quote_ids: skip_ids,
+                    active_watch_quote_ids: None,
+                })
+                .await
+                    && auth_store::session_current(session_gen)
+                {
+                    record_blocked_mint_failures_from_recovery(&owner_pk, &summary);
+                    for err in summary.errors {
+                        warnings.push(format!("Pending recovery warning: {err}"));
+                    }
+                    apply_snapshot_to_signals(*snapshot);
+                }
             }
         }
 
@@ -4223,7 +4272,10 @@ mod pr0c_tests {
         let dup_err =
             validate_settlement_token_preswap(&dup_tok, 100_000, &[hex::encode(fed)], &[], &[])
                 .unwrap_err();
-        assert!(dup_err.contains("duplicate"), "unexpected error: {dup_err}");
+        assert!(
+            dup_err.to_ascii_lowercase().contains("duplicate"),
+            "unexpected error: {dup_err}"
+        );
     }
 
     #[cfg(feature = "marketplace")]
@@ -4293,5 +4345,34 @@ mod pr0c_tests {
             .derived_compartments
             .iter()
             .all(|m| matches!(m.target, ScrupleCompartmentRef::Derived { .. })));
+    }
+
+    #[test]
+    fn p0_13_resolve_scruple_mnemonic_prefers_standalone_and_never_auto_generates() {
+        let standalone_24 = ZeroizeString::from(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art",
+        );
+        let funds_24 = ZeroizeString::from(
+            "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo vote",
+        );
+        let funds_12 = ZeroizeString::from(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        );
+
+        // Standalone 24w phrase ALWAYS wins over unified 24w funds phrase so a 12w->24w upgrade
+        // cannot silently orphan a funded standalone Scruple wallet.
+        let picked = resolve_scruple_mnemonic_from_sources(
+            Some(standalone_24.clone()),
+            Some(funds_24.clone()),
+        );
+        assert_eq!(picked.as_deref(), Some(standalone_24.0.as_str()));
+
+        // Without standalone phrase, 24w unified funds phrase is used.
+        let picked_funds = resolve_scruple_mnemonic_from_sources(None, Some(funds_24.clone()));
+        assert_eq!(picked_funds.as_deref(), Some(funds_24.0.as_str()));
+
+        // 12w funds phrase alone or empty storage returns None (never silently auto-generates).
+        assert!(resolve_scruple_mnemonic_from_sources(None, Some(funds_12)).is_none());
+        assert!(resolve_scruple_mnemonic_from_sources(None, None).is_none());
     }
 }

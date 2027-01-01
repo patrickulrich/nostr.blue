@@ -12,6 +12,8 @@ mod warmup;
 pub use login::*;
 pub use nip46::*;
 pub use session::*;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use session::supersede_session_for_tests;
 use warmup::*;
 
 pub(super) const STORAGE_KEY_AUTO_PASSWORD: &str = "nostr_auto_password";

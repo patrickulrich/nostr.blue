@@ -82,6 +82,78 @@ impl MdkAccountSession {
             .unwrap_or(false)
     }
 
+    /// Enforce pre-compromise `0x8011` peer PQ identity key pinning on outbound
+    /// KeyPackage selection (mirroring MDK `marmot-app::check_selected_pq_keys`).
+    ///
+    /// Pins first-contact peers, drops KeyPackages whose `0x8011` key conflicts
+    /// with pinned keys (or lacks `0x8011` while pinned), records
+    /// `PeerPqKeyAlertSource::KeyPackage` alerts, and fails closed atomically
+    /// if any invited peer account is left with zero usable KeyPackages.
+    pub(super) fn check_selected_pq_keys(
+        &self,
+        key_packages: &mut Vec<KeyPackage>,
+        now_secs: u64,
+    ) -> Result<bool, String> {
+        if key_packages.is_empty() {
+            return Ok(false);
+        }
+        let own = self.pubkey_hex.to_ascii_lowercase();
+        let mut checked: Vec<(String, Option<[u8; 32]>)> = Vec::with_capacity(key_packages.len());
+        for kp in key_packages.iter() {
+            let meta = key_package_metadata(kp)
+                .map_err(|e| format!("failed parsing KeyPackage metadata for 0x8011 check: {e}"))?;
+            let account = meta.credential_identity_hex.to_ascii_lowercase();
+            let key_hash = meta
+                .pq_pubkey
+                .as_deref()
+                .and_then(|raw| <[u8; ML_DSA_44_PUBLIC_KEY_LEN]>::try_from(raw).ok())
+                .map(|key| pq_pubkey_hash(&key));
+            checked.push((account, key_hash));
+        }
+        let peers: Vec<(String, Option<[u8; 32]>)> = checked
+            .iter()
+            .filter(|(account, _)| *account != own)
+            .cloned()
+            .collect();
+        if peers.is_empty() {
+            return Ok(false);
+        }
+        let (accepted, alerts_changed) = self
+            .storage
+            .check_key_package_pq_keys(&peers, now_secs)
+            .map_err(|e| format!("check_key_package_pq_keys failed: {e}"))?;
+        let mut verdicts = accepted.into_iter();
+        let keep: Vec<bool> = checked
+            .iter()
+            .map(|(account, _)| *account == own || verdicts.next().unwrap_or(false))
+            .collect();
+
+        let mut per_account_counts: BTreeMap<&str, (u32, u32)> = BTreeMap::new();
+        for ((account, _), ok) in checked.iter().zip(&keep) {
+            if *account == own {
+                continue;
+            }
+            let counts = per_account_counts.entry(account.as_str()).or_default();
+            if *ok {
+                counts.0 += 1;
+            } else {
+                counts.1 += 1;
+            }
+        }
+        let emptied = per_account_counts
+            .values()
+            .any(|&(kept, dropped)| dropped > 0 && kept == 0);
+        let mut keep_iter = keep.into_iter();
+        key_packages.retain(|_| keep_iter.next().unwrap_or(false));
+        if emptied {
+            return Err(
+                "Peer post-quantum identity key changed or missing (0x8011) — review and confirm the peer's key before inviting them"
+                    .to_string(),
+            );
+        }
+        Ok(alerts_changed)
+    }
+
     pub fn list_peer_pq_key_alerts(&self) -> Result<Vec<MarmotPeerPqKeyAlert>, String> {
         self.storage
             .list_peer_pq_key_alerts()
@@ -241,6 +313,38 @@ impl MdkAccountSession {
         self.send_result_to_staged_commit(&gid, send_res, now_secs)
     }
 
+    fn finalize_reinit_phase2_projection(
+        &mut self,
+        old_gid_hex: &str,
+        new_group_id: &GroupId,
+        now_secs: u64,
+        effects: &mut MarmotDrainedEffects,
+    ) -> Result<(), String> {
+        // `cgka-engine`'s `complete_reinit_phase2` / `commit_prepared_reinit_phase2`
+        // does not emit `GroupEvent::GroupCreated`, so synthesize the exact
+        // `GroupCreated` confirmation projection, peer PQ scan for `G_new`,
+        // and PQ pin/alert retirement for superseded `G_old` atomically here.
+        let pq_changed = self
+            .storage
+            .with_transaction(|tx| -> Result<bool, StorageError> {
+                tx.apply_group_confirmation(
+                    new_group_id,
+                    crate::mdk_storage::partitions::GroupConfirmationProjection::Accepted,
+                )?;
+                if let Some(adm) = tx.invitation_admission(new_group_id)? {
+                    tx.set_invitation_generation_decision(adm.generation, true)?;
+                }
+                let mut alerts_changed =
+                    self.scan_peer_pq_keys_for_group(new_group_id, false, now_secs);
+                alerts_changed |= tx.forget_group_pq_keys(old_gid_hex)?;
+                Ok(alerts_changed)
+            })
+            .map_err(|e| format!("failed finalizing ReInit Phase 2 projection: {e}"))?;
+        effects.peer_pq_key_alerts_changed |= pq_changed;
+        effects.epoch_or_state_changed = true;
+        Ok(())
+    }
+
     pub fn complete_reinit_phase2(
         &mut self,
         old_group_id_hex: &str,
@@ -252,21 +356,242 @@ impl MdkAccountSession {
             .engine_mut()?
             .complete_reinit_phase2(&old_gid)
             .map_err(|e| format!("complete_reinit_phase2 failed: {e}"))?;
+        let old_gid_hex = hex::encode(out.old_group_id.as_slice());
         let welcomes = self.convert_outbound_welcomes(out.welcomes, now_secs)?;
+        // Drain effects and synthesize `GroupCreated` confirmation + PQ scan/forget
+        // BEFORE `extract_group_summary` (`P2-39`).
+        let mut effects = self.drain_effects(now_secs)?;
+        self.finalize_reinit_phase2_projection(
+            &old_gid_hex,
+            &out.new_group_id,
+            now_secs,
+            &mut effects,
+        )?;
         let new_group = self.extract_group_summary(&out.new_group_id)?;
-        let effects = self.drain_effects(now_secs)?;
         let groups = self.list_groups();
         let partition_ops = self
             .storage
             .take_dirty_partition_ops()
             .map_err(|e| format!("failed exporting dirty partitions: {e}"))?;
         Ok(MarmotReinitPhase2Result {
-            old_group_id_hex: hex::encode(out.old_group_id.as_slice()),
+            old_group_id_hex: old_gid_hex,
             new_group,
             welcomes,
             groups,
             partition_ops,
             effects,
         })
+    }
+
+    /// Measure whether Phase 2 of a settled `0x8010` ReInit should use an
+    /// external `0xF2E1` ratchet tree (`prepare_reinit_phase2_external_tree`)
+    /// based on inline Welcome size and full peer `0xF2E1` support.
+    pub fn measure_reinit_phase2_needs_external_tree(
+        &mut self,
+        old_group_id_hex: &str,
+        inline_threshold_bytes: usize,
+    ) -> Result<bool, String> {
+        let old_gid = parse_group_id(old_group_id_hex)?;
+        let Some(measurement) = self
+            .engine_mut()?
+            .measure_reinit_phase2_inline_welcomes(&old_gid)
+            .map_err(|e| format!("measure_reinit_phase2_inline_welcomes failed: {e}"))?
+        else {
+            return Ok(false);
+        };
+        if !measurement.all_support_ratchet_tree_ref {
+            return Ok(false);
+        }
+        let max_welcome_bytes = measurement
+            .welcomes
+            .iter()
+            .map(|w| w.payload.ciphertext.len())
+            .max()
+            .unwrap_or(0);
+        Ok(max_welcome_bytes >= inline_threshold_bytes)
+    }
+
+    /// Step 1 of external ratchet-tree (`0xF2E1`) PQ ReInit Phase 2: calls
+    /// `Engine::prepare_reinit_phase2_reference` so the caller can upload the
+    /// encrypted padded ratchet-tree blob to Blossom before committing `G_new`.
+    pub fn prepare_reinit_phase2_external_tree(
+        &mut self,
+        old_group_id_hex: &str,
+        blossom_endpoints: Vec<String>,
+        now_secs: u64,
+    ) -> Result<(MarmotPreparedRatchetTreeBlob, Vec<StoragePartitionOp>), String> {
+        self.last_known_now_secs = now_secs;
+        let old_gid = parse_group_id(old_group_id_hex)?;
+        let prepared = self
+            .engine_mut()?
+            .prepare_reinit_phase2_reference(&old_gid)
+            .map_err(|e| format!("prepare_reinit_phase2_reference failed: {e}"))?;
+        let blob_sha256 = *prepared.blob_sha256();
+        let blob_sha256_hex = hex::encode(blob_sha256);
+        let group_id_hex = hex::encode(prepared.old_group_id().as_slice());
+        let blob = self
+            .engine()?
+            .ratchet_tree_custody()
+            .outbound_blob(&blob_sha256)
+            .map_err(|e| format!("failed reading staged ReInit ratchet_tree blob: {e}"))?
+            .ok_or_else(|| "staged ReInit ratchet_tree blob missing from storage".to_string())?;
+        let clean_blossom: Vec<String> = blossom_endpoints
+            .into_iter()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let attempted = RatchetTreeLocator::canonical_blossom_v1_list(&clean_blossom, &blob_sha256);
+        if !attempted.is_empty() {
+            let _ = self
+                .engine()?
+                .ratchet_tree_custody()
+                .record_attempted_locators(&blob_sha256, &attempted);
+        }
+        self.prepared_reinit_phase2
+            .insert(blob_sha256_hex.clone(), prepared);
+        let partition_ops = self
+            .storage
+            .take_dirty_partition_ops()
+            .map_err(|e| format!("failed exporting dirty partitions: {e}"))?;
+        Ok((
+            MarmotPreparedRatchetTreeBlob {
+                group_id_hex,
+                blob_sha256_hex,
+                ciphertext_b64: BASE64_STANDARD.encode(&blob.ciphertext),
+                upload_secret_key_hex: hex::encode(blob.upload_secret_key),
+                blob_size: blob.blob_size,
+                endpoints: clean_blossom,
+                pending_ref: None,
+            },
+            partition_ops,
+        ))
+    }
+
+    /// Step 2 of external ratchet-tree (`0xF2E1`) PQ ReInit Phase 2: attaches
+    /// uploaded Blossom locators, commits `G_new` via
+    /// `Engine::commit_prepared_reinit_phase2`, stamps the `0xF2E1` reference
+    /// onto Epoch-1 Welcomes, and synthesizes `GroupCreated` + PQ scan/forget.
+    pub fn commit_reinit_phase2_external_tree(
+        &mut self,
+        blob_sha256_hex: &str,
+        uploaded_locators: Vec<String>,
+        now_secs: u64,
+    ) -> Result<MarmotReinitPhase2Result, String> {
+        self.last_known_now_secs = now_secs;
+        let normalized_sha = blob_sha256_hex.trim().to_ascii_lowercase();
+        let blob_sha256 = parse_hex_32("blob_sha256_hex", &normalized_sha)?;
+        let prepared = self
+            .prepared_reinit_phase2
+            .remove(&normalized_sha)
+            .ok_or_else(|| {
+                format!("no prepared external-tree ReInit Phase 2 for `{normalized_sha}`")
+            })?;
+
+        let locators: Vec<RatchetTreeLocator> = uploaded_locators
+            .into_iter()
+            .filter_map(|raw| {
+                let trimmed = raw.trim().to_string();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                if trimmed.contains(&normalized_sha) {
+                    Some(RatchetTreeLocator {
+                        kind: BLOSSOM_LOCATOR_KIND_V1.to_string(),
+                        value: trimmed,
+                    })
+                } else {
+                    RatchetTreeLocator::canonical_blossom_v1(&trimmed, &blob_sha256).ok()
+                }
+            })
+            .collect();
+        if locators.is_empty() {
+            let _ = self.engine().map(|eng| {
+                let _ = eng.abort_prepared_reinit_phase2(prepared, "no_valid_locators");
+            });
+            return Err("no valid Blossom locators provided for ReInit ratchet_tree blob".to_string());
+        }
+
+        if let Err(e) = self
+            .engine()?
+            .ratchet_tree_custody()
+            .attach_locators(&blob_sha256, &locators)
+        {
+            let _ = self.engine().map(|eng| {
+                let _ = eng.abort_prepared_reinit_phase2(prepared, "locator_attach_failed");
+            });
+            return Err(format!("attach_locators failed: {e}"));
+        }
+
+        let retention_secs = self
+            .engine()?
+            .ratchet_tree_custody()
+            .policy()
+            .retention_secs;
+        let available_until = now_secs.saturating_add(retention_secs);
+
+        let out = self
+            .engine_mut()?
+            .commit_prepared_reinit_phase2(prepared, None)
+            .map_err(|e| format!("commit_prepared_reinit_phase2 failed: {e}"))?;
+
+        let blob = self
+            .storage
+            .get_outbound_ratchet_tree_blob(&blob_sha256)
+            .map_err(|e| format!("failed reading uploaded ReInit ratchet_tree blob: {e}"))?
+            .ok_or_else(|| "uploaded ReInit ratchet_tree blob missing after commit".to_string())?;
+        let rt_ref = blob
+            .to_reference(available_until)
+            .map_err(|e| format!("failed building ReInit RatchetTreeReference: {e}"))?;
+        let stamped_welcomes: Vec<OutboundWelcome> = out
+            .welcomes
+            .into_iter()
+            .map(|mut w| {
+                if let Some(meta) = w.metadata.as_mut() {
+                    meta.ratchet_tree_reference = Some(rt_ref.clone());
+                }
+                w
+            })
+            .collect();
+        let old_gid_hex = hex::encode(out.old_group_id.as_slice());
+        let welcomes = self.convert_outbound_welcomes(stamped_welcomes, now_secs)?;
+        let mut effects = self.drain_effects(now_secs)?;
+        self.finalize_reinit_phase2_projection(
+            &old_gid_hex,
+            &out.new_group_id,
+            now_secs,
+            &mut effects,
+        )?;
+        let new_group = self.extract_group_summary(&out.new_group_id)?;
+        let groups = self.list_groups();
+        let partition_ops = self
+            .storage
+            .take_dirty_partition_ops()
+            .map_err(|e| format!("failed exporting dirty partitions: {e}"))?;
+        Ok(MarmotReinitPhase2Result {
+            old_group_id_hex: old_gid_hex,
+            new_group,
+            welcomes,
+            groups,
+            partition_ops,
+            effects,
+        })
+    }
+
+    /// Abort a prepared external ratchet-tree ReInit Phase 2 (condemning its
+    /// staged blob and preserving `G_old`'s owed Phase 2 state).
+    pub fn abort_reinit_phase2_external_tree(
+        &mut self,
+        blob_sha256_hex: &str,
+        reason: &str,
+    ) -> Result<Vec<StoragePartitionOp>, String> {
+        let normalized = blob_sha256_hex.trim().to_ascii_lowercase();
+        if let Some(prepared) = self.prepared_reinit_phase2.remove(&normalized) {
+            self.engine()?
+                .abort_prepared_reinit_phase2(prepared, reason)
+                .map_err(|e| format!("abort_prepared_reinit_phase2 failed: {e}"))?;
+        }
+        self.storage
+            .take_dirty_partition_ops()
+            .map_err(|e| format!("failed exporting dirty partitions: {e}"))
     }
 }

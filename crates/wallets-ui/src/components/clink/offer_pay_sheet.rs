@@ -86,18 +86,23 @@ pub fn ClinkOfferPaySheet(
     let mut error_msg = use_signal(|| Option::<String>::None);
     let mut pending_redirect = use_signal(|| Option::<PendingOfferRedirect>::None);
     let mut active_offer_bech32 = use_signal(|| offer_bech32.clone());
+    let mut redirect_pubkey_changed = use_signal(|| false);
     let mut resolved = use_signal(|| Option::<ResolvedOfferInvoice>::None);
     let mut selected_rail = use_signal(|| Option::<String>::None);
     let mut show_qr_fallback = use_signal(|| false);
     let mut paying = use_signal(|| false);
     let mut paid_rail = use_signal(|| Option::<String>::None);
     let mut ambiguous_warning = use_signal(|| Option::<String>::None);
+    let offer_rpc_guard = crate::hooks::use_stale_guard();
 
-    // Reset state when switching offers.
+    // Reset state and invalidate any in-flight offer RPC when switching offers.
     let mut last_offer = use_signal(|| offer_bech32.clone());
     if *last_offer.peek() != offer_bech32 {
+        offer_rpc_guard.bump();
         last_offer.set(offer_bech32.clone());
         active_offer_bech32.set(offer_bech32.clone());
+        redirect_pubkey_changed.set(false);
+        requesting.set(false);
         amount_sats.set(initial_price);
         description.set(String::new());
         range_hint.set(None);
@@ -111,7 +116,12 @@ pub fn ClinkOfferPaySheet(
     }
 
     let is_open = *open.read();
-    let recipient_profile = recipient_pubkey
+    let effective_recipient_pubkey = if *redirect_pubkey_changed.read() {
+        None
+    } else {
+        recipient_pubkey.clone()
+    };
+    let recipient_profile = effective_recipient_pubkey
         .as_deref()
         .and_then(profiles::get_cached_profile);
 
@@ -121,18 +131,21 @@ pub fn ClinkOfferPaySheet(
     let current_redirect = pending_redirect.read().clone();
     let current_resolved = resolved.read().clone();
     let current_offer_bech32 = active_offer_bech32.read().clone();
+    let active_parsed_offer = ClinkPointerParser::parse_offer(current_offer_bech32.trim());
+    let has_signer = *crate::stores::nostr_client::HAS_SIGNER.read();
     let instant_rails: Vec<AvailableRailOption> = if let Some(ref inv) = current_resolved {
         let eval_target = PaymentTarget {
             asset: PaymentAsset::BtcSats,
             amount_sats: inv.sats,
             bolt11: Some(inv.bolt11.clone()),
-            recipient_pubkey: recipient_pubkey.clone(),
+            recipient_pubkey: effective_recipient_pubkey.clone(),
             ..Default::default()
         };
         coordinator::evaluate_available_rails(&eval_target)
             .into_iter()
             .filter(|opt| {
                 opt.readiness.is_ready()
+                    && (opt.rail_id != rail_ids::CLINK_DEBIT || has_signer)
                     && matches!(
                         opt.rail_id.as_str(),
                         rail_ids::SPARK
@@ -157,6 +170,9 @@ pub fn ClinkOfferPaySheet(
         Sheet {
             open: Some(is_open),
             on_open_change: move |next: bool| {
+                if !next && *paying.peek() {
+                    return;
+                }
                 open.set(next);
                 if !next {
                     on_close.call(());
@@ -183,8 +199,12 @@ pub fn ClinkOfferPaySheet(
                         button {
                             r#type: "button",
                             aria_label: "Close CLINK Offer sheet",
-                            class: "p-1.5 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground cursor-pointer",
+                            disabled: *paying.read(),
+                            class: "p-1.5 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground disabled:opacity-40 cursor-pointer",
                             onclick: move |_| {
+                                if *paying.peek() {
+                                    return;
+                                }
                                 open.set(false);
                                 on_close.call(());
                             },
@@ -194,8 +214,8 @@ pub fn ClinkOfferPaySheet(
                 }
 
                 div { class: "p-4 sm:p-5 space-y-4 flex-1",
-                    // Recipient profile card if known
-                    if let Some(ref pk) = recipient_pubkey {
+                    // Recipient profile card if known and not invalidated by a pubkey-changing redirect
+                    if let Some(ref pk) = effective_recipient_pubkey {
                         div { class: "rounded-xl border border-border bg-card p-3 flex items-center gap-2.5",
                             UserAvatar {
                                 picture: recipient_profile.as_ref().and_then(|p| p.picture.clone()),
@@ -223,7 +243,7 @@ pub fn ClinkOfferPaySheet(
                         }
                     }
 
-                    if let Some(ref offer) = parsed_offer {
+                    if let Some(ref offer) = active_parsed_offer {
                         // Offer metadata badge strip
                         div { class: "flex flex-wrap items-center gap-2 text-xs",
                             span { class: "px-2.5 py-0.5 rounded-full bg-orange-500/12 text-orange-700 dark:text-orange-300 font-semibold",
@@ -337,7 +357,7 @@ pub fn ClinkOfferPaySheet(
                                             let inv_bolt11 = inv.bolt11.clone();
                                             let inv_sats = inv.sats;
                                             let inv_hash = inv.payment_hash.clone();
-                                            let rec_pk = recipient_pubkey.clone();
+                                            let rec_pk = effective_recipient_pubkey.clone();
                                             let offer_str = current_offer_bech32.clone();
                                             let rail_id = rail.rail_id.clone();
                                             let rail_label = rail.label.clone();
@@ -348,6 +368,9 @@ pub fn ClinkOfferPaySheet(
                                                     disabled: *paying.read() || ambiguous_warning.read().is_some(),
                                                     class: "w-full py-2.5 px-4 rounded-xl bg-primary text-primary-foreground text-sm font-semibold hover:bg-primary/90 transition cursor-pointer disabled:opacity-50",
                                                     onclick: move |_| {
+                                                        if *paying.peek() || ambiguous_warning.peek().is_some() {
+                                                            return;
+                                                        }
                                                         paying.set(true);
                                                         error_msg.set(None);
                                                         let target = PaymentTarget {
@@ -366,7 +389,9 @@ pub fn ClinkOfferPaySheet(
                                                         spawn(async move {
                                                             match coordinator::pay_via_rail(&rid, &target, rmint.as_deref()).await {
                                                                 CoordinatorPayOutcome::Paid { .. } => {
-                                                                    if let (Some(h), Some(pk)) = (h_opt, pk_opt) {
+                                                                    if !*redirect_pubkey_changed.peek()
+                                                                        && let (Some(h), Some(pk)) = (h_opt, pk_opt)
+                                                                    {
                                                                         clink_store::record_clink_offer_payee(&h, &pk, &off);
                                                                     }
                                                                     paid_rail.set(Some(rlabel));
@@ -393,28 +418,66 @@ pub fn ClinkOfferPaySheet(
 
                                     button {
                                         r#type: "button",
-                                        class: "w-full inline-flex items-center justify-center gap-1.5 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium text-muted-foreground hover:text-foreground cursor-pointer",
-                                        onclick: move |_| show_qr_fallback.set(true),
+                                        disabled: *paying.read() || ambiguous_warning.read().is_some(),
+                                        class: "w-full inline-flex items-center justify-center gap-1.5 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium text-muted-foreground hover:text-foreground disabled:opacity-50 cursor-pointer",
+                                        onclick: move |_| {
+                                            if *paying.peek() || ambiguous_warning.peek().is_some() {
+                                                return;
+                                            }
+                                            show_qr_fallback.set(true);
+                                        },
                                         QrCodeIcon { class: "w-3.5 h-3.5".to_string() }
                                         "Show Invoice QR / Copy Instead"
                                     }
                                 } else {
                                     // Zero-wallet / explicit QR fallback
-                                    LightningInvoicePanel {
-                                        invoice: inv.bolt11.clone(),
-                                        expected_sats: Some(inv.sats),
-                                        on_paid: move |_| {
-                                            paid_rail.set(Some("Lightning".to_string()));
-                                        },
-                                        on_failed: move |msg: String| {
-                                            error_msg.set(Some(msg));
-                                        },
+                                    {
+                                        let fallback_hash = inv.payment_hash.clone();
+                                        let fallback_pk = effective_recipient_pubkey.clone();
+                                        let fallback_offer = current_offer_bech32.clone();
+                                        let current_lock = ambiguous_warning.read().clone();
+                                        rsx! {
+                                            LightningInvoicePanel {
+                                                invoice: inv.bolt11.clone(),
+                                                expected_sats: Some(inv.sats),
+                                                locked_reason: current_lock,
+                                                on_paying_change: move |busy: bool| {
+                                                    paying.set(busy);
+                                                },
+                                                on_paid: move |_| {
+                                                    if !*redirect_pubkey_changed.peek()
+                                                        && let (Some(h), Some(pk)) =
+                                                            (&fallback_hash, &fallback_pk)
+                                                    {
+                                                        clink_store::record_clink_offer_payee(
+                                                            h,
+                                                            pk,
+                                                            &fallback_offer,
+                                                        );
+                                                    }
+                                                    paid_rail.set(Some("Lightning".to_string()));
+                                                },
+                                                on_ambiguous: move |msg: String| {
+                                                    ambiguous_warning.set(Some(msg));
+                                                    error_msg.set(None);
+                                                },
+                                                on_failed: move |msg: String| {
+                                                    error_msg.set(Some(msg));
+                                                },
+                                            }
+                                        }
                                     }
                                     if !instant_rails.is_empty() {
                                         button {
                                             r#type: "button",
-                                            class: "w-full py-2 rounded-xl border border-border text-xs font-medium text-muted-foreground hover:text-foreground cursor-pointer",
-                                            onclick: move |_| show_qr_fallback.set(false),
+                                            disabled: *paying.read() || ambiguous_warning.read().is_some(),
+                                            class: "w-full py-2 rounded-xl border border-border text-xs font-medium text-muted-foreground hover:text-foreground disabled:opacity-50 cursor-pointer",
+                                            onclick: move |_| {
+                                                if *paying.peek() || ambiguous_warning.peek().is_some() {
+                                                    return;
+                                                }
+                                                show_qr_fallback.set(false);
+                                            },
                                             "Back to Instant Wallet Pay"
                                         }
                                     }
@@ -506,8 +569,12 @@ pub fn ClinkOfferPaySheet(
                                                 disabled: *requesting.read(),
                                                 class: "w-full py-2.5 px-4 rounded-xl bg-primary text-primary-foreground text-sm font-semibold hover:bg-primary/90 transition cursor-pointer disabled:opacity-50",
                                                 onclick: move |_| {
+                                                    if *requesting.peek() {
+                                                        return;
+                                                    }
                                                     let follow_offer = redir_for_confirm.redirected_offer.clone();
                                                     let follow_bech32 = redir_for_confirm.redirected_bech32.clone();
+                                                    let pubkey_changed = redir_for_confirm.changes.pubkey_changed;
                                                     let follow_amt = if follow_offer.price_type == OfferPriceType::Fixed
                                                         && follow_offer.price_sats.is_some()
                                                     {
@@ -516,18 +583,22 @@ pub fn ClinkOfferPaySheet(
                                                         redir_for_confirm.requested_amount_sats
                                                     };
                                                     let follow_desc = redir_for_confirm.requested_description.clone();
+                                                    let stamp = offer_rpc_guard.bump();
                                                     requesting.set(true);
                                                     error_msg.set(None);
                                                     spawn(async move {
                                                         // Confirmed redirect is executed with 0 remaining redirect hops.
-                                                        match clink_store::request_offer_invoice_with_max_hops(
+                                                        let outcome = clink_store::request_offer_invoice_with_max_hops(
                                                             &follow_offer,
                                                             follow_amt,
                                                             follow_desc.as_deref(),
                                                             0,
                                                         )
-                                                        .await
-                                                        {
+                                                        .await;
+                                                        if offer_rpc_guard.is_stale(stamp) {
+                                                            return;
+                                                        }
+                                                        match outcome {
                                                             OfferRequestOutcome::Invoice {
                                                                 bolt11,
                                                                 amount_check,
@@ -537,6 +608,7 @@ pub fn ClinkOfferPaySheet(
                                                                 match amount_check {
                                                                     OfferInvoiceCheck::Matches { sats } => {
                                                                         active_offer_bech32.set(follow_bech32);
+                                                                        redirect_pubkey_changed.set(pubkey_changed);
                                                                         let hash = bolt11
                                                                             .parse::<lightning_invoice::Bolt11Invoice>()
                                                                             .ok()
@@ -550,6 +622,7 @@ pub fn ClinkOfferPaySheet(
                                                                     }
                                                                     OfferInvoiceCheck::NeedsApproval { sats } => {
                                                                         active_offer_bech32.set(follow_bech32);
+                                                                        redirect_pubkey_changed.set(pubkey_changed);
                                                                         let hash = bolt11
                                                                             .parse::<lightning_invoice::Bolt11Invoice>()
                                                                             .ok()
@@ -599,6 +672,7 @@ pub fn ClinkOfferPaySheet(
                                                 disabled: *requesting.read(),
                                                 class: "w-full py-2 px-4 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium text-muted-foreground hover:text-foreground cursor-pointer disabled:opacity-50",
                                                 onclick: move |_| {
+                                                    offer_rpc_guard.bump();
                                                     pending_redirect.set(None);
                                                     error_msg.set(None);
                                                 },
@@ -672,6 +746,9 @@ pub fn ClinkOfferPaySheet(
                                             disabled: *requesting.read() || (needs_amount && amount_sats.read().is_none()),
                                             class: "w-full py-2.5 px-4 rounded-xl bg-primary text-primary-foreground text-sm font-semibold hover:bg-primary/90 transition cursor-pointer disabled:opacity-50",
                                             onclick: move |_| {
+                                                if *requesting.peek() {
+                                                    return;
+                                                }
                                                 let amt = if needs_amount {
                                                     *amount_sats.peek()
                                                 } else {
@@ -680,16 +757,20 @@ pub fn ClinkOfferPaySheet(
                                                 let desc = description.peek().trim().to_string();
                                                 let desc_opt = (!desc.is_empty()).then_some(desc);
                                                 let offer_req = offer_for_req.clone();
+                                                let stamp = offer_rpc_guard.bump();
                                                 requesting.set(true);
                                                 error_msg.set(None);
                                                 spawn(async move {
-                                                    match clink_store::request_offer_invoice(
+                                                    let outcome = clink_store::request_offer_invoice(
                                                         &offer_req,
                                                         amt,
                                                         desc_opt.as_deref(),
                                                     )
-                                                    .await
-                                                    {
+                                                    .await;
+                                                    if offer_rpc_guard.is_stale(stamp) {
+                                                        return;
+                                                    }
+                                                    match outcome {
                                                         OfferRequestOutcome::Invoice {
                                                             bolt11,
                                                             amount_check,

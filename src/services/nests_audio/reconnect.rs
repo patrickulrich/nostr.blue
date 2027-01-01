@@ -17,6 +17,23 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// Initial backoff delay before the first reconnect retry (`1s`).
+const RECONNECT_BASE_DELAY_MS: u64 = 1_000;
+/// Upper bound on exponential backoff between reconnect retries (`16s`).
+const RECONNECT_MAX_DELAY_MS: u64 = 16_000;
+/// Total reconnect attempts (attempt 0 immediate + 7 retries: 1+2+4+8+16+16+16 = 63s >= 60s).
+const RECONNECT_MAX_ATTEMPTS: u32 = 8;
+
+/// Compute bounded exponential backoff delay in milliseconds (`1s..=16s`) for
+/// reconnect `attempt` (`0` = immediate initial attempt, `1+` = retries).
+fn reconnect_backoff_delay_ms(attempt: u32) -> u32 {
+    if attempt == 0 {
+        return 0;
+    }
+    let shift = (attempt - 1).min(4);
+    (RECONNECT_BASE_DELAY_MS.saturating_mul(1u64 << shift)).min(RECONNECT_MAX_DELAY_MS) as u32
+}
+
 /// Connection configuration captured at join time so we can reconnect without
 /// the caller having to pass everything again.
 #[derive(Clone, Debug)]
@@ -225,14 +242,30 @@ pub async fn recycle(publisher_id: &str) -> Result<(), String> {
     // Decide whether to come back as listener or speaker.
     let want_publish = desired == DesiredState::Speaker && !declined;
 
-    // Re-join with exponential backoff retry (1s, 2s, 4s; up to 3 attempts).
-    const MAX_RETRIES: u32 = 3;
+    // Re-join with bounded exponential backoff (1s..16s across >= 60s window).
     let mut last_err = String::new();
     let mut connected = false;
-    for attempt in 0..MAX_RETRIES {
-        if attempt > 0 {
-            let delay_ms = (1000u64 * (1u64 << (attempt - 1))).min(8_000) as u32;
-            crate::platform::timer::sleep_ms(delay_ms).await;
+    for attempt in 0..RECONNECT_MAX_ATTEMPTS {
+        let delay_ms = reconnect_backoff_delay_ms(attempt);
+        if delay_ms > 0 {
+            let mut remaining = delay_ms;
+            while remaining > 0 {
+                let chunk = remaining.min(1_000);
+                crate::platform::timer::sleep_ms(chunk).await;
+                remaining -= chunk;
+                if crate::platform::http::is_full_proxy_active() {
+                    clear(publisher_id);
+                    let _ = super::js_disconnect(publisher_id).await;
+                    return Err(
+                        "Nests UDP audio disabled while full Tor/SOCKS5 proxy is active"
+                            .to_string(),
+                    );
+                }
+                if !generation_is_current(publisher_id, expected_gen) {
+                    let _ = super::js_disconnect(publisher_id).await;
+                    return Ok(());
+                }
+            }
         }
         if !generation_is_current(publisher_id, expected_gen) {
             let _ = super::js_disconnect(publisher_id).await;
@@ -380,5 +413,30 @@ mod tests {
         let pid = "test-recycle-off";
         let result = futures::executor::block_on(recycle(pid));
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_reconnect_backoff_schedule_covers_at_least_60s_bounded_1s_to_16s() {
+        let delays: Vec<u32> = (0..RECONNECT_MAX_ATTEMPTS)
+            .map(reconnect_backoff_delay_ms)
+            .collect();
+        assert_eq!(
+            delays,
+            vec![0, 1_000, 2_000, 4_000, 8_000, 16_000, 16_000, 16_000]
+        );
+        for &d in &delays[1..] {
+            assert!(
+                (1_000..=16_000).contains(&d),
+                "retry backoff delay {d}ms must stay within 1s..=16s"
+            );
+        }
+        let total_window_ms: u64 = delays.iter().map(|&d| u64::from(d)).sum();
+        assert!(
+            total_window_ms >= 60_000,
+            "total reconnect backoff window ({total_window_ms}ms) must be >= 60s"
+        );
+        // Very high attempt indices stay clamped at 16s without shift overflow.
+        assert_eq!(reconnect_backoff_delay_ms(50), 16_000);
+        assert_eq!(reconnect_backoff_delay_ms(u32::MAX), 16_000);
     }
 }

@@ -46,77 +46,59 @@ pub enum PaymentRequestInput {
     Bolt12Offer(String),
 }
 
-/// Parse a payment request from raw user input.
-///
-/// Accepts three shapes:
-/// - bare BOLT11 invoices (`lnbc…`/`lntb…`/`lnbcrt…`/`lnsb…`),
-/// - bare BOLT12 offers (`lno1…`, NUT-25),
-/// - BIP-321 URIs (`bitcoin:…?lightning=lno1…`/`…&lightning=lnbc…`),
-///   whose `lightning` query parameter is extracted.
-///
-/// BIP-321 on-chain-only URIs (address without a `lightning` param) return
-/// `None` here; they belong to the NUT-30 on-chain flow, not this parser.
+/// Non-recursive parser for a bare BOLT11 invoice or BOLT12 offer (`lno1…`).
 #[cfg(feature = "cashu")]
-pub fn parse_payment_request(input: &str) -> Option<PaymentRequestInput> {
-    let trimmed = input.trim();
-
-    // BIP-321: pull the lightning= param out of a bitcoin: URI.
-    if let Some(rest) = trimmed
-        .strip_prefix("bitcoin:")
-        .or_else(|| trimmed.strip_prefix("BITCOIN:"))
-    {
-        let query = rest.split('?').nth(1)?;
-        for pair in query.split('&') {
-            if let Some(value) = pair.strip_prefix("lightning=") {
-                let decoded = percent_decode(value);
-                return parse_payment_request(&decoded);
-            }
-        }
-        return None;
-    }
-
-    if let Some(invoice) = sanitize_lightning_invoice(trimmed) {
+fn parse_bare_payment_request(trimmed: &str) -> Option<PaymentRequestInput> {
+    let bare = nostrblue_protocol::nips::spark_uri::strip_lightning_uri_prefix(trimmed);
+    if let Some(invoice) = sanitize_lightning_invoice(bare) {
         return Some(PaymentRequestInput::Bolt11(invoice));
     }
 
     // BOLT12 offers: pure-Rust unchecksummed bech32 + BigSize TLV decode
-    // (no `cdk` / `lightning` dependency in main Web WASM).
-    let lower = trimmed.to_lowercase();
-    if lower.starts_with("lno1") && trimmed.len() >= 20 {
-        let valid = trimmed
+    // (supports `+` continuations; rejects non-mainnet explicit `offer_chains`).
+    let lower = bare.to_ascii_lowercase();
+    if lower.starts_with("lno1") && bare.len() >= 20 {
+        let valid = bare
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '=');
-        if valid && nostrblue_protocol::nips::bolt12::decode_bolt12_offer(&lower).is_ok() {
+            .all(|c| c.is_ascii_alphanumeric() || c == '=' || c == '+' || c.is_ascii_whitespace());
+        if valid
+            && nostrblue_protocol::nips::bolt12::decode_mainnet_bolt12_offer(&lower).is_ok()
+        {
             return Some(PaymentRequestInput::Bolt12Offer(lower));
         }
     }
     None
 }
 
+/// Parse a payment request from raw user input without recursion.
+///
+/// Accepts three shapes:
+/// - bare BOLT11 invoices (`lnbc…`/`lntb…`/`lnbcrt…`/`lnsb…`),
+/// - bare BOLT12 offers (`lno1…`, NUT-25),
+/// - BIP-321 URIs (`bitcoin:…?lightning=…` / `…?lno=…` / `…?b12=…`),
+///   strictly stripped of `#fragment` and rejecting unknown `req-*` parameters.
+#[cfg(feature = "cashu")]
+pub fn parse_payment_request(input: &str) -> Option<PaymentRequestInput> {
+    let trimmed = input.trim();
+
+    if nostrblue_protocol::wallet_uri::strip_ascii_prefix_ci(trimmed, "bitcoin:").is_some() {
+        let bip = nostrblue_protocol::wallet_uri::parse_bip321_uri(trimmed)?;
+        if let Some(offer) = bip.bolt12_offer.as_deref()
+            && let Some(parsed) = parse_bare_payment_request(offer)
+        {
+            return Some(parsed);
+        }
+        if let Some(ln) = bip.lightning.as_deref() {
+            return parse_bare_payment_request(ln);
+        }
+        return None;
+    }
+
+    parse_bare_payment_request(trimmed)
+}
+
 #[cfg(feature = "cashu")]
 pub use nostrblue_protocol::nips::bolt12::{classify_bolt12_amount, Bolt12Amount};
-
-/// Minimal percent-decoding for URI query values.
-#[cfg(feature = "cashu")]
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len()
-            && let Ok(byte) = u8::from_str_radix(
-                std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("zz"),
-                16,
-            ) {
-                out.push(byte);
-                i += 3;
-                continue;
-            }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
 
 #[cfg(all(test, feature = "cashu"))]
 mod bolt12_tests {
@@ -149,6 +131,36 @@ mod bolt12_tests {
         // pre-decode behavior for invalid offers).
         assert_eq!(parse_payment_request("lno1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"), None);
         assert_eq!(parse_payment_request("lno1'; alert('xss')"), None);
+    }
+
+    #[test]
+    fn parse_payment_request_handles_bip321_without_recursion() {
+        // Nested bitcoin: URIs must fail cleanly in O(1) stack depth without recursion.
+        let mut nested = format!("bitcoin:?lightning={FIXED_AMOUNT_OFFER}");
+        for _ in 0..16 {
+            let encoded = nested.replace('%', "%25").replace('?', "%3F").replace('=', "%3D");
+            nested = format!("bitcoin:?lightning={encoded}");
+        }
+        assert_eq!(parse_payment_request(&nested), None);
+
+        // `lno=`, `b12=`, `lightning=lno1...`, mixed-case `Bitcoin:`/`LIGHTNING=`, and `#fragment`.
+        assert_eq!(
+            parse_payment_request(&format!("bitcoin:?lno={FIXED_AMOUNT_OFFER}")),
+            Some(PaymentRequestInput::Bolt12Offer(FIXED_AMOUNT_OFFER.to_string()))
+        );
+        assert_eq!(
+            parse_payment_request(&format!("Bitcoin:?LIGHTNING={FIXED_AMOUNT_OFFER}#frag")),
+            Some(PaymentRequestInput::Bolt12Offer(FIXED_AMOUNT_OFFER.to_string()))
+        );
+        assert_eq!(
+            parse_payment_request(&format!("bitcoin:?b12={AMOUNTLESS_OFFER}#note")),
+            Some(PaymentRequestInput::Bolt12Offer(AMOUNTLESS_OFFER.to_string()))
+        );
+        // Unknown mandatory `req-*` parameter must be rejected.
+        assert_eq!(
+            parse_payment_request(&format!("bitcoin:?req-unknown=1&lno={FIXED_AMOUNT_OFFER}")),
+            None
+        );
     }
 
     #[test]

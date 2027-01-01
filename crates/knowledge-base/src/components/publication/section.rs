@@ -97,6 +97,8 @@ fn NestedIndexContent(
     let guard = use_stale_guard();
 
     let child_addresses = section.child_addresses.clone();
+    let parent_seen_on_base = section.seen_on.clone();
+    let parent_author_base = section.event.pubkey.to_hex();
     let addresses_key: String = child_addresses
         .iter()
         .map(|a| a.address.as_str())
@@ -109,10 +111,19 @@ fn NestedIndexContent(
         move |(_, _)| {
             let token = guard.bump();
             let addresses = child_addresses.clone();
+            let parent_seen_on = parent_seen_on_base.clone();
+            let parent_author = parent_author_base.clone();
             loading.set(true);
             fetch_error.set(None);
             spawn(async move {
-                match publication_store::fetch_sections_batch(&addresses, auto_update).await {
+                match publication_store::fetch_sections_batch_with_fallback(
+                    &addresses,
+                    auto_update,
+                    &parent_seen_on,
+                    Some(&parent_author),
+                )
+                .await
+                {
                     Ok(loaded) => {
                         if guard.is_stale(token) {
                             return;

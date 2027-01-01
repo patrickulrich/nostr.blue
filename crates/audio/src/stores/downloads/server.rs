@@ -387,10 +387,27 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
 fn resolve_path(root: &Path, url_path: &str) -> Option<PathBuf> {
     let decoded = urlencoding::decode(url_path.trim_start_matches('/')).ok()?;
     let decoded = decoded.as_ref();
-    if decoded.contains("..") || decoded.contains('\\') || decoded.starts_with('/') {
+    if decoded.is_empty()
+        || decoded.contains('\\')
+        || decoded.contains('\0')
+        || decoded.starts_with('/')
+    {
         return None;
     }
-    let candidate = root.join(decoded);
+    let mut rel = PathBuf::new();
+    for comp in Path::new(decoded).components() {
+        match comp {
+            std::path::Component::Normal(seg) => rel.push(seg),
+            std::path::Component::CurDir
+            | std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    if rel.as_os_str().is_empty() {
+        return None;
+    }
+    let candidate = root.join(&rel);
     // Defense in depth: canonicalize and verify containment.
     let canonical = candidate.canonicalize().ok()?;
     let canonical_root = root.canonicalize().ok()?;
@@ -499,6 +516,32 @@ mod tests {
         assert!(resolve_path(&root, "../etc/passwd").is_none());
         assert!(resolve_path(&root, "a/../../etc/passwd").is_none());
         assert!(resolve_path(&root, "/etc/passwd").is_none());
+        assert!(resolve_path(&root, "%2e%2e/etc/passwd").is_none());
+        assert!(resolve_path(&root, "podcasts/%2e%2e/secret").is_none());
+        assert!(resolve_path(&root, "/%2fetc/passwd").is_none());
+        assert!(resolve_path(&root, "podcasts\\..\\secret").is_none());
+    }
+
+    #[test]
+    fn test_resolve_path_allows_consecutive_dots_inside_filename_component() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nostrblue-dl-server-dots-{}",
+            std::process::id()
+        ));
+        let show_dir = tmp.join("podcasts").join("show");
+        std::fs::create_dir_all(&show_dir).expect("create temp podcast dir");
+        let target = show_dir.join("ep..1-deadbeef.mp3");
+        std::fs::write(&target, b"mp3-bytes").expect("write test audio");
+
+        let resolved = resolve_path(&tmp, "podcasts/show/ep..1-deadbeef.mp3")
+            .expect("filename containing '..' must resolve");
+        assert_eq!(resolved, target.canonicalize().unwrap());
+
+        // Real parent traversal from the same subtree must still be rejected.
+        assert!(resolve_path(&tmp, "podcasts/show/../show/ep..1-deadbeef.mp3").is_none());
+        assert!(resolve_path(&tmp, "podcasts/%2e%2e/podcasts/show/ep..1-deadbeef.mp3").is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

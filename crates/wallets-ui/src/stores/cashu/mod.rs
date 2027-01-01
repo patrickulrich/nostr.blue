@@ -56,7 +56,9 @@ pub use lightning::{
     create_bolt12_melt_quote_unit, create_history_event_with_type,
     create_history_event_with_type_and_unit, create_melt_quote, create_melt_quote_unit,
     create_mint_quote, create_mint_quote_unit, melt_tokens, mint_tokens_from_quote,
-    mint_tokens_from_quote_with_unit, preview_melt_fees, MeltExecutionOutcome, MeltFeePreview,
+    mint_tokens_from_quote_with_unit, pay_bolt12_offer_non_zap, preview_melt_fees,
+    validate_bolt12_nut25_melt_input, CashuBolt12NonZapResult, MeltExecutionOutcome,
+    MeltFeePreview, ValidatedBolt12MeltInput, BOLT12_NUT25_VISIBILITY,
 };
 #[allow(unused_imports)]
 pub use mint_mgmt::{

@@ -461,7 +461,8 @@ pub async fn reclaim_bearer_send_with_unit(
         .iter()
         .map(|(id, _)| id.clone())
         .collect();
-    if let Err(e) = super::signals::atomic_token_replace(replacement_tokens, &event_ids_to_replace)
+    if let Err(e) =
+        super::internal::replace_mint_tokens_atomically(replacement_tokens, &event_ids_to_replace)
     {
         log::warn!("Failed to replace WALLET_TOKENS after send reclaim: {}", e);
     } else {

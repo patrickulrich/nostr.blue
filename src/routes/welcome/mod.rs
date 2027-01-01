@@ -567,7 +567,11 @@ pub fn Welcome() -> Element {
                             }
                             h2 { class: "text-lg font-bold", "Checking your Nostr relays & encrypted backups..." }
                             p { class: "text-sm text-muted-foreground",
-                                "We're checking for existing profile, relays, Blossom media servers, contacts, and your encrypted Funding Key backup (approve any signer decryption prompt if shown) so we never overwrite anything."
+                                if cfg!(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch", feature = "spark")) {
+                                    "We're checking for existing profile, relays, Blossom media servers, contacts, and your encrypted Funding Key backup (approve any signer decryption prompt if shown) so we never overwrite anything."
+                                } else {
+                                    "We're checking for existing profile, relays, Blossom media servers, and contacts (approve any signer decryption prompt if shown) so we never overwrite anything."
+                                }
                             }
                         }
                     },

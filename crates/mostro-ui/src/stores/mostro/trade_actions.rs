@@ -335,13 +335,22 @@ pub async fn rotate_maker_trade_pubkey(order_id: &str) -> Result<String, String>
     )
     .await?;
 
-    // Record pending rotation target BEFORE sending so if the daemon commits
-    // after our 15s wait times out, `use_mostro_session` is still subscribed to
-    // `new_pk_hex` and will finalize the rotation when the late ACK arrives.
+    // Record pending rotation target BEFORE sending and publish to NIP-78 so
+    // another device learns the allocated rotation index AND if the daemon
+    // commits after our 15s wait times out, `use_mostro_session` is still
+    // subscribed to `new_pk_hex` and will finalize the rotation on late ACK.
     if let Some(mut pending) = super::trade_store::find_by_order_id(order_id) {
+        let now = crate::platform::timestamp::now_secs() as i64;
         pending.pending_rotation_pubkey = Some(new_pk_hex.clone());
         pending.pending_rotation_index = Some(new_idx);
+        pending.updated_at = pending.updated_at.max(now);
         super::trade_store::upsert(pending);
+        let _ = super::trade_store::publish().await;
+    }
+
+    if !crate::stores::auth_store::session_current(session) {
+        reply_watch.close().await;
+        return Err("Session changed while rotating trade pubkey.".to_string());
     }
 
     if let Err(e) = super::client::send_mostro_message(
@@ -356,9 +365,12 @@ pub async fn rotate_maker_trade_pubkey(order_id: &str) -> Result<String, String>
     {
         reply_watch.close().await;
         if let Some(mut revert) = super::trade_store::find_by_order_id(order_id) {
+            let now = crate::platform::timestamp::now_secs() as i64;
             revert.pending_rotation_pubkey = None;
             revert.pending_rotation_index = None;
+            revert.updated_at = revert.updated_at.max(now);
             super::trade_store::upsert(revert);
+            let _ = super::trade_store::publish().await;
         }
         return Err(e);
     }
@@ -402,8 +414,26 @@ pub async fn rotate_maker_trade_pubkey(order_id: &str) -> Result<String, String>
             // mine `pow_first_contact` and are never silently dropped.
             super::node_config::mark_trade_pubkey_needs_first_contact_pow(&new_pk_hex);
             if let Some(mut latest) = super::trade_store::find_by_order_id(order_id) {
+                // Keep watching the pre-rotation key briefly for takes that
+                // were already in flight before the daemon CAS committed.
+                if let (Some(prev_pk), Some(prev_idx)) = (
+                    latest.my_trade_pubkey.as_deref(),
+                    latest.trade_index,
+                ) && !prev_pk.eq_ignore_ascii_case(&new_pk_hex)
+                {
+                    super::client::register_recent_pre_rotation_key(
+                        &latest.order_id,
+                        prev_pk,
+                        prev_idx,
+                        latest.privacy_mode,
+                        latest.last_request_id,
+                    );
+                }
                 latest.trade_index = Some(new_idx);
                 latest.my_trade_pubkey = Some(new_pk_hex.clone());
+                if latest.role == super::trade_store::TradeRole::Maker {
+                    latest.maker_pubkey = new_pk_hex.clone();
+                }
                 latest.pending_rotation_pubkey = None;
                 latest.pending_rotation_index = None;
                 latest.updated_at = crate::platform::timestamp::now_secs() as i64;
@@ -425,9 +455,12 @@ pub async fn rotate_maker_trade_pubkey(order_id: &str) -> Result<String, String>
         }
         MostroAction::CantDo => {
             if let Some(mut latest) = super::trade_store::find_by_order_id(order_id) {
+                let now = crate::platform::timestamp::now_secs() as i64;
                 latest.pending_rotation_pubkey = None;
                 latest.pending_rotation_index = None;
+                latest.updated_at = latest.updated_at.max(now);
                 super::trade_store::upsert(latest);
+                let _ = super::trade_store::publish().await;
             }
             let reason = match &inner.payload {
                 Some(MostroPayload::CantDo(Some(r))) => super::helpers::cant_do_message(r),

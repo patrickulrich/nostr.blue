@@ -14,8 +14,9 @@ use zeroize::Zeroizing;
 
 use super::attest::verify_swap_response;
 use super::engine::*;
+use super::restore::{HdRestoreOutcome, OutgoingRestoreOutcome};
 use super::state::{
-    CompletedReceiveEntry, EcashNote, EcashNoteState, EcashTxKind, EcashTxRecord, IssuedMintQuoteRef, OutgoingTokenRecord, OutgoingTokenStatus, PendingMintQuoteRecord, PendingReceiveRecord,
+    CompletedReceiveEntry, EcashNote, EcashNoteState, EcashTxKind, EcashTxRecord, IssuedMintQuoteRef, OutgoingTokenRecord, OutgoingTokenStatus, PendingMintQuoteRecord, PendingReceiveMode, PendingReceiveRecord,
     PendingSendRecord, PersistedCompactNote,
 };
 use super::token::strip_token_uri_prefix;
@@ -204,15 +205,15 @@ where
             &recip_note_id,
         )?;
         out_commitments.push(recip_cm);
-        if send_counter.is_some() {
-            // SIP-0002: attach 1-to-1 outgoing recovery hint aligned with `out_commitments`
-            // so unclaimed sent tokens are deterministically recoverable on crash or BIP-39 restore.
-            recovery_hints.push(encrypt_recovery_hint(
-                &recip_secret,
-                amount_grains,
-                &recip_lock_hash,
-            )?);
-        }
+        // SIP-0002: always attach a 1-to-1 outgoing recovery hint aligned with `out_commitments`
+        // (including `send_p2pk` with `secret_override` and HTLC sends) so locked and bearer
+        // outgoing tokens remain recoverable via `/v1/restore` if a crash occurs after `/v1/swap`
+        // commits and the mint's idempotency cache expires (`P0-12`).
+        recovery_hints.push(encrypt_recovery_hint(
+            &recip_secret,
+            amount_grains,
+            &recip_lock_hash,
+        )?);
 
         let request_id = random_request_id("swap_send");
         let bind_digest = compute_swap_bind_digest(&request_id, &recovery_hints);
@@ -331,13 +332,11 @@ where
                     &compute_note_id(&new_recip_secret),
                 )?;
                 new_commitments.push(recip_cm);
-                if new_send_counter.is_some() {
-                    new_hints.push(encrypt_recovery_hint(
-                        &new_recip_secret,
-                        rec.recipient_amount,
-                        &recip_lock_hash,
-                    )?);
-                }
+                new_hints.push(encrypt_recovery_hint(
+                    &new_recip_secret,
+                    rec.recipient_amount,
+                    &recip_lock_hash,
+                )?);
             }
             let new_bind = compute_swap_bind_digest(&rec.request_id, &new_hints);
             rec.out_tree_id = new_out_tid;
@@ -572,14 +571,14 @@ where
             }
             .encode_string()?;
 
-            let outgoing_prep = if rec.recipient_lock_desc.is_none()
-                && effective_tx_kind == EcashTxKind::SendBearer
-            {
+            let should_track_outgoing = effective_tx_kind == EcashTxKind::SendBearer
+                || rec.recipient_lock_desc.is_some();
+            let outgoing_prep = if should_track_outgoing {
                 let recip_cm = compute_commitment(
                     &fed_id,
                     rec.out_tree_id,
                     rec.recipient_amount,
-                    &BEARER_LOCK_HASH,
+                    &recip_lock_hash,
                     &recip_note_id,
                 )?;
                 let recip_nf =
@@ -608,7 +607,6 @@ where
             );
         }
 
-        self.state.pending_sends.remove(request_id);
         let logged_amount = if is_internal_self_swap {
             rec.change_amount
         } else {
@@ -617,30 +615,40 @@ where
         let now_secs = self.clock.now_secs();
         let mut outgoing_id = None;
         if let Some((recip_leaf, recip_nf_hex)) = outgoing_entry_prep {
-            // Track outgoing bearer tokens so the user can check claim status,
-            // re-copy QR, or 1-click Cancel & Reclaim back to Spending balance.
-            let out_id = self.state.allocate_local_id("out");
-            outgoing_id = Some(out_id.clone());
-            self.state.outgoing_tokens.insert(
-                0,
-                OutgoingTokenRecord {
-                    id: out_id,
-                    fed_id,
-                    amount_grains: rec.recipient_amount,
-                    fee_grains: rec.fee_grains,
-                    memo: rec.memo.clone(),
-                    token: token.clone(),
-                    tree_id: rec.out_tree_id,
-                    leaf_indices: vec![recip_leaf],
-                    nullifiers_hex: vec![recip_nf_hex],
-                    created_at: now_secs,
-                    status: OutgoingTokenStatus::Unclaimed,
-                    send_counter: rec.send_counter,
-                    has_lock_descriptor: rec.recipient_lock_desc.is_some(),
-                },
-            );
-            self.state.prune_outgoing_tokens();
+            // Atomically record BOTH bearer and locked (HTLC / P2PK) outgoing tokens BEFORE
+            // removing `pending_sends` so crash recovery never drops committed locked tokens (`P0-12`).
+            if let Some(existing) = self
+                .state
+                .outgoing_tokens
+                .iter()
+                .find(|t| t.fed_id == fed_id && t.nullifiers_hex.iter().any(|h| h == &recip_nf_hex))
+            {
+                outgoing_id = Some(existing.id.clone());
+            } else {
+                let out_id = self.state.allocate_local_id("out");
+                outgoing_id = Some(out_id.clone());
+                self.state.outgoing_tokens.insert(
+                    0,
+                    OutgoingTokenRecord {
+                        id: out_id,
+                        fed_id,
+                        amount_grains: rec.recipient_amount,
+                        fee_grains: rec.fee_grains,
+                        memo: rec.memo.clone(),
+                        token: token.clone(),
+                        tree_id: rec.out_tree_id,
+                        leaf_indices: vec![recip_leaf],
+                        nullifiers_hex: vec![recip_nf_hex],
+                        created_at: now_secs,
+                        status: OutgoingTokenStatus::Unclaimed,
+                        send_counter: rec.send_counter,
+                        has_lock_descriptor: rec.recipient_lock_desc.is_some(),
+                    },
+                );
+                self.state.prune_outgoing_tokens();
+            }
         }
+        self.state.pending_sends.remove(request_id);
 
         self.state.push_tx_history_dedup(EcashTxRecord {
             id: format!("send:{}", rec.request_id),
@@ -995,6 +1003,7 @@ where
         &mut self,
         raw_token: &str,
     ) -> ScrupleResult<(EcashNote, SwapResponse)> {
+        let stripped = strip_token_uri_prefix(raw_token).to_string();
         let (outcome, swap_opt) = self
             .receive_tokens_internal(
                 &[raw_token],
@@ -1004,6 +1013,19 @@ where
                 None,
             )
             .await?;
+        let mut updated_outbox = false;
+        for out in &mut self.state.outgoing_tokens {
+            if out.status == OutgoingTokenStatus::Unclaimed
+                && (out.token == stripped || out.token == raw_token)
+            {
+                out.status = OutgoingTokenStatus::Reclaimed;
+                updated_outbox = true;
+            }
+        }
+        if updated_outbox {
+            self.state.prune_outgoing_tokens();
+            let _ = self.save().await;
+        }
         let swap = swap_opt.unwrap_or_else(|| SwapResponse {
             request_id: String::new(),
             out_tree_id: outcome.note.tree_id,
@@ -1014,6 +1036,78 @@ where
             guardian_sigs: Vec::new(),
         });
         Ok((outcome.note, swap))
+    }
+
+    fn finalize_recovered_receive_state(
+        &mut self,
+        pending_rx_key: &str,
+        legacy_rx_key: Option<&str>,
+        pre_nullifiers: &[Hash32],
+        activity_kind: EcashTxKind,
+        note: &EcashNote,
+        effective_out: u64,
+    ) {
+        self.state.pending_receives.remove(pending_rx_key);
+        if let Some(lk) = legacy_rx_key {
+            self.state.pending_receives.remove(lk);
+        }
+        let pre_nf_hex: Vec<String> = pre_nullifiers.iter().map(hex::encode).collect();
+        for nf_hex in &pre_nf_hex {
+            self.state.claimed_nullifiers.insert(nf_hex.clone());
+        }
+        for tok in &mut self.state.outgoing_tokens {
+            if tok.status == OutgoingTokenStatus::Unclaimed
+                && !tok.nullifiers_hex.is_empty()
+                && tok.nullifiers_hex.iter().all(|nf| pre_nf_hex.contains(nf))
+            {
+                tok.status = if activity_kind == EcashTxKind::Reclaim {
+                    OutgoingTokenStatus::Reclaimed
+                } else {
+                    OutgoingTokenStatus::Claimed
+                };
+            }
+        }
+        self.state.prune_outgoing_tokens();
+        let completed_at = self.clock.now_secs();
+        self.state.completed_receives.insert(
+            pending_rx_key.to_string(),
+            CompletedReceiveEntry {
+                note_id: note.id.clone(),
+                amount_grains: effective_out,
+                completed_at,
+            },
+        );
+        self.state.prune_completed_receives();
+    }
+
+    fn finalize_already_spent_receive_state(
+        &mut self,
+        pending_rx_key: &str,
+        legacy_rx_key: Option<&str>,
+        pre_nullifiers: &[Hash32],
+        activity_kind: EcashTxKind,
+    ) {
+        self.state.pending_receives.remove(pending_rx_key);
+        if let Some(lk) = legacy_rx_key {
+            self.state.pending_receives.remove(lk);
+        }
+        let pre_nf_hex: Vec<String> = pre_nullifiers.iter().map(hex::encode).collect();
+        for nf_hex in &pre_nf_hex {
+            self.state.claimed_nullifiers.insert(nf_hex.clone());
+        }
+        for tok in &mut self.state.outgoing_tokens {
+            if tok.status == OutgoingTokenStatus::Unclaimed
+                && !tok.nullifiers_hex.is_empty()
+                && tok.nullifiers_hex.iter().all(|nf| pre_nf_hex.contains(nf))
+            {
+                tok.status = if activity_kind == EcashTxKind::Reclaim {
+                    OutgoingTokenStatus::Reclaimed
+                } else {
+                    OutgoingTokenStatus::Claimed
+                };
+            }
+        }
+        self.state.prune_outgoing_tokens();
     }
 
     pub(crate) async fn receive_tokens_internal(
@@ -1386,6 +1480,96 @@ where
 
         let (info, synced_root) = self.sync_federation(&fed_id).await?;
 
+        // Check existing WAL record BEFORE C8 Gates 4/5 & locktime checks (`P1-26`):
+        // if an earlier `htlc_claim`, `htlc_refund`, `reclaim_expired_p2pk`, or plain receive
+        // crashed after `/v1/swap` committed, the input nullifier is now `Spent`, which would
+        // otherwise trip Gate 5 or fail expiry checks and permanently wedge `pending_receives`.
+        // Probing `/v1/restore` here recovers our HD output with ZERO preimage reveal.
+        let existing_prev = self
+            .state
+            .pending_receives
+            .get(&pending_rx_key)
+            .cloned()
+            .or_else(|| {
+                legacy_rx_key
+                    .as_ref()
+                    .and_then(|k| self.state.pending_receives.get(k).cloned())
+            });
+        if let Some(ref prev) = existing_prev
+            && let Ok(states) = self
+                .checkstate_quorum_agreed(&fed_id, in_tree_id, &pre_nullifiers, None)
+                .await
+            && states
+                .iter()
+                .any(|st| matches!(st, Some(NullifierState::Spent | NullifierState::Pruned)))
+        {
+            let prev_derived =
+                self.derive_hd_output(&fed_id, prev.out_tree_id, prev.hd_counter, prev.out_amount)?;
+            match self
+                .reconcile_hd_output_via_restore(
+                    &fed_id,
+                    prev.out_tree_id,
+                    prev.hd_counter,
+                    prev.out_amount,
+                    &prev_derived.secret,
+                    &prev_derived.commitment,
+                )
+                .await?
+            {
+                HdRestoreOutcome::Recovered(note) => {
+                    let note = *note;
+                    self.finalize_recovered_receive_state(
+                        &pending_rx_key,
+                        legacy_rx_key.as_deref(),
+                        &pre_nullifiers,
+                        activity_kind,
+                        &note,
+                        prev.out_amount,
+                    );
+                    self.save().await?;
+                    return Ok((
+                        ReceiveOutcome {
+                            total_received_grains: note.amount,
+                            note,
+                            already_claimed_previously: false,
+                            partial_replay_detected: false,
+                        },
+                        None,
+                    ));
+                }
+                HdRestoreOutcome::AlreadySpent => {
+                    self.finalize_already_spent_receive_state(
+                        &pending_rx_key,
+                        legacy_rx_key.as_deref(),
+                        &pre_nullifiers,
+                        activity_kind,
+                    );
+                    self.save().await?;
+                    return Err(ScrupleError::InvalidArgument(
+                        "token has already been claimed and spent by this wallet".into(),
+                    ));
+                }
+                HdRestoreOutcome::NotFound => {
+                    if states
+                        .iter()
+                        .all(|st| matches!(st, Some(NullifierState::Spent | NullifierState::Pruned)))
+                    {
+                        self.state.pending_receives.remove(&pending_rx_key);
+                        if let Some(ref lk) = legacy_rx_key {
+                            self.state.pending_receives.remove(lk);
+                        }
+                        let _ = self.save().await;
+                        return Err(ScrupleError::Api {
+                            status: 409,
+                            code: 4002,
+                            detail: "incoming token was already spent before our swap committed"
+                                .into(),
+                        });
+                    }
+                }
+            }
+        }
+
         // Validate locktimes strictly against ML-DSA-65 attested `synced_root.epoch_timestamp`,
         // AND enforce C8 Gates 4 & 5 for HTLC claims BEFORE revealing the preimage!
         for pl in &parsed_locks {
@@ -1477,20 +1661,14 @@ where
             .unwrap_or_default()
         };
 
-        // Check existing WAL record under new key or legacy key.
-        let existing_prev = self
-            .state
-            .pending_receives
-            .get(&pending_rx_key)
-            .cloned()
-            .or_else(|| {
-                legacy_rx_key
-                    .as_ref()
-                    .and_then(|k| self.state.pending_receives.get(k).cloned())
-            });
-
         // Tree-rotation WAL recovery: if a persisted uncommitted receive targeted a now-retired
         // tree, verify inputs are still UNSPENT via quorum checkstate and re-allocate onto `active_tree_id`.
+        let persisted_mode = match lock_mode {
+            ReceiveLockMode::Plain => PendingReceiveMode::Plain,
+            ReceiveLockMode::HtlcClaim(preimage) => PendingReceiveMode::HtlcClaim { preimage },
+            ReceiveLockMode::HtlcRefund => PendingReceiveMode::Refund,
+            ReceiveLockMode::P2pkRefund => PendingReceiveMode::P2pkRefund,
+        };
         let should_reallocate_tree = if let Some(ref prev) = existing_prev
             && prev.out_tree_id != info.trees.active_tree_id
         {
@@ -1516,6 +1694,12 @@ where
             persisted_hints,
             persisted_bind,
         ) = if let Some(prev) = existing_prev.filter(|_| !should_reallocate_tree) {
+            if prev.mode != persisted_mode {
+                if let Some(slot) = self.state.pending_receives.get_mut(&pending_rx_key) {
+                    slot.mode = persisted_mode;
+                }
+                self.save().await?;
+            }
             (
                 prev.out_tree_id,
                 prev.hd_counter,
@@ -1549,6 +1733,7 @@ where
                     out_commitments: vec![derived.commitment],
                     bind_digest: Some(bind),
                     recovery_hints: hints.clone(),
+                    mode: persisted_mode,
                 },
             );
             self.save().await?;
@@ -1673,7 +1858,7 @@ where
                         .iter()
                         .any(|st| matches!(st, Some(NullifierState::Spent | NullifierState::Pruned)))
                 {
-                    let recovered_opt = self
+                    match self
                         .reconcile_hd_output_via_restore(
                             &fed_id,
                             out_tree_id,
@@ -1682,39 +1867,53 @@ where
                             &derived.secret,
                             &derived.commitment,
                         )
-                        .await?;
-                    self.state.pending_receives.remove(&pending_rx_key);
-                    if let Some(ref lk) = legacy_rx_key {
-                        self.state.pending_receives.remove(lk);
-                    }
-                    if let Some(note) = recovered_opt {
-                        let pre_nf_hex: Vec<String> =
-                            pre_nullifiers.iter().map(hex::encode).collect();
-                        for nf_hex in &pre_nf_hex {
-                            self.state.claimed_nullifiers.insert(nf_hex.clone());
+                        .await?
+                    {
+                        HdRestoreOutcome::Recovered(note) => {
+                            let note = *note;
+                            self.finalize_recovered_receive_state(
+                                &pending_rx_key,
+                                legacy_rx_key.as_deref(),
+                                &pre_nullifiers,
+                                activity_kind,
+                                &note,
+                                effective_out,
+                            );
+                            self.save().await?;
+                            return Ok((
+                                ReceiveOutcome {
+                                    total_received_grains: note.amount,
+                                    note,
+                                    already_claimed_previously: false,
+                                    partial_replay_detected: false,
+                                },
+                                None,
+                            ));
                         }
-                        let completed_at = self.clock.now_secs();
-                        self.state.completed_receives.insert(
-                            pending_rx_key,
-                            CompletedReceiveEntry {
-                                note_id: note.id.clone(),
-                                amount_grains: effective_out,
-                                completed_at,
-                            },
-                        );
-                        self.state.prune_completed_receives();
-                        self.save().await?;
-                        return Ok((
-                            ReceiveOutcome {
-                                total_received_grains: note.amount,
-                                note,
-                                already_claimed_previously: false,
-                                partial_replay_detected: false,
-                            },
-                            None,
-                        ));
+                        HdRestoreOutcome::AlreadySpent => {
+                            self.finalize_already_spent_receive_state(
+                                &pending_rx_key,
+                                legacy_rx_key.as_deref(),
+                                &pre_nullifiers,
+                                activity_kind,
+                            );
+                            self.save().await?;
+                            return Err(ScrupleError::InvalidArgument(
+                                "token has already been claimed and spent by this wallet".into(),
+                            ));
+                        }
+                        HdRestoreOutcome::NotFound => {
+                            if states.iter().all(|st| {
+                                matches!(st, Some(NullifierState::Spent | NullifierState::Pruned))
+                            }) {
+                                self.state.pending_receives.remove(&pending_rx_key);
+                                if let Some(ref lk) = legacy_rx_key {
+                                    self.state.pending_receives.remove(lk);
+                                }
+                                let _ = self.save().await;
+                            }
+                        }
                     }
-                    let _ = self.save().await;
                 }
                 return Err(err);
             }
@@ -1941,9 +2140,10 @@ where
                             .all(|st| matches!(st, Some(NullifierState::Spent | NullifierState::Pruned)))
                         {
                             // Inputs were spent before crash and idempotency cache expired:
-                            // recover BOTH our HD change output and any unclaimed deterministic
-                            // outgoing bearer token via targeted `/v1/restore` probes.
+                            // recover BOTH our HD change output and any unclaimed outgoing
+                            // bearer, HTLC, or P2PK token via targeted `/v1/restore` probes (`P0-12`).
                             let mut restore_ok = true;
+                            let mut change_committed = false;
                             if let Some(cc) = rec.change_counter
                                 && rec.change_amount > 0
                                 && let Ok(derived) = self.derive_hd_output(
@@ -1964,7 +2164,13 @@ where
                                     )
                                     .await
                                 {
-                                    Ok(_) => {}
+                                    Ok(
+                                        HdRestoreOutcome::Recovered(_)
+                                        | HdRestoreOutcome::AlreadySpent,
+                                    ) => {
+                                        change_committed = true;
+                                    }
+                                    Ok(HdRestoreOutcome::NotFound) => {}
                                     Err(re) => {
                                         restore_ok = false;
                                         summary
@@ -1976,42 +2182,127 @@ where
                             if !rec.is_migration
                                 && !rec.is_consolidation
                                 && rec.recipient_amount > 0
-                                && rec.recipient_lock_desc.is_none()
-                                && rec.send_counter.is_some()
-                                && let Ok(recip_cm) = compute_commitment(
-                                    &rec.fed_id,
-                                    rec.out_tree_id,
-                                    rec.recipient_amount,
-                                    &BEARER_LOCK_HASH,
-                                    &compute_note_id(&rec.recipient_secret),
-                                )
                             {
-                                match self
-                                    .reconcile_outgoing_send_via_restore(
-                                        &rec.fed_id,
-                                        rec.out_tree_id,
-                                        rec.send_counter,
-                                        rec.recipient_amount,
-                                        rec.fee_grains,
-                                        &rec.recipient_secret,
-                                        &recip_cm,
-                                        &rec.memo,
-                                        &rec.gateway_url,
-                                        rec.suite_id,
-                                    )
-                                    .await
-                                {
-                                    Ok(_) => {}
-                                    Err(re) => {
+                                let lock_hash_res = match &rec.recipient_lock_desc {
+                                    Some(bytes) => {
+                                        LockDescriptor::from_bytes(bytes).map(|d| d.lock_hash())
+                                    }
+                                    None => Ok(BEARER_LOCK_HASH),
+                                };
+                                match lock_hash_res {
+                                    Ok(recip_lock_hash) => {
+                                        if let Ok(recip_cm) = compute_commitment(
+                                            &rec.fed_id,
+                                            rec.out_tree_id,
+                                            rec.recipient_amount,
+                                            &recip_lock_hash,
+                                            &compute_note_id(&rec.recipient_secret),
+                                        ) {
+                                            let has_recip_hint = if rec.change_counter.is_some()
+                                                && rec.change_amount > 0
+                                            {
+                                                rec.recovery_hints.len() >= 2
+                                            } else {
+                                                !rec.recovery_hints.is_empty()
+                                            };
+                                            match self
+                                                .reconcile_outgoing_send_via_restore(
+                                                    &rec.fed_id,
+                                                    rec.out_tree_id,
+                                                    rec.send_counter,
+                                                    rec.recipient_amount,
+                                                    rec.fee_grains,
+                                                    &rec.recipient_secret,
+                                                    &recip_lock_hash,
+                                                    rec.recipient_lock_desc.as_deref(),
+                                                    &recip_cm,
+                                                    &rec.memo,
+                                                    &rec.gateway_url,
+                                                    rec.suite_id,
+                                                )
+                                                .await
+                                            {
+                                                Ok(
+                                                    OutgoingRestoreOutcome::Recovered
+                                                    | OutgoingRestoreOutcome::AlreadySpent,
+                                                ) => {}
+                                                Ok(OutgoingRestoreOutcome::NotFound) => {
+                                                    if change_committed
+                                                        || (rec.recipient_lock_desc.is_some()
+                                                            && !has_recip_hint)
+                                                    {
+                                                        // Keep `pending_sends` intact rather than
+                                                        // destroying `recipient_secret` /
+                                                        // `recipient_lock_desc` when our swap
+                                                        // committed (or lacked a restore hint).
+                                                        restore_ok = false;
+                                                        summary.errors.push(format!(
+                                                            "send {req_id} outgoing restore: recipient output not found on federation; preserving pending send WAL"
+                                                        ));
+                                                    }
+                                                }
+                                                Err(re) => {
+                                                    restore_ok = false;
+                                                    summary.errors.push(format!(
+                                                        "send {req_id} outgoing restore: {re}"
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(le) => {
                                         restore_ok = false;
-                                        summary
-                                            .errors
-                                            .push(format!("send {req_id} outgoing restore: {re}"));
+                                        summary.errors.push(format!(
+                                            "send {req_id} invalid recipient_lock_desc: {le}"
+                                        ));
                                     }
                                 }
                             }
                             if restore_ok {
                                 self.set_notes_state(&rec.input_note_ids, EcashNoteState::Spent);
+                                self.state.pending_sends.remove(&req_id);
+                                continue;
+                            }
+                        } else {
+                            // `P2-28`: Mixed-state partial nullifier conflict on a multi-input
+                            // `PendingSend` (e.g., sibling device spent one input while others
+                            // remain `Unspent`). An atomic multi-input swap could never have
+                            // committed partially, so reconcile each note individually.
+                            let all_resolved = states.len() == rec.input_note_ids.len()
+                                && states.iter().all(|st| {
+                                    matches!(
+                                        st,
+                                        Some(
+                                            NullifierState::Unspent
+                                                | NullifierState::Spent
+                                                | NullifierState::Pruned
+                                        )
+                                    )
+                                });
+                            let any_spent = states.iter().any(|st| {
+                                matches!(st, Some(NullifierState::Spent | NullifierState::Pruned))
+                            });
+                            let any_unspent = states
+                                .iter()
+                                .any(|st| matches!(st, Some(NullifierState::Unspent)));
+                            if all_resolved && any_spent && any_unspent {
+                                for (note_id, st) in rec.input_note_ids.iter().zip(states.iter()) {
+                                    if let Some(note) =
+                                        self.state.notes.iter_mut().find(|n| n.id == *note_id)
+                                    {
+                                        match st {
+                                            Some(
+                                                NullifierState::Spent | NullifierState::Pruned,
+                                            ) => {
+                                                note.state = EcashNoteState::Spent;
+                                            }
+                                            Some(NullifierState::Unspent) => {
+                                                note.state = EcashNoteState::Unspent;
+                                            }
+                                            _ => unreachable!("all_resolved verified every input"),
+                                        }
+                                    }
+                                }
                                 self.state.pending_sends.remove(&req_id);
                                 continue;
                             }
@@ -2171,23 +2462,24 @@ where
             }
         }
 
-        // 3. Replay pending receives (single and batched, using `token_str` or `raw_notes` fallback).
-        let rx_items: Vec<(String, String)> = self
+        // 3. Replay pending receives (single and batched, using `token_str` or `raw_notes` fallback),
+        //    reconciling already-spent inputs via `/v1/restore` first (zero preimage reveal) and
+        //    dispatching still-unspent receives by their persisted `PendingReceiveMode` (`P1-26`).
+        let rx_items: Vec<(String, String, PendingReceiveMode, u32, u32, u64)> = self
             .state
             .pending_receives
             .iter()
             .filter_map(|(k, r)| {
-                if !r.token_str.is_empty() {
-                    return Some((k.clone(), r.token_str.clone()));
-                }
-                if !r.raw_notes.is_empty()
+                let tok = if !r.token_str.is_empty() {
+                    Some(r.token_str.clone())
+                } else if !r.raw_notes.is_empty()
                     && let Some(fed_hex) = k.split(':').next()
                     && let Ok(fed_bytes) = hex::decode(fed_hex)
                     && let Ok(fed_id) = <[u8; 32]>::try_from(fed_bytes)
                     && let Some(fed_rec) = self.state.federations.get(fed_hex)
                 {
                     let gw = fed_rec.guardian_urls.first().cloned().unwrap_or_default();
-                    if let Ok(encoded) = (TokenV1 {
+                    (TokenV1 {
                         version: TOKEN_VERSION_V1,
                         suite_id: fed_rec.info.suite_id,
                         fed_id,
@@ -2200,17 +2492,182 @@ where
                             .collect(),
                     })
                     .encode_string()
-                    {
-                        return Some((k.clone(), encoded));
-                    }
-                }
-                None
+                    .ok()
+                } else {
+                    None
+                }?;
+                Some((
+                    k.clone(),
+                    tok,
+                    r.mode.clone(),
+                    r.out_tree_id,
+                    r.hd_counter,
+                    r.out_amount,
+                ))
             })
             .collect();
-        for (key, tok) in rx_items {
-            match self.receive_token_with_outcome(&tok, true).await {
-                Ok((outcome, _)) => summary.recovered_receives.push(outcome.note.id),
-                Err(e) => summary.errors.push(format!("receive {key}: {e}")),
+        for (key, tok, mode, out_tree_id, hd_counter, out_amount) in rx_items {
+            // Check whether input nullifiers are already Spent/Pruned BEFORE dispatching by mode
+            // so crashed HTLC claims, HTLC refunds, P2PK refunds, and legacy Plain-mode WAL
+            // records all reconcile via `/v1/restore` without failing Gate 5 or revealing preimages.
+            let mut confirmed_all_unspent = false;
+            if let Ok(parsed_tok) = TokenV1::decode_string(strip_token_uri_prefix(&tok))
+                && !parsed_tok.notes.is_empty()
+            {
+                let fed_id = parsed_tok.fed_id;
+                let in_tree_id = parsed_tok.notes[0].tree_id;
+                let mut pre_nfs = Vec::with_capacity(parsed_tok.notes.len());
+                let mut nf_ok = true;
+                for cn in &parsed_tok.notes {
+                    let lh = match &cn.lock_desc {
+                        Some(raw) => match LockDescriptor::from_bytes(raw) {
+                            Ok(d) => d.lock_hash(),
+                            Err(_) => {
+                                nf_ok = false;
+                                break;
+                            }
+                        },
+                        None => BEARER_LOCK_HASH,
+                    };
+                    match compute_commitment(
+                        &fed_id,
+                        cn.tree_id,
+                        cn.amount,
+                        &lh,
+                        &compute_note_id(&cn.secret),
+                    ) {
+                        Ok(cm) => pre_nfs.push(compute_nullifier(&fed_id, cn.tree_id, &cm, &cn.secret)),
+                        Err(_) => {
+                            nf_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if nf_ok
+                    && let Ok(states) = self
+                        .checkstate_quorum_agreed(&fed_id, in_tree_id, &pre_nfs, None)
+                        .await
+                    && !states.is_empty()
+                {
+                    if states
+                        .iter()
+                        .all(|st| matches!(st, Some(NullifierState::Unspent)))
+                    {
+                        confirmed_all_unspent = true;
+                    } else if states
+                        .iter()
+                        .any(|st| matches!(st, Some(NullifierState::Spent | NullifierState::Pruned)))
+                    {
+                        let act_kind = match mode {
+                            PendingReceiveMode::Refund | PendingReceiveMode::P2pkRefund => {
+                                EcashTxKind::Reclaim
+                            }
+                            PendingReceiveMode::Plain | PendingReceiveMode::HtlcClaim { .. } => {
+                                EcashTxKind::Receive
+                            }
+                        };
+                        match self.derive_hd_output(&fed_id, out_tree_id, hd_counter, out_amount) {
+                            Ok(derived) => match self
+                                .reconcile_hd_output_via_restore(
+                                    &fed_id,
+                                    out_tree_id,
+                                    hd_counter,
+                                    out_amount,
+                                    &derived.secret,
+                                    &derived.commitment,
+                                )
+                                .await
+                            {
+                                Ok(HdRestoreOutcome::Recovered(note)) => {
+                                    self.finalize_recovered_receive_state(
+                                        &key,
+                                        None,
+                                        &pre_nfs,
+                                        act_kind,
+                                        &note,
+                                        out_amount,
+                                    );
+                                    if let PendingReceiveMode::HtlcClaim { preimage } = &mode {
+                                        self.state
+                                            .htlc_secrets
+                                            .remove(&hex::encode(compute_htlc_digest(preimage)));
+                                        self.state.htlc_secrets.remove(&hex::encode(
+                                            compute_htlc_sha256_digest(preimage),
+                                        ));
+                                    }
+                                    summary.recovered_receives.push(note.id);
+                                    continue;
+                                }
+                                Ok(HdRestoreOutcome::AlreadySpent) => {
+                                    self.finalize_already_spent_receive_state(
+                                        &key,
+                                        None,
+                                        &pre_nfs,
+                                        act_kind,
+                                    );
+                                    if let PendingReceiveMode::HtlcClaim { preimage } = &mode {
+                                        self.state
+                                            .htlc_secrets
+                                            .remove(&hex::encode(compute_htlc_digest(preimage)));
+                                        self.state.htlc_secrets.remove(&hex::encode(
+                                            compute_htlc_sha256_digest(preimage),
+                                        ));
+                                    }
+                                    continue;
+                                }
+                                Ok(HdRestoreOutcome::NotFound) => {
+                                    if states.iter().all(|st| {
+                                        matches!(
+                                            st,
+                                            Some(NullifierState::Spent | NullifierState::Pruned)
+                                        )
+                                    }) {
+                                        self.state.pending_receives.remove(&key);
+                                        continue;
+                                    }
+                                }
+                                Err(re) => {
+                                    summary.errors.push(format!("receive {key} restore: {re}"));
+                                    continue;
+                                }
+                            },
+                            Err(de) => {
+                                summary.errors.push(format!("receive {key} derive: {de}"));
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
+            match mode {
+                PendingReceiveMode::Plain => match self.receive_token_with_outcome(&tok, true).await {
+                    Ok((outcome, _)) => summary.recovered_receives.push(outcome.note.id),
+                    Err(e) => summary.errors.push(format!("receive {key}: {e}")),
+                },
+                PendingReceiveMode::HtlcClaim { preimage } => {
+                    match self.htlc_claim(&tok, preimage).await {
+                        Ok((note, _)) => summary.recovered_receives.push(note.id),
+                        Err(e) => {
+                            // If the HTLC input is confirmed still Unspent and its attested
+                            // locktime already expired, our claim never committed and cannot
+                            // safely reveal the preimage — clear the stale WAL entry so it
+                            // does not wedge `remove_federation`.
+                            if confirmed_all_unspent && e.to_string().contains("already expired") {
+                                self.state.pending_receives.remove(&key);
+                            }
+                            summary.errors.push(format!("receive htlc_claim {key}: {e}"));
+                        }
+                    }
+                }
+                PendingReceiveMode::Refund => match self.htlc_refund(&tok).await {
+                    Ok((note, _)) => summary.recovered_receives.push(note.id),
+                    Err(e) => summary.errors.push(format!("receive htlc_refund {key}: {e}")),
+                },
+                PendingReceiveMode::P2pkRefund => match self.reclaim_expired_p2pk(&tok).await {
+                    Ok((note, _)) => summary.recovered_receives.push(note.id),
+                    Err(e) => summary.errors.push(format!("receive p2pk_refund {key}: {e}")),
+                },
             }
         }
 
@@ -2517,5 +2974,695 @@ where
             }
         }
         Ok(migrated)
+    }
+}
+
+#[cfg(test)]
+mod crash_recovery_tests {
+    use super::*;
+    use crate::ecash::engine::tests::{
+        build_valid_bucket0_subtree_and_root, make_test_3of4_with_keys, DummyProver, FixedClock,
+        MemStorage,
+    };
+    use crate::traits::{HttpResponse, TransportError};
+    use async_trait::async_trait;
+    use scruple_cash_core::{
+        compute_htlc_digest, format_address_bech32m, CheckStateRequest, CheckStateResponse,
+        HtlcLock, MeltQuote, MeltQuoteRequest, MeltResponse, MeltSpeed, MeltState,
+        MerkleSubtreeResponse, Network, RestoreHintEntry, RestoreRequest, RestoreResponse,
+        ADDR_VERSION_SQISIGN_L1,
+    };
+    use std::sync::{Arc, Mutex};
+
+    const GOLDEN_24W: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+
+    struct CrashSwapMockTransport {
+        info: FederationInfo,
+        sks: Vec<fips204::ml_dsa_65::PrivateKey>,
+        leaves: Mutex<Vec<(u32, Hash32)>>,
+        root: Mutex<MerkleRootResponse>,
+        subtree: Mutex<MerkleSubtreeResponse>,
+        spent_nfs: Mutex<BTreeSet<Hash32>>,
+        hints: Mutex<Vec<RestoreHintEntry>>,
+        idempotency_cache: Mutex<BTreeMap<String, SwapResponse>>,
+        committed_req_ids: Mutex<BTreeSet<String>>,
+        /// When true, `/v1/swap` commits on the mint (marks inputs spent, appends outputs &
+        /// hints, caches idempotency response if `cache_idempotency` is true) and then returns
+        /// HTTP 503 across all failover guardians simulating a dropped connection / crash right after commit!
+        fail_after_commit: Mutex<bool>,
+        cache_idempotency: Mutex<bool>,
+        /// Optional forced HTTP 409 on `/v1/swap` (simulating partial conflict without committing).
+        force_swap_409: Mutex<bool>,
+        melt_quote_posts: Mutex<usize>,
+        melt_quotes: Mutex<BTreeMap<String, MeltQuote>>,
+    }
+
+    impl CrashSwapMockTransport {
+        fn new(info: FederationInfo, sks: Vec<fips204::ml_dsa_65::PrivateKey>, epoch_ts: u64) -> Self {
+            let tree = info.trees.active_tree_id;
+            let (root, subtree) =
+                build_valid_bucket0_subtree_and_root(&info, &sks, tree, 1, epoch_ts, &[]);
+            Self {
+                info,
+                sks,
+                leaves: Mutex::new(Vec::new()),
+                root: Mutex::new(root),
+                subtree: Mutex::new(subtree),
+                spent_nfs: Mutex::new(BTreeSet::new()),
+                hints: Mutex::new(Vec::new()),
+                idempotency_cache: Mutex::new(BTreeMap::new()),
+                committed_req_ids: Mutex::new(BTreeSet::new()),
+                fail_after_commit: Mutex::new(false),
+                cache_idempotency: Mutex::new(true),
+                force_swap_409: Mutex::new(false),
+                melt_quote_posts: Mutex::new(0),
+                melt_quotes: Mutex::new(BTreeMap::new()),
+            }
+        }
+
+        fn append_leaf(&self, cm: Hash32, epoch_ts: u64) -> u32 {
+            let tree = self.info.trees.active_tree_id;
+            let mut leaves = self.leaves.lock().unwrap();
+            let idx = leaves.len() as u32;
+            leaves.push((idx, cm));
+            let next_epoch = self.root.lock().unwrap().epoch_id + 1;
+            let (root, sub) = build_valid_bucket0_subtree_and_root(
+                &self.info,
+                &self.sks,
+                tree,
+                next_epoch,
+                epoch_ts,
+                &leaves,
+            );
+            *self.root.lock().unwrap() = root;
+            *self.subtree.lock().unwrap() = sub;
+            idx
+        }
+
+        fn set_epoch_ts(&self, epoch_ts: u64) {
+            let tree = self.info.trees.active_tree_id;
+            let leaves = self.leaves.lock().unwrap().clone();
+            let next_epoch = self.root.lock().unwrap().epoch_id + 1;
+            let (root, sub) = build_valid_bucket0_subtree_and_root(
+                &self.info,
+                &self.sks,
+                tree,
+                next_epoch,
+                epoch_ts,
+                &leaves,
+            );
+            *self.root.lock().unwrap() = root;
+            *self.subtree.lock().unwrap() = sub;
+        }
+    }
+
+    #[async_trait(?Send)]
+    impl ScrupleTransport for CrashSwapMockTransport {
+        async fn get(&self, url: &str) -> Result<HttpResponse, TransportError> {
+            if url.ends_with("/v1/info") {
+                return Ok(HttpResponse {
+                    status: 200,
+                    body: serde_json::to_vec(&self.info).unwrap(),
+                });
+            }
+            if url.contains("/v1/merkle/root") {
+                return Ok(HttpResponse {
+                    status: 200,
+                    body: serde_json::to_vec(&*self.root.lock().unwrap()).unwrap(),
+                });
+            }
+            if url.contains("/v1/merkle/subtree") {
+                return Ok(HttpResponse {
+                    status: 200,
+                    body: serde_json::to_vec(&*self.subtree.lock().unwrap()).unwrap(),
+                });
+            }
+            if let Some(pos) = url.find("/v1/melt/quote/xsl/") {
+                let qid = &url[pos + "/v1/melt/quote/xsl/".len()..];
+                if let Some(q) = self.melt_quotes.lock().unwrap().get(qid).cloned() {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&q).unwrap(),
+                    });
+                }
+            }
+            Ok(HttpResponse {
+                status: 404,
+                body: Vec::new(),
+            })
+        }
+
+        async fn post_json(&self, url: &str, body_json: &str) -> Result<HttpResponse, TransportError> {
+            if url.ends_with("/v1/checkstate") {
+                let req: CheckStateRequest = serde_json::from_str(body_json).unwrap();
+                let spent = self.spent_nfs.lock().unwrap();
+                let states = req
+                    .nullifiers
+                    .iter()
+                    .map(|nf| {
+                        if spent.contains(nf) {
+                            NullifierState::Spent
+                        } else {
+                            NullifierState::Unspent
+                        }
+                    })
+                    .collect();
+                let resp = CheckStateResponse {
+                    tree_id: req.tree_id,
+                    states,
+                    preimages: Vec::new(),
+                };
+                return Ok(HttpResponse {
+                    status: 200,
+                    body: serde_json::to_vec(&resp).unwrap(),
+                });
+            }
+            if url.ends_with("/v1/restore") {
+                let req: RestoreRequest = serde_json::from_str(body_json).unwrap();
+                let wanted: BTreeSet<[u8; 16]> = req.hint_tags.into_iter().collect();
+                let hints: Vec<RestoreHintEntry> = self
+                    .hints
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|h| wanted.contains(&h.tag))
+                    .cloned()
+                    .collect();
+                return Ok(HttpResponse {
+                    status: 200,
+                    body: serde_json::to_vec(&RestoreResponse { hints }).unwrap(),
+                });
+            }
+            if url.ends_with("/v1/swap") {
+                let req: SwapRequest = serde_json::from_str(body_json).unwrap();
+                if *self.force_swap_409.lock().unwrap() {
+                    return Ok(HttpResponse {
+                        status: 409,
+                        body: br#"{"code":4002,"detail":"nullifier already spent"}"#.to_vec(),
+                    });
+                }
+                if *self.fail_after_commit.lock().unwrap()
+                    && self
+                        .committed_req_ids
+                        .lock()
+                        .unwrap()
+                        .contains(&req.request_id)
+                {
+                    return Ok(HttpResponse {
+                        status: 503,
+                        body: br#"{"code":5000,"detail":"dropped after commit"}"#.to_vec(),
+                    });
+                }
+                if let Some(cached) = self.idempotency_cache.lock().unwrap().get(&req.request_id).cloned() {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&cached).unwrap(),
+                    });
+                }
+                {
+                    let spent = self.spent_nfs.lock().unwrap();
+                    if req.nullifiers.iter().any(|nf| spent.contains(nf)) {
+                        return Ok(HttpResponse {
+                            status: 409,
+                            body: br#"{"code":4002,"detail":"nullifier already spent"}"#.to_vec(),
+                        });
+                    }
+                }
+                {
+                    let mut spent = self.spent_nfs.lock().unwrap();
+                    for nf in &req.nullifiers {
+                        spent.insert(*nf);
+                    }
+                }
+                self.committed_req_ids
+                    .lock()
+                    .unwrap()
+                    .insert(req.request_id.clone());
+                let epoch_ts = self.root.lock().unwrap().epoch_timestamp;
+                let mut leaf_indices = Vec::new();
+                for (i, cm) in req.out_commitments.iter().enumerate() {
+                    let idx = self.append_leaf(*cm, epoch_ts);
+                    leaf_indices.push(idx);
+                    if let Some(h) = req.recovery_hints.get(i) {
+                        self.hints.lock().unwrap().push(RestoreHintEntry {
+                            tag: h.tag,
+                            tree_id: req.out_tree_id,
+                            leaf_index: idx,
+                            ciphertext: h.ciphertext.clone(),
+                        });
+                    }
+                }
+                let cur_root = self.root.lock().unwrap().clone();
+                let resp = SwapResponse {
+                    request_id: req.request_id.clone(),
+                    out_tree_id: req.out_tree_id,
+                    leaf_indices,
+                    new_root: cur_root.anchor_root,
+                    epoch_id: cur_root.epoch_id,
+                    epoch_timestamp: cur_root.epoch_timestamp,
+                    guardian_sigs: cur_root.guardian_sigs.clone(),
+                };
+                if *self.cache_idempotency.lock().unwrap() {
+                    self.idempotency_cache
+                        .lock()
+                        .unwrap()
+                        .insert(req.request_id, resp.clone());
+                }
+                if *self.fail_after_commit.lock().unwrap() {
+                    return Ok(HttpResponse {
+                        status: 503,
+                        body: br#"{"code":5000,"detail":"dropped after commit"}"#.to_vec(),
+                    });
+                }
+                return Ok(HttpResponse {
+                    status: 200,
+                    body: serde_json::to_vec(&resp).unwrap(),
+                });
+            }
+            if url.ends_with("/v1/melt/quote/xsl") {
+                let req: MeltQuoteRequest = serde_json::from_str(body_json).unwrap();
+                let mut posts = self.melt_quote_posts.lock().unwrap();
+                *posts += 1;
+                let qid = format!("mq_reuse_{}", *posts);
+                let quote = MeltQuote {
+                    quote_id: qid.clone(),
+                    address: req.address,
+                    amount_grains: req.amount_grains,
+                    fee_reserve_grains: self.info.fees.min_melt_fee_reserve_grains,
+                    speed: req.speed,
+                    state: MeltState::Unpaid,
+                    expiry_unix: 2_000,
+                    l1_txid: None,
+                    change_leaf_indices: Vec::new(),
+                    refund_leaf_index: None,
+                    confirmations: 0,
+                    required_confirmations: 3,
+                    guardian_sigs: Vec::new(),
+                };
+                self.melt_quotes.lock().unwrap().insert(qid, quote.clone());
+                return Ok(HttpResponse {
+                    status: 200,
+                    body: serde_json::to_vec(&quote).unwrap(),
+                });
+            }
+            if url.ends_with("/v1/melt/xsl") {
+                let req: scruple_cash_core::MeltRequest = serde_json::from_str(body_json).unwrap();
+                if let Some(q) = self.melt_quotes.lock().unwrap().get_mut(&req.quote_id) {
+                    q.state = MeltState::Pending;
+                }
+                let cur_root = self.root.lock().unwrap().clone();
+                let resp = MeltResponse {
+                    request_id: req.request_id,
+                    quote_id: req.quote_id,
+                    state: MeltState::Pending,
+                    l1_txid: None,
+                    confirmations: 0,
+                    required_confirmations: 3,
+                    change_leaf_indices: Vec::new(),
+                    refund_leaf_index: None,
+                    epoch_id: cur_root.epoch_id,
+                    epoch_timestamp: cur_root.epoch_timestamp,
+                    guardian_sigs: cur_root.guardian_sigs,
+                };
+                return Ok(HttpResponse {
+                    status: 200,
+                    body: serde_json::to_vec(&resp).unwrap(),
+                });
+            }
+            Ok(HttpResponse {
+                status: 404,
+                body: Vec::new(),
+            })
+        }
+    }
+
+    async fn setup_engine_with_note(
+        amount: u64,
+        epoch_ts: u64,
+    ) -> (
+        ScrupleEcashEngine<CrashSwapMockTransport, MemStorage, DummyProver, FixedClock>,
+        Arc<CrashSwapMockTransport>,
+        Hash32,
+        String,
+    ) {
+        let (info, sks) = make_test_3of4_with_keys(1);
+        let fed_id = info.federation_id;
+        let base_url = info.custody.guardians[0].url.clone();
+        let active_tree = info.trees.active_tree_id;
+        let transport = Arc::new(CrashSwapMockTransport::new(info.clone(), sks, epoch_ts));
+        let storage = Arc::new(MemStorage(Mutex::new(BTreeMap::new())));
+        let mut engine = ScrupleEcashEngine::open_from_mnemonic(
+            GOLDEN_24W,
+            Network::Mainnet,
+            "crash_test".into(),
+            transport.clone(),
+            storage,
+            Arc::new(DummyProver),
+            Arc::new(FixedClock(epoch_ts)),
+        )
+        .await
+        .unwrap();
+        engine
+            .join_federation(std::slice::from_ref(&base_url), None)
+            .await
+            .unwrap();
+        let secret = [0x42u8; 32];
+        let cm = compute_commitment(
+            &fed_id,
+            active_tree,
+            amount,
+            &BEARER_LOCK_HASH,
+            &compute_note_id(&secret),
+        )
+        .unwrap();
+        let leaf_idx = transport.append_leaf(cm, epoch_ts);
+        let (path, root) = engine
+            .fetch_verified_subtree_path(&fed_id, active_tree, leaf_idx, &cm, None)
+            .await
+            .unwrap();
+        engine.insert_unspent_note_if_absent(
+            fed_id,
+            active_tree,
+            leaf_idx,
+            amount,
+            BEARER_LOCK_HASH,
+            secret,
+            Some(0),
+            path,
+            root,
+        );
+        engine.save().await.unwrap();
+        (engine, transport, fed_id, base_url)
+    }
+
+    #[tokio::test]
+    async fn p0_12_htlc_and_p2pk_send_crash_recovery_warm_and_expired_cache() {
+        // Case 1: Warm idempotency cache after crash during `htlc_create_note` persists
+        // locked `OutgoingTokenRecord` into `outgoing_tokens` before clearing `pending_sends`.
+        let (mut engine, transport, fed_id, _) = setup_engine_with_note(50_000, 1_000).await;
+        let rx_pk = engine.user_lock_pk;
+        let preimage = [0x5au8; 32];
+        let digest = compute_htlc_digest(&preimage);
+
+        *transport.fail_after_commit.lock().unwrap() = true;
+        *transport.cache_idempotency.lock().unwrap() = true;
+        let err = engine
+            .htlc_create_note(&fed_id, 20_000, digest, rx_pk, 600, "atomic-warm")
+            .await
+            .unwrap_err();
+        assert!(err.is_ambiguous(), "expected OutcomeAmbiguous, got: {err}");
+        assert_eq!(engine.state.pending_sends.len(), 1);
+        assert!(engine.state.outgoing_tokens.is_empty());
+
+        *transport.fail_after_commit.lock().unwrap() = false;
+        let summary = engine.recover_pending().await.unwrap();
+        assert!(summary.errors.is_empty(), "errors: {:?}", summary.errors);
+        assert!(engine.state.pending_sends.is_empty());
+        assert_eq!(engine.state.outgoing_tokens.len(), 1);
+        let out = &engine.state.outgoing_tokens[0];
+        assert!(out.has_lock_descriptor);
+        assert_eq!(out.amount_grains, 20_000);
+        assert!(matches!(
+            crate::ecash::decode_token_offline(&out.token).unwrap().notes[0].lock,
+            crate::ecash::DecodedLock::Htlc { .. }
+        ));
+
+        // Case 2: Expired idempotency cache (409/4002) after crash during `send_p2pk` with
+        // `secret_override` reconstructs the locked P2PK `OutgoingTokenRecord` via `/v1/restore`.
+        let (mut engine2, transport2, fed_id2, _) = setup_engine_with_note(50_000, 1_000).await;
+        let rx_pk2 = engine2.user_lock_pk;
+        *transport2.fail_after_commit.lock().unwrap() = true;
+        *transport2.cache_idempotency.lock().unwrap() = false;
+        let err2 = engine2
+            .send_p2pk(&fed_id2, 15_000, rx_pk2, 1_800, Some([0x77u8; 32]), "tip-p2pk")
+            .await
+            .unwrap_err();
+        assert!(err2.is_ambiguous(), "expected OutcomeAmbiguous, got: {err2}");
+        assert_eq!(engine2.state.pending_sends.len(), 1);
+
+        *transport2.fail_after_commit.lock().unwrap() = false;
+        let summary2 = engine2.recover_pending().await.unwrap();
+        assert!(summary2.errors.is_empty(), "errors: {:?}", summary2.errors);
+        assert!(engine2.state.pending_sends.is_empty());
+        assert_eq!(engine2.state.outgoing_tokens.len(), 1);
+        let out2 = &engine2.state.outgoing_tokens[0];
+        assert!(out2.has_lock_descriptor);
+        assert_eq!(out2.amount_grains, 15_000);
+        assert!(matches!(
+            crate::ecash::decode_token_offline(&out2.token).unwrap().notes[0].lock,
+            crate::ecash::DecodedLock::P2pk { locktime: 1_800, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn p1_26_pending_receive_mode_dispatch_and_pre_gate5_htlc_crash_recovery() {
+        let (mut engine, transport, fed_id, base_url) = setup_engine_with_note(50_000, 1_000).await;
+        let my_pk = engine.user_lock_pk;
+        let active_tree = transport.info.trees.active_tree_id;
+        let preimage = [0x88u8; 32];
+        let digest = compute_htlc_digest(&preimage);
+
+        // Create an incoming HTLC note on the mint (locktime = 1_500 > epoch_ts = 1_000).
+        let lock = LockDescriptor::Htlc(HtlcLock {
+            htlc_digest: digest,
+            receiver_pk: my_pk,
+            locktime: 1_500,
+            refund_pk: my_pk,
+        });
+        let htlc_secret = [0x91u8; 32];
+        let htlc_cm = compute_commitment(
+            &fed_id,
+            active_tree,
+            10_000,
+            &lock.lock_hash(),
+            &compute_note_id(&htlc_secret),
+        )
+        .unwrap();
+        let htlc_leaf = transport.append_leaf(htlc_cm, 1_000);
+        let htlc_tok = TokenV1 {
+            version: TOKEN_VERSION_V1,
+            suite_id: SUITE_PQ_STARK_BLAKE3,
+            fed_id,
+            gateway_url: base_url.clone(),
+            memo: "htlc-rx".into(),
+            notes: vec![CompactNote {
+                tree_id: active_tree,
+                leaf_index: htlc_leaf,
+                amount: 10_000,
+                secret: htlc_secret,
+                lock_desc: Some(lock.to_bytes()),
+            }],
+        }
+        .encode_string()
+        .unwrap();
+
+        // Simulate crash AFTER `/v1/swap` committed with expired idempotency cache:
+        // input nullifier is now SPENT on mint, and `PendingReceiveRecord` has mode `HtlcClaim`.
+        *transport.fail_after_commit.lock().unwrap() = true;
+        *transport.cache_idempotency.lock().unwrap() = false;
+        let err = engine.htlc_claim(&htlc_tok, preimage).await.unwrap_err();
+        assert!(!engine.state.pending_receives.is_empty(), "err: {err}");
+        let stored_mode = engine
+            .state
+            .pending_receives
+            .values()
+            .next()
+            .unwrap()
+            .mode
+            .clone();
+        assert_eq!(stored_mode, PendingReceiveMode::HtlcClaim { preimage });
+
+        // Manual retry of `htlc_claim` MUST recover via pre-Gate-5 `/v1/restore` instead of
+        // aborting at Gate 5 ("note is not UNSPENT") or wedging `pending_receives`.
+        *transport.fail_after_commit.lock().unwrap() = false;
+        let (recovered_note, _) = engine.htlc_claim(&htlc_tok, preimage).await.unwrap();
+        assert_eq!(recovered_note.amount, 9_999);
+        assert!(engine.state.pending_receives.is_empty());
+
+        // Now test `PendingReceiveMode::Refund` dispatch via `recover_pending()` while input is
+        // still Unspent after locktime elapses (1_600 >= 1_500).
+        let lock2 = LockDescriptor::Htlc(HtlcLock {
+            htlc_digest: compute_htlc_digest(&[0x33u8; 32]),
+            receiver_pk: [0x22u8; PK_LEN],
+            locktime: 1_500,
+            refund_pk: my_pk,
+        });
+        let refund_secret = [0x92u8; 32];
+        let refund_cm = compute_commitment(
+            &fed_id,
+            active_tree,
+            12_000,
+            &lock2.lock_hash(),
+            &compute_note_id(&refund_secret),
+        )
+        .unwrap();
+        let refund_leaf = transport.append_leaf(refund_cm, 1_600);
+        transport.set_epoch_ts(1_600);
+        let refund_tok = TokenV1 {
+            version: TOKEN_VERSION_V1,
+            suite_id: SUITE_PQ_STARK_BLAKE3,
+            fed_id,
+            gateway_url: base_url,
+            memo: "htlc-refund".into(),
+            notes: vec![CompactNote {
+                tree_id: active_tree,
+                leaf_index: refund_leaf,
+                amount: 12_000,
+                secret: refund_secret,
+                lock_desc: Some(lock2.to_bytes()),
+            }],
+        }
+        .encode_string()
+        .unwrap();
+        let refund_nf = compute_nullifier(&fed_id, active_tree, &refund_cm, &refund_secret);
+        let rx_key = compute_pending_rx_key(&hex::encode(fed_id), active_tree, &[refund_nf]);
+        let cc = engine.state.counters.allocate_next(&fed_id, active_tree).unwrap();
+        engine.state.pending_receives.insert(
+            rx_key,
+            PendingReceiveRecord {
+                out_tree_id: active_tree,
+                hd_counter: cc,
+                request_id: "rx_refund_test".into(),
+                token_str: refund_tok,
+                raw_notes: Vec::new(),
+                fee_grains: 1,
+                out_amount: 11_999,
+                out_commitments: Vec::new(),
+                bind_digest: None,
+                recovery_hints: Vec::new(),
+                mode: PendingReceiveMode::Refund,
+            },
+        );
+        let summary = engine.recover_pending().await.unwrap();
+        assert!(summary.errors.is_empty(), "errors: {:?}", summary.errors);
+        assert_eq!(summary.recovered_receives.len(), 1);
+        assert!(engine.state.pending_receives.is_empty());
+    }
+
+    #[tokio::test]
+    async fn p2_28_mixed_state_pending_send_reconciles_unspent_and_spent_inputs() {
+        let (mut engine, transport, fed_id, base_url) = setup_engine_with_note(10_000, 1_000).await;
+        let active_tree = transport.info.trees.active_tree_id;
+
+        // Add a second unspent note so we can build a 2-input `PendingSendRecord`.
+        let secret2 = [0x43u8; 32];
+        let cm2 = compute_commitment(
+            &fed_id,
+            active_tree,
+            10_000,
+            &BEARER_LOCK_HASH,
+            &compute_note_id(&secret2),
+        )
+        .unwrap();
+        let leaf2 = transport.append_leaf(cm2, 1_000);
+        let (path2, root2) = engine
+            .fetch_verified_subtree_path(&fed_id, active_tree, leaf2, &cm2, None)
+            .await
+            .unwrap();
+        engine.insert_unspent_note_if_absent(
+            fed_id,
+            active_tree,
+            leaf2,
+            10_000,
+            BEARER_LOCK_HASH,
+            secret2,
+            Some(1),
+            path2,
+            root2,
+        );
+
+        let id0 = engine.state.notes[0].id.clone();
+        let id1 = engine.state.notes[1].id.clone();
+        let nf0 = engine.state.notes[0].nullifier().unwrap();
+        let nf1 = engine.state.notes[1].nullifier().unwrap();
+
+        // Mark ONLY input 0 as Spent on the mint (simulating sibling device spending note 0
+        // while note 1 remains Unspent) and force `/v1/swap` 409.
+        transport.spent_nfs.lock().unwrap().insert(nf0);
+        *transport.force_swap_409.lock().unwrap() = true;
+
+        engine.set_notes_state(
+            &[id0.clone(), id1.clone()],
+            EcashNoteState::PendingSend {
+                request_id: "swap_mixed".into(),
+            },
+        );
+        engine.state.pending_sends.insert(
+            "swap_mixed".into(),
+            PendingSendRecord {
+                request_id: "swap_mixed".into(),
+                fed_id,
+                suite_id: SUITE_PQ_STARK_BLAKE3,
+                gateway_url: base_url,
+                in_tree_id: active_tree,
+                out_tree_id: active_tree,
+                input_note_ids: vec![id0.clone(), id1.clone()],
+                input_nullifiers: vec![nf0, nf1],
+                change_counter: None,
+                change_amount: 0,
+                send_counter: Some(0),
+                recipient_secret: [0x55u8; 32],
+                recipient_amount: 19_999,
+                recipient_lock_desc: None,
+                out_commitments: vec![[0x66u8; 32]],
+                bind_digest: [0x77u8; 32],
+                recovery_hints: Vec::new(),
+                fee_grains: 1,
+                memo: "mixed".into(),
+                is_migration: false,
+                is_consolidation: false,
+                tx_kind: EcashTxKind::SendBearer,
+            },
+        );
+
+        let summary = engine.recover_pending().await.unwrap();
+        assert!(summary.errors.is_empty(), "errors: {:?}", summary.errors);
+        assert!(engine.state.pending_sends.is_empty());
+        assert_eq!(engine.state.notes[0].state, EcashNoteState::Spent);
+        assert_eq!(engine.state.notes[1].state, EcashNoteState::Unspent);
+    }
+
+    #[tokio::test]
+    async fn mint_round4_reuses_active_unpaid_melt_quote_for_same_destination() {
+        let (mut engine, transport, fed_id, _) = setup_engine_with_note(100_000, 1_000).await;
+        let dest = format_address_bech32m(Network::Mainnet, ADDR_VERSION_SQISIGN_L1, &[0x2au8; 32]);
+
+        // Pre-seed an active unpaid melt quote in the cache for `(fed_id, dest, 50_000, Batched)`
+        // as if a prior attempt requested `/v1/melt/quote/xsl` and failed before submitting.
+        let seeded = MeltQuote {
+            quote_id: "mq_cached_1".into(),
+            address: dest.clone(),
+            amount_grains: 50_000,
+            fee_reserve_grains: transport.info.fees.min_melt_fee_reserve_grains,
+            speed: MeltSpeed::Batched,
+            state: MeltState::Unpaid,
+            expiry_unix: 2_000,
+            l1_txid: None,
+            change_leaf_indices: Vec::new(),
+            refund_leaf_index: None,
+            confirmations: 0,
+            required_confirmations: 3,
+            guardian_sigs: Vec::new(),
+        };
+        transport
+            .melt_quotes
+            .lock()
+            .unwrap()
+            .insert("mq_cached_1".into(), seeded.clone());
+        engine.cached_unpaid_melt_quotes.insert(
+            (fed_id, ADDR_VERSION_SQISIGN_L1, [0x2au8; 32], 50_000, 0),
+            seeded,
+        );
+
+        let sub = engine
+            .melt_to_l1(&fed_id, &dest, 50_000, MeltSpeed::Batched)
+            .await
+            .unwrap();
+        assert_eq!(sub.quote.quote_id, "mq_cached_1");
+        assert_eq!(
+            *transport.melt_quote_posts.lock().unwrap(),
+            0,
+            "must reuse active unpaid melt quote instead of POSTing a duplicate /v1/melt/quote/xsl"
+        );
     }
 }

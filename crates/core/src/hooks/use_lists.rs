@@ -162,11 +162,7 @@ pub fn use_user_lists() -> (
 }
 /// Fetch user lists from relays
 async fn fetch_user_lists(pubkey_str: &str) -> Result<Vec<UserList>, String> {
-    let client = nostr_client::NOSTR_CLIENT
-        .read()
-        .as_ref()
-        .ok_or("Client not initialized")?
-        .clone();
+    let session_gen = auth_store::session_generation();
     // Wait for user relay lists if signer is present (critical for NIP-46
     // where signer restoration triggers HAS_SIGNER before relays are applied)
     crate::stores::relay::wait_for_user_relays(
@@ -174,7 +170,16 @@ async fn fetch_user_lists(pubkey_str: &str) -> Result<Vec<UserList>, String> {
         "fetch_user_lists",
     )
     .await;
+    if !auth_store::session_current(session_gen) {
+        return Ok(Vec::new());
+    }
+    // Acquire client AFTER `wait_for_user_relays` (R7) so a `rebuild_client()`
+    // during the wait never leaves this fetch bound to a shut-down handle.
+    let client = nostr_client::get_client().ok_or("Client not initialized")?;
     nostr_client::ensure_relays_ready(&client).await;
+    if !auth_store::session_current(session_gen) {
+        return Ok(Vec::new());
+    }
     let pubkey = PublicKey::parse(pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
     log::info!("Fetching lists for {}", pubkey_str);
     let filter = Filter::new()

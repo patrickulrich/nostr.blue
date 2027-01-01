@@ -212,6 +212,7 @@ pub fn purge_account_storage_lightweight(pubkey_hex: &str) {
     let trade_idx_key = format!("mostro_trade_index_{pk}");
     let privacy_key = format!("mostro_privacy_mode_{pk}");
     let epoch_key = lifecycle::mostro_storage_keys::identity_epoch_key(Some(&pk));
+    let epoch_seq_key = format!("mostro_identity_epoch_seq_{pk}");
     let floor_idx = lifecycle::mostro_storage_keys::index_floor_index_key(Some(&pk));
     if let Ok(json) = crate::platform::storage::get::<String>(&floor_idx)
         && let Ok(keys) = serde_json::from_str::<Vec<String>>(&json)
@@ -226,6 +227,7 @@ pub fn purge_account_storage_lightweight(pubkey_hex: &str) {
     let _ = crate::platform::storage::delete(&trade_idx_key);
     let _ = crate::platform::storage::delete(&privacy_key);
     let _ = crate::platform::storage::delete(&epoch_key);
+    let _ = crate::platform::storage::delete(&epoch_seq_key);
 }
 
 struct MostroRuntimeImpl;

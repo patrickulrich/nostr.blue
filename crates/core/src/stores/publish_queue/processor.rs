@@ -102,7 +102,7 @@ pub(super) fn due_pending_count() -> usize {
     let now = crate::platform::timestamp::now_secs();
     let queue = PUBLISH_QUEUE.resolve();
     let events_sig = queue.events();
-    let events = events_sig.read();
+    let events = events_sig.peek();
     events
         .iter()
         .filter(|e| match e.status {
@@ -124,7 +124,7 @@ fn next_wakeup_delay_ms() -> u32 {
     let now = crate::platform::timestamp::now_secs();
     let queue = PUBLISH_QUEUE.resolve();
     let events_sig = queue.events();
-    let events = events_sig.read();
+    let events = events_sig.peek();
     let mut min_wait_secs: Option<u64> = None;
     for e in events.iter() {
         if !matches!(e.status, QueueEventStatus::Pending) {
@@ -535,6 +535,59 @@ pub fn start_publish_queue_processor() {
     log::info!("Started event-driven publish queue processor (gen {my_gen})");
 }
 
+/// RAII guard reverting an event from `Publishing` back to `Pending` if the
+/// processing future is cancelled, times out, or panics before committing a
+/// post-send status transition.
+struct PublishingRevertGuard {
+    event_id: String,
+    armed: bool,
+}
+
+impl PublishingRevertGuard {
+    fn arm(event_id: String) -> Self {
+        Self {
+            event_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PublishingRevertGuard {
+    fn drop(&mut self) {
+        if !self.armed || dioxus::core::Runtime::try_current().is_none() {
+            return;
+        }
+        let updated = {
+            let queue = PUBLISH_QUEUE.resolve();
+            let mut events = queue.events();
+            let mut guard = events.write();
+            if let Some(ev) = guard.iter_mut().find(|e| e.id == self.event_id)
+                && matches!(ev.status, QueueEventStatus::Publishing)
+            {
+                ev.status = QueueEventStatus::Pending;
+                Some(ev.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(updated) = updated {
+            notify_queue_state_changed();
+            if !std::thread::panicking() {
+                crate::platform::spawn::spawn_cleanup_catch_unwind(
+                    "pq_revert_publishing_on_drop",
+                    async move {
+                        let _ = persistence::update_queued_event(&updated).await;
+                    },
+                );
+            }
+        }
+    }
+}
+
 pub async fn process_once_guarded() -> Result<(), String> {
     let _guard = match ProcessingGuard::try_acquire() {
         Some(g) => g,
@@ -545,7 +598,7 @@ pub async fn process_once_guarded() -> Result<(), String> {
     };
     log::debug!("process_once_guarded: acquired lock, calling process_once");
     match crate::platform::future::with_timeout_ms(
-        process_once(),
+        process_once_inner(false, None),
         (PROCESSING_TIMEOUT_SECS * 1000) as u32,
     )
     .await
@@ -561,10 +614,55 @@ pub async fn process_once_guarded() -> Result<(), String> {
     }
 }
 
+/// Dedicated shutdown-drain pass: ignores `session_current` (so a drain invoked
+/// after `supersede_session()` still completes), recovers any orphaned
+/// `Publishing` rows immediately while holding `PROCESSING_LOCK`, and bounds
+/// each send by `remaining_deadline`.
+pub(super) async fn process_once_drain_guarded(
+    remaining_deadline: std::time::Duration,
+) -> Result<(), String> {
+    let _guard = match ProcessingGuard::try_acquire() {
+        Some(g) => g,
+        None => {
+            log::debug!("process_once_drain_guarded: already processing, waiting for active pass");
+            return Ok(());
+        }
+    };
+    let timeout_ms = remaining_deadline
+        .as_millis()
+        .max(1)
+        .min((PROCESSING_TIMEOUT_SECS * 1000) as u128) as u32;
+    match crate::platform::future::with_timeout_ms(
+        process_once_inner(true, Some(remaining_deadline)),
+        timeout_ms,
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            log::warn!(
+                "[PQ] shutdown drain pass hit deadline ({:?})",
+                remaining_deadline
+            );
+            Ok(())
+        }
+    }
+}
+
 pub async fn process_once() -> Result<(), String> {
+    process_once_inner(false, None).await
+}
+
+async fn process_once_inner(
+    drain_mode: bool,
+    send_timeout_cap: Option<std::time::Duration>,
+) -> Result<(), String> {
     let session_gen = crate::stores::auth_store::session_generation();
-    recover_stuck_publishing().await;
-    if !crate::stores::auth_store::session_current(session_gen) {
+    // In drain mode we exclusively hold `PROCESSING_LOCK`, so any row still in
+    // `Publishing` is guaranteed orphaned and can be recovered immediately
+    // instead of waiting 60s (`STUCK_PUBLISHING_THRESHOLD_SECS`).
+    recover_stuck_publishing(drain_mode).await;
+    if !drain_mode && !crate::stores::auth_store::session_current(session_gen) {
         return Ok(());
     }
 
@@ -579,7 +677,7 @@ pub async fn process_once() -> Result<(), String> {
         let queue = PUBLISH_QUEUE.resolve();
         queue
             .events()
-            .read()
+            .peek()
             .iter()
             .filter(|e| {
                 if !matches!(e.status, QueueEventStatus::Pending) {
@@ -601,7 +699,7 @@ pub async fn process_once() -> Result<(), String> {
     if pending.is_empty() {
         return Ok(());
     }
-    if *crate::stores::nostr_client::HAS_SIGNER.peek() {
+    if !drain_mode && *crate::stores::nostr_client::HAS_SIGNER.peek() {
         crate::stores::relay::wait_for_user_relays(
             std::time::Duration::from_secs(8),
             "publish_queue::process_once",
@@ -611,21 +709,31 @@ pub async fn process_once() -> Result<(), String> {
             return Ok(());
         }
     }
-    log::info!("Processing {} pending publish queue events", pending.len());
+    log::info!(
+        "Processing {} pending publish queue events (drain_mode={})",
+        pending.len(),
+        drain_mode
+    );
     let client = crate::stores::nostr_client::get_client()
         .ok_or("Client not initialized for publish queue")?;
-    crate::stores::relay::connection::ensure_relays_ready(&client).await;
-    if !crate::stores::auth_store::session_current(session_gen) {
-        return Ok(());
+    if !drain_mode {
+        crate::stores::relay::connection::ensure_relays_ready(&client).await;
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return Ok(());
+        }
     }
 
-    let send_timeout = std::time::Duration::from_secs(SEND_TIMEOUT_SECS);
+    let base_send_timeout = std::time::Duration::from_secs(SEND_TIMEOUT_SECS);
+    let send_timeout = match send_timeout_cap {
+        Some(cap) => base_send_timeout.min(cap).max(std::time::Duration::from_millis(250)),
+        None => base_send_timeout,
+    };
     let cycle_started = universal_time::Instant::now();
     let cycle_budget =
         std::time::Duration::from_secs(PROCESSING_TIMEOUT_SECS.saturating_sub(SEND_TIMEOUT_SECS + 5));
 
     for event in pending {
-        if !crate::stores::auth_store::session_current(session_gen) {
+        if !drain_mode && !crate::stores::auth_store::session_current(session_gen) {
             return Ok(());
         }
         // Mostro protocol commands have a strict 10-second daemon freshness window
@@ -652,13 +760,18 @@ pub async fn process_once() -> Result<(), String> {
         }
         log::debug!("[PQ] setting event {} to Publishing", event.event_id);
         set_status(&event.id, QueueEventStatus::Publishing).await;
+        let mut revert_guard = PublishingRevertGuard::arm(event.id.clone());
         set_metadata(
             &event.id,
             "publishing_since",
             &(crate::platform::timestamp::now_secs() as i64).to_string(),
         )
         .await;
-        if !crate::stores::auth_store::session_current(session_gen) {
+        if !drain_mode && !crate::stores::auth_store::session_current(session_gen) {
+            // Explicitly revert `Publishing -> Pending` and persist before
+            // exiting so logout drain never sees a stranded `Publishing` row.
+            set_status(&event.id, QueueEventStatus::Pending).await;
+            revert_guard.disarm();
             return Ok(());
         }
 
@@ -669,8 +782,11 @@ pub async fn process_once() -> Result<(), String> {
                 log::error!("{}", msg);
                 set_status(&event.id, QueueEventStatus::Failed { error: msg.clone() })
                     .await;
-                notify_dm_wrap_outcome(&event, false, Vec::new(), Some(msg.clone()), session_gen);
-                notify_marmot_group_send_outcome(&event, false, Some(msg), session_gen);
+                revert_guard.disarm();
+                if crate::stores::auth_store::session_current(session_gen) {
+                    notify_dm_wrap_outcome(&event, false, Vec::new(), Some(msg.clone()), session_gen);
+                    notify_marmot_group_send_outcome(&event, false, Some(msg), session_gen);
+                }
                 continue;
             }
         };
@@ -687,12 +803,15 @@ pub async fn process_once() -> Result<(), String> {
             );
             log::error!("[PQ] {} ({})", msg, event.event_id);
             set_status(&event.id, QueueEventStatus::Failed { error: msg.clone() }).await;
-            notify_dm_wrap_outcome(&event, false, Vec::new(), Some(msg.clone()), session_gen);
-            notify_marmot_group_send_outcome(&event, false, Some(msg.clone()), session_gen);
-            super::push_notice(super::PublishNotice::Failed {
-                label: "Private event".to_string(),
-                error: msg,
-            });
+            revert_guard.disarm();
+            if crate::stores::auth_store::session_current(session_gen) {
+                notify_dm_wrap_outcome(&event, false, Vec::new(), Some(msg.clone()), session_gen);
+                notify_marmot_group_send_outcome(&event, false, Some(msg.clone()), session_gen);
+                super::push_notice(super::PublishNotice::Failed {
+                    label: "Private event".to_string(),
+                    error: msg,
+                });
+            }
             continue;
         }
 
@@ -706,13 +825,11 @@ pub async fn process_once() -> Result<(), String> {
             schedule_corruption_recovery(msg).await;
         }
 
-        if !crate::stores::auth_store::session_current(session_gen) {
-            log::debug!(
-                "[PQ] Session changed while publishing {}; skipping post-send queue updates",
-                event.event_id
-            );
-            return Ok(());
-        }
+        // Always persist the delivery outcome for the already-signed event
+        // even if `supersede_session()` fired mid-send so the row NEVER stays
+        // stranded in `Publishing`. Gate only session-scoped callbacks, UI
+        // notices, and background gossip tasks on `still_current`.
+        let still_current = crate::stores::auth_store::session_current(session_gen);
 
         match result {
             Ok(output) => {
@@ -785,6 +902,7 @@ pub async fn process_once() -> Result<(), String> {
                         PublishFailureKind::Transient
                     };
                     handle_failure(&event, &first_err, failure_kind, session_gen).await;
+                    revert_guard.disarm();
                 } else {
                     // E8: Persist locally ONLY after at least one relay returned OK.
                     if let Err(db_err) = client.database().save_event(&event_obj).await {
@@ -819,7 +937,7 @@ pub async fn process_once() -> Result<(), String> {
                         .map(|u| crate::utils::relay::normalize_known_relay_url(u))
                         .collect();
                     let needs_gossip =
-                        event.target_relays.is_none() && should_gossip_propagate(&event_obj);
+                        still_current && !drain_mode && event.target_relays.is_none() && should_gossip_propagate(&event_obj);
 
                     let final_status = if is_partial {
                         QueueEventStatus::PartialFailure
@@ -827,9 +945,12 @@ pub async fn process_once() -> Result<(), String> {
                         QueueEventStatus::Success
                     };
                     set_status(&event.id, final_status).await;
-                    crate::stores::event_cache::enqueue_ingested_event(event_obj.clone());
-                    notify_dm_wrap_outcome(&event, true, accepted_relays, None, session_gen);
-                    notify_marmot_group_send_outcome(&event, true, None, session_gen);
+                    revert_guard.disarm();
+                    if still_current {
+                        crate::stores::event_cache::enqueue_ingested_event(event_obj.clone());
+                        notify_dm_wrap_outcome(&event, true, accepted_relays, None, session_gen);
+                        notify_marmot_group_send_outcome(&event, true, None, session_gen);
+                    }
 
                     if needs_gossip {
                         log::info!(
@@ -852,9 +973,11 @@ pub async fn process_once() -> Result<(), String> {
                         );
                     } else {
                         set_metadata(&event.id, "gossip_propagation", "skipped").await;
-                        // Give partial failures a 10-minute TTL so users can
-                        // inspect or retry failed relays without leaking entries.
-                        schedule_auto_remove(&event.id, if is_partial { 600 } else { 30 });
+                        if still_current && !drain_mode {
+                            // Give partial failures a 10-minute TTL so users can
+                            // inspect or retry failed relays without leaking entries.
+                            schedule_auto_remove(&event.id, if is_partial { 600 } else { 30 });
+                        }
                     }
                 }
             }
@@ -862,23 +985,34 @@ pub async fn process_once() -> Result<(), String> {
                 log::error!("Event {} send_event failed: {}", event.event_id, msg);
                 let kind = classify_publish_error(&msg);
                 handle_failure(&event, &msg, kind, session_gen).await;
+                revert_guard.disarm();
             }
+        }
+        if !drain_mode && !still_current {
+            log::debug!(
+                "[PQ] Session changed while publishing {}; stopping further sends in this pass",
+                event.event_id
+            );
+            return Ok(());
         }
     }
     Ok(())
 }
 
-async fn recover_stuck_publishing() {
+async fn recover_stuck_publishing(force_all: bool) {
     let stuck_ids: Vec<String> = {
         let queue = PUBLISH_QUEUE.resolve();
         let now_ts = crate::platform::timestamp::now_secs() as i64;
         queue
             .events()
-            .read()
+            .peek()
             .iter()
             .filter(|e| {
                 if !matches!(e.status, QueueEventStatus::Publishing) {
                     return false;
+                }
+                if force_all {
+                    return true;
                 }
                 e.metadata
                     .get("publishing_since")
@@ -1183,15 +1317,18 @@ async fn handle_failure(
     kind: PublishFailureKind,
     session_gen: u64,
 ) {
+    let still_current = crate::stores::auth_store::session_current(session_gen);
     let has_prior_accepted = event
         .relay_outcomes
         .values()
         .any(|o| matches!(o, RelayPublishOutcome::Accepted));
     if kind == PublishFailureKind::Duplicate {
         set_status(&event.id, QueueEventStatus::Success).await;
-        notify_dm_wrap_outcome(event, true, Vec::new(), None, session_gen);
-        notify_marmot_group_send_outcome(event, true, None, session_gen);
-        schedule_auto_remove(&event.id, 30);
+        if still_current {
+            notify_dm_wrap_outcome(event, true, Vec::new(), None, session_gen);
+            notify_marmot_group_send_outcome(event, true, None, session_gen);
+            schedule_auto_remove(&event.id, 30);
+        }
         return;
     }
     let best_effort_silent = event
@@ -1207,7 +1344,9 @@ async fn handle_failure(
                 error
             );
             set_status(&event.id, QueueEventStatus::PartialFailure).await;
-            schedule_auto_remove(&event.id, 600);
+            if still_current {
+                schedule_auto_remove(&event.id, 600);
+            }
             return;
         }
         if best_effort_silent {
@@ -1217,7 +1356,9 @@ async fn handle_failure(
                 error
             );
             set_status(&event.id, QueueEventStatus::Aborted).await;
-            schedule_auto_remove(&event.id, 5);
+            if still_current {
+                schedule_auto_remove(&event.id, 5);
+            }
             return;
         }
         log::error!(
@@ -1233,13 +1374,15 @@ async fn handle_failure(
             },
         )
         .await;
-        notify_dm_wrap_outcome(event, false, Vec::new(), Some(error.to_string()), session_gen);
-        notify_marmot_group_send_outcome(event, false, Some(error.to_string()), session_gen);
-        if is_user_facing(&event.event_type) {
-            super::push_notice(super::PublishNotice::Failed {
-                label: event_type_label(&event.event_type),
-                error: error.to_string(),
-            });
+        if still_current {
+            notify_dm_wrap_outcome(event, false, Vec::new(), Some(error.to_string()), session_gen);
+            notify_marmot_group_send_outcome(event, false, Some(error.to_string()), session_gen);
+            if is_user_facing(&event.event_type) {
+                super::push_notice(super::PublishNotice::Failed {
+                    label: event_type_label(&event.event_type),
+                    error: error.to_string(),
+                });
+            }
         }
         return;
     }
@@ -1252,7 +1395,9 @@ async fn handle_failure(
                 error
             );
             set_status(&event.id, QueueEventStatus::PartialFailure).await;
-            schedule_auto_remove(&event.id, 600);
+            if still_current {
+                schedule_auto_remove(&event.id, 600);
+            }
             return;
         }
         if best_effort_silent {
@@ -1262,7 +1407,9 @@ async fn handle_failure(
                 error
             );
             set_status(&event.id, QueueEventStatus::Aborted).await;
-            schedule_auto_remove(&event.id, 5);
+            if still_current {
+                schedule_auto_remove(&event.id, 5);
+            }
             return;
         }
         log::error!(
@@ -1278,15 +1425,17 @@ async fn handle_failure(
             },
         )
         .await;
-        notify_dm_wrap_outcome(event, false, Vec::new(), Some(error.to_string()), session_gen);
-        notify_marmot_group_send_outcome(event, false, Some(error.to_string()), session_gen);
-        // Enqueue-time success hides relay-side failures from the UI, so a
-        // terminal failure of a user-facing action is surfaced as a toast.
-        if is_user_facing(&event.event_type) {
-            super::push_notice(super::PublishNotice::Failed {
-                label: event_type_label(&event.event_type),
-                error: error.to_string(),
-            });
+        if still_current {
+            notify_dm_wrap_outcome(event, false, Vec::new(), Some(error.to_string()), session_gen);
+            notify_marmot_group_send_outcome(event, false, Some(error.to_string()), session_gen);
+            // Enqueue-time success hides relay-side failures from the UI, so a
+            // terminal failure of a user-facing action is surfaced as a toast.
+            if is_user_facing(&event.event_type) {
+                super::push_notice(super::PublishNotice::Failed {
+                    label: event_type_label(&event.event_type),
+                    error: error.to_string(),
+                });
+            }
         }
     } else {
         log::warn!(
@@ -1306,6 +1455,7 @@ async fn handle_failure(
             queued.last_retry_at = Some(crate::platform::timestamp::now_secs());
             let updated = queued.clone();
             drop(events_guard);
+            notify_queue_state_changed();
             let _ = persistence::update_queued_event(&updated).await;
         }
     }
@@ -1615,5 +1765,132 @@ mod tests {
             .finalize(&alice)
             .unwrap();
         assert!(is_never_broadcast_publicly(&mls_welcome));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn drain_before_shutdown_recovers_publishing_after_supersede_and_reverts_on_drop() {
+        let _client_guard = crate::stores::nostr_client::CLIENT_STATE_TEST_LOCK
+            .lock()
+            .await;
+        use nostr::event::{EventBuilder, FinalizeEvent, Kind};
+        use nostr::key::Keys;
+        use nostr_sdk::client::Client;
+        use nostr_sdk::local_relay::MockRelay;
+        use nostr_sdk::relay::RelayCapabilities;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let relay = MockRelay::run().await.expect("mock relay");
+        let relay_url = relay.url().await.to_string();
+        let client = Arc::new(Client::default());
+        client
+            .add_relay(&relay_url)
+            .capabilities(RelayCapabilities::READ | RelayCapabilities::WRITE)
+            .await
+            .unwrap();
+        client.connect().and_wait(Duration::from_secs(2)).await;
+
+        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
+        crate::stores::nostr_client::set_nostr_client(Some(client.clone()));
+
+        let keys = Keys::generate();
+        let ev1 = EventBuilder::new(Kind::TextNote, "stranded-in-publishing")
+            .finalize(&keys)
+            .unwrap();
+        let ev2 = EventBuilder::new(Kind::TextNote, "reverted-on-drop")
+            .finalize(&keys)
+            .unwrap();
+
+        let mut meta_recent = std::collections::HashMap::new();
+        meta_recent.insert(
+            "publishing_since".to_string(),
+            (crate::platform::timestamp::now_secs() as i64).to_string(),
+        );
+        let q1 = QueuedEvent {
+            id: "pq-test-stranded".to_string(),
+            event_json: serde_json::to_string(&ev1).unwrap(),
+            event_type: QueueEventType::Note,
+            event_id: ev1.id.to_hex(),
+            pubkey: keys.public_key().to_hex(),
+            status: QueueEventStatus::Publishing,
+            target_relays: None,
+            created_at: crate::platform::timestamp::now_secs(),
+            retry_count: 0,
+            max_retries: 3,
+            last_retry_at: None,
+            metadata: meta_recent.clone(),
+            kind: Some(Kind::TextNote),
+            d_tag: None,
+            owner_pubkey: Some(keys.public_key().to_hex()),
+            relay_outcomes: std::collections::HashMap::new(),
+        };
+        let q2 = QueuedEvent {
+            id: "pq-test-drop-revert".to_string(),
+            event_json: serde_json::to_string(&ev2).unwrap(),
+            event_type: QueueEventType::Note,
+            event_id: ev2.id.to_hex(),
+            pubkey: keys.public_key().to_hex(),
+            status: QueueEventStatus::Publishing,
+            target_relays: None,
+            created_at: crate::platform::timestamp::now_secs(),
+            retry_count: 0,
+            max_retries: 3,
+            last_retry_at: None,
+            metadata: meta_recent,
+            kind: Some(Kind::TextNote),
+            d_tag: None,
+            owner_pubkey: Some(keys.public_key().to_hex()),
+            relay_outcomes: std::collections::HashMap::new(),
+        };
+
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
+            *crate::stores::ui::online_status::ONLINE_STATUS.write() = true;
+            *PUBLISH_QUEUE.resolve().events().write() = vec![q1, q2];
+            // Armed PublishingRevertGuard dropping simulates a cancelled/timed-out
+            // pre-send pass: q2 must immediately revert from Publishing -> Pending.
+            let guard = PublishingRevertGuard::arm("pq-test-drop-revert".to_string());
+            drop(guard);
+            let q2_status = PUBLISH_QUEUE
+                .resolve()
+                .events()
+                .peek()
+                .iter()
+                .find(|e| e.id == "pq-test-drop-revert")
+                .map(|e| e.status.clone());
+            assert!(
+                matches!(q2_status, Some(QueueEventStatus::Pending)),
+                "PublishingRevertGuard drop must revert Publishing -> Pending, got {q2_status:?}"
+            );
+        });
+
+        // Simulate `supersede_session()` firing right before `drain_before_shutdown`.
+        crate::stores::auth_store::supersede_session_for_tests();
+
+        let started = universal_time::Instant::now();
+        let remaining = crate::stores::publish_queue::drain_before_shutdown(Duration::from_secs(2)).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(remaining, 0, "all queued events should drain cleanly");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "drain_before_shutdown must complete promptly without stalling deadline (took {elapsed:?})"
+        );
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
+            let events = PUBLISH_QUEUE.resolve().events().peek().clone();
+            for ev in &events {
+                assert!(
+                    matches!(ev.status, QueueEventStatus::Success),
+                    "event {} should reach Success, got {:?}",
+                    ev.id,
+                    ev.status
+                );
+            }
+            crate::stores::publish_queue::forget_in_memory();
+        });
+        crate::stores::nostr_client::set_nostr_client(None);
+        client.shutdown().await;
     }
 }

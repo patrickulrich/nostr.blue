@@ -724,7 +724,10 @@ pub fn SettingsPrivacy() -> Element {
                 }
             }
 
-            // 1. Network Privacy & Link Previews + Tor / SOCKS5 Proxy
+            // 1. Device-Local Privacy Lock (PIN / Passphrase & Biometrics)
+            super::settings_privacy::PrivacyLockSettingsCard {}
+
+            // 2. Network Privacy & Link Previews + Tor / SOCKS5 Proxy
             SettingsSectionCard {
                 title: "Network & IP Protection".to_string(),
                 description: Some("Minimize direct connections to external servers and optionally route relay and HTTP traffic through SOCKS5 / Tor.".to_string()),

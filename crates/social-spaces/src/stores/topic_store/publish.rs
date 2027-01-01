@@ -344,6 +344,7 @@ pub async fn vote_on_post(
     post: &TopicPost,
     direction: VoteDirection,
 ) -> std::result::Result<(String, VoteCounts), String> {
+    let session_gen = crate::stores::auth_store::session_generation();
     let event_id = EventId::from_hex(&post.id).map_err(|e| format!("Invalid event ID: {}", e))?;
     let pubkey = PublicKey::from_hex(&post.pubkey).map_err(|e| format!("Invalid pubkey: {}", e))?;
 
@@ -370,6 +371,9 @@ pub async fn vote_on_post(
     .map_err(|e| format!("Failed to sign vote: {}", e))?;
 
     let event_id = event.id.to_hex();
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Ok((event_id, get_cached_votes(&post.id).unwrap_or_default()));
+    }
 
     let mut counts = get_cached_votes(&post.id).unwrap_or_default();
     if let Some(prev) = counts.user_vote {
@@ -432,20 +436,30 @@ async fn publish_subscriptions_change(
 /// Subscribe to a topic: one entry added to the list, the rest kept. An
 /// entry already naming the topic is left as it is.
 pub async fn subscribe_to_topic(topic: &str) -> std::result::Result<(), String> {
+    let session_gen = crate::stores::auth_store::session_generation();
     publish_subscriptions_change(ListMutation::add_tag_unless(
         subscription_tag(topic),
         names_subscription(topic),
     ))
     .await?;
-    SUBSCRIBED_TOPICS.write().insert(topic.to_string());
+    if crate::stores::auth_store::session_current(session_gen)
+        && dioxus::core::Runtime::try_current().is_some()
+    {
+        SUBSCRIBED_TOPICS.write().insert(topic.to_string());
+    }
     log::info!("Subscribed to topic #{}", topic);
     Ok(())
 }
 
 /// Unsubscribe: the entries naming the topic removed, the rest kept.
 pub async fn unsubscribe_from_topic(topic: &str) -> std::result::Result<(), String> {
+    let session_gen = crate::stores::auth_store::session_generation();
     publish_subscriptions_change(ListMutation::remove_where(names_subscription(topic))).await?;
-    SUBSCRIBED_TOPICS.write().remove(topic);
+    if crate::stores::auth_store::session_current(session_gen)
+        && dioxus::core::Runtime::try_current().is_some()
+    {
+        SUBSCRIBED_TOPICS.write().remove(topic);
+    }
     log::info!("Unsubscribed from topic #{}", topic);
     Ok(())
 }

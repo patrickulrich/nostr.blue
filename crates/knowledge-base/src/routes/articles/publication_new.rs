@@ -294,11 +294,39 @@ impl Draft for PublicationLocalDraft {
 const PUB_DRAFT_STORE: LocalDraftStore<PublicationLocalDraft> =
     LocalDraftStore::new("publication_draft");
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PublicationComposerSession {
+    pubkey: Option<String>,
+    has_signer: bool,
+    session_gen: u64,
+}
+
+fn publication_draft_account_key(pubkey: Option<&str>) -> String {
+    pubkey
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "anon".to_string())
+}
+
+fn should_reset_publication_composer_on_session_change(
+    prev: &PublicationComposerSession,
+    next: &PublicationComposerSession,
+) -> bool {
+    let pubkey_changed = match (&prev.pubkey, &next.pubkey) {
+        (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
+        (None, None) => false,
+        _ => true,
+    };
+    let signer_detached = prev.has_signer && !next.has_signer;
+    let session_bumped = prev.session_gen != next.session_gen;
+    pubkey_changed || signer_detached || session_bumped
+}
+
 #[component]
 pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
     let nav = use_navigator();
     let is_editing = edit.as_ref().is_some_and(|e| !e.trim().is_empty());
-    let account_key = auth_store::get_pubkey().unwrap_or_else(|| "anon".to_string());
     let draft_scope = edit
         .as_deref()
         .filter(|s| !s.trim().is_empty())
@@ -334,7 +362,7 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
     let mut pending_local_draft = use_signal(|| None::<PublicationLocalDraft>);
     let mut remote_baseline_hash = use_signal(|| None::<u64>);
     let mut cloud_drafts = use_signal(Vec::<PublicationLocalDraft>::new);
-    let loading_cloud_drafts = use_signal(|| false);
+    let mut loading_cloud_drafts = use_signal(|| false);
     let mut show_cloud_drafts = use_signal(|| false);
     let mut active_cloud_draft_id = use_signal(|| None::<String>);
     let cloud_drafts_guard = use_stale_guard();
@@ -345,6 +373,58 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
     let mut show_citation_picker = use_signal(|| false);
     let mut show_book_picker = use_signal(|| false);
     let hydrate_guard = use_stale_guard();
+    let mut last_session = use_signal(|| PublicationComposerSession {
+        pubkey: auth_store::AUTH_STATE.peek().pubkey.clone(),
+        has_signer: *nostr_client::HAS_SIGNER.peek(),
+        session_gen: auth_store::session_generation(),
+    });
+
+    // Reset all decrypted NIP-37 drafts, local draft prompts, and editor fields on
+    // logout, signer detach, or in-place account switch so Account A's drafts never
+    // leak into Account B or overwrite Account A's LocalDraftStore slot.
+    use_effect(move || {
+        let next = PublicationComposerSession {
+            pubkey: auth_store::AUTH_STATE.read().pubkey.clone(),
+            has_signer: *nostr_client::HAS_SIGNER.read(),
+            session_gen: auth_store::session_generation(),
+        };
+        let prev = last_session.peek().clone();
+        if prev == next {
+            return;
+        }
+        last_session.set(next.clone());
+        if should_reset_publication_composer_on_session_change(&prev, &next) {
+            cloud_drafts_guard.bump();
+            hydrate_guard.bump();
+            cloud_drafts.set(Vec::new());
+            loading_cloud_drafts.set(false);
+            show_cloud_drafts.set(false);
+            active_cloud_draft_id.set(None);
+            pending_local_draft.set(None);
+            remote_baseline_hash.set(None);
+            draft_badge.set(None);
+            error.set(None);
+            title.set(String::new());
+            identifier.set(String::new());
+            summary.set(String::new());
+            author_name.set(String::new());
+            cover_image.set(String::new());
+            pub_type.set(PublicationType::Book);
+            auto_update.set(AutoUpdate::No);
+            version.set(String::new());
+            source_url.set(String::new());
+            published_on.set(String::new());
+            published_by.set(String::new());
+            collection.set(String::new());
+            external_ids_text.set(String::new());
+            derivative_author.set(String::new());
+            derivative_source.set(String::new());
+            topics.set(Vec::new());
+            sections.set(Vec::new());
+            auto_identifier.set(!is_editing);
+            hydrated.set(false);
+        }
+    });
 
     // Load NIP-37 publication cloud drafts (`kind 31234`, `k = "30040"`) once signer & user relays are ready.
     let refresh_cloud_drafts = move || {
@@ -353,12 +433,16 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
         }
         let mut loading_cloud_drafts = loading_cloud_drafts;
         let mut cloud_drafts = cloud_drafts;
+        let session_gen = auth_store::session_generation();
         let token = cloud_drafts_guard.bump();
         loading_cloud_drafts.set(true);
         spawn(async move {
             match draft_store::load_generic_drafts(KIND_INDEX).await {
                 Ok(raw) => {
-                    if cloud_drafts_guard.is_stale(token) {
+                    if cloud_drafts_guard.is_stale(token)
+                        || !auth_store::session_current(session_gen)
+                        || !*nostr_client::HAS_SIGNER.peek()
+                    {
                         return;
                     }
                     let mut parsed: Vec<PublicationLocalDraft> = raw
@@ -374,16 +458,25 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
                     log::warn!("Failed to load publication NIP-37 drafts: {e}");
                 }
             }
-            if !cloud_drafts_guard.is_stale(token) {
+            if !cloud_drafts_guard.is_stale(token) && auth_store::session_current(session_gen) {
                 loading_cloud_drafts.set(false);
             }
         });
     };
 
     use_effect(move || {
+        let _pubkey = auth_store::AUTH_STATE.read().pubkey.clone();
         let has_signer = *nostr_client::HAS_SIGNER.read();
         let relays_ready = *crate::stores::relay::USER_RELAYS_APPLIED.read();
-        if !has_signer || !relays_ready {
+        if !has_signer {
+            cloud_drafts_guard.bump();
+            cloud_drafts.set(Vec::new());
+            active_cloud_draft_id.set(None);
+            show_cloud_drafts.set(false);
+            loading_cloud_drafts.set(false);
+            return;
+        }
+        if !relays_ready {
             return;
         }
         refresh_cloud_drafts();
@@ -391,21 +484,23 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
 
     // Hydrate from `?edit=<naddr>` or local draft store.
     let edit_for_effect = edit.clone();
-    let acc_for_load = account_key.clone();
     let scope_for_load = draft_scope.clone();
     let client_init = *nostr_client::CLIENT_INITIALIZED.read();
     use_effect(use_reactive(
         (&edit_for_effect, &client_init),
         move |(edit_opt, init)| {
-            if *hydrated.peek() {
+            let current_acc =
+                publication_draft_account_key(auth_store::AUTH_STATE.read().pubkey.as_deref());
+            if *hydrated.read() {
                 return;
             }
             if let Some(naddr_str) = edit_opt.filter(|s| !s.trim().is_empty()) {
                 if !init {
                     return;
                 }
+                let session_gen = auth_store::session_generation();
                 let token = hydrate_guard.bump();
-                let acc = acc_for_load.clone();
+                let acc = current_acc;
                 let scope = scope_for_load.clone();
                 spawn(async move {
                     // Read any crash-saved local draft BEFORE hydration completes so autosave
@@ -413,7 +508,9 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
                     let saved_local = PUB_DRAFT_STORE.read(&[&acc, &scope]);
                     match publication_store::fetch_publication_tree(&naddr_str).await {
                         Ok(tree) => {
-                            if hydrate_guard.is_stale(token) {
+                            if hydrate_guard.is_stale(token)
+                                || !auth_store::session_current(session_gen)
+                            {
                                 return;
                             }
                             let root = &tree.root;
@@ -506,7 +603,9 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
                             hydrated.set(true);
                         }
                         Err(e) => {
-                            if !hydrate_guard.is_stale(token) {
+                            if !hydrate_guard.is_stale(token)
+                                && auth_store::session_current(session_gen)
+                            {
                                 error.set(Some(format!("Could not load publication for editing: {e}")));
                                 if let Some(saved) = saved_local {
                                     pending_local_draft.set(Some(saved));
@@ -519,7 +618,7 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
                 return;
             }
 
-            if let Some(saved) = PUB_DRAFT_STORE.read(&[&acc_for_load, &scope_for_load]) {
+            if let Some(saved) = PUB_DRAFT_STORE.read(&[&current_acc, &scope_for_load]) {
                 if !saved.identifier.is_empty() {
                     auto_identifier.set(false);
                     identifier.set(saved.identifier);
@@ -547,9 +646,10 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
     ));
 
     // Crash-safe local autosave (strictly gated on completed hydration and no pending restore prompt).
-    let acc_for_save = account_key.clone();
     let scope_for_save = draft_scope.clone();
     use_effect(move || {
+        let current_acc =
+            publication_draft_account_key(auth_store::AUTH_STATE.read().pubkey.as_deref());
         let is_hydrated = *hydrated.read();
         let has_pending_prompt = pending_local_draft.read().is_some();
         let t = title.read().clone();
@@ -574,7 +674,7 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
             return;
         }
         if t.trim().is_empty() && secs.is_empty() {
-            PUB_DRAFT_STORE.clear(&[&acc_for_save, &scope_for_save]);
+            PUB_DRAFT_STORE.clear(&[&current_acc, &scope_for_save]);
             return;
         }
         let snapshot = PublicationLocalDraft {
@@ -600,7 +700,7 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
         if baseline.is_some_and(|h| h == snapshot.fingerprint()) {
             return;
         }
-        PUB_DRAFT_STORE.save(&[&acc_for_save, &scope_for_save], &snapshot);
+        PUB_DRAFT_STORE.save(&[&current_acc, &scope_for_save], &snapshot);
     });
 
     let content_hash = use_memo(move || {
@@ -665,6 +765,7 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
             sections: sections.peek().clone(),
             saved_at: crate::platform::timestamp::now_secs(),
         };
+        let session_gen = auth_store::session_generation();
         saving_cloud_draft.set(true);
         draft_badge.set(Some(ComposerDraftBadge::Saving));
         spawn(async move {
@@ -672,6 +773,10 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
             match snapshot.to_unsigned_event_json(&pubkey, snapshot.saved_at) {
                 Ok(json) => match draft_store::save_generic_draft(KIND_INDEX, &d_id, &json).await {
                     Ok(_) => {
+                        if !auth_store::session_current(session_gen) {
+                            saving_cloud_draft.set(false);
+                            return;
+                        }
                         active_cloud_draft_id.set(Some(d_id.clone()));
                         let mut list = cloud_drafts.write();
                         list.retain(|d| d.identifier != d_id);
@@ -680,20 +785,23 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
                         draft_badge.set(Some(ComposerDraftBadge::Saved("Cloud draft".to_string())));
                     }
                     Err(e) => {
-                        error.set(Some(format!("Cloud draft failed: {e}")));
-                        draft_badge.set(Some(ComposerDraftBadge::Dirty));
+                        if auth_store::session_current(session_gen) {
+                            error.set(Some(format!("Cloud draft failed: {e}")));
+                            draft_badge.set(Some(ComposerDraftBadge::Dirty));
+                        }
                     }
                 },
                 Err(e) => {
-                    error.set(Some(format!("Cloud draft serialize failed: {e}")));
-                    draft_badge.set(Some(ComposerDraftBadge::Dirty));
+                    if auth_store::session_current(session_gen) {
+                        error.set(Some(format!("Cloud draft serialize failed: {e}")));
+                        draft_badge.set(Some(ComposerDraftBadge::Dirty));
+                    }
                 }
             }
             saving_cloud_draft.set(false);
         });
     };
 
-    let acc_for_clear = account_key.clone();
     let scope_for_clear = draft_scope.clone();
     let handle_submit = use_callback(move |_: ()| {
         if !*nostr_client::CLIENT_INITIALIZED.read() {
@@ -734,7 +842,8 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
         let topics_val = topics.read().clone();
         let sections_val = sections.read().clone();
         let pub_opts = nostr_options.read().to_publish_options();
-        let acc_c = acc_for_clear.clone();
+        let acc_c = publication_draft_account_key(auth_store::get_pubkey().as_deref());
+        let session_gen = auth_store::session_generation();
         let scope_c = scope_for_clear.clone();
 
         spawn(async move {
@@ -847,12 +956,16 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
             {
                 Ok(naddr) => {
                     PUB_DRAFT_STORE.clear(&[&acc_c, &scope_c]);
-                    let cloud_id_opt = active_cloud_draft_id.peek().clone();
-                    if let Some(cloud_id) = cloud_id_opt {
-                        let _ = draft_store::delete_generic_draft(KIND_INDEX, &cloud_id).await;
+                    if auth_store::session_current(session_gen) {
+                        let cloud_id_opt = active_cloud_draft_id.peek().clone();
+                        if let Some(cloud_id) = cloud_id_opt {
+                            let _ = draft_store::delete_generic_draft(KIND_INDEX, &cloud_id).await;
+                        }
+                        unsaved.mark_saved(*content_hash.peek());
+                        nav.push(crate::route_paths::publication_detail(&naddr));
+                    } else {
+                        saving.set(false);
                     }
-                    unsaved.mark_saved(*content_hash.peek());
-                    nav.push(crate::route_paths::publication_detail(&naddr));
                 }
                 Err(e) => {
                     error.set(Some(e));
@@ -958,7 +1071,6 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
 
             if let Some(saved_draft) = pending_local_draft.read().clone() {
                 {
-                    let acc_discard = account_key.clone();
                     let scope_discard = draft_scope.clone();
                     let draft_to_apply = saved_draft.clone();
                     rsx! {
@@ -1003,6 +1115,9 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
                                     r#type: "button",
                                     class: "px-3 py-1.5 rounded-lg text-xs font-medium border border-border hover:bg-accent transition cursor-pointer",
                                     onclick: move |_| {
+                                        let acc_discard = publication_draft_account_key(
+                                            auth_store::get_pubkey().as_deref(),
+                                        );
                                         PUB_DRAFT_STORE.clear(&[&acc_discard, &scope_discard]);
                                         pending_local_draft.set(None);
                                         draft_badge.set(None);
@@ -1441,15 +1556,23 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
                                                         class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
                                                         onclick: move |_| {
                                                             let id_to_delete = del_id.clone();
+                                                            let session_gen = auth_store::session_generation();
                                                             spawn(async move {
                                                                 match draft_store::delete_generic_draft(KIND_INDEX, &id_to_delete).await {
                                                                     Ok(()) => {
+                                                                        if !auth_store::session_current(session_gen) {
+                                                                            return;
+                                                                        }
                                                                         cloud_drafts.write().retain(|d| d.identifier != id_to_delete);
                                                                         if active_cloud_draft_id.peek().as_deref() == Some(id_to_delete.as_str()) {
                                                                             active_cloud_draft_id.set(None);
                                                                         }
                                                                     }
-                                                                    Err(e) => error.set(Some(format!("Failed to delete cloud draft: {e}"))),
+                                                                    Err(e) => {
+                                                                        if auth_store::session_current(session_gen) {
+                                                                            error.set(Some(format!("Failed to delete cloud draft: {e}")));
+                                                                        }
+                                                                    }
                                                                 }
                                                             });
                                                         },
@@ -1684,5 +1807,39 @@ mod tests {
         .unwrap();
         assert_eq!(legacy.title, draft.title);
         assert_eq!(legacy.sections, draft.sections);
+    }
+
+    #[test]
+    fn publication_composer_session_reset_on_logout_and_account_switch() {
+        let acct_a = PublicationComposerSession {
+            pubkey: Some("1111".repeat(16)),
+            has_signer: true,
+            session_gen: 1,
+        };
+        let acct_a_cold = PublicationComposerSession {
+            pubkey: Some("1111".repeat(16)),
+            has_signer: false,
+            session_gen: 1,
+        };
+        let logged_out = PublicationComposerSession {
+            pubkey: None,
+            has_signer: false,
+            session_gen: 2,
+        };
+        let acct_b = PublicationComposerSession {
+            pubkey: Some("2222".repeat(16)),
+            has_signer: true,
+            session_gen: 2,
+        };
+
+        assert!(!should_reset_publication_composer_on_session_change(&acct_a_cold, &acct_a));
+        assert!(should_reset_publication_composer_on_session_change(&acct_a, &logged_out));
+        assert!(should_reset_publication_composer_on_session_change(&acct_a, &acct_a_cold));
+        assert!(should_reset_publication_composer_on_session_change(&acct_a, &acct_b));
+        assert_eq!(publication_draft_account_key(None), "anon");
+        assert_ne!(
+            publication_draft_account_key(acct_a.pubkey.as_deref()),
+            publication_draft_account_key(acct_b.pubkey.as_deref())
+        );
     }
 }

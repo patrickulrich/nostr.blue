@@ -914,6 +914,13 @@ where
     }
 
     async fn ensure_fresh(&mut self) -> Result<(), proto::ScrupleError> {
+        // Heap-box the reload future so the 60+ `ensure_fresh().await` call
+        // sites inside `dispatch_inner` only store a single pointer in the
+        // outer state machine instead of 60 inline reload frames.
+        Box::pin(self.ensure_fresh_inner()).await
+    }
+
+    async fn ensure_fresh_inner(&mut self) -> Result<(), proto::ScrupleError> {
         let Some(ref mut pair) = self.active else {
             return Ok(());
         };
@@ -971,7 +978,7 @@ where
         req: proto::ScrupleWorkerRequest,
         mut on_label: impl FnMut(&str),
     ) -> proto::ScrupleWorkerOutcome {
-        match self.dispatch_inner(req, &mut on_label).await {
+        match Box::pin(self.dispatch_inner(req, &mut on_label)).await {
             Ok(response) => proto::ScrupleWorkerOutcome::Ok { response },
             Err((error, include_snapshot)) => proto::ScrupleWorkerOutcome::Err {
                 error,
@@ -1218,6 +1225,7 @@ where
                 l1_next_receive_hwm,
                 l1_next_change_hwm,
             } => {
+                self.ensure_fresh().await.map_err(|e| (e, false))?;
                 if let Some(ref mut pair) = self.active {
                     pair.ecash.set_allow_onion_http(allow_onion_http);
                     let _ = pair.ecash.set_default_cors_proxy(default_cors_proxy_url);
@@ -1281,6 +1289,7 @@ where
                 skip_mint_quote_ids,
                 active_watch_quote_ids,
             } => {
+                self.ensure_fresh().await.map_err(|e| (e, false))?;
                 let pair = self.require_active_mut().map_err(|e| (e, false))?;
                 let opts = RecoveryOptions {
                     skip_mint_quote_ids: skip_mint_quote_ids.into_iter().collect(),
@@ -1302,6 +1311,7 @@ where
                 })
             }
             Req::SyncOnchain => {
+                self.ensure_fresh().await.map_err(|e| (e, false))?;
                 let pair = self.require_active_mut().map_err(|e| (e, false))?;
                 pair.onchain
                     .sync()
@@ -1316,6 +1326,7 @@ where
                 skip_mint_quote_ids,
                 active_watch_quote_ids,
             } => {
+                self.ensure_fresh().await.map_err(|e| (e, false))?;
                 let pair = self.require_active_mut().map_err(|e| (e, false))?;
                 let _ = pair
                     .onchain
@@ -1443,6 +1454,7 @@ where
                 Ok(Resp::JsonValue { value })
             }
             Req::SetDefaultCorsProxy { cors_proxy_url } => {
+                self.ensure_fresh().await.map_err(|e| (e, false))?;
                 if let Some(ref mut pair) = self.active {
                     pair.ecash
                         .set_default_cors_proxy(cors_proxy_url)
@@ -2342,11 +2354,32 @@ where
                             }
                         }
                     }
+                    // P2-32: Never promote an empty staged eCash vault over a funded live vault
+                    // when mint URLs were requested but zero mints could actually be scanned!
+                    if !merged_urls.is_empty() && mints_scanned == 0 {
+                        return Err(proto::ScrupleError::Transport(format!(
+                            "Aborting full wallet restore: 0 of {} mint(s) could be scanned ({} failure(s)); live vault left untouched",
+                            merged_urls.len(),
+                            mints_failed.len()
+                        )));
+                    }
                     if !staged_ecash.is_sub_seed() {
-                        let _ = staged_ecash
+                        staged_ecash
                             .apply_counter_hwms(&ecash_counter_hwm, &mint_claim_counter_hwm)
-                            .await;
-                        let _ = staged_ecash.mark_subseed_index_needs_confirmation().await;
+                            .await
+                            .map_err(|e| {
+                                proto::ScrupleError::Storage(format!(
+                                    "Failed to persist staged eCash counter HWMs: {e}"
+                                ))
+                            })?;
+                        staged_ecash
+                            .mark_subseed_index_needs_confirmation()
+                            .await
+                            .map_err(|e| {
+                                proto::ScrupleError::Storage(format!(
+                                    "Failed to persist staged sub-seed confirmation flag: {e}"
+                                ))
+                            })?;
                     }
 
                     on_label("Syncing Scruple L1 coins…");
@@ -2354,13 +2387,35 @@ where
                         warnings.push(format!("L1 Electrum sync warning during restore: {e}"));
                     }
                     if !staged_onchain.is_sub_seed() {
-                        let _ = staged_onchain
+                        staged_onchain
                             .apply_index_hwms(l1_next_receive_hwm, l1_next_change_hwm)
-                            .await;
+                            .await
+                            .map_err(|e| {
+                                proto::ScrupleError::Storage(format!(
+                                    "Failed to persist staged L1 index HWMs: {e}"
+                                ))
+                            })?;
                     }
 
-                    let _ = staged_ecash.save().await;
-                    let _ = staged_onchain.save().await;
+                    staged_ecash.save().await.map_err(|e| {
+                        proto::ScrupleError::Storage(format!(
+                            "Failed to save staged eCash restore vault: {e}"
+                        ))
+                    })?;
+                    staged_onchain.save().await.map_err(|e| {
+                        proto::ScrupleError::Storage(format!(
+                            "Failed to save staged L1 restore vault: {e}"
+                        ))
+                    })?;
+
+                    let expected_feds = staged_ecash.state().federations.len();
+                    let expected_notes = staged_ecash.state().notes.len();
+                    let expected_outgoing = staged_ecash.state().outgoing_tokens.len();
+                    let expected_subseed_confirm =
+                        staged_ecash.state().subseed_index_needs_confirmation;
+                    let expected_utxos = staged_onchain.state().utxos.len();
+                    let expected_next_recv = staged_onchain.state().next_receive_index;
+                    let expected_next_chg = staged_onchain.state().next_change_index;
 
                     let verify_ecash = open_ecash_for_compartment(
                         &compartment.seed_mode,
@@ -2383,6 +2438,33 @@ where
                     )
                     .await
                     .map_err(|e| proto::ScrupleError::Storage(format!("Staged L1 vault verification failed: {e}")))?;
+
+                    if !verify_ecash.had_existing_vault() || !verify_onchain.had_existing_vault() {
+                        return Err(proto::ScrupleError::Storage(
+                            "Staged restore verification failed: one or both staged vault blobs did not persist"
+                                .into(),
+                        ));
+                    }
+                    if verify_ecash.state().federations.len() != expected_feds
+                        || verify_ecash.state().notes.len() != expected_notes
+                        || verify_ecash.state().outgoing_tokens.len() != expected_outgoing
+                        || verify_ecash.state().subseed_index_needs_confirmation
+                            != expected_subseed_confirm
+                    {
+                        return Err(proto::ScrupleError::Storage(
+                            "Staged eCash vault round-trip verification mismatch; aborting restore promotion"
+                                .into(),
+                        ));
+                    }
+                    if verify_onchain.state().utxos.len() != expected_utxos
+                        || verify_onchain.state().next_receive_index != expected_next_recv
+                        || verify_onchain.state().next_change_index != expected_next_chg
+                    {
+                        return Err(proto::ScrupleError::Storage(
+                            "Staged L1 vault round-trip verification mismatch; aborting restore promotion"
+                                .into(),
+                        ));
+                    }
 
                     let l1_bal = verify_onchain.balances();
                     let l1_utxos_found = verify_onchain.state().utxos.len();
@@ -2467,7 +2549,17 @@ where
                 })
             }
             Req::MergeHistoricalTipActivity { records } => {
+                self.ensure_fresh().await.map_err(|e| (e, false))?;
                 let pair = self.require_active_mut().map_err(|e| (e, false))?;
+                if pair.ecash.is_sub_seed() {
+                    return Err((
+                        proto::ScrupleError::InvalidArgument(
+                            "Cannot merge Root Nostr tip activity into a SIP-0003 sub-seed compartment"
+                                .into(),
+                        ),
+                        false,
+                    ));
+                }
                 let converted: Vec<EcashTxRecord> =
                     records.into_iter().map(from_proto_tx_record).collect();
                 pair.ecash
@@ -2478,6 +2570,7 @@ where
                 Ok(Resp::Snapshot { snapshot })
             }
             Req::RecordActivityDedup { record } => {
+                self.ensure_fresh().await.map_err(|e| (e, false))?;
                 if let Some(pair) = self.active.as_mut() {
                     let _ = pair
                         .ecash
@@ -2489,6 +2582,7 @@ where
                 })
             }
             Req::UpsertStoredUnsentTip { record } => {
+                self.ensure_fresh().await.map_err(|e| (e, false))?;
                 if let Some(pair) = self.active.as_mut() {
                     let _ = pair
                         .ecash
@@ -2500,6 +2594,7 @@ where
                 })
             }
             Req::RemoveStoredUnsentTip { id } => {
+                self.ensure_fresh().await.map_err(|e| (e, false))?;
                 if let Some(pair) = self.active.as_mut() {
                     let _ = pair.ecash.remove_stored_unsent_tip(&id).await;
                 }
@@ -2586,6 +2681,7 @@ where
                     min_amount_grains,
                     min_timestamp_secs,
                     &excluded_txids,
+                    self.clock.now_secs(),
                 )
                 .await
                 .map_err(|e| (e, false))?;
@@ -3840,6 +3936,7 @@ async fn fetch_verified_bucket_failover<T: ScrupleTransport>(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn verify_l1_stateless<T: ScrupleTransport>(
     transport: Arc<T>,
     electrum_url: String,
@@ -3848,6 +3945,7 @@ async fn verify_l1_stateless<T: ScrupleTransport>(
     min_amount_grains: u64,
     min_timestamp_secs: Option<i64>,
     excluded_txids: &[String],
+    now_secs: u64,
 ) -> Result<Option<proto::L1PaymentVerification>, proto::ScrupleError> {
     let trimmed_txid = txid.trim().to_ascii_lowercase();
     if excluded_txids
@@ -4037,6 +4135,46 @@ async fn verify_l1_stateless<T: ScrupleTransport>(
         header
             .verify_integrity()
             .map_err(|e| proto::ScrupleError::InvalidResponse(format!("SPV block header integrity check failed: {e}")))?;
+        // P2-31: Enforce timestamp validity and replay protection directly against the
+        // BLAKE3-verified `header.timestamp`, failing closed if missing/zero, rejecting
+        // wildly future timestamps (> now + MAX_FUTURE_BLOCK_TIME), and cross-checking
+        // unauthenticated `vtx.timestamp` when present.
+        if header.timestamp == 0 {
+            return Err(proto::ScrupleError::InvalidResponse(format!(
+                "SPV block header at height {bh} has missing/zero timestamp"
+            )));
+        }
+        if now_secs > 0
+            && header.timestamp
+                > now_secs.saturating_add(crate::onchain::state::MAX_FUTURE_BLOCK_TIME)
+        {
+            return Err(proto::ScrupleError::InvalidResponse(format!(
+                "SPV block header timestamp {} at height {bh} exceeds local clock + {}s",
+                header.timestamp,
+                crate::onchain::state::MAX_FUTURE_BLOCK_TIME
+            )));
+        }
+        let hdr_ts = i64::try_from(header.timestamp).map_err(|_| {
+            proto::ScrupleError::InvalidResponse(format!(
+                "SPV block header timestamp {} overflowed i64 at height {bh}",
+                header.timestamp
+            ))
+        })?;
+        if let Some(ts) = tx_ts
+            && ts != hdr_ts
+        {
+            return Err(proto::ScrupleError::InvalidResponse(format!(
+                "Electrum tx timestamp ({ts}) disagrees with BLAKE3-verified block header timestamp ({hdr_ts}) at height {bh}"
+            )));
+        }
+        if let Some(min_ts) = min_timestamp_secs
+            && min_ts > 0
+            && hdr_ts < min_ts.saturating_sub(600)
+        {
+            return Err(proto::ScrupleError::InvalidArgument(format!(
+                "Transaction {actual_txid} confirmed in block predating order creation timestamp (replay rejected)"
+            )));
+        }
         if let Some(ref expected_bh) = block_hash
             && !expected_bh.trim().is_empty()
             && !header.hash.eq_ignore_ascii_case(expected_bh.trim())
@@ -5712,5 +5850,291 @@ mod parity_tests {
             other => panic!("expected BoolWithSnapshot, got {other:?}"),
         };
         assert!(deleted);
+    }
+
+    #[tokio::test]
+    async fn p0_11_p1_27_p2_32_ensure_fresh_mutators_subseed_tip_guard_and_staged_restore_abort() {
+        use crate::ecash::engine::tests::{DummyProver, FixedClock};
+        use crate::traits::{HttpResponse, TransportError};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        const MNEMONIC_A: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+
+        struct OfflineTransport;
+        #[async_trait::async_trait(?Send)]
+        impl ScrupleTransport for OfflineTransport {
+            async fn get(&self, _url: &str) -> Result<HttpResponse, TransportError> {
+                Err(TransportError::Network("offline".into()))
+            }
+            async fn post_json(
+                &self,
+                _url: &str,
+                _body_json: &str,
+            ) -> Result<HttpResponse, TransportError> {
+                Err(TransportError::Network("offline".into()))
+            }
+        }
+
+        #[derive(Default)]
+        struct FaultStorage {
+            blobs: Mutex<BTreeMap<String, Vec<u8>>>,
+            external_bump: AtomicBool,
+            reload_checks: AtomicUsize,
+            fail_staged_save: AtomicBool,
+            promoted_count: AtomicUsize,
+            cleaned_count: AtomicUsize,
+        }
+
+        #[async_trait::async_trait(?Send)]
+        impl ScrupleStorage for FaultStorage {
+            async fn load_blob(&self, key: &str) -> crate::error::ScrupleResult<Option<Vec<u8>>> {
+                Ok(self.blobs.lock().unwrap().get(key).cloned())
+            }
+            async fn save_blob(&self, key: &str, data: &[u8]) -> crate::error::ScrupleResult<()> {
+                if self.fail_staged_save.load(Ordering::SeqCst)
+                    && key.contains("_restore_stage_")
+                {
+                    return Err(ScrupleError::Storage("simulated quota exceeded on staged save".into()));
+                }
+                self.blobs
+                    .lock()
+                    .unwrap()
+                    .insert(key.to_string(), data.to_vec());
+                Ok(())
+            }
+            async fn delete_blob(&self, key: &str) -> crate::error::ScrupleResult<()> {
+                self.blobs.lock().unwrap().remove(key);
+                Ok(())
+            }
+            async fn has_external_revision_bump(&self, _owner_pubkey: &str) -> bool {
+                self.reload_checks.fetch_add(1, Ordering::SeqCst);
+                self.external_bump.swap(false, Ordering::SeqCst)
+            }
+            async fn promote_staged_vault_blobs(
+                &self,
+                _owner_pubkey: &str,
+                _ecash_live_key: &str,
+                _ecash_stage_key: &str,
+                _onchain_live_key: &str,
+                _onchain_stage_key: &str,
+            ) -> crate::error::ScrupleResult<()> {
+                self.promoted_count.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn cleanup_staged_restore_blobs(
+                &self,
+                _owner_pubkey: &str,
+                ecash_stage_key: &str,
+                onchain_stage_key: &str,
+            ) {
+                self.cleaned_count.fetch_add(1, Ordering::SeqCst);
+                let _ = self.delete_blob(ecash_stage_key).await;
+                let _ = self.delete_blob(onchain_stage_key).await;
+            }
+        }
+
+        let owner_pk = "cd".repeat(32);
+        let storage = Arc::new(FaultStorage::default());
+        let mut host = ScrupleEngineHost::new(
+            Arc::new(OfflineTransport),
+            Arc::clone(&storage),
+            Arc::new(DummyProver),
+            Arc::new(FixedClock(1_800_000_000)),
+        );
+
+        // Initialize Root compartment so live vault blobs exist.
+        let init_out = host
+            .dispatch(
+                proto::ScrupleWorkerRequest::Init {
+                    owner_pubkey: owner_pk.clone(),
+                    mnemonic: MNEMONIC_A.to_string(),
+                    electrum_url: "https://electrum.scruple.money".to_string(),
+                    default_cors_proxy_url: None,
+                    cors_proxies: BTreeMap::new(),
+                    soft_balance_cap_grains: None,
+                    default_mint_dismissed: true,
+                    allow_onion_http: false,
+                    ecash_counter_hwm: BTreeMap::new(),
+                    mint_claim_counter_hwm: BTreeMap::new(),
+                    l1_next_receive_hwm: 0,
+                    l1_next_change_hwm: 1,
+                    legacy_unsent_tips: Vec::new(),
+                    skip_mint_quote_ids: Vec::new(),
+                    subseed_index: None,
+                    subseed_token: None,
+                    storage_namespace: None,
+                },
+                |_| {},
+            )
+            .await;
+        assert!(matches!(init_out, proto::ScrupleWorkerOutcome::Ok { .. }));
+
+        // 1. P0-11: Verify EVERY mutating handler runs `ensure_fresh()` (`has_external_revision_bump`).
+        let mutator_reqs = vec![
+            proto::ScrupleWorkerRequest::ApplyPrefs {
+                allow_onion_http: false,
+                default_cors_proxy_url: None,
+                ecash_counter_hwm: BTreeMap::new(),
+                mint_claim_counter_hwm: BTreeMap::new(),
+                l1_next_receive_hwm: 0,
+                l1_next_change_hwm: 1,
+            },
+            proto::ScrupleWorkerRequest::RecoverPending {
+                skip_mint_quote_ids: Vec::new(),
+                active_watch_quote_ids: None,
+            },
+            proto::ScrupleWorkerRequest::SyncOnchain,
+            proto::ScrupleWorkerRequest::SyncIncremental {
+                changed_addr_hashes: None,
+                include_pending_mints: false,
+                skip_mint_quote_ids: Vec::new(),
+                active_watch_quote_ids: None,
+            },
+            proto::ScrupleWorkerRequest::MergeHistoricalTipActivity { records: Vec::new() },
+            proto::ScrupleWorkerRequest::RecordActivityDedup {
+                record: proto::EcashTxRecord {
+                    id: "dedup_1".into(),
+                    kind: proto::EcashTxKind::Receive,
+                    fed_id_hex: "00".repeat(32),
+                    amount_grains: 1_000,
+                    fee_grains: 1,
+                    timestamp: 1_800_000_000,
+                    memo: String::new(),
+                    reference: None,
+                    counterparty_pubkey: None,
+                },
+            },
+            proto::ScrupleWorkerRequest::UpsertStoredUnsentTip {
+                record: proto::StoredUnsentTipRecord {
+                    id: "unsent_1".into(),
+                    recipient_pubkey: "ee".repeat(32),
+                    fed_id: "00".repeat(32),
+                    amount_grains: 1_000,
+                    comment: String::new(),
+                    token: "scashA_dummy".into(),
+                    salt_hex: None,
+                    gateway_url: None,
+                    locktime: 0,
+                    anonymous: false,
+                    created_at: 1_800_000_000,
+                    last_error: String::new(),
+                    target_event_id: None,
+                    target_coordinate: None,
+                    target_kind: None,
+                },
+            },
+            proto::ScrupleWorkerRequest::RemoveStoredUnsentTip {
+                id: "unsent_1".into(),
+            },
+        ];
+        for req in mutator_reqs {
+            let before = storage.reload_checks.load(Ordering::SeqCst);
+            let _ = host.dispatch(req, |_| {}).await;
+            assert!(
+                storage.reload_checks.load(Ordering::SeqCst) > before,
+                "mutating handler must invoke ensure_fresh()"
+            );
+        }
+
+        // 2. P2-32a: `FullWalletRestore` with non-empty `validated_urls` when `mints_scanned == 0`
+        //    MUST abort promotion and run cleanup, leaving live vault untouched.
+        let zero_mints_out = host
+            .dispatch(
+                proto::ScrupleWorkerRequest::FullWalletRestore {
+                    owner_pubkey: owner_pk.clone(),
+                    mnemonic: MNEMONIC_A.to_string(),
+                    validated_urls: vec!["https://unreachable.mint.example".to_string()],
+                    electrum_url: "https://electrum.scruple.money".to_string(),
+                    default_cors_proxy_url: None,
+                    cors_proxies: BTreeMap::new(),
+                    soft_balance_cap_grains: None,
+                    allow_onion_http: false,
+                    ecash_counter_hwm: BTreeMap::new(),
+                    mint_claim_counter_hwm: BTreeMap::new(),
+                    l1_next_receive_hwm: 0,
+                    l1_next_change_hwm: 1,
+                    subseed_index: None,
+                    subseed_token: None,
+                    storage_namespace: None,
+                },
+                |_| {},
+            )
+            .await;
+        assert!(
+            matches!(zero_mints_out, proto::ScrupleWorkerOutcome::Err { .. }),
+            "mints_scanned == 0 with non-empty mint URLs must abort restore"
+        );
+        assert_eq!(storage.promoted_count.load(Ordering::SeqCst), 0);
+        assert!(storage.cleaned_count.load(Ordering::SeqCst) >= 1);
+
+        // 3. P2-32b: `FullWalletRestore` when staged `save()` fails MUST propagate error,
+        //    clean up staged blobs, and NEVER promote over live vault.
+        storage.fail_staged_save.store(true, Ordering::SeqCst);
+        let save_fail_out = host
+            .dispatch(
+                proto::ScrupleWorkerRequest::FullWalletRestore {
+                    owner_pubkey: owner_pk.clone(),
+                    mnemonic: MNEMONIC_A.to_string(),
+                    validated_urls: Vec::new(),
+                    electrum_url: "https://electrum.scruple.money".to_string(),
+                    default_cors_proxy_url: None,
+                    cors_proxies: BTreeMap::new(),
+                    soft_balance_cap_grains: None,
+                    allow_onion_http: false,
+                    ecash_counter_hwm: BTreeMap::new(),
+                    mint_claim_counter_hwm: BTreeMap::new(),
+                    l1_next_receive_hwm: 5,
+                    l1_next_change_hwm: 5,
+                    subseed_index: None,
+                    subseed_token: None,
+                    storage_namespace: None,
+                },
+                |_| {},
+            )
+            .await;
+        assert!(
+            matches!(save_fail_out, proto::ScrupleWorkerOutcome::Err { .. }),
+            "staged vault save failure must abort FullWalletRestore"
+        );
+        assert_eq!(storage.promoted_count.load(Ordering::SeqCst), 0);
+        storage.fail_staged_save.store(false, Ordering::SeqCst);
+
+        // 4. P1-27: `MergeHistoricalTipActivity` on an active SIP-0003 sub-seed MUST be rejected.
+        let sub_init = host
+            .dispatch(
+                proto::ScrupleWorkerRequest::Init {
+                    owner_pubkey: owner_pk.clone(),
+                    mnemonic: MNEMONIC_A.to_string(),
+                    electrum_url: "https://electrum.scruple.money".to_string(),
+                    default_cors_proxy_url: None,
+                    cors_proxies: BTreeMap::new(),
+                    soft_balance_cap_grains: None,
+                    default_mint_dismissed: true,
+                    allow_onion_http: false,
+                    ecash_counter_hwm: BTreeMap::new(),
+                    mint_claim_counter_hwm: BTreeMap::new(),
+                    l1_next_receive_hwm: 0,
+                    l1_next_change_hwm: 1,
+                    legacy_unsent_tips: Vec::new(),
+                    skip_mint_quote_ids: Vec::new(),
+                    subseed_index: Some(1),
+                    subseed_token: None,
+                    storage_namespace: Some("sub1".into()),
+                },
+                |_| {},
+            )
+            .await;
+        assert!(matches!(sub_init, proto::ScrupleWorkerOutcome::Ok { .. }));
+        let merge_sub = host
+            .dispatch(
+                proto::ScrupleWorkerRequest::MergeHistoricalTipActivity { records: Vec::new() },
+                |_| {},
+            )
+            .await;
+        assert!(
+            matches!(merge_sub, proto::ScrupleWorkerOutcome::Err { .. }),
+            "MergeHistoricalTipActivity must be rejected on SIP-0003 sub-seed compartments"
+        );
     }
 }

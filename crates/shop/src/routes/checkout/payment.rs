@@ -45,12 +45,16 @@ use nostrblue_protocol::wallet_keys::rail_ids;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// Durable per-order checkout claim lock persisted before ANY wallet/LNURL I/O (`P1-26`).
+/// Durable per-order checkout claim lock persisted before ANY wallet/LNURL I/O (`P1-26`, `P2-44`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct CheckoutClaimLock {
     fingerprint: String,
     order_id: String,
     claimed_at: u64,
+    /// Lowercase merchant pubkeys whose encrypted Kind-16/17 orders have already been
+    /// delivered & persisted in this batch so partial-delivery retries never duplicate sends.
+    #[serde(default)]
+    submitted_merchants: Vec<String>,
 }
 
 fn claim_lock_storage_key(fingerprint: &str) -> String {
@@ -84,6 +88,7 @@ fn acquire_or_resume_claim_lock(
         fingerprint: fingerprint.to_string(),
         order_id: deterministic_order_id_for_fingerprint(fingerprint),
         claimed_at: crate::platform::timestamp::now_secs(),
+        submitted_merchants: Vec::new(),
     };
     let key = claim_lock_storage_key(fingerprint);
     if let Err(e) = crate::platform::storage::set(&key, &lock) {
@@ -92,6 +97,34 @@ fn acquire_or_resume_claim_lock(
         log::warn!("Failed to flush checkout claim lock: {e}");
     }
     Ok(lock)
+}
+
+fn record_claim_lock_submitted_merchant(fingerprint: &str, merchant_pubkey: &str) {
+    let norm = merchant_pubkey.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        return;
+    }
+    let mut lock = read_claim_lock(fingerprint).unwrap_or_else(|| CheckoutClaimLock {
+        fingerprint: fingerprint.to_string(),
+        order_id: deterministic_order_id_for_fingerprint(fingerprint),
+        claimed_at: crate::platform::timestamp::now_secs(),
+        submitted_merchants: Vec::new(),
+    });
+    if !lock.submitted_merchants.contains(&norm) {
+        lock.submitted_merchants.push(norm);
+        let key = claim_lock_storage_key(fingerprint);
+        if let Err(e) = crate::platform::storage::set(&key, &lock) {
+            log::warn!("Failed to update checkout claim lock submitted merchants: {e}");
+        } else if let Err(e) = crate::platform::storage::flush() {
+            log::warn!("Failed to flush checkout claim lock submitted merchants: {e}");
+        }
+    }
+}
+
+fn is_merchant_submitted_in_claim_lock(fingerprint: &str, merchant_pubkey: &str) -> bool {
+    let norm = merchant_pubkey.trim().to_ascii_lowercase();
+    read_claim_lock(fingerprint)
+        .is_some_and(|lock| lock.submitted_merchants.iter().any(|pk| pk == &norm))
 }
 
 fn clear_claim_lock(fingerprint: &str) {
@@ -316,6 +349,9 @@ fn build_merchant_meta(
                         })
                     })
             };
+            let per_merchant_oid = claimed_order_id.map(|oid| {
+                shop_store::derive_merchant_order_id(Some(oid), oid, &p.pubkey, payments.len(), None)
+            });
             #[allow(clippy::needless_update)]
             let meta = shop_store::MerchantCheckoutMeta {
                 total_minor,
@@ -337,7 +373,8 @@ fn build_merchant_meta(
                 organizer_fee_sats: (p.organizer_fee_sats > 0).then_some(p.organizer_fee_sats),
                 organizer_fee_proof: p.organizer_fee_proof.clone(),
                 event_order_tags: p.event_order_tags.clone(),
-                order_id_override: claimed_order_id.map(str::to_string),
+                order_id_override: per_merchant_oid,
+                already_submitted: p.order_submitted,
                 ..Default::default()
             };
             (p.pubkey.clone(), meta)
@@ -367,119 +404,141 @@ async fn submit_paid_shop_order_detached(
     pending_order_retry: Signal<bool>,
     form: Store<CheckoutFormState>,
 ) {
-    let items: Vec<CartItem> = if payments.is_empty() {
+    let mut payments_work = payments;
+    let items: Vec<CartItem> = if payments_work.is_empty() {
         batch_items
     } else {
-        payments
+        payments_work
             .iter()
             .flat_map(|p| p.items.iter().cloned())
             .collect()
     };
-    let all_preimages: Vec<String> = payments
-        .iter()
-        .filter_map(|p| p.preimage.clone())
-        .collect();
-    let proof = all_preimages.join(",");
 
-    let merchant_meta = build_merchant_meta(
+    // Build deterministic per-merchant metadata across the full batch UP FRONT so
+    // multi-merchant checkouts assign unique, collision-free per-merchant `order_id_override`
+    // values even when submitted incrementally one merchant at a time (`P2-44`).
+    let full_merchant_meta = build_merchant_meta(
         asset,
-        &payments,
+        &payments_work,
         claimed_order_id.as_deref(),
         buyer_email.as_deref(),
         buyer_phone.as_deref(),
         false,
     );
-    let single_shipping_opt = if payments.len() == 1 {
-        payments[0]
+
+    let mut primary_submitted_id: Option<String> = None;
+    let mut submit_err: Option<String> = None;
+
+    for idx in 0..payments_work.len() {
+        let pk = payments_work[idx].pubkey.clone();
+        let meta_entry = full_merchant_meta.get(&pk).cloned().unwrap_or_default();
+        if let Some(ref oid) = meta_entry.order_id_override
+            && primary_submitted_id.is_none()
+        {
+            primary_submitted_id = Some(oid.clone());
+        }
+        if payments_work[idx].order_submitted
+            || is_merchant_submitted_in_claim_lock(&claim_fingerprint, &pk)
+        {
+            payments_work[idx].order_submitted = true;
+            try_set(merchant_payments, payments_work.clone());
+            continue;
+        }
+
+        let single_slice = std::slice::from_ref(&payments_work[idx]);
+        let single_items = payments_work[idx].items.clone();
+        let single_proof = payments_work[idx].preimage.clone().unwrap_or_default();
+        let single_shipping_opt = payments_work[idx]
             .shipping_option
             .as_deref()
             .and_then(shop_store::canonicalize_shipping_coord)
-            .or_else(|| payments[0].shipping_option.clone())
-    } else {
-        None
-    };
+            .or_else(|| payments_work[idx].shipping_option.clone());
+        let mut single_meta = HashMap::new();
+        single_meta.insert(pk.clone(), meta_entry);
 
-    let submit_result = match asset {
-        PaymentAsset::ScrupleGrains => {
-            let merchant_proofs = scruple_proofs_by_merchant(&payments);
-            let payment_medium = if payments
-                .iter()
-                .all(|p| p.payment_medium.as_deref() == Some("scruple_ecash"))
-            {
-                "scruple_ecash"
-            } else if payments
-                .iter()
-                .all(|p| p.payment_medium.as_deref() == Some("scruple_onchain"))
-            {
-                "scruple_onchain"
-            } else {
-                "scruple"
-            };
-            create_scruple_shop_order_with_proofs(
-                items.clone(),
-                shipping_address,
-                single_shipping_opt,
-                payment_medium,
-                &proof,
-                merchant_proofs,
-                merchant_meta,
-            )
-            .await
+        let per_merchant_result = match asset {
+            PaymentAsset::ScrupleGrains => {
+                let merchant_proofs = scruple_proofs_by_merchant(single_slice);
+                let payment_medium = match payments_work[idx].payment_medium.as_deref() {
+                    Some("scruple_ecash") => "scruple_ecash",
+                    Some("scruple_onchain") => "scruple_onchain",
+                    _ => "scruple",
+                };
+                create_scruple_shop_order_with_proofs(
+                    single_items,
+                    shipping_address.clone(),
+                    single_shipping_opt,
+                    payment_medium,
+                    &single_proof,
+                    merchant_proofs,
+                    single_meta,
+                )
+                .await
+            }
+            PaymentAsset::BchSats => {
+                let merchant_proofs = proofs_by_merchant(single_slice);
+                let mut merchant_amounts = HashMap::new();
+                merchant_amounts.insert(pk.clone(), payments_work[idx].amount_bch_sats);
+                create_bch_shop_order_with_proofs(
+                    single_items,
+                    shipping_address.clone(),
+                    single_shipping_opt,
+                    "bch_onchain",
+                    &single_proof,
+                    merchant_proofs,
+                    merchant_amounts,
+                    single_meta,
+                )
+                .await
+            }
+            PaymentAsset::BtcSats => {
+                let merchant_proofs = proofs_by_merchant(single_slice);
+                let payment_medium = match payments_work[idx].payment_medium.as_deref() {
+                    Some("cashu") => "cashu",
+                    Some("lightning") => "lightning",
+                    _ if single_proof.starts_with("cashu") => "cashu",
+                    _ => "lightning",
+                };
+                create_shop_order_with_proofs(
+                    single_items,
+                    shipping_address.clone(),
+                    single_shipping_opt,
+                    payment_medium,
+                    &single_proof,
+                    merchant_proofs,
+                    single_meta,
+                )
+                .await
+            }
+        };
+
+        match per_merchant_result {
+            Ok(id) => {
+                if primary_submitted_id.is_none() {
+                    primary_submitted_id = Some(id);
+                }
+                payments_work[idx].order_submitted = true;
+                record_claim_lock_submitted_merchant(&claim_fingerprint, &pk);
+                clear_persisted_receipts_db(std::slice::from_ref(&payments_work[idx])).await;
+                try_set(merchant_payments, payments_work.clone());
+            }
+            Err(e) => {
+                submit_err = Some(format!("{}: {e}", payments_work[idx].name));
+                break;
+            }
         }
-        PaymentAsset::BchSats => {
-            let merchant_proofs = proofs_by_merchant(&payments);
-            let merchant_amounts: HashMap<String, u64> = payments
-                .iter()
-                .map(|p| (p.pubkey.clone(), p.amount_bch_sats))
-                .collect();
-            create_bch_shop_order_with_proofs(
-                items.clone(),
-                shipping_address,
-                single_shipping_opt,
-                "bch_onchain",
-                &proof,
-                merchant_proofs,
-                merchant_amounts,
-                merchant_meta,
-            )
-            .await
-        }
-        PaymentAsset::BtcSats => {
-            let merchant_proofs = proofs_by_merchant(&payments);
-            let payment_medium = if payments
-                .iter()
-                .all(|p| p.payment_medium.as_deref() == Some("cashu"))
-            {
-                "cashu"
-            } else if payments
-                .iter()
-                .all(|p| p.payment_medium.as_deref() == Some("lightning"))
-            {
-                "lightning"
-            } else if payments
-                .iter()
-                .any(|p| p.preimage.as_deref().is_some_and(|s| s.starts_with("cashu")))
-            {
-                "cashu"
-            } else {
-                "lightning"
-            };
-            create_shop_order_with_proofs(
-                items.clone(),
-                shipping_address,
-                single_shipping_opt,
-                payment_medium,
-                &proof,
-                merchant_proofs,
-                merchant_meta,
-            )
-            .await
-        }
+    }
+
+    let submit_result: Result<String, String> = match submit_err {
+        None => Ok(primary_submitted_id
+            .or(claimed_order_id)
+            .unwrap_or_else(crate::utils::format::generate_unique_id)),
+        Some(e) => Err(e),
     };
 
     match submit_result {
         Ok(id) => {
-            clear_persisted_receipts_db(&payments).await;
+            clear_persisted_receipts_db(&payments_work).await;
             clear_claim_lock(&claim_fingerprint);
             shop_store::remove_cart_items_for_batch(&items);
             try_set(order_id, Some(id));
@@ -498,7 +557,8 @@ async fn submit_paid_shop_order_detached(
         }
         Err(e) => {
             log::error!("Failed to send order after payment: {e}");
-            // Keep claim lock AND persisted receipts intact so user can safely retry sending Kind-16!
+            // Keep claim lock AND unsubmitted receipts intact so retrying sends ONLY remaining merchants!
+            try_set(merchant_payments, payments_work);
             try_set(pending_order_retry, true);
             try_set(show_invoice_qr, false);
             try_set(paying_organizer_fee, false);
@@ -508,7 +568,7 @@ async fn submit_paid_shop_order_detached(
             try_set(
                 order_warning,
                 Some(format!(
-                    "Payments succeeded, but sending the encrypted Kind-16 order failed: {e}. Your receipts are preserved securely below — click \"Retry Sending Order\" or copy proofs to contact the seller."
+                    "Payments succeeded, but sending the encrypted Kind-16 order failed: {e}. Already-delivered merchants were saved; remaining receipts are preserved securely below — click \"Retry Sending Order\" or copy proofs to contact the seller."
                 )),
             );
         }
@@ -2034,6 +2094,7 @@ mod tests {
             organizer_fee_invoice: Some("lnbc3u1porg".to_string()),
             organizer_fee_payment_hash: Some("e".repeat(64)),
             event_order_tags: None,
+            order_submitted: false,
         }
     }
 
@@ -2129,5 +2190,30 @@ mod tests {
         let id = deterministic_order_id_for_fingerprint(fp);
         assert_eq!(id, "ord-abcdef0123456789abcdef01");
         assert_eq!(id, deterministic_order_id_for_fingerprint(fp));
+    }
+
+    #[test]
+    fn multi_merchant_build_merchant_meta_disambiguates_order_ids_and_preserves_submitted_flag() {
+        let pk_a = "11".repeat(32);
+        let pk_b = "22".repeat(32);
+        let mut p_a = sample_merchant_payment(&pk_a);
+        p_a.order_submitted = true;
+        let p_b = sample_merchant_payment(&pk_b);
+
+        let meta = build_merchant_meta(
+            PaymentAsset::BtcSats,
+            &[p_a, p_b],
+            Some("ord-batch99"),
+            None,
+            None,
+            false,
+        );
+        let oid_a = meta.get(&pk_a).unwrap().order_id_override.as_deref().unwrap();
+        let oid_b = meta.get(&pk_b).unwrap().order_id_override.as_deref().unwrap();
+        assert_ne!(oid_a, oid_b);
+        assert!(oid_a.starts_with("ord-batch99-"));
+        assert!(oid_b.starts_with("ord-batch99-"));
+        assert!(meta.get(&pk_a).unwrap().already_submitted);
+        assert!(!meta.get(&pk_b).unwrap().already_submitted);
     }
 }

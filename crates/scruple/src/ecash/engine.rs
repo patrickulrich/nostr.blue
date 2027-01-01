@@ -313,6 +313,10 @@ pub struct ScrupleEcashEngine<T, S, P, C> {
     pub(crate) default_cors_proxy_url: Option<String>,
     pub(crate) allow_onion_http: bool,
     pub(crate) had_existing_vault: bool,
+    /// Bounded in-memory cache of active unpaid melt quotes keyed by
+    /// `(fed_id, addr_ver, addr_hash, amount_grains, speed_tag)` so retries reuse
+    /// existing unpaid quotes without hitting Mint Round-4 per-address unpaid quote caps.
+    pub(crate) cached_unpaid_melt_quotes: BTreeMap<(Hash32, u8, Hash32, u64, u8), MeltQuote>,
     pub(crate) state: EcashWalletState,
 }
 
@@ -474,6 +478,7 @@ where
             default_cors_proxy_url: None,
             allow_onion_http: false,
             had_existing_vault,
+            cached_unpaid_melt_quotes: BTreeMap::new(),
             state,
         })
     }
@@ -1002,9 +1007,8 @@ where
                     max_single_send_grains,
                     supported_lock_tags: rec.info.effective_supported_lock_tags(),
                     htlc_preimage_disclosure: rec.info.htlc_preimage_disclosure,
-                    synced_epoch_timestamp: rec
-                        .last_attested_epoch_timestamp
-                        .max(rec.info.epoch_timestamp),
+                    // Strictly expose ML-DSA-65 BFT-attested epoch time (never mix in unattested `/v1/info`).
+                    synced_epoch_timestamp: rec.last_attested_epoch_timestamp,
                 }
             })
             .collect()
@@ -1518,7 +1522,16 @@ pub(crate) fn random_request_id(prefix: &str) -> String {
 pub(crate) fn is_failover_error(err: &ScrupleError) -> bool {
     match err {
         ScrupleError::Transport(_) => true,
-        ScrupleError::Api { status, .. } => *status >= 500 || *status == 429,
+        ScrupleError::Api {
+            status: 429,
+            detail,
+            ..
+        } => {
+            // Global BFT per-address unpaid quote caps apply identically across every
+            // guardian; failing over would only hammer sibling guardians.
+            !detail.to_ascii_lowercase().contains("per-address cap reached")
+        }
+        ScrupleError::Api { status, .. } => *status >= 500,
         _ => false,
     }
 }
@@ -4484,14 +4497,17 @@ pub(crate) mod tests {
             "mint_claim_counters must advance to cumulative sum across rotated trees"
         );
 
-        // 3. `reconcile_hd_output_via_restore` MUST run `checkstate` and refuse to insert
-        //    already-spent note `cm_t1_c3` (`nf_t1_c3 == Spent`)!
+        // 3. `reconcile_hd_output_via_restore` MUST run `checkstate`, distinguish
+        //    `AlreadySpent` from `NotFound`, and refuse to insert already-spent note `cm_t1_c3`!
         let notes_before = engine.state.notes.len();
         let rec_spent = engine
             .reconcile_hd_output_via_restore(&fed_id, 1, 3, 33_000, &sec_t1_c3, &cm_t1_c3)
             .await
             .unwrap();
-        assert!(rec_spent.is_none(), "spent note must never be re-inserted as spendable");
+        assert!(
+            matches!(rec_spent, crate::ecash::restore::HdRestoreOutcome::AlreadySpent),
+            "spent note must classify as AlreadySpent and never be re-inserted as spendable, got: {rec_spent:?}"
+        );
         assert_eq!(engine.state.notes.len(), notes_before);
     }
 

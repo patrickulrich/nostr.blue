@@ -25,7 +25,8 @@ use crate::components::icons::{
 use crate::components::video::{
     video_get_snapshot, video_seek_to, video_set_muted, video_set_playback_rate,
     video_set_quality_level, video_toggle_fullscreen, video_toggle_pip, video_toggle_play_pause,
-    SaveToVideoListModal, VideoPreloadMode, VideoQualityLevel, VideoSurface, VideoSurfaceMode,
+    SaveToVideoListModal, VideoPlaybackSnapshot, VideoPreloadMode, VideoQualityLevel, VideoSurface,
+    VideoSurfaceMode,
 };
 use crate::components::{
     CoordinateCommentsSection, Nip05Badge, NoteFollowReportBanner, PinSaveButton,
@@ -57,6 +58,14 @@ use nostrblue_ui::{ActionMenuPanel, ActionMenuTrigger, MENU_ITEM_CLASS};
 use std::rc::Rc;
 
 const SPEED_OPTIONS: &[f64] = &[0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+
+fn format_chapter_timecode(secs: f64) -> String {
+    if !secs.is_finite() || secs <= 0.0 {
+        "0:00".to_string()
+    } else {
+        format_video_duration(secs).unwrap_or_else(|| "0:00".to_string())
+    }
+}
 
 #[component]
 pub fn LandscapePlayer(event: Event) -> Element {
@@ -101,6 +110,8 @@ pub fn LandscapePlayer(event: Event) -> Element {
     let mut show_quality_menu = use_signal(|| false);
     let mut show_speed_menu = use_signal(|| false);
     let mut desc_expanded = use_signal(|| false);
+    let mut current_time_secs = use_signal(|| resume_secs.unwrap_or(0.0));
+    let mut live_duration_secs = use_signal(|| parsed.duration_secs.unwrap_or(0.0));
 
     let mut interaction = use_signal(VideoInteractionSummary::default);
     let mut liking = use_signal(|| false);
@@ -122,8 +133,11 @@ pub fn LandscapePlayer(event: Event) -> Element {
 
     // Fetch dual-pointer (`#e` + `#a`) interactions & verified zaps.
     let ev_for_int = event.clone();
+    let initial_dur = parsed.duration_secs.unwrap_or(0.0);
     use_effect(use_reactive(&event_id_hex, move |_| {
         interaction.set(VideoInteractionSummary::default());
+        current_time_secs.set(resume_secs.unwrap_or(0.0));
+        live_duration_secs.set(initial_dur);
         let ev = ev_for_int.clone();
         let tok = interaction_guard.bump();
         spawn(async move {
@@ -267,6 +281,36 @@ pub fn LandscapePlayer(event: Event) -> Element {
     let stage_for_keys = stage_container_id.clone();
     let dom_for_toolbar = video_dom_id.clone();
     let stage_for_toolbar = stage_container_id.clone();
+    let dom_for_chapter_bar = video_dom_id.clone();
+    let dom_for_chapter_list = video_dom_id.clone();
+
+    let has_chapters = !parsed.segments.is_empty();
+    let max_segment_end = parsed
+        .segments
+        .iter()
+        .map(|s| s.end_secs)
+        .fold(0.0f64, f64::max);
+    let timeline_duration = (*live_duration_secs.read())
+        .max(parsed.duration_secs.unwrap_or(0.0))
+        .max(max_segment_end);
+    let now_time_secs = *current_time_secs.read();
+    let active_chapter_idx: Option<usize> = if has_chapters {
+        parsed
+            .segments
+            .iter()
+            .rposition(|s| {
+                now_time_secs >= s.start_secs
+                    && (s.end_secs <= s.start_secs || now_time_secs < s.end_secs)
+            })
+            .or_else(|| {
+                parsed
+                    .segments
+                    .iter()
+                    .rposition(|s| now_time_secs >= s.start_secs)
+            })
+    } else {
+        None
+    };
 
     let title_text = parsed.display_title();
     let description_text = parsed
@@ -328,12 +372,101 @@ pub fn LandscapePlayer(event: Event) -> Element {
                         captions_enabled: captions_on,
                         playback_rate: cur_rate,
                         resume_secs,
+                        on_time_update: move |snap: VideoPlaybackSnapshot| {
+                            current_time_secs.set(snap.current_time);
+                            if snap.duration.is_finite() && snap.duration > 0.0 {
+                                live_duration_secs.set(snap.duration);
+                            }
+                        },
                         on_quality_levels: move |levels: Vec<VideoQualityLevel>| {
                             quality_levels.set(levels);
                         },
                         on_captions_available: move |avail: bool| {
                             captions_available.set(avail);
                         },
+                    }
+                }
+            }
+
+            // Clickable NIP-71 Chapter Timeline Markers
+            if has_chapters {
+                div { class: "px-3 pt-2 pb-1.5 bg-black/95 text-white border-t border-white/10 space-y-1.5",
+                    if timeline_duration > 0.0 {
+                        div {
+                            class: "relative h-2.5 w-full rounded-full bg-white/15 overflow-hidden",
+                            role: "group",
+                            aria_label: "Video chapters timeline",
+                            for (idx, seg) in parsed.segments.iter().enumerate() {
+                                {
+                                    let start = seg.start_secs;
+                                    let seg_end = if seg.end_secs > seg.start_secs {
+                                        seg.end_secs
+                                    } else {
+                                        parsed
+                                            .segments
+                                            .get(idx + 1)
+                                            .map(|n| n.start_secs)
+                                            .unwrap_or(timeline_duration)
+                                    };
+                                    let left_pct = ((start / timeline_duration) * 100.0).clamp(0.0, 98.5);
+                                    let raw_width = (((seg_end - start).max(0.0) / timeline_duration) * 100.0)
+                                        .clamp(1.5, 100.0 - left_pct);
+                                    let marker_style = format!(
+                                        "left: {left_pct:.2}%; width: {raw_width:.2}%;",
+                                    );
+                                    let is_active = active_chapter_idx == Some(idx);
+                                    let is_elapsed = now_time_secs >= seg_end && seg_end > start;
+                                    let marker_class = if is_active {
+                                        "absolute top-0 bottom-0 bg-primary hover:brightness-110 border-r border-black/80 transition cursor-pointer"
+                                    } else if is_elapsed {
+                                        "absolute top-0 bottom-0 bg-primary/55 hover:bg-primary/80 border-r border-black/80 transition cursor-pointer"
+                                    } else {
+                                        "absolute top-0 bottom-0 bg-white/25 hover:bg-white/50 border-r border-black/80 transition cursor-pointer"
+                                    };
+                                    let tc = format_chapter_timecode(start);
+                                    let tooltip = format!("{tc} · {}", seg.title);
+                                    let dom = dom_for_chapter_bar.clone();
+                                    rsx! {
+                                        button {
+                                            key: "ch-mark-{idx}",
+                                            r#type: "button",
+                                            class: "{marker_class}",
+                                            style: "{marker_style}",
+                                            title: "{tooltip}",
+                                            aria_label: "Jump to chapter {idx + 1}: {seg.title} at {tc}",
+                                            onclick: move |_| {
+                                                current_time_secs.set(start);
+                                                let d = dom.clone();
+                                                spawn(async move {
+                                                    video_seek_to(&d, start).await;
+                                                });
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    div { class: "flex items-center justify-between gap-2 text-[11px] text-white/80",
+                        if let Some(active_idx) = active_chapter_idx
+                            && let Some(active_seg) = parsed.segments.get(active_idx)
+                        {
+                            span { class: "inline-flex items-center gap-1.5 min-w-0 truncate",
+                                ListIcon { class: "w-3 h-3 text-primary shrink-0".to_string() }
+                                span { class: "font-mono tabular-nums text-white/70 shrink-0",
+                                    "{format_chapter_timecode(active_seg.start_secs)}"
+                                }
+                                span { class: "font-medium text-white truncate", "{active_seg.title}" }
+                            }
+                            span { class: "tabular-nums text-white/60 shrink-0",
+                                "{active_idx + 1} / {parsed.segments.len()}"
+                            }
+                        } else {
+                            span { class: "inline-flex items-center gap-1.5 text-white/70",
+                                ListIcon { class: "w-3 h-3 shrink-0".to_string() }
+                                span { "{parsed.segments.len()} chapters" }
+                            }
+                        }
                     }
                 }
             }
@@ -1086,6 +1219,72 @@ pub fn LandscapePlayer(event: Event) -> Element {
                                                         "{credit.label}"
                                                     }
                                                 },
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Clickable NIP-71 Chapter List
+                        if has_chapters {
+                            div { class: "rounded-xl bg-card border border-border/60 p-3.5 sm:p-4 space-y-2.5",
+                                div { class: "flex items-center justify-between gap-2",
+                                    h2 { class: "inline-flex items-center gap-1.5 text-sm font-semibold text-foreground",
+                                        ListIcon { class: "w-4 h-4 text-primary".to_string() }
+                                        span { "Chapters" }
+                                    }
+                                    span { class: "text-xs text-muted-foreground tabular-nums",
+                                        "{parsed.segments.len()}"
+                                    }
+                                }
+                                div { class: "space-y-1 max-h-72 overflow-y-auto pr-0.5",
+                                    for (idx, seg) in parsed.segments.iter().enumerate() {
+                                        {
+                                            let start = seg.start_secs;
+                                            let start_lbl = format_chapter_timecode(start);
+                                            let end_lbl = (seg.end_secs > seg.start_secs)
+                                                .then(|| format_chapter_timecode(seg.end_secs));
+                                            let is_active = active_chapter_idx == Some(idx);
+                                            let dom = dom_for_chapter_list.clone();
+                                            let row_class = if is_active {
+                                                "w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg bg-primary/12 border border-primary/30 text-left transition cursor-pointer"
+                                            } else {
+                                                "w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-accent/70 border border-transparent text-left transition cursor-pointer"
+                                            };
+                                            rsx! {
+                                                button {
+                                                    key: "ch-row-{idx}",
+                                                    r#type: "button",
+                                                    class: "{row_class}",
+                                                    onclick: move |_| {
+                                                        current_time_secs.set(start);
+                                                        let d = dom.clone();
+                                                        spawn(async move {
+                                                            video_seek_to(&d, start).await;
+                                                        });
+                                                    },
+                                                    if let Some(ref thumb) = seg.thumbnail {
+                                                        div { class: "w-14 aspect-video rounded-md overflow-hidden bg-muted shrink-0 border border-border/50",
+                                                            ResilientImage {
+                                                                url: thumb.clone(),
+                                                                alt: seg.title.clone(),
+                                                                class: "w-full h-full object-cover".to_string(),
+                                                            }
+                                                        }
+                                                    }
+                                                    span { class: "px-2 py-0.5 rounded bg-primary/15 text-primary text-xs font-mono font-semibold tabular-nums shrink-0",
+                                                        "{start_lbl}"
+                                                    }
+                                                    span { class: "text-sm font-medium text-foreground truncate flex-1 min-w-0",
+                                                        "{seg.title}"
+                                                    }
+                                                    if let Some(end_str) = end_lbl {
+                                                        span { class: "text-[11px] text-muted-foreground font-mono tabular-nums shrink-0 hidden sm:inline",
+                                                            "– {end_str}"
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }

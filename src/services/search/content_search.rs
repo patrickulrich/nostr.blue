@@ -59,6 +59,40 @@ impl Default for ContentSearchOptions {
 /// the general pool). The route renders this as an actionable banner.
 pub const ERR_SEARCH_RELAYS_UNREACHABLE: &str = "__search_relays_unreachable__";
 
+/// Timeout for NIP-50 search relay streams (progressive batches arrive via
+/// `DebouncedCollector` as soon as fast relays respond; 14s gives slower
+/// indexed relays room to complete before closing).
+const NIP50_STREAM_TIMEOUT: Duration = Duration::from_secs(14);
+
+/// Strictly verify that a relay-returned event matches the requested NIP-33
+/// coordinate `(kind, pubkey, d)` before surfacing or routing to it.
+pub fn verify_coordinate_event(event: &Event, coordinate: &Coordinate) -> bool {
+    if event.kind != coordinate.kind || event.pubkey != coordinate.public_key {
+        return false;
+    }
+    if coordinate.kind.is_addressable() {
+        event.tags.identifier().as_deref().unwrap_or("") == coordinate.identifier.as_str()
+    } else {
+        true
+    }
+}
+
+/// Resolve an `naddr` coordinate via relays, strictly verifying that any returned
+/// event matches `(kind, pubkey, d)` before returning it.
+pub async fn resolve_naddr_verified(
+    coordinate: &Coordinate,
+    relay_hints: &[String],
+) -> std::result::Result<Option<Event>, String> {
+    let fetched = crate::stores::nostr_client::fetch_event_by_coordinate_with_relays(
+        coordinate.kind.as_u16(),
+        coordinate.public_key.to_hex(),
+        coordinate.identifier.clone(),
+        relay_hints.to_vec(),
+    )
+    .await?;
+    Ok(fetched.filter(|ev| verify_coordinate_event(ev, coordinate)))
+}
+
 /// Monotonically decreasing relevance bonus for 0-based WoT relay rank positions.
 fn wot_content_bonus(rank: usize) -> u32 {
     5_000u32
@@ -244,14 +278,15 @@ impl Accumulator {
     }
 
     /// Stream every filter in `filters` from `relay_urls`, structurally
-    /// validating events against each filter and capping admitted events to
-    /// `limit` per filter. Returns total admitted events.
+    /// validating events against each filter (plus client-side query predicates)
+    /// and capping admitted events to `limit` per filter. Returns total admitted events.
     #[allow(clippy::too_many_arguments)]
     async fn stream_group(
         &self,
         client: &Client,
         relay_urls: &[String],
         filters: &[Filter],
+        parsed: &ParsedSearchQuery,
         is_wot: bool,
         text: &str,
         contact_pubkeys: &[PublicKey],
@@ -265,15 +300,19 @@ impl Accumulator {
             let contacts = contact_pubkeys.to_vec();
             let text_owned = text.to_string();
             let filter_check = filter.clone();
+            let parsed_check = parsed.clone();
             let filter_admitted = Rc::new(RefCell::new(0usize));
             let filter_admitted_cb = filter_admitted.clone();
 
             let streamed =
-                stream_events_from(client, target, Duration::from_secs(5), |_, event| {
+                stream_events_from(client, target, NIP50_STREAM_TIMEOUT, |_, event| {
                     if *filter_admitted_cb.borrow() >= limit {
                         return;
                     }
                     if !matches_filter_structurally(&filter_check, &event) {
+                        return;
+                    }
+                    if !local_search::event_matches_query_predicates(&event, &parsed_check) {
                         return;
                     }
                     *filter_admitted_cb.borrow_mut() += 1;
@@ -394,6 +433,7 @@ async fn run_dialect_search_stream(
                         client,
                         &wot_urls,
                         &wot_filters,
+                        parsed,
                         true,
                         &parsed.text,
                         contact_pubkeys,
@@ -404,6 +444,7 @@ async fn run_dialect_search_stream(
                         client,
                         &generic_urls,
                         &std_filters,
+                        parsed,
                         false,
                         &parsed.text,
                         contact_pubkeys,
@@ -419,6 +460,7 @@ async fn run_dialect_search_stream(
                         client,
                         &wot_urls,
                         &wot_filters,
+                        parsed,
                         true,
                         &parsed.text,
                         contact_pubkeys,
@@ -433,6 +475,7 @@ async fn run_dialect_search_stream(
                         client,
                         &generic_urls,
                         &std_filters,
+                        parsed,
                         false,
                         &parsed.text,
                         contact_pubkeys,
@@ -447,6 +490,7 @@ async fn run_dialect_search_stream(
                         client,
                         &[],
                         &std_filters,
+                        parsed,
                         false,
                         &parsed.text,
                         contact_pubkeys,
@@ -469,6 +513,7 @@ async fn run_dialect_search_stream(
                 client,
                 &wot_urls,
                 &wot_filters,
+                parsed,
                 true,
                 &parsed.text,
                 contact_pubkeys,
@@ -484,6 +529,7 @@ async fn run_dialect_search_stream(
                     client,
                     &generic_urls,
                     &std_filters,
+                    parsed,
                     false,
                     &parsed.text,
                     contact_pubkeys,
@@ -497,6 +543,7 @@ async fn run_dialect_search_stream(
                     client,
                     &[],
                     &std_filters,
+                    parsed,
                     false,
                     &parsed.text,
                     contact_pubkeys,
@@ -532,10 +579,44 @@ pub async fn search_content_streaming_with_options(
         SearchType::FullText(parsed) => {
             let mut parsed = (**parsed).clone();
             if !parsed.author_names.is_empty() {
-                let (resolved, _) = resolve_author_names(&parsed.author_names);
+                let (resolved, unresolved) = resolve_author_names(&parsed.author_names);
                 for pk in resolved {
                     if !parsed.authors.contains(&pk) {
                         parsed.authors.push(pk);
+                    }
+                }
+                for name in unresolved {
+                    if query_parser::parse_direct_nip05(&name).is_some()
+                        && let Ok(Some(res)) =
+                            super::profile_search::resolve_nip05_profile(&name).await
+                        && !parsed.authors.contains(&res.result.pubkey)
+                    {
+                        parsed.authors.push(res.result.pubkey);
+                    }
+                }
+            }
+            if !parsed.to_mentions.is_empty() {
+                let non_hex: Vec<String> = parsed
+                    .to_mentions
+                    .iter()
+                    .filter(|m| PublicKey::from_hex(m).is_err())
+                    .cloned()
+                    .collect();
+                if !non_hex.is_empty() {
+                    let (resolved, unresolved) = resolve_author_names(&non_hex);
+                    for pk in resolved {
+                        if !parsed.to_pubkeys.contains(&pk) {
+                            parsed.to_pubkeys.push(pk);
+                        }
+                    }
+                    for mention in unresolved {
+                        if query_parser::parse_direct_nip05(&mention).is_some()
+                            && let Ok(Some(res)) =
+                                super::profile_search::resolve_nip05_profile(&mention).await
+                            && !parsed.to_pubkeys.contains(&res.result.pubkey)
+                        {
+                            parsed.to_pubkeys.push(res.result.pubkey);
+                        }
                     }
                 }
             }
@@ -546,7 +627,7 @@ pub async fn search_content_streaming_with_options(
                 return Ok((Vec::new(), search_type));
             }
 
-            let client_opt = (*NOSTR_CLIENT.read()).clone();
+            let client_opt = NOSTR_CLIENT.peek().clone();
             let client = match client_opt {
                 Some(c) => c,
                 None => return Err("Nostr client not initialized".to_string()),
@@ -590,7 +671,7 @@ pub async fn search_content_streaming_with_options(
             Ok((final_results, search_type))
         }
         SearchType::Hashtag(tag) => {
-            let client_opt = (*NOSTR_CLIENT.read()).clone();
+            let client_opt = NOSTR_CLIENT.peek().clone();
             let client = match client_opt {
                 Some(c) => c,
                 None => return Err("Nostr client not initialized".to_string()),
@@ -634,6 +715,23 @@ pub async fn search_content_streaming_with_options(
             enrich_with_engagement(&mut final_results).await;
             Ok((final_results, search_type))
         }
+        SearchType::AddressLookup { coordinate, relays } => {
+            if let Ok(Some(event)) = resolve_naddr_verified(coordinate, relays).await {
+                let is_from_contact = contact_pubkeys.contains(&event.pubkey);
+                let hit = ContentSearchResult {
+                    event,
+                    is_from_contact,
+                    relevance: 10_000,
+                    server_rank: None,
+                    source_is_wot: false,
+                    engagement: None,
+                };
+                let batch = vec![hit.clone()];
+                (on_batch.borrow_mut())(batch.clone());
+                return Ok((batch, search_type));
+            }
+            Ok((Vec::new(), search_type))
+        }
         _ => Ok((Vec::new(), search_type)),
     }
 }
@@ -654,18 +752,9 @@ fn apply_client_side_filters(
     results: Vec<ContentSearchResult>,
     query: &ParsedSearchQuery,
 ) -> Vec<ContentSearchResult> {
-    if query.exclude_terms.is_empty() {
-        return results;
-    }
     results
         .into_iter()
-        .filter(|result| {
-            let content_lower = result.event.content.to_lowercase();
-            query
-                .exclude_terms
-                .iter()
-                .all(|term| !content_lower.contains(term))
-        })
+        .filter(|result| local_search::event_matches_query_predicates(&result.event, query))
         .collect()
 }
 
@@ -681,7 +770,7 @@ async fn search_kind_ranked(
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
-    let client_opt = (*NOSTR_CLIENT.read()).clone();
+    let client_opt = NOSTR_CLIENT.peek().clone();
     let client = match client_opt {
         Some(c) => c,
         None => return Err("Nostr client not initialized".to_string()),
@@ -839,5 +928,57 @@ mod tests {
             .limit(10);
         assert!(matches_filter_structurally(&filter, &note));
         assert!(!matches_filter_structurally(&filter, &metadata));
+    }
+
+    #[test]
+    fn verify_coordinate_event_enforces_kind_pubkey_and_d_tag() {
+        let author = Keys::generate();
+        let other = Keys::generate();
+        let coord = Coordinate::new(Kind::LongFormTextNote, author.public_key()).identifier("slug-1");
+
+        let exact = EventBuilder::new(Kind::LongFormTextNote, "body")
+            .tags(vec![Tag::parse(["d", "slug-1"]).unwrap()])
+            .finalize(&author)
+            .unwrap();
+        let wrong_d = EventBuilder::new(Kind::LongFormTextNote, "body")
+            .tags(vec![Tag::parse(["d", "slug-2"]).unwrap()])
+            .finalize(&author)
+            .unwrap();
+        let wrong_author = EventBuilder::new(Kind::LongFormTextNote, "body")
+            .tags(vec![Tag::parse(["d", "slug-1"]).unwrap()])
+            .finalize(&other)
+            .unwrap();
+        let wrong_kind = EventBuilder::new(Kind::TextNote, "body")
+            .tags(vec![Tag::parse(["d", "slug-1"]).unwrap()])
+            .finalize(&author)
+            .unwrap();
+
+        assert!(verify_coordinate_event(&exact, &coord));
+        assert!(!verify_coordinate_event(&wrong_d, &coord));
+        assert!(!verify_coordinate_event(&wrong_author, &coord));
+        assert!(!verify_coordinate_event(&wrong_kind, &coord));
+    }
+
+    #[test]
+    fn client_side_filter_uses_word_boundary_exclude() {
+        let keys = Keys::generate();
+        let artist_ev = EventBuilder::new(Kind::TextNote, "talented artist")
+            .finalize(&keys)
+            .unwrap();
+        let art_ev = EventBuilder::new(Kind::TextNote, "fine art show")
+            .finalize(&keys)
+            .unwrap();
+        let make = |event: Event| ContentSearchResult {
+            event,
+            is_from_contact: false,
+            relevance: 1,
+            server_rank: None,
+            source_is_wot: false,
+            engagement: None,
+        };
+        let q = query_parser::parse_query("-art");
+        let filtered = apply_client_side_filters(vec![make(artist_ev.clone()), make(art_ev)], &q);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].event.id, artist_ev.id);
     }
 }

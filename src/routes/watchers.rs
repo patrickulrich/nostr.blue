@@ -1,5 +1,14 @@
 use super::*;
 
+#[cfg(feature = "desktop")]
+static DESKTOP_CMD_RX: std::sync::LazyLock<
+    tokio::sync::Mutex<
+        Option<
+            tokio::sync::mpsc::UnboundedReceiver<crate::platform::desktop_commands::DesktopCommand>,
+        >,
+    >,
+> = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(None));
+
 /// Zero-DOM background watchers extracted out of [`Layout`] so bumps to
 /// `PROFILE_QUEUE_VERSION`, `CREATION_LEDGER_VERSION`, `MOSTRO_KEYS_VERSION`,
 /// or Mostro restore state never re-render the app shell or `<Outlet />`.
@@ -235,18 +244,24 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
             async move {
                 // Apply any proxy that was already configured during cold boot
                 // before LayoutBackgroundWatchers mounted.
-                apply_desktop_webview_proxy(
+                crate::apply_desktop_webview_proxy(
                     crate::platform::webview_proxy::current_webview_proxy_url().as_deref(),
                 );
-                let Some(mut rx) = crate::platform::desktop_commands::take_desktop_command_rx()
-                else {
+                // Retain the single-consumer desktop command receiver in a process-global
+                // async mutex so unmounting/remounting `LayoutBackgroundWatchers` releases
+                // the lock guard without dropping the receiver or losing queued commands.
+                let mut rx_guard = DESKTOP_CMD_RX.lock().await;
+                if rx_guard.is_none() {
+                    *rx_guard = crate::platform::desktop_commands::take_desktop_command_rx();
+                }
+                let Some(rx) = rx_guard.as_mut() else {
                     return;
                 };
                 while let Some(cmd) = rx.recv().await {
                     use crate::platform::desktop_commands::DesktopCommand;
                     match cmd {
                         DesktopCommand::ApplyWebViewProxy(proxy_url) => {
-                            apply_desktop_webview_proxy(proxy_url.as_deref());
+                            crate::apply_desktop_webview_proxy(proxy_url.as_deref());
                         }
                         DesktopCommand::Navigate(path) => {
                             if path.starts_with('/') {
@@ -739,6 +754,7 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
     rsx! {
         MarmotRouteScopeSync {}
         MarmotLiveWatcher { want_marmot_feed }
+        CallSignalingWatcher {}
         {
             #[cfg(feature = "nests")]
             {
@@ -928,6 +944,115 @@ fn MarmotLiveWatcher(want_marmot_feed: bool) -> Element {
     rsx! {}
 }
 
+/// Isolated opt-in NIP-AC (`kind:21059`) ephemeral call-signaling watcher.
+///
+/// Subscribes strictly when `CLIENT_INITIALIZED && HAS_SIGNER && USER_RELAYS_APPLIED`
+/// AND the user has explicitly enabled WebRTC calls (`SETTINGS.calls.calls_enabled`).
+/// Uses a pinned real-time `since` (`now - 20s`, no multi-day lookback) and stamps
+/// `call_store::set_watcher_init_timestamp(now)` on activation to block pre-startup replays.
+#[component]
+fn CallSignalingWatcher() -> Element {
+    use crate::stores::settings_store::{AppSettingsStoreExt, SETTINGS};
+    use nostrblue_protocol::nips::nip_ac::{KIND_CALL_WRAP, MAX_EVENT_AGE_SECONDS};
+
+    let client_init = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();
+    let has_signer = *crate::stores::nostr_client::HAS_SIGNER.read();
+    let relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
+    let calls_enabled = SETTINGS.resolve().calls().read().calls_enabled;
+    let auth_state = crate::stores::auth_store::AUTH_STATE.read();
+    let is_auth = auth_state.is_authenticated;
+    let active_auth_pk = auth_state.pubkey.clone();
+    drop(auth_state);
+
+    let dm_metadata_key: Vec<String> = {
+        let mut list = crate::stores::relay::USER_RELAY_METADATA
+            .read()
+            .as_ref()
+            .map(|m| m.dm_relays.clone())
+            .unwrap_or_default();
+        list.sort();
+        list.dedup();
+        list
+    };
+
+    let ready = client_init && is_auth && has_signer && relays_applied && calls_enabled;
+    let my_pk = if ready {
+        crate::stores::nostr_client::get_cached_pubkey().ok()
+    } else {
+        None
+    };
+
+    let client_gen = crate::stores::nostr_client::client_generation();
+    let pinned_since = crate::hooks::use_pinned_since_with_lookback(
+        (ready, active_auth_pk.clone(), client_gen),
+        MAX_EVENT_AGE_SECONDS,
+    );
+
+    let mut call_relays: Signal<Vec<String>> = use_signal(Vec::new);
+    let connect_guard = crate::hooks::use_stale_guard();
+
+    use_effect(use_reactive(
+        (&ready, &dm_metadata_key, &active_auth_pk, &client_gen),
+        move |(is_ready, _dm_meta, _pk, _client_gen)| {
+            let stamp = connect_guard.bump();
+            if !is_ready {
+                if !call_relays.peek().is_empty() {
+                    call_relays.set(Vec::new());
+                }
+                crate::stores::call_store::set_watcher_init_timestamp(0);
+                return;
+            }
+            let now = crate::platform::timestamp::now_secs();
+            crate::stores::call_store::set_watcher_init_timestamp(now);
+            let session_gen = crate::stores::auth_store::session_generation();
+            spawn(async move {
+                let Some(client) = crate::stores::nostr_client::get_client() else {
+                    return;
+                };
+                let mut urls =
+                    crate::stores::relay::specialty::ensure_dm_relays_connected(&client).await;
+                if connect_guard.is_stale(stamp)
+                    || !crate::stores::auth_store::session_current(session_gen)
+                {
+                    return;
+                }
+                for read_url in crate::stores::relay::get_read_relays() {
+                    if !urls.contains(&read_url) {
+                        urls.push(read_url);
+                    }
+                }
+                urls.sort();
+                urls.dedup();
+                if *call_relays.peek() != urls {
+                    call_relays.set(urls);
+                }
+            });
+        },
+    ));
+
+    let filter = my_pk.map(|pk| {
+        nostr::filter::Filter::new()
+            .kind(nostr::event::Kind::Custom(KIND_CALL_WRAP))
+            .pubkey(pk)
+            .since(pinned_since)
+    });
+
+    let target_urls = call_relays.read().clone();
+    crate::hooks::use_relay_subscription_to(
+        filter,
+        None,
+        target_urls,
+        move |event: &nostr::event::Event| {
+            let event = event.clone();
+            spawn(async move {
+                crate::stores::call_store::handle_incoming_wrap(event, false, false).await;
+            });
+        },
+    );
+
+    rsx! {}
+}
+
 #[cfg(feature = "mobile_platform")]
 #[allow(dead_code)]
 fn path_matches_prefix(path: &str, prefix: &str) -> bool {
@@ -1019,48 +1144,6 @@ fn is_feature_disabled_app_link_path(path: &str) -> bool {
     }
     let _ = base;
     false
-}
-
-#[cfg(feature = "desktop")]
-fn apply_desktop_webview_proxy(proxy_url: Option<&str>) {
-    #[cfg(target_os = "linux")]
-    {
-        use dioxus::desktop::wry::WebViewExtUnix;
-        use webkit2gtk::{NetworkProxyMode, NetworkProxySettings, WebViewExt, WebsiteDataManagerExt};
-
-        let ctx = dioxus::desktop::window();
-        let wk_view = ctx.webview.webview();
-        let Some(data_manager) = wk_view.website_data_manager() else {
-            log::warn!("WebKitGTK website_data_manager unavailable; cannot apply WebView proxy");
-            return;
-        };
-        match proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(url) => {
-                let mut settings = NetworkProxySettings::new(
-                    Some(url),
-                    &[
-                        "localhost",
-                        "*.localhost",
-                        "127.0.0.1",
-                        "::1",
-                        "dioxus.localhost",
-                        "nsite.localhost",
-                    ],
-                );
-                data_manager
-                    .set_network_proxy_settings(NetworkProxyMode::Custom, Some(&mut settings));
-                log::info!("Applied WebKitGTK WebView proxy via {url}");
-            }
-            None => {
-                data_manager.set_network_proxy_settings(NetworkProxyMode::Default, None);
-                log::info!("Cleared WebKitGTK WebView proxy (default mode)");
-            }
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = proxy_url;
-    }
 }
 
 #[cfg(feature = "desktop")]

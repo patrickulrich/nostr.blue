@@ -17,7 +17,9 @@ use nostrblue_protocol::CompactSortExt;
 use crate::stores::nostr_client::publish_options::PublishOptions;
 use crate::stores::nostr_client::{self, FetchProfile, FetchTarget};
 use crate::stores::relay;
-use crate::utils::nip54::normalize_wiki_dtag;
+use crate::utils::nip54::{
+    extract_asciidoc_heading_title, normalize_wiki_dtag, KIND_WIKI_ARTICLE,
+};
 use crate::utils::nkbip06::{
     build_mime_filter_tag, extract_mime_from_event, generate_mime_tags, NostrMimeType,
     CATEGORY_ARTICLE, USE_PUBLICATION_CONTENT,
@@ -42,8 +44,73 @@ pub const KIND_CONTENT: u16 = 30041;
 /// Maximum nested `30040` tree traversal depth.
 pub const MAX_TREE_DEPTH: usize = 8;
 
+/// Maximum number of untrusted relay hints dialed ephemerally per publication/section fetch.
+pub const MAX_PUBLICATION_RELAY_HINTS: usize = 6;
+
 const PUBLICATION_CACHE_SIZE: usize = 150;
 const SECTION_CACHE_SIZE: usize = 800;
+
+/// Sanitize, deduplicate, and bound untrusted relay hints from remote `30040`
+/// tags or `naddr` links before ephemeral dialing.
+///
+/// Rejects loopback, RFC1918, link-local, cloud metadata, IPv4-mapped private IPv6,
+/// cleartext `ws://` clearnet URLs, unproxied `.onion` URLs, embedded credentials,
+/// and user-blocked relays.
+pub fn sanitize_publication_relay_hints(hints: &[String], max_count: usize) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in hints {
+        if out.len() >= max_count {
+            break;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || relay::is_relay_blocked(trimmed)
+            || !relay::coverage::is_connectable_public_relay_url(trimmed)
+        {
+            continue;
+        }
+        let key = trimmed.trim_end_matches('/').to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+/// Collect bounded, sanitized relay hints for a batch of [`SectionReference`]s.
+///
+/// When any referenced section lacks a valid explicit `relay_hint`, merges the
+/// parent `kind:30040`'s `seen_on` relays and resolved author NIP-65 write relays
+/// as fallbacks before deduplicating and capping at [`MAX_PUBLICATION_RELAY_HINTS`].
+pub fn merge_section_fallback_relays(
+    refs: &[SectionReference],
+    parent_seen_on: &[String],
+    author_write_relays: &[String],
+) -> Vec<String> {
+    let mut combined: Vec<String> = Vec::new();
+    let mut needs_fallback = false;
+    for r in refs {
+        match r.relay_hint.as_deref() {
+            Some(hint) => {
+                let checked = sanitize_publication_relay_hints(&[hint.to_string()], 1);
+                if let Some(valid) = checked.into_iter().next() {
+                    combined.push(valid);
+                } else {
+                    needs_fallback = true;
+                }
+            }
+            None => {
+                needs_fallback = true;
+            }
+        }
+    }
+    if needs_fallback {
+        combined.extend(parent_seen_on.iter().cloned());
+        combined.extend(author_write_relays.iter().cloned());
+    }
+    sanitize_publication_relay_hints(&combined, MAX_PUBLICATION_RELAY_HINTS)
+}
 
 /// Publication display type (`type` tag).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -457,6 +524,28 @@ impl PublicationTree {
             }
         }
         None
+    }
+
+    /// Collect parent `kind:30040` `seen_on` relay provenance for `address`
+    /// (checking the direct parent sub-index first, then root `seen_on`).
+    pub fn parent_seen_on_for(&self, address: &str) -> Vec<String> {
+        let mut relays = Vec::new();
+        if let Some(node) = self.nodes.get(address)
+            && let Some(ref parent_addr) = node.parent
+            && let Some(parent_sec) = self.sections.get(parent_addr)
+        {
+            for r in &parent_sec.seen_on {
+                if !relays.contains(r) {
+                    relays.push(r.clone());
+                }
+            }
+        }
+        for r in &self.root.seen_on {
+            if !relays.contains(r) {
+                relays.push(r.clone());
+            }
+        }
+        relays
     }
 
     /// Display title for any address (resolved section title, else node fallback title).
@@ -1022,6 +1111,13 @@ pub fn parse_publication_section(event: &NostrEvent) -> Option<PublicationSectio
                 }
             })
         })
+        .or_else(|| {
+            if matches!(event_kind, KIND_CONTENT | KIND_WIKI_ARTICLE) {
+                extract_asciidoc_heading_title(&event.content)
+            } else {
+                None
+            }
+        })
         .or_else(|| d_tag.as_deref().map(format_d_tag_as_title))
         .or_else(|| {
             let content = event.content.trim();
@@ -1269,29 +1365,48 @@ async fn fetch_events_with_kb(
         let Some(client) = nostr_client::get_client() else {
             return Vec::new();
         };
-        let mut urls = relay::specialty::ensure_knowledge_relays_connected(
+        // Only built-in trusted KNOWLEDGE_BASE discovery relays enter the persistent
+        // specialty GOSSIP pool; untrusted per-event / naddr relay hints are strictly
+        // validated, capped, and dialed via bounded ephemeral connections so they
+        // cannot trigger SSRF or permanently pollute the main relay pool.
+        let safe_hints = sanitize_publication_relay_hints(relay_hints, MAX_PUBLICATION_RELAY_HINTS);
+        let kb_urls_fut = relay::specialty::ensure_knowledge_relays_connected(
             &client,
-            relay_hints,
+            &[],
             Duration::from_secs(4),
-        )
-        .await;
-        for h in relay_hints {
-            if let Ok(u) = RelayUrl::parse(h)
-                && !urls.contains(&u)
-            {
-                urls.push(u);
+        );
+        let ephemeral_fut = async {
+            if safe_hints.is_empty() {
+                None
+            } else {
+                Some(relay::coverage::connect_ephemeral_relays_guarded(&client, &safe_hints).await)
+            }
+        };
+        let (mut urls, ephemeral) = futures::future::join(kb_urls_fut, ephemeral_fut).await;
+        if let Some(ref eph) = ephemeral {
+            for u in &eph.connected {
+                if let Ok(parsed) = RelayUrl::parse(u)
+                    && !urls.contains(&parsed)
+                {
+                    urls.push(parsed);
+                }
             }
         }
-        if urls.is_empty() {
-            return Vec::new();
+        let fetched = if urls.is_empty() {
+            Vec::new()
+        } else {
+            let targets: Vec<(RelayUrl, Vec<Filter>)> = urls
+                .into_iter()
+                .map(|u| (u, filters.clone()))
+                .collect();
+            nostr_client::fetch(FetchTarget::Targeted(targets), FetchProfile::Discovery)
+                .await
+                .unwrap_or_default()
+        };
+        if let Some(eph) = ephemeral {
+            eph.cleanup().await;
         }
-        let targets: Vec<(RelayUrl, Vec<Filter>)> = urls
-            .into_iter()
-            .map(|u| (u, filters.clone()))
-            .collect();
-        nostr_client::fetch(FetchTarget::Targeted(targets), FetchProfile::Discovery)
-            .await
-            .unwrap_or_default()
+        fetched
     };
 
     let (read_batches, kb_events) =
@@ -1314,11 +1429,73 @@ async fn fetch_events_with_kb(
     Ok(combined)
 }
 
+/// Resolve NIP-65 write relays for authors referenced by `refs` that lack a valid
+/// explicit `relay_hint` (plus optional `parent_author_hex` for legacy `e`-tag refs).
+async fn resolve_section_author_write_relays(
+    refs: &[SectionReference],
+    parent_author_hex: Option<&str>,
+) -> Vec<String> {
+    const MAX_FALLBACK_AUTHORS: usize = 4;
+    let mut author_hexes: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut any_missing_hint = false;
+
+    for r in refs {
+        let has_valid_hint = r.relay_hint.as_deref().is_some_and(|h| {
+            !sanitize_publication_relay_hints(&[h.to_string()], 1).is_empty()
+        });
+        if has_valid_hint {
+            continue;
+        }
+        any_missing_hint = true;
+        if let Some((_, pk, _)) = parse_coordinate_address(&r.address) {
+            let hex = pk.to_hex();
+            if seen.insert(hex.clone()) {
+                author_hexes.push(hex);
+                if author_hexes.len() >= MAX_FALLBACK_AUTHORS {
+                    break;
+                }
+            }
+        }
+    }
+    if any_missing_hint
+        && author_hexes.len() < MAX_FALLBACK_AUTHORS
+        && let Some(parent_pk) = parent_author_hex.map(str::trim).filter(|s| !s.is_empty())
+    {
+        let lower = parent_pk.to_ascii_lowercase();
+        if seen.insert(lower.clone()) {
+            author_hexes.push(lower);
+        }
+    }
+    if author_hexes.is_empty() {
+        return Vec::new();
+    }
+    let futs = author_hexes.into_iter().map(|pk| async move {
+        relay::coverage::resolve_user_relays(&pk, relay::coverage::RelayPurpose::Write).await
+    });
+    futures::future::join_all(futs)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
 /// Batched parallel fetch of sections for `refs`, honoring `SECTIONS_CACHE`, `relay_hint`s,
 /// NKBIP-01 4th-element `event_id` pinning, and `AutoUpdate` policy (`No` / `Ask` / `Yes`).
 pub async fn fetch_sections_batch(
     refs: &[SectionReference],
     auto_update: AutoUpdate,
+) -> StdResult<Vec<PublicationSection>, String> {
+    fetch_sections_batch_with_fallback(refs, auto_update, &[], None).await
+}
+
+/// Batched parallel fetch of sections with optional parent `kind:30040` `seen_on`
+/// and author fallback relays whenever a [`SectionReference`] omits `relay_hint`.
+pub async fn fetch_sections_batch_with_fallback(
+    refs: &[SectionReference],
+    auto_update: AutoUpdate,
+    parent_seen_on: &[String],
+    parent_author_hex: Option<&str>,
 ) -> StdResult<Vec<PublicationSection>, String> {
     if refs.is_empty() {
         return Ok(Vec::new());
@@ -1326,14 +1503,8 @@ pub async fn fetch_sections_batch(
 
     let mut resolved_map: HashMap<String, PublicationSection> = HashMap::new();
     let mut missing_refs: Vec<SectionReference> = Vec::new();
-    let mut relay_hints: Vec<String> = Vec::new();
 
     for r in refs {
-        if let Some(ref h) = r.relay_hint
-            && !relay_hints.contains(h)
-        {
-            relay_hints.push(h.clone());
-        }
         // Check cache strictly honoring `auto_update` + pinned `event_id` isolation.
         let cached = get_cached_section_for_ref(r, auto_update);
         if let Some(mut sec) = cached {
@@ -1346,6 +1517,10 @@ pub async fn fetch_sections_batch(
 
     if !missing_refs.is_empty() {
         let filters = sections_by_addresses_batched_filters(&missing_refs);
+        let author_write_relays =
+            resolve_section_author_write_relays(&missing_refs, parent_author_hex).await;
+        let relay_hints =
+            merge_section_fallback_relays(&missing_refs, parent_seen_on, &author_write_relays);
         let events = fetch_events_with_kb(filters, &relay_hints, Duration::from_secs(10)).await?;
 
         // Index fetched events by event_id AND by newest per coordinate (NEVER `.first()`!).
@@ -1427,14 +1602,29 @@ pub async fn fetch_single_section(
     auto_update: AutoUpdate,
     force_latest: bool,
 ) -> StdResult<Option<PublicationSection>, String> {
+    fetch_single_section_with_fallback(section_ref, auto_update, force_latest, &[], None).await
+}
+
+/// Fetch a single section with parent `kind:30040` `seen_on` and author fallback relays
+/// when `section_ref.relay_hint` is `None`.
+pub async fn fetch_single_section_with_fallback(
+    section_ref: &SectionReference,
+    auto_update: AutoUpdate,
+    force_latest: bool,
+    parent_seen_on: &[String],
+    parent_author_hex: Option<&str>,
+) -> StdResult<Option<PublicationSection>, String> {
     if force_latest {
         let unpinned = SectionReference {
             address: section_ref.address.clone(),
             relay_hint: section_ref.relay_hint.clone(),
             event_id: None,
         };
-        let filters = sections_by_addresses_batched_filters(std::slice::from_ref(&unpinned));
-        let hints: Vec<String> = unpinned.relay_hint.into_iter().collect();
+        let refs_slice = std::slice::from_ref(&unpinned);
+        let filters = sections_by_addresses_batched_filters(refs_slice);
+        let author_write_relays =
+            resolve_section_author_write_relays(refs_slice, parent_author_hex).await;
+        let hints = merge_section_fallback_relays(refs_slice, parent_seen_on, &author_write_relays);
         let events = fetch_events_with_kb(filters, &hints, Duration::from_secs(10)).await?;
         let best = events.iter().max_by_key(|e| e.created_at);
         if let Some(ev) = best
@@ -1445,7 +1635,13 @@ pub async fn fetch_single_section(
         }
         return Ok(None);
     }
-    let list = fetch_sections_batch(std::slice::from_ref(section_ref), auto_update).await?;
+    let list = fetch_sections_batch_with_fallback(
+        std::slice::from_ref(section_ref),
+        auto_update,
+        parent_seen_on,
+        parent_author_hex,
+    )
+    .await?;
     Ok(list.into_iter().next())
 }
 
@@ -1567,11 +1763,13 @@ pub async fn fetch_publication_by_naddr(
     if identifier.is_empty() {
         return Err("No identifier in naddr".to_string());
     }
+    let safe_hints =
+        sanitize_publication_relay_hints(&parsed.relay_hints, MAX_PUBLICATION_RELAY_HINTS);
     if let Ok(Some(event)) = nostr_client::fetch_event_by_coordinate_with_relays(
         parsed.kind,
         parsed.pubkey.clone(),
         identifier.clone(),
-        parsed.relay_hints.clone(),
+        safe_hints.clone(),
     )
     .await
         && let Some(pub_) = parse_publication_index(&event)
@@ -1580,13 +1778,24 @@ pub async fn fetch_publication_by_naddr(
         return Ok(Some(pub_));
     }
 
-    // Fallback directly to KNOWLEDGE_BASE relays if user's READ relays lacked the event.
+    // Fallback directly to KNOWLEDGE_BASE relays + author NIP-65 write relays + sanitized naddr hints.
     let author_pk = PublicKey::from_hex(&parsed.pubkey).map_err(|e| format!("Invalid pubkey: {e}"))?;
     let filter = Filter::new()
         .kind(Kind::Custom(parsed.kind))
         .author(author_pk)
         .identifier(&identifier);
-    let events = fetch_events_with_kb(vec![filter], &parsed.relay_hints, Duration::from_secs(10)).await?;
+    let mut fallback_hints = safe_hints;
+    if fallback_hints.len() < MAX_PUBLICATION_RELAY_HINTS {
+        let author_writes = relay::coverage::resolve_user_relays(
+            &parsed.pubkey,
+            relay::coverage::RelayPurpose::Write,
+        )
+        .await;
+        fallback_hints.extend(author_writes);
+        fallback_hints =
+            sanitize_publication_relay_hints(&fallback_hints, MAX_PUBLICATION_RELAY_HINTS);
+    }
+    let events = fetch_events_with_kb(vec![filter], &fallback_hints, Duration::from_secs(10)).await?;
     if let Some(best) = events.iter().max_by_key(|e| e.created_at)
         && let Some(pub_) = parse_publication_index(best)
     {
@@ -1727,7 +1936,23 @@ where
             for r in chunk {
                 attempted.insert(r.address.clone());
             }
-            if let Ok(fetched) = fetch_sections_batch(chunk, tree.root.auto_update).await {
+            let mut parent_seen_on = tree.root.seen_on.clone();
+            for r in chunk {
+                for url in tree.parent_seen_on_for(&r.address) {
+                    if !parent_seen_on.contains(&url) {
+                        parent_seen_on.push(url);
+                    }
+                }
+            }
+            let root_author_hex = tree.root.event.pubkey.to_hex();
+            if let Ok(fetched) = fetch_sections_batch_with_fallback(
+                chunk,
+                tree.root.auto_update,
+                &parent_seen_on,
+                Some(&root_author_hex),
+            )
+            .await
+            {
                 for sec in fetched {
                     tree.resolve_section(sec);
                 }
@@ -1743,8 +1968,14 @@ where
 /// Fetch root + batched first-level sections (eliminates the old N+1 sequential loop).
 pub async fn fetch_publication_tree(naddr: &str) -> StdResult<PublicationTree, String> {
     let mut tree = fetch_publication_root(naddr).await?;
-    let sections =
-        fetch_sections_batch(&tree.root.section_addresses, tree.root.auto_update).await?;
+    let root_author_hex = tree.root.event.pubkey.to_hex();
+    let sections = fetch_sections_batch_with_fallback(
+        &tree.root.section_addresses,
+        tree.root.auto_update,
+        &tree.root.seen_on,
+        Some(&root_author_hex),
+    )
+    .await?;
     for section in sections {
         tree.resolve_section(section);
     }
@@ -1982,7 +2213,7 @@ pub async fn publish_publication_section_with_metadata(
     publish_options: Option<&PublishOptions>,
 ) -> StdResult<PublishedSectionRef, String> {
     let _client = nostr_client::get_client().ok_or("Client not initialized")?;
-    if !*nostr_client::HAS_SIGNER.read() {
+    if !*nostr_client::HAS_SIGNER.peek() {
         return Err("No signer attached".to_string());
     }
     let d_tag = identifier
@@ -2022,32 +2253,17 @@ pub async fn publish_publication_section_with_metadata(
     })
 }
 
-/// Publish a full NKBIP-01 Publication Index (`kind 30040`), warming caches and returning
-/// the canonical relay-hinted bech32 `naddr`.
-pub async fn publish_publication_index_full(
-    params: PublicationIndexParams,
-) -> StdResult<String, String> {
-    let _client = nostr_client::get_client().ok_or("Client not initialized")?;
-    if !*nostr_client::HAS_SIGNER.read() {
-        return Err("No signer attached".to_string());
-    }
-    let title = params.title.trim();
-    if title.is_empty() {
-        return Err("Title is required".to_string());
-    }
-    let d_tag = params
-        .identifier
-        .as_deref()
-        .map(normalize_wiki_dtag)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| normalize_wiki_dtag(title));
-    if d_tag.is_empty() {
-        return Err("Identifier could not be derived from title".to_string());
-    }
+/// Build canonical NKBIP-01 tags for a `kind 30040` publication index, always
+/// emitting `["version", ...]` with `"1"` as the default when omitted or blank.
+pub(crate) fn build_publication_index_tags(
+    params: &PublicationIndexParams,
+    d_tag: &str,
+    title: &str,
+) -> Vec<Tag> {
     let title_slug = normalize_wiki_dtag(title);
 
     let mut tags: Vec<Tag> = vec![
-        Tag::identifier(&d_tag),
+        Tag::identifier(d_tag),
         Tag::custom("title", vec![title.to_string()]),
         Tag::custom("type", vec![params.pub_type.as_str().to_string()]),
         Tag::custom("auto-update", vec![params.auto_update.as_str().to_string()]),
@@ -2085,11 +2301,13 @@ pub async fn publish_publication_index_full(
             tags.push(Tag::custom("image", vec![trimmed.to_string()]));
         }
     }
-    if let Some(ref ver) = params.version
-        && !ver.trim().is_empty()
-    {
-        tags.push(Tag::custom("version", vec![ver.trim().to_string()]));
-    }
+    let version_str = params
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("1");
+    tags.push(Tag::custom("version", vec![version_str.to_string()]));
     if let Some(ref src) = params.source_url {
         let trimmed = src.trim();
         if nostrblue_protocol::validation::is_valid_http_url(trimmed) {
@@ -2156,6 +2374,32 @@ pub async fn publish_publication_index_full(
     if let Some(ref opts) = params.publish_options {
         tags.extend(opts.to_nostr_tags());
     }
+    tags
+}
+
+/// Publish a full NKBIP-01 Publication Index (`kind 30040`), warming caches and returning
+/// the canonical relay-hinted bech32 `naddr`.
+pub async fn publish_publication_index_full(
+    params: PublicationIndexParams,
+) -> StdResult<String, String> {
+    let _client = nostr_client::get_client().ok_or("Client not initialized")?;
+    if !*nostr_client::HAS_SIGNER.peek() {
+        return Err("No signer attached".to_string());
+    }
+    let title = params.title.trim();
+    if title.is_empty() {
+        return Err("Title is required".to_string());
+    }
+    let d_tag = params
+        .identifier
+        .as_deref()
+        .map(normalize_wiki_dtag)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| normalize_wiki_dtag(title));
+    if d_tag.is_empty() {
+        return Err("Identifier could not be derived from title".to_string());
+    }
+    let tags = build_publication_index_tags(&params, &d_tag, title);
 
     let builder = EventBuilder::new(Kind::Custom(KIND_INDEX), "").tags(tags);
     let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
@@ -2408,5 +2652,145 @@ mod tests {
         assert!(book_pairs.contains(&("v".to_string(), "1-0".to_string())));
         assert!(!book_pairs.iter().any(|(k, v)| k == "C" && v == "bible"));
         assert!(!book_pairs.iter().any(|(k, v)| k == "T" && v == "genesis"));
+    }
+
+    #[test]
+    fn test_sanitize_publication_relay_hints_rejects_ssrf_and_caps() {
+        let raw = vec![
+            "ws://127.0.0.1:8080".to_string(),
+            "wss://169.254.169.254".to_string(),
+            "ws://10.0.0.1".to_string(),
+            "wss://[::ffff:127.0.0.1]".to_string(),
+            "ws://public.example".to_string(),
+            "wss://user:pass@relay.example.com".to_string(),
+            "wss://relay1.example.com".to_string(),
+            "wss://relay1.example.com/".to_string(),
+            "wss://relay2.example.com".to_string(),
+            "wss://relay3.example.com".to_string(),
+            "wss://relay4.example.com".to_string(),
+            "wss://relay5.example.com".to_string(),
+            "wss://relay6.example.com".to_string(),
+            "wss://relay7.example.com".to_string(),
+        ];
+        let safe = sanitize_publication_relay_hints(&raw, MAX_PUBLICATION_RELAY_HINTS);
+        assert_eq!(safe.len(), MAX_PUBLICATION_RELAY_HINTS);
+        assert_eq!(
+            safe,
+            vec![
+                "wss://relay1.example.com",
+                "wss://relay2.example.com",
+                "wss://relay3.example.com",
+                "wss://relay4.example.com",
+                "wss://relay5.example.com",
+                "wss://relay6.example.com",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_merge_section_fallback_relays_merges_parent_seen_on_and_author_writes() {
+        let pk = Keys::generate().public_key().to_hex();
+        let missing_hint = vec![SectionReference {
+            address: format!("30041:{pk}:ch-1"),
+            relay_hint: None,
+            event_id: None,
+        }];
+        let merged = merge_section_fallback_relays(
+            &missing_hint,
+            &[
+                "wss://parent.example.com".to_string(),
+                "ws://127.0.0.1:7777".to_string(),
+            ],
+            &["wss://author-write.example.com".to_string()],
+        );
+        assert_eq!(
+            merged,
+            vec![
+                "wss://parent.example.com".to_string(),
+                "wss://author-write.example.com".to_string(),
+            ]
+        );
+
+        // When every reference already carries a valid hint, skip unrelated fallback fan-out.
+        let with_hint = vec![SectionReference {
+            address: format!("30041:{pk}:ch-1"),
+            relay_hint: Some("wss://explicit.example.com".to_string()),
+            event_id: None,
+        }];
+        let explicit_only = merge_section_fallback_relays(
+            &with_hint,
+            &["wss://parent.example.com".to_string()],
+            &["wss://author-write.example.com".to_string()],
+        );
+        assert_eq!(explicit_only, vec!["wss://explicit.example.com".to_string()]);
+    }
+
+    #[test]
+    fn test_build_publication_index_tags_defaults_version_to_one() {
+        let base_params = PublicationIndexParams {
+            title: "Example Book".to_string(),
+            identifier: Some("example-book".to_string()),
+            summary: None,
+            cover_image: None,
+            pub_type: PublicationType::Book,
+            authors: vec![],
+            topics: vec![],
+            auto_update: AutoUpdate::No,
+            version: None,
+            external_ids: vec![],
+            source_url: None,
+            published_on: None,
+            published_by: None,
+            collection: None,
+            derivative_author_pubkey: None,
+            derivative_source_coord: None,
+            section_addresses: vec![],
+            publish_options: None,
+        };
+        let tags_default = build_publication_index_tags(&base_params, "example-book", "Example Book");
+        assert!(tags_default
+            .iter()
+            .any(|t| t.as_slice().first().map(String::as_str) == Some("version")
+                && t.as_slice().get(1).map(String::as_str) == Some("1")));
+
+        let mut blank_params = base_params.clone();
+        blank_params.version = Some("   ".to_string());
+        let tags_blank = build_publication_index_tags(&blank_params, "example-book", "Example Book");
+        assert!(tags_blank
+            .iter()
+            .any(|t| t.as_slice().first().map(String::as_str) == Some("version")
+                && t.as_slice().get(1).map(String::as_str) == Some("1")));
+
+        let mut custom_params = base_params;
+        custom_params.version = Some(" 2.1 ".to_string());
+        let tags_custom = build_publication_index_tags(&custom_params, "example-book", "Example Book");
+        assert!(tags_custom
+            .iter()
+            .any(|t| t.as_slice().first().map(String::as_str) == Some("version")
+                && t.as_slice().get(1).map(String::as_str) == Some("2.1")));
+    }
+
+    #[test]
+    fn test_parse_publication_section_extracts_asciidoc_heading_fallback() {
+        let keys = Keys::generate();
+        let ev_30041 = EventBuilder::new(
+            Kind::Custom(KIND_CONTENT),
+            "= Chapter One: Beginnings\n\nOnce upon a time.",
+        )
+        .tags([Tag::identifier("ch-1")])
+        .finalize(&keys)
+        .unwrap();
+        let sec = parse_publication_section(&ev_30041).unwrap();
+        assert_eq!(sec.title, "Chapter One: Beginnings");
+
+        let ev_30818 = EventBuilder::new(
+            Kind::Custom(KIND_WIKI_ARTICLE),
+            "== Distributed Consensus\n\nDetails.",
+        )
+        .tags([Tag::identifier("distributed-consensus")])
+        .finalize(&keys)
+        .unwrap();
+        let wiki_sec = parse_publication_section(&ev_30818).unwrap();
+        assert_eq!(wiki_sec.title, "Distributed Consensus");
     }
 }

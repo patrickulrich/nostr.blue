@@ -1,6 +1,8 @@
 //! Zero-network offline `scashA...` (`TokenV1`) decoding, commitment/nullifier
 //! computation, P2PK/HTLC lock inspection, and SIP-0002 §3.7 context-binding verification.
 
+use std::collections::HashSet;
+
 #[cfg(test)]
 use scruple_cash_core::{compute_context_secret, Hash32};
 use scruple_cash_core::{
@@ -75,7 +77,21 @@ pub fn decode_token_offline(raw: &str) -> ScrupleResult<DecodedScrupleToken> {
 
     let mut total_grains = 0u64;
     let mut notes = Vec::with_capacity(token.notes.len());
+    let mut seen_positions = HashSet::with_capacity(token.notes.len());
+    let mut seen_secrets = HashSet::with_capacity(token.notes.len());
+    let mut seen_commitments = HashSet::with_capacity(token.notes.len());
+    let mut seen_nullifiers = HashSet::with_capacity(token.notes.len());
     for cn in &token.notes {
+        if !seen_positions.insert((cn.tree_id, cn.leaf_index)) {
+            return Err(ScrupleError::InvalidArgument(
+                "duplicate note position (tree_id, leaf_index) in TokenV1".into(),
+            ));
+        }
+        if !seen_secrets.insert(cn.secret) {
+            return Err(ScrupleError::InvalidArgument(
+                "duplicate note secret in TokenV1".into(),
+            ));
+        }
         total_grains = total_grains
             .checked_add(cn.amount)
             .ok_or_else(|| ScrupleError::InvalidArgument("token amount overflow".into()))?;
@@ -112,6 +128,16 @@ pub fn decode_token_offline(raw: &str) -> ScrupleResult<DecodedScrupleToken> {
         let note_id = compute_note_id(&cn.secret);
         let cm = compute_commitment(&token.fed_id, cn.tree_id, cn.amount, &lock_hash, &note_id)?;
         let nf = compute_nullifier(&token.fed_id, cn.tree_id, &cm, &cn.secret);
+        if !seen_commitments.insert(cm) {
+            return Err(ScrupleError::InvalidArgument(
+                "duplicate note commitment in TokenV1".into(),
+            ));
+        }
+        if !seen_nullifiers.insert(nf) {
+            return Err(ScrupleError::InvalidArgument(
+                "duplicate note nullifier in TokenV1".into(),
+            ));
+        }
         notes.push(DecodedScrupleNote {
             tree_id: cn.tree_id,
             leaf_index: cn.leaf_index,
@@ -233,5 +259,60 @@ mod tests {
             }
             other => panic!("expected HtlcSha256, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn offline_decode_rejects_duplicate_notes_positions_and_secrets() {
+        let fed_id = [0x21u8; 32];
+        let base = CompactNote {
+            tree_id: 0,
+            leaf_index: 12,
+            amount: 50_000,
+            secret: [0xabu8; 32],
+            lock_desc: None,
+        };
+
+        // 1. Exact duplicate CompactNote repeated twice -> rejected (prevents 256x inflation).
+        let dup_exact = TokenV1 {
+            version: TOKEN_VERSION_V1,
+            suite_id: SUITE_PQ_STARK_BLAKE3,
+            fed_id,
+            gateway_url: "https://scruple.grownostr.org".to_string(),
+            memo: String::new(),
+            notes: vec![base.clone(), base.clone()],
+        }
+        .encode_string()
+        .unwrap();
+        assert!(decode_token_offline(&dup_exact).is_err());
+
+        // 2. Duplicate (tree_id, leaf_index) with different secrets -> rejected.
+        let mut diff_secret = base.clone();
+        diff_secret.secret = [0xcdu8; 32];
+        let dup_pos = TokenV1 {
+            version: TOKEN_VERSION_V1,
+            suite_id: SUITE_PQ_STARK_BLAKE3,
+            fed_id,
+            gateway_url: "https://scruple.grownostr.org".to_string(),
+            memo: String::new(),
+            notes: vec![base.clone(), diff_secret],
+        }
+        .encode_string()
+        .unwrap();
+        assert!(decode_token_offline(&dup_pos).is_err());
+
+        // 3. Duplicate secret with different leaf_index -> rejected.
+        let mut diff_leaf = base.clone();
+        diff_leaf.leaf_index = 13;
+        let dup_secret = TokenV1 {
+            version: TOKEN_VERSION_V1,
+            suite_id: SUITE_PQ_STARK_BLAKE3,
+            fed_id,
+            gateway_url: "https://scruple.grownostr.org".to_string(),
+            memo: String::new(),
+            notes: vec![base, diff_leaf],
+        }
+        .encode_string()
+        .unwrap();
+        assert!(decode_token_offline(&dup_secret).is_err());
     }
 }

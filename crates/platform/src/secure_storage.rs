@@ -451,9 +451,56 @@ pub fn desktop_keyring_self_test() -> Result<String, String> {
 )]
 const BLOB_MASTER_KEY_SLOT: &str = "nb_mls_blob_master_key_v1";
 
+/// Serializes first-write creation of `BLOB_MASTER_KEY_SLOT` so concurrent
+/// `set_blob` / `set_blobs_batch` / legacy migration tasks on native threads
+/// never generate conflicting master keys and corrupt encrypted blobs (`P1-08`).
+///
+/// Canonical lock hierarchy across `secure_storage`:
+///   `BLOB_MASTER_KEY_LOCK -> cache() -> runtime()`
+/// Nothing holding `cache()` or `runtime()` may ever acquire `BLOB_MASTER_KEY_LOCK`,
+/// and `notify_vault_state_changed()` is invoked strictly AFTER dropping all locks.
 #[cfg(not(all(feature = "web", target_arch = "wasm32")))]
-fn get_existing_blob_master_key() -> Result<Option<zeroize::Zeroizing<[u8; 32]>>, String> {
-    match lookup_secret(BLOB_MASTER_KEY_SLOT) {
+static BLOB_MASTER_KEY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(not(all(feature = "web", target_arch = "wasm32")))]
+fn lookup_secret_defer_notify(key: &str, state_changed: &mut bool) -> SecretLookup {
+    #[cfg(feature = "desktop")]
+    {
+        let (lookup, changed) = backend::lookup_secret_defer_notify(key);
+        *state_changed |= changed;
+        lookup
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        let _ = state_changed;
+        backend::lookup_secret(key)
+    }
+}
+
+#[cfg(not(all(feature = "web", target_arch = "wasm32")))]
+fn set_secret_defer_notify(
+    key: &str,
+    value: &str,
+    state_changed: &mut bool,
+) -> Result<(), String> {
+    #[cfg(feature = "desktop")]
+    {
+        let (res, changed) = backend::set_secret_defer_notify(key, value);
+        *state_changed |= changed;
+        res
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        let _ = state_changed;
+        backend::set_secret(key, value)
+    }
+}
+
+#[cfg(not(all(feature = "web", target_arch = "wasm32")))]
+fn parse_blob_master_key(
+    lookup: SecretLookup,
+) -> Result<Option<zeroize::Zeroizing<[u8; 32]>>, String> {
+    match lookup {
         SecretLookup::Found(existing_hex) => {
             let existing_hex = ZeroizeString(existing_hex);
             let bytes = zeroize::Zeroizing::new(
@@ -478,15 +525,44 @@ fn get_existing_blob_master_key() -> Result<Option<zeroize::Zeroizing<[u8; 32]>>
 }
 
 #[cfg(not(all(feature = "web", target_arch = "wasm32")))]
-fn get_or_create_blob_master_key() -> Result<zeroize::Zeroizing<[u8; 32]>, String> {
-    if let Some(key) = get_existing_blob_master_key()? {
+fn get_existing_blob_master_key() -> Result<Option<zeroize::Zeroizing<[u8; 32]>>, String> {
+    parse_blob_master_key(lookup_secret(BLOB_MASTER_KEY_SLOT))
+}
+
+#[cfg(not(all(feature = "web", target_arch = "wasm32")))]
+fn create_blob_master_key_locked(
+    state_changed: &mut bool,
+) -> Result<zeroize::Zeroizing<[u8; 32]>, String> {
+    let _init_guard = BLOB_MASTER_KEY_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(key) = parse_blob_master_key(lookup_secret_defer_notify(
+        BLOB_MASTER_KEY_SLOT,
+        state_changed,
+    ))? {
         return Ok(key);
     }
     let mut key = zeroize::Zeroizing::new([0u8; 32]);
     getrandom::getrandom(&mut *key).map_err(|e| format!("generate blob master key: {e}"))?;
     let encoded = ZeroizeString(hex::encode(*key));
-    set_secret(BLOB_MASTER_KEY_SLOT, &encoded)?;
+    set_secret_defer_notify(BLOB_MASTER_KEY_SLOT, &encoded, state_changed)?;
     Ok(key)
+}
+
+#[cfg(not(all(feature = "web", target_arch = "wasm32")))]
+fn get_or_create_blob_master_key() -> Result<zeroize::Zeroizing<[u8; 32]>, String> {
+    if let Some(key) = get_existing_blob_master_key()? {
+        return Ok(key);
+    }
+    let mut state_changed = false;
+    let result = create_blob_master_key_locked(&mut state_changed);
+    #[cfg(feature = "desktop")]
+    if state_changed {
+        notify_vault_state_changed();
+    }
+    #[cfg(not(feature = "desktop"))]
+    let _ = state_changed;
+    result
 }
 
 /// Outcome of looking up an encrypted large blob in platform secure storage.
@@ -758,18 +834,24 @@ fn is_legacy_secret_storage_key(key: &str) -> bool {
             | "legacy_cashu_p2pk_privkeys"
             | "legacy_cashu_seeds"
             | "legacy_bch_mnemonics"
+            | "legacy_btc_mnemonics"
             | "legacy_spark_mnemonics"
+            | "legacy_scruple_mnemonics"
             | "nostr_blue_ai_provider_state"
             | "pending_offline_tokens"
-    ) || key.starts_with("mostro_mnemonic_")
+    ) || key.starts_with("nwc_uri_v1/")
+        || key.starts_with("mostro_mnemonic_")
         || key.starts_with("funds_mnemonic_")
         || key.starts_with("scruple_mnemonic_")
         || key.starts_with("spark_standalone_mnemonic_")
         || key.starts_with("legacy_cashu_p2pk_privkeys_")
         || key.starts_with("legacy_cashu_seeds_")
         || key.starts_with("legacy_bch_mnemonics_")
+        || key.starts_with("legacy_btc_mnemonics_")
         || key.starts_with("legacy_spark_mnemonics_")
+        || key.starts_with("legacy_scruple_mnemonics_")
         || key.starts_with("pending_offline_tokens/")
+        || key.starts_with("dm_unwrap_index_key_v1:")
         || key.starts_with("marmot_kp_ref_")
         || (key.starts_with("account_")
             && (key.ends_with("_ncryptsec") || key.ends_with("_app_keys")))
@@ -2145,6 +2227,29 @@ mod blob_backend {
 mod blob_backend {
     use std::path::PathBuf;
 
+    #[cfg(all(test, feature = "desktop"))]
+    static TEST_BLOB_DIR: std::sync::OnceLock<std::sync::Mutex<Option<PathBuf>>> =
+        std::sync::OnceLock::new();
+
+    #[cfg(all(test, feature = "desktop"))]
+    pub(super) fn set_test_blob_dir(dir: Option<PathBuf>) {
+        *TEST_BLOB_DIR
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = dir;
+    }
+
+    fn vault_blob_dir() -> PathBuf {
+        #[cfg(all(test, feature = "desktop"))]
+        if let Some(dir) = TEST_BLOB_DIR
+            .get()
+            .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        {
+            return dir;
+        }
+        crate::storage::data_dir().join("mls_vault")
+    }
+
     fn legacy_blob_path(key: &str) -> PathBuf {
         let safe_name: String = key
             .bytes()
@@ -2153,9 +2258,7 @@ mod blob_backend {
                 _ => '_',
             })
             .collect();
-        crate::storage::data_dir()
-            .join("mls_vault")
-            .join(format!("{safe_name}.enc"))
+        vault_blob_dir().join(format!("{safe_name}.enc"))
     }
 
     fn blob_path(key: &str) -> PathBuf {
@@ -2171,9 +2274,7 @@ mod blob_backend {
             .collect();
         let digest = Sha256::digest(key.as_bytes());
         let suffix = hex::encode(&digest[..4]);
-        crate::storage::data_dir()
-            .join("mls_vault")
-            .join(format!("{safe_name}_{suffix}.enc"))
+        vault_blob_dir().join(format!("{safe_name}_{suffix}.enc"))
     }
 
     pub fn read_raw_sync(key: &str) -> Option<String> {
@@ -2328,12 +2429,53 @@ mod backend {
     static RUNTIME: OnceLock<Mutex<DesktopVaultRuntime>> = OnceLock::new();
     static UNLOCK_NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
 
+    #[cfg(test)]
+    static TEST_FALLBACK_DIR: OnceLock<Mutex<Option<std::path::PathBuf>>> = OnceLock::new();
+    #[cfg(test)]
+    static TEST_FORCE_HEADLESS_NO_KEYRING: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    // Canonical lock hierarchy across all desktop vault operations (`P1-07`/`P1-08`):
+    //   `BLOB_MASTER_KEY_LOCK -> cache() -> runtime()`
+    // Never acquire `cache()` while holding `runtime()`, and invoke
+    // `notify_vault_state_changed()` strictly AFTER dropping all locks.
     fn cache() -> &'static Mutex<Option<BTreeMap<String, ZeroizeString>>> {
         VAULT_CACHE.get_or_init(|| Mutex::new(None))
     }
 
     fn runtime() -> &'static Mutex<DesktopVaultRuntime> {
         RUNTIME.get_or_init(|| Mutex::new(DesktopVaultRuntime::default()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn configure_test_sandbox(
+        dir: Option<std::path::PathBuf>,
+        force_headless_no_keyring: bool,
+    ) {
+        *TEST_FALLBACK_DIR
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = dir;
+        TEST_FORCE_HEADLESS_NO_KEYRING.store(
+            force_headless_no_keyring,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        let mut cache_guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+        *cache_guard = None;
+        *rt = DesktopVaultRuntime::default();
+    }
+
+    #[cfg(test)]
+    pub(super) fn assert_desktop_locks_unheld() {
+        assert!(
+            cache().try_lock().is_ok(),
+            "cache() mutex must not be held during notify_vault_state_changed()"
+        );
+        assert!(
+            runtime().try_lock().is_ok(),
+            "runtime() mutex must not be held during notify_vault_state_changed()"
+        );
     }
 
     fn unlock_notify() -> &'static tokio::sync::Notify {
@@ -2380,28 +2522,26 @@ mod backend {
     }
 
     pub fn clear_memory_cache() {
-        if let Some(mutex) = VAULT_CACHE.get() {
-            let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
-            // Dropping the BTreeMap runs Drop on every ZeroizeString value.
-            *guard = None;
-        }
+        let fallback_exists = fallback_path().exists();
+        // Acquire `cache()` BEFORE `runtime()` (canonical lock order) so RAM
+        // cache and fallback key material are cleared atomically.
+        let mut cache_guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+        // Dropping the BTreeMap runs Drop on every ZeroizeString value.
+        *cache_guard = None;
         // Also zeroize and drop any headless fallback master key held in RAM
         // so logout / account switches never retain decrypted key material.
-        if let Some(mutex) = RUNTIME.get() {
-            let fallback_exists = fallback_path().exists();
-            let mut rt = mutex.lock().unwrap_or_else(|e| e.into_inner());
-            rt.clear_fallback_key_for_logout(fallback_exists);
-        }
+        rt.clear_fallback_key_for_logout(fallback_exists);
     }
 
     pub fn lock_desktop_vault_now() {
-        clear_memory_cache();
+        let fallback_exists = fallback_path().exists();
         {
+            let mut cache_guard = cache().lock().unwrap_or_else(|e| e.into_inner());
             let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            *cache_guard = None;
+            rt.clear_fallback_key_for_logout(fallback_exists);
             if rt.using_fallback {
-                rt.passphrase_key = None;
-                rt.salt = None;
-                rt.legacy_plaintext = None;
                 rt.locked = true;
             }
         }
@@ -2409,16 +2549,31 @@ mod backend {
     }
 
     fn keyring_entry() -> Result<keyring::Entry, String> {
+        #[cfg(test)]
+        if TEST_FORCE_HEADLESS_NO_KEYRING.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("test headless mode: no OS keyring".to_string());
+        }
         keyring::Entry::new(SERVICE_NAME, VAULT_ENTRY)
             .map_err(|e| format!("keyring init error: {e}"))
     }
 
+    fn fallback_dir() -> std::path::PathBuf {
+        #[cfg(test)]
+        if let Some(dir) = TEST_FALLBACK_DIR
+            .get()
+            .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        {
+            return dir;
+        }
+        crate::storage::data_dir()
+    }
+
     fn fallback_path() -> std::path::PathBuf {
-        crate::storage::data_dir().join(FALLBACK_FILE)
+        fallback_dir().join(FALLBACK_FILE)
     }
 
     fn keyring_marker_path() -> std::path::PathBuf {
-        crate::storage::data_dir().join(KEYRING_MARKER_FILE)
+        fallback_dir().join(KEYRING_MARKER_FILE)
     }
 
     /// True if falling back to an encrypted owner-only `0o600` file is permitted
@@ -2550,28 +2705,29 @@ mod backend {
     /// without a secret service and an encrypted or legacy `vault.secure` exists,
     /// transition cleanly into the non-blocking passphrase unlock/migration flow.
     pub fn init_desktop_vault() -> super::WebVaultInitStatus {
-        let keyring_ok = match keyring_entry() {
+        let (keyring_ok, loaded_map) = match keyring_entry() {
             Ok(entry) => match entry.get_password() {
                 Ok(json) => {
                     let json = ZeroizeString(json);
-                    if let Ok(map) = serde_json::from_str::<BTreeMap<String, ZeroizeString>>(&json)
-                    {
-                        *cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(map);
-                    }
-                    true
+                    let map = serde_json::from_str::<BTreeMap<String, ZeroizeString>>(&json).ok();
+                    (true, map)
                 }
-                Err(keyring::Error::NoEntry) => true,
-                Err(keyring::Error::NoStorageAccess(_)) => false,
+                Err(keyring::Error::NoEntry) => (true, None),
+                Err(keyring::Error::NoStorageAccess(_)) => (false, None),
                 Err(e) => {
                     log::warn!("Desktop keyring probe returned error: {e}");
-                    true
+                    (true, None)
                 }
             },
-            Err(_) => false,
+            Err(_) => (false, None),
         };
 
         if keyring_ok {
+            let mut cache_guard = cache().lock().unwrap_or_else(|e| e.into_inner());
             let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(map) = loaded_map {
+                *cache_guard = Some(map);
+            }
             rt.initialized = true;
             rt.using_fallback = false;
             rt.locked = false;
@@ -2587,11 +2743,12 @@ mod backend {
         }
 
         let path = fallback_path();
+        let disk_read = std::fs::read(&path);
         let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
         rt.initialized = true;
         rt.using_fallback = true;
 
-        match std::fs::read(&path) {
+        match disk_read {
             Ok(bytes) => {
                 if has_encrypted_envelope_magic(&bytes) {
                     rt.locked = true;
@@ -2682,9 +2839,10 @@ mod backend {
             let _ = std::fs::create_dir_all(parent);
         }
 
+        // Canonical lock order: acquire `cache()` BEFORE `runtime()` (`P1-07`).
         {
-            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
             let mut cache_guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
             persist_desktop_passphrase_migration(&mut rt, &mut cache_guard, key, salt, |bytes| {
                 crate::storage::write_private_file(&path, bytes)
                     .map_err(|e| format!("Failed to write encrypted vault file: {e}"))
@@ -2709,9 +2867,10 @@ mod backend {
         let (json, key, salt) = decrypt_envelope(&raw, passphrase)?;
         let map = serde_json::from_str::<BTreeMap<String, ZeroizeString>>(&json)
             .map_err(|e| format!("Corrupt encrypted desktop vault JSON: {e}"))?;
-        *cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(map);
         {
+            let mut cache_guard = cache().lock().unwrap_or_else(|e| e.into_inner());
             let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            *cache_guard = Some(map);
             rt.using_fallback = true;
             rt.locked = false;
             rt.needs_migration = false;
@@ -2722,6 +2881,44 @@ mod backend {
         Ok(())
     }
 
+    /// Atomically commit a desktop passphrase rotation under `cache() -> runtime()`,
+    /// re-encrypting the live in-memory map (when present) so concurrent
+    /// `set_secret` / `delete_secret` updates performed while scrypt ran outside
+    /// locks are never lost (`P1-07`).
+    pub(super) fn commit_desktop_passphrase_rotation<F>(
+        cache_slot: &mut Option<BTreeMap<String, ZeroizeString>>,
+        rt: &mut DesktopVaultRuntime,
+        decrypted_disk_map: BTreeMap<String, ZeroizeString>,
+        expected_old_key: &[u8; 32],
+        new_key: Zeroizing<[u8; 32]>,
+        new_salt: [u8; 16],
+        write_fn: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(&[u8]) -> Result<(), String>,
+    {
+        if let Some(ref active_key) = rt.passphrase_key
+            && active_key.as_slice() != expected_old_key
+        {
+            return Err("Vault passphrase was changed concurrently; please retry".to_string());
+        }
+        let live_map = cache_slot.clone().unwrap_or(decrypted_disk_map);
+        let live_json = ZeroizeString(
+            serde_json::to_string(&live_map)
+                .map_err(|e| format!("Failed to serialize secure vault: {e}"))?,
+        );
+        let encrypted = encrypt_envelope_with_key(live_json.as_bytes(), &new_key, &new_salt)?;
+        write_fn(&encrypted)?;
+
+        *cache_slot = Some(live_map);
+        rt.using_fallback = true;
+        rt.passphrase_key = Some(new_key);
+        rt.salt = Some(new_salt);
+        rt.locked = false;
+        rt.needs_migration = false;
+        Ok(())
+    }
+
     pub fn change_desktop_passphrase(current: &str, next: &str) -> Result<(), String> {
         if next.len() < 4 {
             return Err("New passphrase must be at least 4 characters.".to_string());
@@ -2729,35 +2926,48 @@ mod backend {
         let path = fallback_path();
         let raw = std::fs::read(&path)
             .map_err(|e| format!("Failed to read encrypted desktop vault: {e}"))?;
-        let (json, _, _) = decrypt_envelope(&raw, current)?;
-        let map = serde_json::from_str::<BTreeMap<String, ZeroizeString>>(&json)
+        let (json, verified_old_key, _) = decrypt_envelope(&raw, current)?;
+        let decrypted_disk_map = serde_json::from_str::<BTreeMap<String, ZeroizeString>>(&json)
             .map_err(|e| format!("Corrupt encrypted desktop vault JSON: {e}"))?;
 
         let mut new_salt = [0u8; 16];
         getrandom::getrandom(&mut new_salt)
             .map_err(|e| format!("CSPRNG failure generating vault salt: {e}"))?;
         let new_key = derive_key(next, &new_salt, SCRYPT_LOG_N, SCRYPT_R, SCRYPT_P)?;
-        let encrypted = encrypt_envelope_with_key(json.as_bytes(), &new_key, &new_salt)?;
-        crate::storage::write_private_file(&path, &encrypted)
-            .map_err(|e| format!("Failed to re-encrypt desktop vault: {e}"))?;
 
-        *cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(map);
+        // Canonical lock order: acquire `cache()` BEFORE `runtime()` and
+        // serialize the live `cache()` map so concurrent writes are preserved.
         {
+            let mut cache_guard = cache().lock().unwrap_or_else(|e| e.into_inner());
             let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
-            rt.passphrase_key = Some(new_key);
-            rt.salt = Some(new_salt);
-            rt.locked = false;
-            rt.needs_migration = false;
+            if !path.exists() {
+                return Err(
+                    "Desktop vault file was removed concurrently; please retry".to_string(),
+                );
+            }
+            commit_desktop_passphrase_rotation(
+                &mut cache_guard,
+                &mut rt,
+                decrypted_disk_map,
+                &verified_old_key,
+                new_key,
+                new_salt,
+                |bytes| {
+                    crate::storage::write_private_file(&path, bytes)
+                        .map_err(|e| format!("Failed to re-encrypt desktop vault: {e}"))
+                },
+            )?;
         }
         unlock_notify().notify_waiters();
         Ok(())
     }
 
     pub fn reset_desktop_fallback_vault() -> Result<(), String> {
-        let _ = std::fs::remove_file(fallback_path());
-        *cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(BTreeMap::new());
         {
+            let mut cache_guard = cache().lock().unwrap_or_else(|e| e.into_inner());
             let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            let _ = std::fs::remove_file(fallback_path());
+            *cache_guard = Some(BTreeMap::new());
             rt.locked = false;
             rt.needs_migration = false;
             rt.passphrase_key = None;
@@ -2792,13 +3002,13 @@ mod backend {
         HeadlessUnseeded,
     }
 
-    fn load_vault_from_backend() -> Result<LoadedVault, String> {
+    fn load_vault_from_backend(state_changed: &mut bool) -> Result<LoadedVault, String> {
         let locked_fallback = {
             let rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
             rt.using_fallback && rt.locked
         };
         if locked_fallback {
-            super::notify_vault_state_changed();
+            *state_changed = true;
             return Err(
                 "Desktop fallback vault is locked; unlock with your vault passphrase".to_string(),
             );
@@ -2851,7 +3061,7 @@ mod backend {
                         rt.salt = None;
                         rt.locked = true;
                     }
-                    super::notify_vault_state_changed();
+                    *state_changed = true;
                     return Err(
                         "Desktop fallback vault is locked; unlock with your vault passphrase"
                             .to_string(),
@@ -2873,7 +3083,7 @@ mod backend {
                         rt.legacy_plaintext = Some(map);
                     }
                 }
-                super::notify_vault_state_changed();
+                *state_changed = true;
                 Err("Legacy unencrypted desktop vault requires passphrase encryption".to_string())
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -2902,7 +3112,10 @@ mod backend {
         }
     }
 
-    fn persist_vault(map: &BTreeMap<String, ZeroizeString>) -> Result<(), String> {
+    fn persist_vault(
+        map: &BTreeMap<String, ZeroizeString>,
+        state_changed: &mut bool,
+    ) -> Result<(), String> {
         let json = ZeroizeString(
             serde_json::to_string(map)
                 .map_err(|e| format!("Failed to serialize secure vault: {e}"))?,
@@ -2983,7 +3196,7 @@ mod backend {
             }
         };
         let Some((key_copy, salt)) = key_and_salt else {
-            super::notify_vault_state_changed();
+            *state_changed = true;
             return Err(
                 "No OS keyring service available; unlock or set a local vault passphrase to encrypt secrets at rest"
                     .to_string(),
@@ -2998,60 +3211,104 @@ mod backend {
             .map_err(|e| format!("Failed to write encrypted vault file: {e}"))
     }
 
-    fn with_vault<R>(
+    fn with_vault_defer_notify<R>(
         mutate: bool,
-        f: impl FnOnce(&mut BTreeMap<String, ZeroizeString>) -> Result<R, String>,
-    ) -> Result<R, String> {
-        let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            match load_vault_from_backend()? {
-                LoadedVault::Confirmed(map) => {
-                    *guard = Some(map);
-                }
-                LoadedVault::HeadlessUnseeded => {
-                    if !mutate {
-                        let mut ephemeral = BTreeMap::new();
-                        return f(&mut ephemeral);
+        f: impl FnOnce(&mut BTreeMap<String, ZeroizeString>, &mut bool) -> Result<R, String>,
+    ) -> (Result<R, String>, bool) {
+        let mut state_changed = false;
+        let result = {
+            let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                match load_vault_from_backend(&mut state_changed) {
+                    Ok(LoadedVault::Confirmed(map)) => {
+                        *guard = Some(map);
+                        let map = guard.as_mut().expect("vault initialized above");
+                        f(map, &mut state_changed)
                     }
-                    let mut map = BTreeMap::new();
-                    let res = f(&mut map)?;
-                    *guard = Some(map);
-                    return Ok(res);
+                    Ok(LoadedVault::HeadlessUnseeded) => {
+                        if !mutate {
+                            let mut ephemeral = BTreeMap::new();
+                            f(&mut ephemeral, &mut state_changed)
+                        } else {
+                            let mut map = BTreeMap::new();
+                            match f(&mut map, &mut state_changed) {
+                                Ok(res) => {
+                                    *guard = Some(map);
+                                    Ok(res)
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                    }
+                    Err(e) => Err(e),
                 }
+            } else {
+                let map = guard.as_mut().expect("vault initialized above");
+                f(map, &mut state_changed)
             }
-        }
-        let map = guard.as_mut().expect("vault initialized above");
-        f(map)
+        };
+        (result, state_changed)
     }
 
-    pub fn lookup_secret(key: &str) -> super::SecretLookup {
-        match with_vault(false, |map| Ok(map.get(key).map(|v| v.to_string()))) {
+    fn with_vault<R>(
+        mutate: bool,
+        f: impl FnOnce(&mut BTreeMap<String, ZeroizeString>, &mut bool) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let (result, state_changed) = with_vault_defer_notify(mutate, f);
+        // Invoke state-change callbacks strictly AFTER dropping `cache()` / `runtime()`.
+        if state_changed {
+            super::notify_vault_state_changed();
+        }
+        result
+    }
+
+    pub(super) fn lookup_secret_defer_notify(key: &str) -> (super::SecretLookup, bool) {
+        let (res, changed) =
+            with_vault_defer_notify(false, |map, _| Ok(map.get(key).map(|v| v.to_string())));
+        let lookup = match res {
             Ok(Some(v)) => super::SecretLookup::Found(v),
             Ok(None) => super::SecretLookup::NotFound,
             Err(e) => super::SecretLookup::Error(e),
-        }
+        };
+        (lookup, changed)
     }
 
-    pub fn set_secret(key: &str, value: &str) -> Result<(), String> {
-        with_vault(true, |map| {
+    pub(super) fn set_secret_defer_notify(key: &str, value: &str) -> (Result<(), String>, bool) {
+        with_vault_defer_notify(true, |map, state_changed| {
             // Persist BEFORE mutating in-memory VAULT_CACHE so failed disk/keyring
             // writes never leave RAM diverged from durable storage.
             let mut next = map.clone();
             next.insert(key.to_string(), ZeroizeString(value.to_string()));
-            persist_vault(&next)?;
+            persist_vault(&next, state_changed)?;
             *map = next;
             Ok(())
         })
     }
 
+    pub fn lookup_secret(key: &str) -> super::SecretLookup {
+        let (lookup, changed) = lookup_secret_defer_notify(key);
+        if changed {
+            super::notify_vault_state_changed();
+        }
+        lookup
+    }
+
+    pub fn set_secret(key: &str, value: &str) -> Result<(), String> {
+        let (res, changed) = set_secret_defer_notify(key, value);
+        if changed {
+            super::notify_vault_state_changed();
+        }
+        res
+    }
+
     pub fn delete_secret(key: &str) -> Result<(), String> {
-        with_vault(true, |map| {
+        with_vault(true, |map, state_changed| {
             if !map.contains_key(key) {
                 return Ok(());
             }
             let mut next = map.clone();
             next.remove(key);
-            persist_vault(&next)?;
+            persist_vault(&next, state_changed)?;
             *map = next;
             Ok(())
         })
@@ -3202,13 +3459,17 @@ mod tests {
     fn legacy_secret_key_classifier_matches_credentials_only() {
         assert!(is_legacy_secret_storage_key("nostr_app_keys"));
         assert!(is_legacy_secret_storage_key("nwc_uri"));
+        assert!(is_legacy_secret_storage_key("nwc_uri_v1/abcdef"));
         assert!(is_legacy_secret_storage_key("mostro_mnemonic"));
         assert!(is_legacy_secret_storage_key("mostro_mnemonic_abcdef"));
         assert!(is_legacy_secret_storage_key("funds_mnemonic_abcdef"));
         assert!(is_legacy_secret_storage_key("legacy_cashu_p2pk_privkeys_abcdef"));
         assert!(is_legacy_secret_storage_key("legacy_cashu_seeds_abcdef"));
+        assert!(is_legacy_secret_storage_key("legacy_scruple_mnemonics"));
+        assert!(is_legacy_secret_storage_key("legacy_scruple_mnemonics_abcdef"));
         assert!(is_legacy_secret_storage_key("nostr_blue_ai_provider_state"));
         assert!(is_legacy_secret_storage_key("pending_offline_tokens/abcdef"));
+        assert!(is_legacy_secret_storage_key("dm_unwrap_index_key_v1:abcdef"));
         assert!(is_legacy_secret_storage_key("marmot_kp_ref_abcdef"));
         assert!(is_legacy_secret_storage_key("account_abcdef_ncryptsec"));
         assert!(is_legacy_secret_storage_key("account_abcdef_app_keys"));
@@ -3442,5 +3703,330 @@ mod tests {
                 .map(|s| -> &str { s }),
             Some("nsec1secretvalue")
         );
+    }
+
+    #[cfg(feature = "desktop")]
+    struct TestDesktopVaultSandbox {
+        dir: std::path::PathBuf,
+        _serial: std::sync::MutexGuard<'static, ()>,
+    }
+
+    #[cfg(feature = "desktop")]
+    impl TestDesktopVaultSandbox {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static TEST_SANDBOX_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            static TEST_SANDBOX_SEQ: AtomicU64 = AtomicU64::new(0);
+
+            let serial = TEST_SANDBOX_SERIAL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let seq = TEST_SANDBOX_SEQ.fetch_add(1, Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!(
+                "nostrblue-sec-test-{}-{}-{}",
+                std::process::id(),
+                label,
+                seq
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create test vault dir");
+            let blob_dir = dir.join("mls_vault");
+            std::fs::create_dir_all(&blob_dir).expect("create test blob dir");
+            backend::configure_test_sandbox(Some(dir.clone()), true);
+            blob_backend::set_test_blob_dir(Some(blob_dir));
+            Self {
+                dir,
+                _serial: serial,
+            }
+        }
+    }
+
+    #[cfg(feature = "desktop")]
+    impl Drop for TestDesktopVaultSandbox {
+        fn drop(&mut self) {
+            backend::configure_test_sandbox(None, false);
+            blob_backend::set_test_blob_dir(None);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn desktop_change_passphrase_rotation_preserves_live_cache_and_rejects_stale_key() {
+        let old_key = [0x11u8; 32];
+        let new_key = zeroize::Zeroizing::new([0x22u8; 32]);
+        let new_salt = [0x33u8; 16];
+
+        // Disk snapshot read before concurrent `set_secret("concurrent_key", "v1")`.
+        let mut stale_disk = std::collections::BTreeMap::new();
+        stale_disk.insert(
+            "before".to_string(),
+            ZeroizeString("v0".to_string()),
+        );
+        let mut live_cache = stale_disk.clone();
+        live_cache.insert(
+            "concurrent_key".to_string(),
+            ZeroizeString("v1".to_string()),
+        );
+        let mut cache_slot = Some(live_cache);
+        let mut rt = backend::DesktopVaultRuntime {
+            initialized: true,
+            using_fallback: true,
+            locked: false,
+            needs_migration: false,
+            passphrase_key: Some(zeroize::Zeroizing::new(old_key)),
+            salt: Some([0x44u8; 16]),
+            legacy_plaintext: None,
+        };
+
+        let mut persisted = Vec::new();
+        backend::commit_desktop_passphrase_rotation(
+            &mut cache_slot,
+            &mut rt,
+            stale_disk.clone(),
+            &old_key,
+            zeroize::Zeroizing::new(*new_key),
+            new_salt,
+            |bytes| {
+                persisted = bytes.to_vec();
+                Ok(())
+            },
+        )
+        .expect("rotation succeeds");
+
+        // Both live cache and encrypted disk payload preserve the concurrent write.
+        let decrypted =
+            backend::decrypt_envelope_with_key(&persisted, &new_key).expect("decrypt rotated");
+        assert!(decrypted.contains("concurrent_key"));
+        assert!(decrypted.contains("before"));
+        assert_eq!(
+            cache_slot
+                .as_ref()
+                .and_then(|m| m.get("concurrent_key"))
+                .map(|s| -> &str { s }),
+            Some("v1")
+        );
+
+        // A second stale rotation referencing `old_key` must fail closed.
+        let err = backend::commit_desktop_passphrase_rotation(
+            &mut cache_slot,
+            &mut rt,
+            stale_disk,
+            &old_key,
+            zeroize::Zeroizing::new([0x55u8; 32]),
+            [0x66u8; 16],
+            |_| Ok(()),
+        )
+        .expect_err("stale concurrent rotation must fail closed");
+        assert!(err.contains("concurrently"), "unexpected error: {err}");
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn desktop_concurrent_setup_and_secret_ops_do_not_deadlock() {
+        use std::sync::{Arc, Barrier, mpsc};
+        use std::time::Duration;
+
+        let _sandbox = TestDesktopVaultSandbox::new("no-deadlock");
+        backend::setup_desktop_passphrase("seed-pass").expect("initial passphrase setup");
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let barrier = Arc::new(Barrier::new(4));
+
+        let b0 = Arc::clone(&barrier);
+        let t_setup = std::thread::spawn(move || {
+            b0.wait();
+            for i in 0..3 {
+                let pass = format!("setup-pass-{i}");
+                let _ = backend::setup_desktop_passphrase(&pass);
+            }
+        });
+
+        let mut workers = vec![t_setup];
+        for tid in 0..3 {
+            let b = Arc::clone(&barrier);
+            workers.push(std::thread::spawn(move || {
+                b.wait();
+                for j in 0..25 {
+                    let key = format!("k-{tid}-{j}");
+                    let _ = set_secret(&key, "val");
+                    let _ = lookup_secret(&key);
+                    let _ = backend::desktop_vault_info();
+                    let _ = delete_secret(&key);
+                }
+            }));
+        }
+
+        let joiner = std::thread::spawn(move || {
+            for w in workers {
+                w.join().expect("worker thread must not panic");
+            }
+            let _ = done_tx.send(());
+        });
+
+        done_rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("concurrent desktop setup + secret ops deadlocked");
+        joiner.join().expect("joiner completes");
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn desktop_change_passphrase_preserves_concurrent_set_secret() {
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        let _sandbox = TestDesktopVaultSandbox::new("passphrase-race");
+        backend::setup_desktop_passphrase("initial-pass").expect("setup initial passphrase");
+        set_secret("before", "v0").expect("write initial secret");
+
+        let barrier = Arc::new(Barrier::new(2));
+        let b_rot = Arc::clone(&barrier);
+        let rot_thread = std::thread::spawn(move || {
+            b_rot.wait();
+            backend::change_desktop_passphrase("initial-pass", "rotated-pass")
+        });
+
+        barrier.wait();
+        // Land the concurrent write right while `change_desktop_passphrase`
+        // runs its scrypt derivations outside locks.
+        std::thread::sleep(Duration::from_millis(5));
+        set_secret("concurrent_key", "v1").expect("concurrent set_secret must succeed");
+
+        rot_thread
+            .join()
+            .expect("rotation thread completes")
+            .expect("passphrase rotation succeeds");
+
+        assert_eq!(lookup_secret("before"), SecretLookup::Found("v0".to_string()));
+        assert_eq!(
+            lookup_secret("concurrent_key"),
+            SecretLookup::Found("v1".to_string())
+        );
+
+        // Reload from the re-encrypted disk file to confirm durable persistence.
+        clear_memory_cache();
+        backend::unlock_desktop_with_passphrase("rotated-pass")
+            .expect("unlock with rotated passphrase");
+        assert_eq!(lookup_secret("before"), SecretLookup::Found("v0".to_string()));
+        assert_eq!(
+            lookup_secret("concurrent_key"),
+            SecretLookup::Found("v1".to_string())
+        );
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn desktop_notify_vault_state_changed_runs_with_all_locks_dropped() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        static PROBE_ACTIVE: AtomicBool = AtomicBool::new(false);
+        static PROBE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        fn verify_locks_dropped_hook() {
+            if !PROBE_ACTIVE.load(Ordering::SeqCst) {
+                return;
+            }
+            assert!(
+                BLOB_MASTER_KEY_LOCK.try_lock().is_ok(),
+                "BLOB_MASTER_KEY_LOCK must not be held during notify_vault_state_changed()"
+            );
+            backend::assert_desktop_locks_unheld();
+            PROBE_CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+
+        struct ProbeReset;
+        impl Drop for ProbeReset {
+            fn drop(&mut self) {
+                PROBE_ACTIVE.store(false, Ordering::SeqCst);
+            }
+        }
+
+        let _sandbox = TestDesktopVaultSandbox::new("notify-outside-locks");
+        register_vault_state_change_hook(verify_locks_dropped_hook);
+        PROBE_CALLS.store(0, Ordering::SeqCst);
+        PROBE_ACTIVE.store(true, Ordering::SeqCst);
+        let _probe_reset = ProbeReset;
+
+        // 1. Trigger `get_or_create_blob_master_key()` on a fresh unseeded
+        // headless sandbox so `create_blob_master_key_locked` holds
+        // `BLOB_MASTER_KEY_LOCK` when `persist_vault` sets `state_changed`,
+        // proving notification is deferred until `BLOB_MASTER_KEY_LOCK`,
+        // `cache()`, and `runtime()` are ALL dropped.
+        assert!(get_or_create_blob_master_key().is_err());
+        assert!(PROBE_CALLS.load(Ordering::SeqCst) >= 1);
+
+        // 2. Trigger `load_vault_from_backend` locked-fallback notification.
+        let before = PROBE_CALLS.load(Ordering::SeqCst);
+        assert!(set_secret("needs_passphrase", "val").is_err());
+        assert!(PROBE_CALLS.load(Ordering::SeqCst) > before);
+
+        // 3. Trigger `lock_desktop_vault_now()` notification.
+        let before_lock = PROBE_CALLS.load(Ordering::SeqCst);
+        backend::lock_desktop_vault_now();
+        assert!(PROBE_CALLS.load(Ordering::SeqCst) > before_lock);
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn native_concurrent_first_write_blobs_share_single_master_key() {
+        use std::sync::{Arc, Barrier};
+
+        let _sandbox = TestDesktopVaultSandbox::new("blob-master-key-race");
+        backend::setup_desktop_passphrase("blob-test-pass").expect("setup passphrase");
+        assert!(
+            get_existing_blob_master_key()
+                .expect("read absent key")
+                .is_none()
+        );
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("build test tokio runtime");
+
+        rt.block_on(async {
+            const N: usize = 8;
+            let barrier = Arc::new(Barrier::new(N));
+            let mut handles = Vec::with_capacity(N);
+            for i in 0..N {
+                let b = Arc::clone(&barrier);
+                handles.push(tokio::task::spawn_blocking(move || {
+                    b.wait();
+                    let key = get_or_create_blob_master_key().expect("get or create master key");
+                    let blob_key = format!("concurrent_blob_{i}");
+                    let plain = format!("secret-payload-{i}");
+                    let sealed =
+                        nostrblue_protocol::local_blob::seal_local_blob(&key, &blob_key, &plain)
+                            .expect("seal blob");
+                    blob_backend::write_raw_sync(&blob_key, &sealed).expect("write blob");
+                    (*key, blob_key, plain)
+                }));
+            }
+
+            let mut observed_keys = Vec::with_capacity(N);
+            let mut expected_blobs = Vec::with_capacity(N);
+            for h in handles {
+                let (k, blob_key, plain) = h.await.expect("blob writer task completes");
+                observed_keys.push(k);
+                expected_blobs.push((blob_key, plain));
+            }
+
+            for k in &observed_keys[1..] {
+                assert_eq!(
+                    k, &observed_keys[0],
+                    "all concurrent first-write blob tasks must observe the exact same master key"
+                );
+            }
+
+            for (blob_key, expected_plain) in expected_blobs {
+                assert_eq!(
+                    lookup_blob(&blob_key).await,
+                    BlobLookup::Found(expected_plain),
+                    "blob `{blob_key}` must decrypt cleanly with the shared master key"
+                );
+            }
+        });
     }
 }

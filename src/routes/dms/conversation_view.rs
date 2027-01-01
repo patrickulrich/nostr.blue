@@ -6,12 +6,14 @@ use super::{
 };
 use crate::components::chat::{format_chat_day_label, ChatDateDivider, ChatTimeline};
 use crate::components::icons::{
-    AlertTriangleIcon, ArrowLeftIcon, CheckCircleIcon, CheckIcon, ClockIcon, EditSquareIcon,
-    EyeOffIcon, FileIcon, FlagIcon, InfoIcon, LockIcon, MoreHorizontalIcon, PinIcon, SendIcon,
-    ShieldIcon, SpinnerIcon, UsersIcon, VolumeIcon, VolumeXIcon, XIcon, ZapOutlineIcon,
+    AlertTriangleIcon, ArrowLeftIcon, CheckCircleIcon, CheckIcon, ChevronDownIcon, ChevronUpIcon,
+    ClockIcon, EditSquareIcon, EyeOffIcon, FileIcon, FlagIcon, InfoIcon, LockIcon,
+    MoreHorizontalIcon, PhoneCallIcon, PinIcon, RefreshIcon, SearchIcon, SendIcon, ShieldIcon,
+    SpinnerIcon, TrashIcon, UsersIcon, VideoIcon, VolumeIcon, VolumeXIcon, XIcon, ZapOutlineIcon,
 };
+use crate::components::modal::ModalSize;
 use crate::components::{
-    EmojiPicker, Nip05Badge, PopoverBackdrop, UserAvatar, WotAuthorCue, ZapModal,
+    EmojiPicker, Modal, Nip05Badge, PopoverBackdrop, UserAvatar, WotAuthorCue, ZapModal,
 };
 use crate::hooks::{use_file_picker, use_stale_guard::use_stale_guard, FilePicked, PickedFile};
 use crate::routes::Route;
@@ -23,10 +25,25 @@ use crate::utils::media::mime_type_from_filename;
 use crate::utils::nip36;
 use dioxus::html::HasFileData;
 use dioxus::prelude::*;
+use nostrblue_core::stores::call_store;
+use nostrblue_core::stores::ui::settings_store;
+use nostrblue_protocol::nips::nip_ac::CallType;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::prelude::EventId;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
+
+fn parse_call_peer_pubkeys(convo_key: &str, own_pubkey: &str) -> Vec<String> {
+    let mut peers: Vec<String> = convo_key
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(own_pubkey))
+        .map(str::to_string)
+        .collect();
+    peers.sort();
+    peers.dedup();
+    peers
+}
 
 #[component]
 pub(super) fn ConversationView(
@@ -34,6 +51,7 @@ pub(super) fn ConversationView(
     #[props(default = false)] is_request: bool,
     #[props(default = false)] loading_older: bool,
     staged_files: Signal<Vec<PickedFile>>,
+    #[props(default = None)] initial_jump_msg_id: Option<EventId>,
     on_load_older: EventHandler<()>,
     on_inspect_history: EventHandler<()>,
     #[props(default = None)] on_back: Option<EventHandler<()>>,
@@ -56,6 +74,15 @@ pub(super) fn ConversationView(
     let mut visible_msg_limit = use_signal(|| 80usize);
     let mut pending_scroll_target = use_signal(|| None::<String>);
     let mut last_decrypted_pk = use_signal(String::new);
+    let mut retrying_decrypt_ids = use_signal(HashSet::<EventId>::new);
+    let mut unwrapping_deferred = use_signal(|| false);
+    let mut auto_unwrap_attempted = use_signal(HashSet::<String>::new);
+    let mut in_convo_search_open = use_signal(|| false);
+    let mut in_convo_search_query = use_signal(String::new);
+    let mut active_search_match_idx = use_signal(|| 0usize);
+    let mut active_highlight_msg_id = use_signal(|| initial_jump_msg_id);
+    let mut delete_confirm_target = use_signal(|| Option::<(EventId, String)>::None);
+    let mut deleting_ids = use_signal(HashSet::<EventId>::new);
 
     let is_group = pubkey.contains(',');
     let pubkey_for_inbox = pubkey.clone();
@@ -63,6 +90,7 @@ pub(super) fn ConversationView(
     let pubkey_for_memo = pubkey.clone();
     let pubkey_for_display = pubkey.clone();
     let pubkey_for_recheck = pubkey.clone();
+    let pubkey_for_jump = pubkey.clone();
 
     // O(1) per-conversation subscription via `GlobalEntityStore`.
     let convo_snapshot = dms::get_conversation(&pubkey_for_display);
@@ -70,6 +98,8 @@ pub(super) fn ConversationView(
         .as_ref()
         .map(|c| c.messages.len())
         .unwrap_or(0);
+    let _convo_rev = *dms::CONVERSATIONS_REVISION.read();
+    let deferred_wrap_count = dms::deferred_remote_wrap_count();
 
     use_effect(use_reactive(&pubkey_for_inbox, move |pk| {
         let stamp = inbox_guard.bump();
@@ -93,6 +123,24 @@ pub(super) fn ConversationView(
         });
     }));
 
+    // Hydrate NIP-37 encrypted cloud DM drafts once per signed-in session.
+    use_effect(use_reactive(
+        (
+            &*crate::stores::nostr_client::HAS_SIGNER.read(),
+            &*crate::stores::relay::USER_RELAYS_APPLIED.read(),
+        ),
+        move |(has_signer, relays_ready)| {
+            if !has_signer || !relays_ready {
+                return;
+            }
+            spawn(async move {
+                if let Err(e) = dms::hydrate_cloud_dm_drafts_once().await {
+                    log::debug!("NIP-37 DM draft hydration skipped: {e}");
+                }
+            });
+        },
+    ));
+
     // Decrypt conversation messages on mount AND whenever refresh/backward pagination
     // adds messages (`convo_msg_count`), preserving pagination/reply/subject UI state
     // when staying in the same conversation (`C7`).
@@ -106,6 +154,10 @@ pub(super) fn ConversationView(
                 visible_msg_limit.set(80);
                 reply_to.set(None);
                 editing_subject.set(false);
+                in_convo_search_open.set(false);
+                in_convo_search_query.set(String::new());
+                active_search_match_idx.set(0);
+                delete_confirm_target.set(None);
                 decrypt_loading.set(true);
             }
             spawn(async move {
@@ -126,8 +178,19 @@ pub(super) fn ConversationView(
                             continue;
                         }
                         match dms::decrypt_dm(&msg).await {
-                            Ok(content) => decrypted.push((msg, content)),
-                            Err(_) => decrypted.push((msg, "[Failed to decrypt]".to_string())),
+                            Ok(content) => {
+                                decrypted.push((msg, dms::DecryptedMessageBody::Plaintext(content)));
+                            }
+                            Err(err) => {
+                                let retryable = dms::is_decrypt_error_retryable(&msg, &err);
+                                decrypted.push((
+                                    msg,
+                                    dms::DecryptedMessageBody::DecryptFailed {
+                                        reason: err.to_string(),
+                                        retryable,
+                                    },
+                                ));
+                            }
                         }
                     }
                     if decrypt_guard.is_stale(stamp) {
@@ -136,6 +199,16 @@ pub(super) fn ConversationView(
                     if !decrypted.is_empty() || switched_thread {
                         dms::merge_decrypted_for_partner(pk.clone(), decrypted);
                     }
+                } else if dms::deferred_remote_wrap_count() > 0
+                    && !auto_unwrap_attempted.peek().contains(&pk)
+                    && !*unwrapping_deferred.peek()
+                {
+                    // Lazy on-demand unwrap when opening a conversation whose wraps
+                    // were deferred on a remote signer (`A#3`).
+                    auto_unwrap_attempted.write().insert(pk.clone());
+                    unwrapping_deferred.set(true);
+                    let _ = dms::unwrap_deferred_wraps_batch(25).await;
+                    unwrapping_deferred.set(false);
                 }
                 if !decrypt_guard.is_stale(stamp) {
                     decrypt_loading.set(false);
@@ -147,6 +220,30 @@ pub(super) fn ConversationView(
     let partner_messages = use_memo(use_reactive(&pubkey_for_memo, move |pk| {
         dms::get_decrypted_for_partner_tracked(&pk)
     }));
+
+    // Jump & highlight a specific message requested by global sidebar search.
+    use_effect(use_reactive(
+        (&pubkey_for_jump, &initial_jump_msg_id),
+        move |(pk, jump_opt)| {
+            active_highlight_msg_id.set(jump_opt);
+            if let Some(target_id) = jump_opt {
+                let loaded = dms::DECRYPTED_BY_PARTNER
+                    .resolve()
+                    .peek_entry(&pk)
+                    .unwrap_or_default();
+                if let Some(pos) = loaded.iter().position(|(m, _)| m.id() == target_id) {
+                    let needed = loaded.len().saturating_sub(pos).max(80);
+                    let cur_limit = *visible_msg_limit.peek();
+                    if cur_limit < needed {
+                        visible_msg_limit.set(needed);
+                    }
+                } else {
+                    visible_msg_limit.set(loaded.len().max(200));
+                }
+                pending_scroll_target.set(Some(format!("dm-msg-{}", target_id.to_hex())));
+            }
+        },
+    ));
 
     // Execute deferred click-to-scroll once an older reply target enters the DOM.
     use_effect(move || {
@@ -210,19 +307,70 @@ pub(super) fn ConversationView(
     let latest_ev_for_req_report = latest_ev_for_report.clone();
 
     let all_msgs_raw = partner_messages.read();
-    let active_msgs: Vec<&(dms::ConversationMessage, String)> = all_msgs_raw
+    let deleting_snapshot = deleting_ids.read().clone();
+    let active_msgs: Vec<&(dms::ConversationMessage, dms::DecryptedMessageBody)> = all_msgs_raw
         .iter()
-        .filter(|(m, _)| !m.is_expired())
+        .filter(|(m, _)| !m.is_expired() && !deleting_snapshot.contains(&m.id()))
         .collect();
     let total_msg_count = active_msgs.len();
     let (visible_range, hidden_earlier) =
         crate::hooks::compute_chat_tail_window(total_msg_count, *visible_msg_limit.read());
-    let has_more_timeline = hidden_earlier > 0 || *dms::DM_HAS_MORE_HISTORY.read();
+    let has_more_timeline =
+        hidden_earlier > 0 || *dms::DM_HAS_MORE_HISTORY.read() || deferred_wrap_count > 0;
     let my_pubkey = auth_store::get_pubkey().unwrap_or_default();
+    let call_peers = parse_call_peer_pubkeys(&pubkey_for_display, &my_pubkey);
+    let call_peers_voice = call_peers.clone();
+    let call_peers_video = call_peers.clone();
+    let calls_enabled_setting = settings_store::SETTINGS.read().calls.calls_enabled;
+    let call_in_progress = *nostrblue_core::lifecycle::CALL_OVERLAY_ACTIVE.read();
+    let toast_voice_call = toast;
+    let toast_video_call = toast;
+
+    // In-conversation decrypted search hits + active highlighted target.
+    let search_is_open = *in_convo_search_open.read();
+    let search_query_now = in_convo_search_query.read().clone();
+    let search_hits: Vec<dms::DmMessageSearchHit> =
+        if search_is_open && !search_query_now.trim().is_empty() {
+            let owned_slice: Vec<(dms::ConversationMessage, dms::DecryptedMessageBody)> =
+                active_msgs.iter().map(|entry| (*entry).clone()).collect();
+            dms::search_conversation_messages(&pubkey_for_display, &owned_slice, &search_query_now)
+        } else {
+            Vec::new()
+        };
+    let search_hit_ids: Vec<EventId> = search_hits
+        .iter()
+        .filter_map(|h| h.message_id)
+        .collect();
+    let matched_msg_ids: HashSet<EventId> = search_hit_ids.iter().copied().collect();
+    let clamped_match_idx = if search_hit_ids.is_empty() {
+        0
+    } else {
+        (*active_search_match_idx.read()).min(search_hit_ids.len() - 1)
+    };
+    let focused_match_id: Option<EventId> = if search_is_open && !search_hit_ids.is_empty() {
+        Some(search_hit_ids[clamped_match_idx])
+    } else {
+        *active_highlight_msg_id.read()
+    };
+    let active_msg_ids_for_jump: Vec<EventId> = active_msgs.iter().map(|(m, _)| m.id()).collect();
+    let search_hit_ids_prev = search_hit_ids.clone();
+    let search_hit_ids_next = search_hit_ids.clone();
+    let search_hit_ids_key = search_hit_ids.clone();
+    let active_ids_prev = active_msg_ids_for_jump.clone();
+    let active_ids_next = active_msg_ids_for_jump.clone();
+    let active_ids_key = active_msg_ids_for_jump.clone();
+    let active_ids_input = active_msg_ids_for_jump;
+    let pk_for_search_input = pubkey_for_display.clone();
 
     let msg_lookup: HashMap<EventId, String> = active_msgs
         .iter()
-        .map(|(m, c)| (m.id(), c.clone()))
+        .map(|(m, body)| {
+            let text = body
+                .as_plaintext()
+                .unwrap_or("Unable to decrypt message")
+                .to_string();
+            (m.id(), text)
+        })
         .collect();
 
     // Pre-compute the subject active right before the visible slice so verified
@@ -375,6 +523,98 @@ pub(super) fn ConversationView(
 
                 // Right thread controls
                 div { class: "flex items-center gap-1 shrink-0",
+                    if !call_peers.is_empty() {
+                        button {
+                            r#type: "button",
+                            aria_label: "Start voice call",
+                            title: if calls_enabled_setting {
+                                "Start voice call (NIP-AC)"
+                            } else {
+                                "Voice call (enable WebRTC calls in Settings → Messages)"
+                            },
+                            disabled: call_in_progress,
+                            class: "p-2 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition disabled:opacity-45 cursor-pointer",
+                            onclick: move |_| {
+                                let t = toast_voice_call;
+                                if !settings_store::SETTINGS.peek().calls.calls_enabled {
+                                    t.info(
+                                        "WebRTC calls are off".to_string(),
+                                        ToastOptions::new()
+                                            .description("Enable Audio & Video Calls in Settings → Messages & Protocols (/settings/messages).")
+                                            .duration(Duration::from_secs(5)),
+                                    );
+                                    return;
+                                }
+                                let peers = call_peers_voice.clone();
+                                spawn(async move {
+                                    if let Err(err) = call_store::start_call(peers, CallType::Voice).await {
+                                        t.error(
+                                            "Couldn't start voice call".to_string(),
+                                            ToastOptions::new()
+                                                .description(err)
+                                                .duration(Duration::from_secs(4)),
+                                        );
+                                    }
+                                });
+                            },
+                            PhoneCallIcon { class: "w-4 h-4".to_string() }
+                        }
+                        button {
+                            r#type: "button",
+                            aria_label: "Start video call",
+                            title: if calls_enabled_setting {
+                                "Start video call (NIP-AC)"
+                            } else {
+                                "Video call (enable WebRTC calls in Settings → Messages)"
+                            },
+                            disabled: call_in_progress,
+                            class: "p-2 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition disabled:opacity-45 cursor-pointer",
+                            onclick: move |_| {
+                                let t = toast_video_call;
+                                if !settings_store::SETTINGS.peek().calls.calls_enabled {
+                                    t.info(
+                                        "WebRTC calls are off".to_string(),
+                                        ToastOptions::new()
+                                            .description("Enable Audio & Video Calls in Settings → Messages & Protocols (/settings/messages).")
+                                            .duration(Duration::from_secs(5)),
+                                    );
+                                    return;
+                                }
+                                let peers = call_peers_video.clone();
+                                spawn(async move {
+                                    if let Err(err) = call_store::start_call(peers, CallType::Video).await {
+                                        t.error(
+                                            "Couldn't start video call".to_string(),
+                                            ToastOptions::new()
+                                                .description(err)
+                                                .duration(Duration::from_secs(4)),
+                                        );
+                                    }
+                                });
+                            },
+                            VideoIcon { class: "w-4 h-4".to_string() }
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        aria_label: "Search in conversation",
+                        title: "Search messages in this conversation",
+                        class: if search_is_open {
+                            "p-2 rounded-full bg-accent text-foreground transition cursor-pointer"
+                        } else {
+                            "p-2 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer"
+                        },
+                        onclick: move |_| {
+                            let next = !*in_convo_search_open.peek();
+                            in_convo_search_open.set(next);
+                            if !next {
+                                in_convo_search_query.set(String::new());
+                                active_search_match_idx.set(0);
+                                active_highlight_msg_id.set(None);
+                            }
+                        },
+                        SearchIcon { class: "w-4 h-4".to_string() }
+                    }
                     if !is_group
                         && peer_profile
                             .as_ref()
@@ -510,6 +750,162 @@ pub(super) fn ConversationView(
                 }
             }
 
+            // In-conversation decrypted message search bar
+            if search_is_open {
+                div { class: "shrink-0 px-3 sm:px-4 py-2 border-b border-border/70 bg-card/80 flex items-center gap-2",
+                    div { class: "relative flex-1 min-w-0 flex items-center",
+                        SearchIcon { class: "w-3.5 h-3.5 text-muted-foreground absolute left-2.5 pointer-events-none".to_string() }
+                        input {
+                            r#type: "text",
+                            aria_label: "Search messages in conversation",
+                            placeholder: "Search in conversation…",
+                            value: "{in_convo_search_query}",
+                            class: "w-full pl-8 pr-3 py-1.5 text-xs sm:text-sm rounded-full border border-border bg-background text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500/40",
+                            oninput: move |evt| {
+                                let val = evt.value();
+                                in_convo_search_query.set(val.clone());
+                                if val.trim().is_empty() {
+                                    active_search_match_idx.set(0);
+                                    return;
+                                }
+                                let deleting_now = deleting_ids.peek().clone();
+                                let candidate_msgs: Vec<(dms::ConversationMessage, dms::DecryptedMessageBody)> =
+                                    partner_messages
+                                        .peek()
+                                        .iter()
+                                        .filter(|(m, _)| !m.is_expired() && !deleting_now.contains(&m.id()))
+                                        .cloned()
+                                        .collect();
+                                let hits = dms::search_conversation_messages(
+                                    &pk_for_search_input,
+                                    &candidate_msgs,
+                                    &val,
+                                );
+                                if let Some(last_hit) = hits.last()
+                                    && let Some(target_id) = last_hit.message_id
+                                {
+                                    let newest_idx = hits.len().saturating_sub(1);
+                                    active_search_match_idx.set(newest_idx);
+                                    if let Some(pos) = active_ids_input.iter().position(|id| *id == target_id) {
+                                        let needed = active_ids_input.len().saturating_sub(pos).max(80);
+                                        let cur_limit = *visible_msg_limit.peek();
+                                        if cur_limit < needed {
+                                            visible_msg_limit.set(needed);
+                                        }
+                                    }
+                                    pending_scroll_target.set(Some(format!("dm-msg-{}", target_id.to_hex())));
+                                } else {
+                                    active_search_match_idx.set(0);
+                                }
+                            },
+                            onkeydown: move |evt| {
+                                if evt.key() == Key::Escape {
+                                    in_convo_search_open.set(false);
+                                    in_convo_search_query.set(String::new());
+                                    active_search_match_idx.set(0);
+                                    active_highlight_msg_id.set(None);
+                                } else if evt.key() == Key::Enter && !search_hit_ids_key.is_empty() {
+                                    evt.prevent_default();
+                                    let len = search_hit_ids_key.len();
+                                    let cur = (*active_search_match_idx.peek()).min(len - 1);
+                                    let next_idx = if evt.modifiers().shift() {
+                                        if cur == 0 { len - 1 } else { cur - 1 }
+                                    } else {
+                                        (cur + 1) % len
+                                    };
+                                    active_search_match_idx.set(next_idx);
+                                    let target_id = search_hit_ids_key[next_idx];
+                                    if let Some(pos) = active_ids_key.iter().position(|id| *id == target_id) {
+                                        let needed = active_ids_key.len().saturating_sub(pos).max(80);
+                                        let cur_limit = *visible_msg_limit.peek();
+                                        if cur_limit < needed {
+                                            visible_msg_limit.set(needed);
+                                        }
+                                    }
+                                    pending_scroll_target.set(Some(format!("dm-msg-{}", target_id.to_hex())));
+                                }
+                            },
+                        }
+                    }
+                    if !search_query_now.trim().is_empty() {
+                        span { class: "text-[11px] font-medium text-muted-foreground tabular-nums shrink-0",
+                            if search_hit_ids.is_empty() {
+                                "0 matches"
+                            } else {
+                                "{clamped_match_idx + 1} / {search_hit_ids.len()}"
+                            }
+                        }
+                    }
+                    div { class: "flex items-center gap-0.5 shrink-0",
+                        button {
+                            r#type: "button",
+                            aria_label: "Previous match",
+                            title: "Previous match",
+                            disabled: search_hit_ids.is_empty(),
+                            class: "p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent disabled:opacity-40 transition cursor-pointer",
+                            onclick: move |_| {
+                                if search_hit_ids_prev.is_empty() {
+                                    return;
+                                }
+                                let len = search_hit_ids_prev.len();
+                                let cur = (*active_search_match_idx.peek()).min(len - 1);
+                                let prev_idx = if cur == 0 { len - 1 } else { cur - 1 };
+                                active_search_match_idx.set(prev_idx);
+                                let target_id = search_hit_ids_prev[prev_idx];
+                                if let Some(pos) = active_ids_prev.iter().position(|id| *id == target_id) {
+                                    let needed = active_ids_prev.len().saturating_sub(pos).max(80);
+                                    let cur_limit = *visible_msg_limit.peek();
+                                    if cur_limit < needed {
+                                        visible_msg_limit.set(needed);
+                                    }
+                                }
+                                pending_scroll_target.set(Some(format!("dm-msg-{}", target_id.to_hex())));
+                            },
+                            ChevronUpIcon { class: "w-4 h-4".to_string() }
+                        }
+                        button {
+                            r#type: "button",
+                            aria_label: "Next match",
+                            title: "Next match",
+                            disabled: search_hit_ids.is_empty(),
+                            class: "p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent disabled:opacity-40 transition cursor-pointer",
+                            onclick: move |_| {
+                                if search_hit_ids_next.is_empty() {
+                                    return;
+                                }
+                                let len = search_hit_ids_next.len();
+                                let cur = (*active_search_match_idx.peek()).min(len - 1);
+                                let next_idx = (cur + 1) % len;
+                                active_search_match_idx.set(next_idx);
+                                let target_id = search_hit_ids_next[next_idx];
+                                if let Some(pos) = active_ids_next.iter().position(|id| *id == target_id) {
+                                    let needed = active_ids_next.len().saturating_sub(pos).max(80);
+                                    let cur_limit = *visible_msg_limit.peek();
+                                    if cur_limit < needed {
+                                        visible_msg_limit.set(needed);
+                                    }
+                                }
+                                pending_scroll_target.set(Some(format!("dm-msg-{}", target_id.to_hex())));
+                            },
+                            ChevronDownIcon { class: "w-4 h-4".to_string() }
+                        }
+                        button {
+                            r#type: "button",
+                            aria_label: "Close search",
+                            title: "Close search",
+                            class: "p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
+                            onclick: move |_| {
+                                in_convo_search_open.set(false);
+                                in_convo_search_query.set(String::new());
+                                active_search_match_idx.set(0);
+                                active_highlight_msg_id.set(None);
+                            },
+                            XIcon { class: "w-4 h-4".to_string() }
+                        }
+                    }
+                }
+            }
+
             // Message Request triage strip
             if is_request {
                 div { class: "shrink-0 px-4 py-2.5 bg-blue-500/8 border-b border-blue-500/20 flex flex-wrap items-center justify-between gap-2 text-xs",
@@ -577,6 +973,41 @@ pub(super) fn ConversationView(
                 }
             }
 
+            // Deferred remote-signer wraps banner (`A#3`): lets NIP-07/46/55 users
+            // decrypt older wraps in bounded batches on demand.
+            if deferred_wrap_count > 0 {
+                div { class: "shrink-0 px-4 py-2 bg-muted/60 border-b border-border/60 text-xs flex items-center justify-between gap-2",
+                    div { class: "flex items-center gap-2 text-muted-foreground min-w-0",
+                        LockIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                        span { class: "truncate",
+                            "{deferred_wrap_count} encrypted message(s) queued to avoid signer prompt storms."
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        disabled: *unwrapping_deferred.read(),
+                        class: "shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-border bg-card hover:bg-accent text-foreground font-medium transition cursor-pointer disabled:opacity-50",
+                        onclick: move |_| {
+                            if *unwrapping_deferred.peek() {
+                                return;
+                            }
+                            unwrapping_deferred.set(true);
+                            spawn(async move {
+                                let _ = dms::unwrap_deferred_wraps_batch(25).await;
+                                unwrapping_deferred.set(false);
+                            });
+                        },
+                        if *unwrapping_deferred.read() {
+                            SpinnerIcon { class: "w-3 h-3 animate-spin".to_string() }
+                            span { "Decrypting…" }
+                        } else {
+                            RefreshIcon { class: "w-3 h-3".to_string() }
+                            span { "Decrypt next batch" }
+                        }
+                    }
+                }
+            }
+
             // Shared bottom-anchored ChatTimeline with date dividers & floating Jump-to-latest
             ChatTimeline {
                 container_id,
@@ -603,7 +1034,7 @@ pub(super) fn ConversationView(
                     let mut prev_subject = initial_subject;
 
                     rsx! {
-                        for (msg, content) in slice.iter().copied() {
+                        for (msg, body) in slice.iter().copied() {
                             {
                                 let ts_secs = msg.created_at().as_secs();
                                 let day_bucket = ts_secs / 86_400;
@@ -619,16 +1050,20 @@ pub(super) fn ConversationView(
                                 let msg_id = msg.id();
                                 let msg_dom_id = format!("dm-msg-{}", msg_id.to_hex());
 
-                                let is_subject_notice = is_verified_subject_change_notice(
-                                    msg,
-                                    content,
-                                    prev_subject.as_deref(),
-                                );
+                                let plaintext_opt = body.as_plaintext();
+                                let is_subject_notice = plaintext_opt.is_some_and(|text| {
+                                    is_verified_subject_change_notice(
+                                        msg,
+                                        text,
+                                        prev_subject.as_deref(),
+                                    )
+                                });
                                 if let Some(subj) = subject_tag_value(msg) {
                                     prev_subject = Some(subj);
                                 }
 
                                 if is_subject_notice {
+                                    let notice_text = plaintext_opt.unwrap_or_default();
                                     let actor_name = profiles::get_cached_profile_tracked(&sender_hex)
                                         .map(|p| p.get_display_name())
                                         .unwrap_or_else(|| format_npub_short(&sender_hex));
@@ -641,7 +1076,7 @@ pub(super) fn ConversationView(
                                                 id: "{msg_dom_id}",
                                                 class: "flex justify-center py-1.5",
                                                 span { class: "px-3 py-1 rounded-full bg-muted/60 border border-border/50 text-[11px] text-muted-foreground",
-                                                    "{actor_name}: {content}"
+                                                    "{actor_name}: {notice_text}"
                                                 }
                                             }
                                         }
@@ -679,15 +1114,17 @@ pub(super) fn ConversationView(
                                     let reply_in_loaded = reply_target_id
                                         .is_some_and(|id| msg_lookup.contains_key(&id));
                                     let convo_key_for_react = pubkey_for_display.clone();
-                                    let reactions_for_msg: Vec<(String, String)> = convo_snapshot
+                                    let convo_key_for_unreact = pubkey_for_display.clone();
+                                    let convo_key_for_retry_decrypt = pubkey_for_display.clone();
+                                    let my_pubkey_for_react = my_pubkey.clone();
+                                    let msg_for_retry_decrypt = msg.clone();
+                                    let reactions_for_msg: Vec<dms::DmReaction> = convo_snapshot
                                         .as_ref()
                                         .and_then(|c| c.reactions.get(&msg_id))
-                                        .map(|list| {
-                                            list.iter()
-                                                .map(|(pk, e)| (pk.to_hex(), e.clone()))
-                                                .collect()
-                                        })
+                                        .cloned()
                                         .unwrap_or_default();
+                                    let is_search_match = matched_msg_ids.contains(&msg_id);
+                                    let is_active_search_match = focused_match_id == Some(msg_id);
 
                                     // Terminal delivery untracking: read settled `Sent` records via
                                     // `peek_entry` so historical bubbles never stay subscribed.
@@ -706,12 +1143,29 @@ pub(super) fn ConversationView(
                                         None
                                     };
 
-                                    let reply_snippet_src = content.clone();
-                                    let copy_src = content.clone();
+                                    let content_text = plaintext_opt.unwrap_or_default().to_string();
+                                    let decrypt_error = match body {
+                                        dms::DecryptedMessageBody::DecryptFailed {
+                                            reason,
+                                            retryable,
+                                        } => Some((reason.clone(), *retryable)),
+                                        dms::DecryptedMessageBody::Plaintext(_) => None,
+                                    };
+                                    let is_retrying_decrypt =
+                                        retrying_decrypt_ids.read().contains(&msg_id);
+                                    let reply_snippet_src = if content_text.is_empty() {
+                                        "Encrypted message".to_string()
+                                    } else {
+                                        content_text.clone()
+                                    };
+                                    let copy_src = content_text.clone();
+                                    let delete_snippet_src = reply_snippet_src.clone();
                                     let sender_for_zap = sender_hex.clone();
                                     let sender_for_report = sender_hex.clone();
                                     let msg_hex_for_report = msg_id.to_hex();
                                     let toast_copy = toast;
+                                    let toast_react = toast;
+                                    let toast_unreact = toast;
 
                                     rsx! {
                                         div { key: "{msg_id}",
@@ -723,7 +1177,7 @@ pub(super) fn ConversationView(
                                                 class: "nb-virtual-item",
                                                 crate::components::CardErrorBoundary {
                                                     MessageBubble {
-                                                        content: content.clone(),
+                                                        content: content_text,
                                                         is_mine,
                                                         is_group,
                                                         grouped_with_prev,
@@ -737,6 +1191,33 @@ pub(super) fn ConversationView(
                                                         reply_to_preview,
                                                         reactions: reactions_for_msg,
                                                         delivery: delivery_rec.clone(),
+                                                        decrypt_error,
+                                                        retrying_decrypt: is_retrying_decrypt,
+                                                        is_search_match,
+                                                        is_active_search_match,
+                                                        deleting: false,
+                                                        on_retry_decrypt: move |_| {
+                                                            let pk = convo_key_for_retry_decrypt.clone();
+                                                            let retry_msg = msg_for_retry_decrypt.clone();
+                                                            if retrying_decrypt_ids.peek().contains(&msg_id) {
+                                                                return;
+                                                            }
+                                                            retrying_decrypt_ids.write().insert(msg_id);
+                                                            spawn(async move {
+                                                                let next_body = match dms::retry_decrypt_dm(&retry_msg).await {
+                                                                    Ok(plain) => dms::DecryptedMessageBody::Plaintext(plain),
+                                                                    Err(err) => {
+                                                                        let retryable = dms::is_decrypt_error_retryable(&retry_msg, &err);
+                                                                        dms::DecryptedMessageBody::DecryptFailed {
+                                                                            reason: err.to_string(),
+                                                                            retryable,
+                                                                        }
+                                                                    }
+                                                                };
+                                                                dms::upsert_decrypted_body(pk, retry_msg, next_body);
+                                                                retrying_decrypt_ids.write().remove(&msg_id);
+                                                            });
+                                                        },
                                                         on_jump_to_reply: move |_| {
                                                             if let Some(target_id) = reply_target_id {
                                                                 let el_id = format!("dm-msg-{}", target_id.to_hex());
@@ -781,6 +1262,10 @@ pub(super) fn ConversationView(
                                                                 author_pubkey: sender_for_report.clone(),
                                                             });
                                                         },
+                                                        on_delete: move |_| {
+                                                            let snippet: String = delete_snippet_src.chars().take(100).collect();
+                                                            delete_confirm_target.set(Some((msg_id, snippet)));
+                                                        },
                                                         on_inspect_delivery: move |_| {
                                                             if let Some(ref rec) = delivery_rec {
                                                                 delivery_modal_record.set(Some(rec.clone()));
@@ -793,11 +1278,89 @@ pub(super) fn ConversationView(
                                                                 }
                                                             });
                                                         },
-                                                        on_react: move |emoji: String| {
+                                                        on_react: move |sel: EmojiSelection| {
                                                             let ck = convo_key_for_react.clone();
+                                                            let t = toast_react;
+                                                            let my_pk = my_pubkey_for_react.clone();
+                                                            let (emoji_text, custom_opt) = match sel {
+                                                                EmojiSelection::Native { emoji } => (emoji, None),
+                                                                EmojiSelection::Custom { shortcode, url, .. } => {
+                                                                    (format!(":{shortcode}:"), Some((shortcode, url)))
+                                                                }
+                                                            };
+                                                            let norm_clicked = dms::normalize_dm_reaction_emoji(&emoji_text);
+                                                            let existing_own_rx = dms::CONVERSATIONS
+                                                                .resolve()
+                                                                .peek_entry(&ck)
+                                                                .and_then(|c| c.reactions.get(&msg_id).cloned())
+                                                                .and_then(|list| {
+                                                                    list.into_iter().find(|r| {
+                                                                        r.sender.to_hex().eq_ignore_ascii_case(&my_pk)
+                                                                            && dms::normalize_dm_reaction_emoji(&r.emoji) == norm_clicked
+                                                                    })
+                                                                })
+                                                                .map(|r| r.rumor_id);
                                                             spawn(async move {
-                                                                if let Err(e) = dms::send_dm_reaction(ck, msg_id, emoji).await {
-                                                                    log::warn!("Failed to send private DM reaction: {}", e);
+                                                                if let Some(rx_id) = existing_own_rx {
+                                                                    if let Err(e) = dms::unreact_dm_message(ck, msg_id, rx_id).await {
+                                                                        log::warn!("Failed to remove private DM reaction: {}", e);
+                                                                        send_feedback.set(Some((false, format!("Remove reaction failed: {e}"))));
+                                                                        t.error(
+                                                                            "Failed to remove reaction".to_string(),
+                                                                            ToastOptions::new()
+                                                                                .description(e)
+                                                                                .duration(Duration::from_secs(4)),
+                                                                        );
+                                                                    }
+                                                                } else {
+                                                                    let react_res = if custom_opt.is_some() {
+                                                                        dms::send_dm_reaction_with_custom_emoji(
+                                                                            ck,
+                                                                            msg_id,
+                                                                            emoji_text,
+                                                                            custom_opt,
+                                                                        )
+                                                                        .await
+                                                                    } else {
+                                                                        dms::send_dm_reaction(
+                                                                            ck,
+                                                                            msg_id,
+                                                                            emoji_text,
+                                                                        )
+                                                                        .await
+                                                                    };
+                                                                    if let Err(e) = react_res {
+                                                                        log::warn!("Failed to send private DM reaction: {}", e);
+                                                                        send_feedback.set(Some((false, format!("Reaction failed: {e}"))));
+                                                                        t.error(
+                                                                            "Reaction failed".to_string(),
+                                                                            ToastOptions::new()
+                                                                                .description(e)
+                                                                                .duration(Duration::from_secs(4)),
+                                                                        );
+                                                                    }
+                                                                }
+                                                            });
+                                                        },
+                                                        on_unreact: move |reaction_rumor_id: EventId| {
+                                                            let ck = convo_key_for_unreact.clone();
+                                                            let t = toast_unreact;
+                                                            spawn(async move {
+                                                                if let Err(e) = dms::unreact_dm_message(
+                                                                    ck,
+                                                                    msg_id,
+                                                                    reaction_rumor_id,
+                                                                )
+                                                                .await
+                                                                {
+                                                                    log::warn!("Failed to remove private DM reaction: {}", e);
+                                                                    send_feedback.set(Some((false, format!("Remove reaction failed: {e}"))));
+                                                                    t.error(
+                                                                        "Failed to remove reaction".to_string(),
+                                                                        ToastOptions::new()
+                                                                            .description(e)
+                                                                            .duration(Duration::from_secs(4)),
+                                                                    );
                                                                 }
                                                             });
                                                         },
@@ -857,6 +1420,53 @@ pub(super) fn ConversationView(
                 }
             }
 
+            if let Some((del_msg_id, del_preview)) = delete_confirm_target.read().clone() {
+                {
+                    let ck_del = pubkey_for_display.clone();
+                    let toast_del = toast;
+                    rsx! {
+                        DeleteDmConfirmModal {
+                            preview: del_preview,
+                            on_cancel: move |_| delete_confirm_target.set(None),
+                            on_confirm: move |_| {
+                                delete_confirm_target.set(None);
+                                if deleting_ids.peek().contains(&del_msg_id) {
+                                    return;
+                                }
+                                deleting_ids.write().insert(del_msg_id);
+                                if reply_to.peek().as_ref().is_some_and(|(rid, _)| *rid == del_msg_id) {
+                                    reply_to.set(None);
+                                }
+                                let ck = ck_del.clone();
+                                let t = toast_del;
+                                spawn(async move {
+                                    match dms::delete_dm_message(ck, del_msg_id).await {
+                                        Ok(()) => {
+                                            deleting_ids.write().remove(&del_msg_id);
+                                            t.success(
+                                                "Message deleted".to_string(),
+                                                ToastOptions::new().duration(Duration::from_secs(2)),
+                                            );
+                                        }
+                                        Err(e) => {
+                                            deleting_ids.write().remove(&del_msg_id);
+                                            log::warn!("Private DM delete failed: {}", e);
+                                            send_feedback.set(Some((false, format!("Delete failed: {e}"))));
+                                            t.error(
+                                                "Failed to delete message".to_string(),
+                                                ToastOptions::new()
+                                                    .description(e)
+                                                    .duration(Duration::from_secs(4)),
+                                            );
+                                        }
+                                    }
+                                });
+                            },
+                        }
+                    }
+                }
+            }
+
             if let Some(zt) = zap_target.read().clone() {
                 ZapModal {
                     recipient_pubkey: zt.pubkey,
@@ -864,7 +1474,50 @@ pub(super) fn ConversationView(
                     lud16: zt.lud16,
                     lud06: zt.lud06,
                     event_id: None,
+                    initial_visibility: Some(crate::utils::nips::dip03::ZapVisibility::NonZap),
                     on_close: move |_| zap_target.set(None),
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn DeleteDmConfirmModal(
+    preview: String,
+    on_confirm: EventHandler<()>,
+    on_cancel: EventHandler<()>,
+) -> Element {
+    let open = use_signal(|| true);
+    rsx! {
+        Modal {
+            open,
+            title: Some("Delete encrypted message?".to_string()),
+            size: Some(ModalSize::Sm),
+            on_close: move |_| on_cancel.call(()),
+            div { class: "p-4 space-y-4",
+                p { class: "text-xs text-muted-foreground leading-relaxed",
+                    "This sends a private NIP-09 deletion request wrapped to every participant's inbox relays to remove the message across your devices and theirs."
+                }
+                if !preview.trim().is_empty() {
+                    div { class: "p-2.5 rounded-xl bg-muted/60 border border-border text-xs text-foreground break-words line-clamp-3",
+                        "\"{preview}\""
+                    }
+                }
+                div { class: "flex items-center justify-end gap-2 pt-1",
+                    button {
+                        r#type: "button",
+                        class: "px-3.5 py-1.5 rounded-full border border-border bg-card hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer",
+                        onclick: move |_| on_cancel.call(()),
+                        "Cancel"
+                    }
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-destructive text-white hover:bg-destructive/90 text-xs font-semibold transition cursor-pointer",
+                        onclick: move |_| on_confirm.call(()),
+                        TrashIcon { class: "w-3.5 h-3.5".to_string() }
+                        "Delete"
+                    }
                 }
             }
         }
@@ -893,13 +1546,88 @@ fn DmComposer(
     let mut cw_enabled = use_signal(|| false);
     let mut cw_reason = use_signal(String::new);
     let feedback_version = use_stale_guard();
+    let draft_save_guard = use_stale_guard();
+    let mut cloud_draft_note = use_signal(|| Option::<&'static str>::None);
+    let mut last_cloud_saved = use_signal(HashMap::<String, String>::new);
 
     let pk_for_draft_load = pubkey.clone();
     use_effect(use_reactive(&pk_for_draft_load, move |pk| {
+        draft_save_guard.bump();
+        cloud_draft_note.set(None);
         message_input.set(dms::get_dm_draft_peek(&pk));
         cw_enabled.set(false);
         cw_reason.set(String::new());
     }));
+
+    // If NIP-37 cloud draft hydration finishes after this composer mounted and
+    // the input is still blank, populate it seamlessly without overwriting typing.
+    let synced_draft_for_room = dms::get_dm_draft_tracked(&pubkey);
+    use_effect(use_reactive(&synced_draft_for_room, move |hydrated| {
+        if message_input.peek().trim().is_empty() && !hydrated.trim().is_empty() {
+            message_input.set(hydrated);
+        }
+    }));
+
+    let subject_for_cloud_draft = subject.clone();
+    let schedule_cloud_draft_save = move |convo_key: String, next_text: String| {
+        let mut cloud_draft_note = cloud_draft_note;
+        let mut last_cloud_saved = last_cloud_saved;
+        let stamp = draft_save_guard.bump();
+        let session_gen = auth_store::session_generation();
+        let active_reply = reply_to.peek().as_ref().map(|(id, _)| *id);
+        let active_subject = subject_for_cloud_draft.clone();
+        spawn(async move {
+            crate::platform::timer::sleep_ms(1800).await;
+            if draft_save_guard.is_stale(stamp)
+                || !auth_store::session_current(session_gen)
+                || !*crate::stores::nostr_client::HAS_SIGNER.peek()
+            {
+                return;
+            }
+            if next_text.trim().is_empty() {
+                let had_cloud = dms::has_synced_cloud_dm_draft(&convo_key)
+                    || last_cloud_saved.peek().contains_key(&convo_key);
+                if had_cloud {
+                    let _ = dms::delete_cloud_dm_draft(&convo_key).await;
+                    last_cloud_saved.write().remove(&convo_key);
+                    if !draft_save_guard.is_stale(stamp) {
+                        cloud_draft_note.set(None);
+                    }
+                }
+                return;
+            }
+            if last_cloud_saved.peek().get(&convo_key).map(String::as_str)
+                == Some(next_text.as_str())
+            {
+                return;
+            }
+            cloud_draft_note.set(Some("Saving encrypted draft…"));
+            match dms::save_cloud_dm_draft(
+                &convo_key,
+                &next_text,
+                active_reply,
+                active_subject.as_deref(),
+            )
+            .await
+            {
+                Ok(()) => {
+                    if !draft_save_guard.is_stale(stamp)
+                        && auth_store::session_current(session_gen)
+                    {
+                        last_cloud_saved.write().insert(convo_key, next_text);
+                        cloud_draft_note.set(Some("Draft encrypted (NIP-37)"));
+                    }
+                }
+                Err(e) => {
+                    log::debug!("NIP-37 DM cloud draft save skipped: {e}");
+                    if !draft_save_guard.is_stale(stamp) {
+                        cloud_draft_note.set(None);
+                    }
+                }
+            }
+        });
+    };
+    let schedule_cloud_draft_for_emoji = schedule_cloud_draft_save.clone();
 
     let pubkey_for_send = pubkey.clone();
     let pubkey_for_input = pubkey.clone();
@@ -956,6 +1684,9 @@ fn DmComposer(
                         if let Some(cb) = preview_cb {
                             cb.call((recipient.clone(), preview));
                         }
+                        if let Some(warn) = dms::take_last_send_warning() {
+                            send_feedback.set(Some((true, warn)));
+                        }
                     }
                     Err(e) => {
                         sending.set(false);
@@ -995,15 +1726,31 @@ fn DmComposer(
                             send_feedback.set(None);
                         }
                     } else {
+                        draft_save_guard.bump();
                         message_input.set(String::new());
                         dms::set_dm_draft(&recipient, String::new());
+                        cloud_draft_note.set(None);
+                        let removed_local_cloud =
+                            last_cloud_saved.write().remove(&recipient).is_some();
+                        let had_cloud =
+                            dms::has_synced_cloud_dm_draft(&recipient) || removed_local_cloud;
+                        if had_cloud {
+                            let clear_key = recipient.clone();
+                            spawn(async move {
+                                if let Err(e) = dms::delete_cloud_dm_draft(&clear_key).await {
+                                    log::debug!("Failed to clear NIP-37 DM draft after send: {e}");
+                                }
+                            });
+                        }
                         reply_to.set(None);
                         cw_enabled.set(false);
                         cw_reason.set(String::new());
                         if let Some(cb) = preview_cb {
                             cb.call((recipient_for_preview, content_for_preview));
                         }
-                        if result.has_failures() {
+                        if let Some(warn) = dms::take_last_send_warning() {
+                            send_feedback.set(Some((true, warn)));
+                        } else if result.has_failures() {
                             let current_version = feedback_version.bump();
                             send_feedback.set(Some((
                                 true,
@@ -1073,6 +1820,9 @@ fn DmComposer(
                                 cw_reason.set(String::new());
                                 if let Some(cb) = preview_cb {
                                     cb.call((ck, preview));
+                                }
+                                if let Some(warn) = dms::take_last_send_warning() {
+                                    send_feedback.set(Some((true, warn)));
                                 }
                             }
                             Err(e) => {
@@ -1164,6 +1914,9 @@ fn DmComposer(
                                     cw_reason.set(String::new());
                                     if let Some(cb) = preview_cb {
                                         cb.call((ck, preview));
+                                    }
+                                    if let Some(warn) = dms::take_last_send_warning() {
+                                        send_feedback.set(Some((true, warn)));
                                     }
                                 }
                                 Err(e) => send_feedback.set(Some((false, e))),
@@ -1387,7 +2140,8 @@ fn DmComposer(
                             let inserted = sel.insertion_text();
                             let next = format!("{}{}", message_input.peek(), inserted);
                             message_input.set(next.clone());
-                            dms::set_dm_draft(&pubkey_for_emoji, next);
+                            dms::set_dm_draft(&pubkey_for_emoji, next.clone());
+                            schedule_cloud_draft_for_emoji(pubkey_for_emoji.clone(), next);
                         },
                     }
                 }
@@ -1406,7 +2160,8 @@ fn DmComposer(
                     oninput: move |evt| {
                         let val = evt.value();
                         message_input.set(val.clone());
-                        dms::set_dm_draft(&pubkey_for_draft_save, val);
+                        dms::set_dm_draft(&pubkey_for_draft_save, val.clone());
+                        schedule_cloud_draft_save(pubkey_for_draft_save.clone(), val);
                     },
                     onkeydown: move |evt| {
                         if evt.key() == Key::Enter && !evt.modifiers().shift() {
@@ -1427,6 +2182,12 @@ fn DmComposer(
                     } else {
                         SendIcon { class: "w-4 h-4".to_string() }
                     }
+                }
+            }
+            if let Some(note) = *cloud_draft_note.read() {
+                div { class: "px-4 pb-1.5 flex items-center justify-end gap-1 text-[10px] text-muted-foreground",
+                    LockIcon { class: "w-2.5 h-2.5 shrink-0".to_string() }
+                    span { "{note}" }
                 }
             }
         }

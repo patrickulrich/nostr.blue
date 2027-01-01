@@ -7,7 +7,7 @@
 
 use dioxus::prelude::*;
 use nostrblue_protocol::wallet_uri::{classify_universal_input, UniversalWalletInput};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::components::icons::{QrCodeIcon, ShieldIcon};
 use crate::components::modal::ModalSize;
@@ -22,6 +22,16 @@ pub fn UniversalWalletQrModal(
     let mut manual_input = use_signal(String::new);
     let mut error_msg = use_signal(|| Option::<String>::None);
 
+    // Zeroize any pasted/scanned secret (e.g. BCH WIF or NWC URI) whenever the
+    // modal closes — `UniversalWalletQrModal` stays mounted inside `WalletHub`,
+    // so `use_drop` alone does not run on dismissal.
+    use_effect(move || {
+        if !*open.read() {
+            manual_input.write().zeroize();
+            error_msg.set(None);
+        }
+    });
+
     // Zeroize any pasted/scanned raw WIF string when this modal unmounts.
     dioxus::core::use_drop(move || {
         if let Ok(mut guard) = manual_input.try_write() {
@@ -29,8 +39,15 @@ pub fn UniversalWalletQrModal(
         }
     });
 
+    let on_modal_close = use_callback(move |()| {
+        manual_input.write().zeroize();
+        error_msg.set(None);
+        on_close.call(());
+    });
+
     let mut handle_raw = move |raw: String| {
-        let trimmed = raw.trim().to_string();
+        let raw_secret = Zeroizing::new(raw);
+        let trimmed = Zeroizing::new(raw_secret.trim().to_string());
         if trimmed.is_empty() {
             error_msg.set(Some("Enter or scan a payment code first.".to_string()));
             return;
@@ -56,7 +73,7 @@ pub fn UniversalWalletQrModal(
             open,
             title: Some("Universal Wallet Scanner".to_string()),
             size: Some(ModalSize::Md),
-            on_close: Some(on_close),
+            on_close: Some(on_modal_close),
             div { class: "p-4 sm:p-5 space-y-4",
                 p { class: "text-xs text-muted-foreground leading-relaxed",
                     "Scan a QR code (including animated Cashu UR) or paste any Lightning, CLINK, NWC, Cashu, Bitcoin, Bitcoin Cash, or Scruple payment string."

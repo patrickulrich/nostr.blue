@@ -17,9 +17,10 @@ use std::collections::HashSet;
 /// Uses the sync state to fetch only new events since the last sync.
 /// On first run or after reset, fetches all events.
 pub async fn fetch_history() -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
     let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
     let client = nostr_client::NOSTR_CLIENT
-        .read()
+        .peek()
         .as_ref()
         .ok_or("Client not initialized")?
         .clone();
@@ -27,6 +28,9 @@ pub async fn fetch_history() -> Result<(), String> {
     let sync_state = if *crate::stores::cashu_cdk_bridge::WALLET_ENGINE_READY.peek() {
         match super::engine_client::load_extra_json::<SyncState>("sync_state").await {
             Ok(Some(state)) => {
+                if !auth_store::session_current(session_gen) {
+                    return Ok(());
+                }
                 *SYNC_STATE.write() = Some(state.clone());
                 Some(state)
             }
@@ -39,6 +43,9 @@ pub async fn fetch_history() -> Result<(), String> {
     } else {
         SYNC_STATE.peek().clone()
     };
+    if !auth_store::session_current(session_gen) {
+        return Ok(());
+    }
     let last_sync_ts = sync_state
         .as_ref()
         .map(|s| s.last_history_sync)
@@ -54,6 +61,9 @@ pub async fn fetch_history() -> Result<(), String> {
         log::info!("Fetching transaction history (full sync)");
     }
     nostr_client::ensure_relays_ready(&client).await;
+    if !auth_store::session_current(session_gen) {
+        return Ok(());
+    }
     let filter = if is_incremental {
         Filter::new()
             .author(pubkey)
@@ -72,11 +82,17 @@ pub async fn fetch_history() -> Result<(), String> {
     .await
     {
         Ok(events) => {
+            if !auth_store::session_current(session_gen) {
+                return Ok(());
+            }
             let signer = crate::stores::signer::get_signer()
                 .ok_or("No signer available")?
                 .as_nostr_signer();
             let mut history = Vec::new();
             for event in events {
+                if !auth_store::session_current(session_gen) {
+                    return Ok(());
+                }
                 let decrypted = match super::internal::nip44_decrypt_cached(
                     signer.clone(),
                     event.id,
@@ -85,7 +101,12 @@ pub async fn fetch_history() -> Result<(), String> {
                 )
                 .await
                 {
-                    Ok(d) => d,
+                    Ok(d) => {
+                        if !auth_store::session_current(session_gen) {
+                            return Ok(());
+                        }
+                        d
+                    }
                     Err(e) => {
                         log::error!(
                             "Failed to decrypt history event {}: {}",
@@ -190,6 +211,9 @@ pub async fn fetch_history() -> Result<(), String> {
                     }
                 }
             }
+            if !auth_store::session_current(session_gen) {
+                return Ok(());
+            }
             if is_incremental {
                 let new_history_count = history.len();
                 let existing_history = WALLET_HISTORY.resolve().data().peek().clone();
@@ -231,8 +255,12 @@ pub async fn fetch_history() -> Result<(), String> {
                     .map(|s| s.known_token_event_ids.clone())
                     .unwrap_or_default(),
             };
+            if !auth_store::session_current(session_gen) {
+                return Ok(());
+            }
             *SYNC_STATE.write() = Some(new_sync_state.clone());
             if *crate::stores::cashu_cdk_bridge::WALLET_ENGINE_READY.peek()
+                && auth_store::session_current(session_gen)
                 && let Err(e) =
                     super::engine_client::save_extra_json("sync_state", &new_sync_state).await
             {

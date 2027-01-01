@@ -251,7 +251,9 @@ pub fn AddressViewer(address: String) -> Element {
                             SpinnerIcon { class: "w-6 h-6 animate-spin".to_string() }
                         }
                         h2 { class: "text-lg font-semibold", "Loading..." }
-                        p { class: "text-muted-foreground text-xs font-mono break-all max-w-md", "{address}" }
+                        if let Some(safe_addr) = displayable_address_for_status(&address) {
+                            p { class: "text-muted-foreground text-xs font-mono break-all max-w-md", "{safe_addr}" }
+                        }
                     }
                 }
             }
@@ -269,8 +271,10 @@ pub fn AddressViewer(address: String) -> Element {
                             }
                             h2 { class: "text-2xl font-bold", "Not Found" }
                             p { class: "text-muted-foreground text-sm", "{msg}" }
-                            div { class: "p-3 bg-muted rounded-xl",
-                                p { class: "text-xs font-mono break-all", "{address}" }
+                            if let Some(safe_addr) = displayable_address_for_status(&address) {
+                                div { class: "p-3 bg-muted rounded-xl",
+                                    p { class: "text-xs font-mono break-all", "{safe_addr}" }
+                                }
                             }
                             if attempt > 0 {
                                 p { class: "text-xs text-muted-foreground", "Attempt {attempt + 1}" }
@@ -800,6 +804,24 @@ fn extract_invite_code(address: &str) -> (&str, Option<String>) {
         }
     }
     (address, None)
+}
+
+fn is_private_key_address(address: &str) -> bool {
+    let (raw_clean, _) = address.split_once('?').unwrap_or((address, ""));
+    let clean = nostrblue_protocol::deep_links::without_any_nostr_scheme(raw_clean)
+        .trim_start_matches('/');
+    let lower = clean.to_ascii_lowercase();
+    lower.starts_with("nsec")
+        || lower.starts_with("ncryptsec")
+        || nostrblue_protocol::deep_links::contains_private_key_material(address)
+}
+
+fn displayable_address_for_status(address: &str) -> Option<&str> {
+    if is_private_key_address(address) {
+        None
+    } else {
+        Some(address)
+    }
 }
 
 async fn resolve_address(address: &str) -> std::result::Result<AddressState, String> {
@@ -1780,5 +1802,34 @@ mod tests {
         assert_eq!(hints_b, vec![relay.to_string()]);
 
         assert!(try_decode_profile_address("note1invalid").is_none());
+    }
+
+    #[test]
+    fn private_key_addresses_are_redacted_from_loading_and_error_views() {
+        let keys = Keys::generate();
+        let nsec = keys.secret_key().to_bech32().unwrap();
+        let npub = keys.public_key().to_bech32().unwrap();
+
+        for secret in [
+            nsec.as_str(),
+            &nsec.to_ascii_uppercase(),
+            &format!("nostr:{nsec}"),
+            &format!("web+nostr:{nsec}?invite=abc"),
+            "ncryptsec1qqqqqqqqqqqqqqqqqqqqqq",
+            "nostr:ncryptsec1qqqqqqqqqqqqqqqqqqqqqq",
+        ] {
+            assert!(is_private_key_address(secret), "expected secret: {secret}");
+            assert_eq!(
+                displayable_address_for_status(secret),
+                None,
+                "private key must never be echoed in Loading/Error UI: {secret}"
+            );
+        }
+
+        assert_eq!(displayable_address_for_status(&npub), Some(npub.as_str()));
+        assert_eq!(
+            displayable_address_for_status("naddr1example"),
+            Some("naddr1example")
+        );
     }
 }

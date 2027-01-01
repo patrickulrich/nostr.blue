@@ -1,11 +1,13 @@
 #[cfg(feature = "code_hosting")]
 use crate::components::icons::CodeBracketIcon;
 use crate::components::icons::{
-    AlertTriangleIcon, ArrowLeftIcon, BookOpenIcon, CalendarIcon, CheckIcon, CopyIcon, CpuIcon,
-    EditIcon, ExternalLinkIcon, FlagIcon, Link2Icon, LinkIcon, ListIcon, MailIcon, PlusIcon,
-    QrCodeIcon, RefreshIcon, SearchIcon, ShieldIcon, StarFilledIcon, WavesIcon, XCircleIcon,
-    ZapIcon,
+    AlertTriangleIcon, ArrowLeftIcon, BookOpenIcon, CalendarIcon, CheckIcon, ClockIcon, CopyIcon,
+    CpuIcon, EditIcon, ExternalLinkIcon, FlagIcon, Link2Icon, LinkIcon, ListIcon, MailIcon,
+    PlusIcon, QrCodeIcon, RefreshIcon, SearchIcon, ShieldIcon, SparklesIcon, StarFilledIcon,
+    WavesIcon, XCircleIcon, ZapIcon,
 };
+use crate::components::modal::ModalSize;
+use crate::components::Modal;
 use crate::components::stories::{RingSegment, StoryRing};
 use crate::components::viewers::profile::cards::render_bio_content;
 use crate::components::viewers::profile::trust_sheet::ProfileTrustBadge;
@@ -754,6 +756,13 @@ pub(crate) fn ProfileHeader(
                 }
             }
 
+            // NIP-38 General User Status pill (+ owner Set/Edit modal)
+            ProfileGeneralStatusSection {
+                pubkey_hex: pubkey_hex.clone(),
+                is_own_profile,
+                is_authenticated,
+            }
+
             // Metadata chips (Website + Birthday — pure SVG icons, zero emojis)
             if let Some(ref metadata) = meta_opt {
                 {
@@ -1291,6 +1300,302 @@ fn ProfileAttestationsSection(pubkey_hex: String) -> Element {
                 },
                 class: "text-xs text-primary hover:underline",
                 "Attestations issued →"
+            }
+        }
+    }
+}
+
+const STATUS_EXPIRY_OPTIONS: &[(&str, Option<u64>)] = &[
+    ("Never", None),
+    ("1h", Some(3_600)),
+    ("4h", Some(14_400)),
+    ("24h", Some(86_400)),
+    ("7d", Some(604_800)),
+];
+
+#[component]
+fn ProfileGeneralStatusSection(
+    pubkey_hex: String,
+    is_own_profile: bool,
+    is_authenticated: bool,
+) -> Element {
+    let mut show_status_modal = use_signal(|| false);
+    let has_signer = *nostr_client::HAS_SIGNER.read();
+    let can_edit = is_own_profile && is_authenticated && has_signer;
+    let status_guard = crate::hooks::use_stale_guard::use_stale_guard();
+
+    let pk_for_effect = pubkey_hex.clone();
+    use_effect(use_reactive(&pk_for_effect, move |pk| {
+        let stamp = status_guard.bump();
+        spawn(async move {
+            let _ = nostrblue_core::stores::social::user_status_store::fetch_general_status(&pk)
+                .await;
+            let _ = status_guard.is_stale(stamp);
+        });
+    }));
+
+    let active_status =
+        nostrblue_core::stores::social::user_status_store::get_general_status_tracked(&pubkey_hex);
+
+    if active_status.is_none() && !can_edit {
+        return rsx! {};
+    }
+
+    rsx! {
+        div { class: "mt-2.5 flex flex-wrap items-center gap-2",
+            if let Some(ref status) = active_status {
+                {
+                    let valid_href = status.url.as_deref().and_then(
+                        nostrblue_core::stores::social::user_status_store::validate_status_https_url,
+                    );
+                    rsx! {
+                        div { class: "inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-muted/70 border border-border/70 text-xs text-foreground max-w-full",
+                            span { class: "w-2 h-2 rounded-full bg-emerald-500 shrink-0" }
+                            if let Some(ref href) = valid_href {
+                                a {
+                                    href: "{href}",
+                                    target: "_blank",
+                                    rel: "noopener noreferrer",
+                                    class: "inline-flex items-center gap-1 min-w-0 hover:text-primary transition",
+                                    span { class: "break-words", "{status.content}" }
+                                    ExternalLinkIcon { class: "w-3 h-3 text-muted-foreground shrink-0".to_string() }
+                                }
+                            } else {
+                                span { class: "break-words", "{status.content}" }
+                            }
+                            if can_edit {
+                                button {
+                                    r#type: "button",
+                                    class: "ml-1 p-0.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer shrink-0",
+                                    title: "Edit status",
+                                    aria_label: "Edit status",
+                                    onclick: move |_| show_status_modal.set(true),
+                                    EditIcon { class: "w-3 h-3".to_string() }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if can_edit {
+                button {
+                    r#type: "button",
+                    class: "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-dashed border-border hover:bg-accent text-xs font-medium text-muted-foreground hover:text-foreground transition cursor-pointer",
+                    onclick: move |_| show_status_modal.set(true),
+                    SparklesIcon { class: "w-3.5 h-3.5".to_string() }
+                    span { "Set status" }
+                }
+            }
+        }
+        if *show_status_modal.read() {
+            UserStatusModal {
+                open: show_status_modal,
+                current_status: active_status,
+                on_close: move |_| show_status_modal.set(false),
+            }
+        }
+    }
+}
+
+#[component]
+fn UserStatusModal(
+    open: Signal<bool>,
+    current_status: Option<nostrblue_core::stores::social::user_status_store::UserGeneralStatus>,
+    on_close: EventHandler<()>,
+) -> Element {
+    let has_existing = current_status.is_some();
+    let initial_text = current_status
+        .as_ref()
+        .map(|s| s.content.clone())
+        .unwrap_or_default();
+    let initial_url = current_status
+        .as_ref()
+        .and_then(|s| s.url.clone())
+        .unwrap_or_default();
+    let mut status_text = use_signal(move || initial_text);
+    let mut status_url = use_signal(move || initial_url);
+    let mut expiration_secs = use_signal(|| Option::<u64>::None);
+    let mut saving = use_signal(|| false);
+    let mut error = use_signal(|| None::<String>);
+    let toast = consume_toast();
+
+    let handle_save = move |_| {
+        if *saving.peek() {
+            return;
+        }
+        let text = status_text.peek().trim().to_string();
+        if text.is_empty() {
+            error.set(Some("Enter a status message or click Clear status.".to_string()));
+            return;
+        }
+        let raw_url = status_url.peek().trim().to_string();
+        let opt_url = if raw_url.is_empty() {
+            None
+        } else {
+            match nostrblue_core::stores::social::user_status_store::validate_status_https_url(
+                &raw_url,
+            ) {
+                Some(valid) => Some(valid),
+                None => {
+                    error.set(Some("Optional link must be a valid https:// URL.".to_string()));
+                    return;
+                }
+            }
+        };
+        let exp = *expiration_secs.peek();
+        saving.set(true);
+        error.set(None);
+        spawn(async move {
+            match nostrblue_core::stores::social::user_status_store::publish_general_status(
+                text, opt_url, exp,
+            )
+            .await
+            {
+                Ok(_) => {
+                    saving.set(false);
+                    toast.success(
+                        "Status updated".to_string(),
+                        ToastOptions::new().duration(Duration::from_secs(2)),
+                    );
+                    on_close.call(());
+                }
+                Err(err) => {
+                    error.set(Some(err));
+                    saving.set(false);
+                }
+            }
+        });
+    };
+
+    let handle_clear = move |_| {
+        if *saving.peek() {
+            return;
+        }
+        saving.set(true);
+        error.set(None);
+        spawn(async move {
+            match nostrblue_core::stores::social::user_status_store::clear_general_status().await {
+                Ok(()) => {
+                    saving.set(false);
+                    toast.success(
+                        "Status cleared".to_string(),
+                        ToastOptions::new().duration(Duration::from_secs(2)),
+                    );
+                    on_close.call(());
+                }
+                Err(err) => {
+                    error.set(Some(err));
+                    saving.set(false);
+                }
+            }
+        });
+    };
+
+    let is_saving = *saving.read();
+    let selected_exp = *expiration_secs.read();
+    let text_empty = status_text.read().trim().is_empty();
+
+    rsx! {
+        Modal {
+            open,
+            title: Some("Set Status".to_string()),
+            size: Some(ModalSize::Md),
+            on_close: move |_| {
+                if !*saving.peek() {
+                    on_close.call(());
+                }
+            },
+            div { class: "p-4 sm:p-5 space-y-4",
+                p { class: "text-xs text-muted-foreground",
+                    "Share a short NIP-38 status (kind 30315) on your profile."
+                }
+                div { class: "space-y-1.5",
+                    label { class: "block text-xs font-medium text-foreground",
+                        "Status"
+                    }
+                    input {
+                        r#type: "text",
+                        maxlength: "160",
+                        class: "w-full px-3 py-2 rounded-xl bg-background border border-border text-sm text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-primary/40",
+                        placeholder: "What are you working on or up to?",
+                        value: "{status_text}",
+                        oninput: move |evt| {
+                            status_text.set(evt.value());
+                            error.set(None);
+                        },
+                    }
+                }
+                div { class: "space-y-1.5",
+                    label { class: "block text-xs font-medium text-foreground",
+                        "Link (optional)"
+                    }
+                    input {
+                        r#type: "url",
+                        class: "w-full px-3 py-2 rounded-xl bg-background border border-border text-sm text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-primary/40",
+                        placeholder: "https://example.com",
+                        value: "{status_url}",
+                        oninput: move |evt| {
+                            status_url.set(evt.value());
+                            error.set(None);
+                        },
+                    }
+                }
+                div { class: "space-y-1.5",
+                    div { class: "flex items-center gap-1.5 text-xs font-medium text-foreground",
+                        ClockIcon { class: "w-3.5 h-3.5 text-muted-foreground".to_string() }
+                        span { "Expires after" }
+                    }
+                    div { class: "flex flex-wrap gap-1.5",
+                        for (label, secs) in STATUS_EXPIRY_OPTIONS.iter().copied() {
+                            button {
+                                key: "exp-{label}",
+                                r#type: "button",
+                                disabled: is_saving,
+                                class: if selected_exp == secs {
+                                    "px-3 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-semibold transition cursor-pointer"
+                                } else {
+                                    "px-3 py-1.5 rounded-lg border border-border bg-background hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer"
+                                },
+                                onclick: move |_| expiration_secs.set(secs),
+                                "{label}"
+                            }
+                        }
+                    }
+                }
+                if let Some(ref err) = *error.read() {
+                    div { class: "p-3 rounded-xl bg-destructive/10 border border-destructive/25 text-destructive text-xs flex items-center gap-2",
+                        AlertTriangleIcon { class: "w-4 h-4 shrink-0".to_string() }
+                        span { "{err}" }
+                    }
+                }
+                div { class: "flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border",
+                    if has_existing {
+                        button {
+                            r#type: "button",
+                            disabled: is_saving,
+                            class: "px-3 py-2 rounded-lg border border-destructive/30 text-destructive hover:bg-destructive/10 text-xs font-semibold transition disabled:opacity-50 cursor-pointer",
+                            onclick: handle_clear,
+                            "Clear status"
+                        }
+                    } else {
+                        div {}
+                    }
+                    div { class: "flex items-center gap-2",
+                        button {
+                            r#type: "button",
+                            disabled: is_saving,
+                            class: "px-3.5 py-2 rounded-lg border border-border hover:bg-accent text-xs font-medium text-foreground transition disabled:opacity-50 cursor-pointer",
+                            onclick: move |_| on_close.call(()),
+                            "Cancel"
+                        }
+                        button {
+                            r#type: "button",
+                            disabled: is_saving || text_empty,
+                            class: "px-4 py-2 rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold transition disabled:opacity-50 cursor-pointer",
+                            onclick: handle_save,
+                            if is_saving { "Saving…" } else { "Save status" }
+                        }
+                    }
+                }
             }
         }
     }

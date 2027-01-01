@@ -20,7 +20,15 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Resolved author/hashtag/geohash/relay requirements for a [`FeedDefinition`].
+/// Resolved NIP-90 `kind:5300` DVM feed source clause.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResolvedDvmSource {
+    pub pubkey: String,
+    pub d_tag: Option<String>,
+    pub relays: Vec<String>,
+}
+
+/// Resolved author/hashtag/geohash/relay/DVM requirements for a [`FeedDefinition`].
 #[derive(Clone, Debug, Default)]
 pub struct ResolvedFeedSources {
     pub authors: Vec<PublicKey>,
@@ -30,24 +38,26 @@ pub struct ResolvedFeedSources {
     pub hashtags: Vec<String>,
     pub geohashes: Vec<String>,
     pub explicit_relays: Vec<String>,
+    pub dvms: Vec<ResolvedDvmSource>,
     pub is_primary_following: bool,
 }
 
 /// Independent network pools to execute in parallel union for a custom feed.
 ///
-/// Author, Global, and Explicit Relay pools combine as a union, while Hashtags
+/// Author, Global, Explicit Relay, and DVM pools combine as a union, while Hashtags
 /// and Geohashes narrow every pool. Pure tag/geohash feeds (without explicit
-/// authors or relays) run on the connected READ relay (`global`) pool.
+/// authors, relays, or DVMs) run on the connected READ relay (`global`) pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlannedSourcePools {
     pub run_explicit_relays: bool,
     pub run_author_outbox: bool,
     pub run_global_read: bool,
+    pub run_dvm: bool,
 }
 
 impl PlannedSourcePools {
     pub fn is_empty(&self) -> bool {
-        !self.run_explicit_relays && !self.run_author_outbox && !self.run_global_read
+        !self.run_explicit_relays && !self.run_author_outbox && !self.run_global_read && !self.run_dvm
     }
 }
 
@@ -55,13 +65,15 @@ impl PlannedSourcePools {
 pub fn plan_source_pools(resolved: &ResolvedFeedSources) -> PlannedSourcePools {
     let run_explicit_relays = !resolved.explicit_relays.is_empty();
     let run_author_outbox = !resolved.authors.is_empty();
+    let run_dvm = !resolved.dvms.is_empty();
     let has_tags = !resolved.hashtags.is_empty() || !resolved.geohashes.is_empty();
     let run_global_read = resolved.has_global_source
-        || (!run_explicit_relays && !resolved.has_author_source && has_tags);
+        || (!run_explicit_relays && !resolved.has_author_source && !run_dvm && has_tags);
     PlannedSourcePools {
         run_explicit_relays,
         run_author_outbox,
         run_global_read,
+        run_dvm,
     }
 }
 
@@ -182,6 +194,21 @@ pub async fn resolve_feed_sources(def: &FeedDefinition) -> ResolvedFeedSources {
                 out.has_tag_source = true;
             }
             FeedSource::Relay { .. } | FeedSource::RelaySet { .. } => {}
+            FeedSource::Dvm {
+                pubkey,
+                d_tag,
+                relays,
+                ..
+            } => {
+                let trimmed = pubkey.trim();
+                if !trimmed.is_empty() {
+                    out.dvms.push(ResolvedDvmSource {
+                        pubkey: trimmed.to_string(),
+                        d_tag: d_tag.clone(),
+                        relays: relays.clone(),
+                    });
+                }
+            }
         }
     }
 
@@ -322,7 +349,7 @@ pub async fn fetch_custom_feed_page(
         Vec::new()
     };
 
-    if author_leg_filters.is_empty() && open_leg_filters.is_empty() {
+    if author_leg_filters.is_empty() && open_leg_filters.is_empty() && !pools.run_dvm {
         return Ok(CustomFeedPage::default());
     }
 
@@ -334,7 +361,9 @@ pub async fn fetch_custom_feed_page(
     let mut db_filters = Vec::with_capacity(author_leg_filters.len() + open_leg_filters.len());
     db_filters.extend(author_leg_filters.iter().cloned());
     db_filters.extend(open_leg_filters.iter().cloned());
-    if let Ok(db_events) = nostr_client::query_db_multi(db_filters).await {
+    if !db_filters.is_empty()
+        && let Ok(db_events) = nostr_client::query_db_multi(db_filters).await
+    {
         for ev in db_events {
             if seen.insert(ev.id) {
                 merged_events.push(ev);
@@ -465,8 +494,37 @@ pub async fn fetch_custom_feed_page(
         Ok(events)
     };
 
-    let (explicit_res, author_res, global_res) =
-        futures::future::join3(explicit_fut, author_fut, global_fut).await;
+    let dvm_fut = async {
+        // NIP-90 `kind:5300` returns a single ranked snapshot; skip re-running
+        // on backward pagination (`until.is_some()`) so DVM-only feeds settle cleanly.
+        if !pools.run_dvm || until.is_some() {
+            return Ok(Vec::new());
+        }
+        let mut events = Vec::new();
+        let mut last_err = None;
+        for dvm in &resolved.dvms {
+            match crate::routes::home::dvm_loader::fetch_dvm_source_events(
+                &dvm.pubkey,
+                dvm.d_tag.as_deref(),
+                &dvm.relays,
+                def.content_types,
+            )
+            .await
+            {
+                Ok(batch) => events.extend(batch),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if events.is_empty()
+            && let Some(e) = last_err
+        {
+            return Err(e);
+        }
+        Ok(events)
+    };
+
+    let (explicit_res, author_res, global_res, dvm_res) =
+        futures::future::join4(explicit_fut, author_fut, global_fut, dvm_fut).await;
 
     let mut last_err: Option<String> = None;
 
@@ -514,6 +572,20 @@ pub async fn fetch_custom_feed_page(
         }
     }
 
+    match dvm_res {
+        Ok(events) => {
+            for ev in events {
+                if seen.insert(ev.id) {
+                    merged_events.push(ev);
+                }
+            }
+        }
+        Err(e) => {
+            log::warn!("Custom feed DVM fetch error: {e}");
+            last_err = Some(e);
+        }
+    }
+
     if merged_events.is_empty()
         && let Some(e) = last_err
     {
@@ -535,7 +607,7 @@ pub async fn fetch_custom_feed_page(
         });
     }
 
-    let rules = DynamicFeedRules::from_definition(def);
+    let rules = DynamicFeedRules::from_definition_and_hashtags(def, resolved.hashtags.clone());
 
     // Hydrate NIP-18 e-tag-only reposts when reposts are enabled, enforcing
     // `DynamicFeedRules` and preserving multi-reposter bundling (`Composite`).
@@ -742,6 +814,7 @@ mod tests {
                 run_explicit_relays: true,
                 run_author_outbox: true,
                 run_global_read: false,
+                run_dvm: false,
             }
         );
 
@@ -757,6 +830,7 @@ mod tests {
                 run_explicit_relays: false,
                 run_author_outbox: false,
                 run_global_read: true,
+                run_dvm: false,
             }
         );
 
@@ -774,6 +848,28 @@ mod tests {
                 run_explicit_relays: false,
                 run_author_outbox: true,
                 run_global_read: false,
+                run_dvm: false,
+            }
+        );
+
+        // DVM + hashtag -> DVM pool ONLY, NOT global
+        let dvm_tag = ResolvedFeedSources {
+            dvms: vec![ResolvedDvmSource {
+                pubkey: pk.to_hex(),
+                d_tag: Some("trending".to_string()),
+                relays: Vec::new(),
+            }],
+            has_tag_source: true,
+            hashtags: vec!["nostr".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            plan_source_pools(&dvm_tag),
+            PlannedSourcePools {
+                run_explicit_relays: false,
+                run_author_outbox: false,
+                run_global_read: false,
+                run_dvm: true,
             }
         );
 
@@ -940,5 +1036,45 @@ mod tests {
             ids.contains(&expected_interest_id),
             "equal-timestamp replaceable 10015 must keep lowest event id per NIP-01"
         );
+    }
+
+    #[test]
+    fn custom_feed_rules_from_resolved_sources_keep_live_interest_set_hashtags() {
+        use nostr::event::{FinalizeEvent, Tag};
+
+        let def = FeedDefinition {
+            id: "live-interest".to_string(),
+            name: "Live Interest".to_string(),
+            sources: vec![
+                FeedSource::InterestSet {
+                    identifier: "dev".to_string(),
+                    name: "Dev".to_string(),
+                    hashtags: vec!["rust".to_string()],
+                },
+                FeedSource::Hashtags {
+                    tags: vec!["bitcoin".to_string()],
+                },
+            ],
+            ..Default::default()
+        };
+        let resolved = ResolvedFeedSources {
+            hashtags: vec![
+                "rust".to_string(),
+                "bitcoin".to_string(),
+                "nostr".to_string(),
+            ],
+            has_tag_source: true,
+            ..Default::default()
+        };
+
+        let keys = Keys::generate();
+        let live_ev = EventBuilder::new(Kind::TextNote, "hello #nostr")
+            .tag(Tag::hashtag("nostr"))
+            .finalize(&keys)
+            .unwrap();
+        let rules = DynamicFeedRules::from_definition_and_hashtags(&def, resolved.hashtags.clone());
+        let kept = classify_events_dynamic(vec![live_ev.clone()], &rules);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].event().id, live_ev.id);
     }
 }

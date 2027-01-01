@@ -290,7 +290,16 @@ impl MdkAccountSession {
                 // Blossom fetch on the host before calling
                 // `join_sibling_welcome_with_ratchet_tree`.
                 if let Some(rt_ref) = sw.ratchet_tree.clone() {
-                    if rt_ref.validate().is_err() || now_secs >= rt_ref.available_until {
+                    if rt_ref.validate().is_err() {
+                        if let Ok(engine) = self.engine_mut() {
+                            let _ = engine.settle_rejected_sibling_welcome(
+                                message_id,
+                                EngineError::InvalidWelcome,
+                            );
+                        }
+                        return true;
+                    }
+                    if is_ratchet_tree_deadline_expired(rt_ref.available_until, now_secs) {
                         return true;
                     }
                     let inspection = match self.engine().and_then(|e| {
@@ -352,22 +361,28 @@ impl MdkAccountSession {
                                 })
                                 .is_ok();
                         }
-                        RatchetTreeFetchInspection::AlreadyProcessed { .. }
-                        | RatchetTreeFetchInspection::Rejected(_) => return true,
+                        RatchetTreeFetchInspection::AlreadyProcessed { .. } => return true,
+                        RatchetTreeFetchInspection::Rejected(err) => {
+                            if let Ok(engine) = self.engine_mut() {
+                                let _ = engine.settle_rejected_sibling_welcome(message_id, err);
+                            }
+                            return true;
+                        }
                     }
                 }
 
                 // Inline ratchet-tree sibling Welcome.
-                match self.engine_mut().and_then(|e| {
-                    e.join_sibling_welcome(
+                let inline_join = match self.engine_mut() {
+                    Ok(engine) => engine.join_sibling_welcome(
                         message_id,
                         &sw,
                         Some(MdkTimestamp(app_ev.created_at)),
-                    )
-                    .map_err(|err| err.to_string())
-                }) {
+                    ),
+                    Err(_) => return false,
+                };
+                match inline_join {
                     Ok(SiblingWelcomeJoin::Settled(_)) => {
-                        self.drain_nested_sibling_join_events(effects);
+                        self.drain_nested_sibling_join_events(now_secs, effects);
                         true
                     }
                     Ok(SiblingWelcomeJoin::Held { group_id }) => self
@@ -380,6 +395,12 @@ impl MdkAccountSession {
                             held_group_id_hex: Some(hex::encode(group_id.as_slice())),
                         })
                         .is_ok(),
+                    Err(err) if is_permanent_welcome_rejection(&err) => {
+                        if let Ok(engine) = self.engine_mut() {
+                            let _ = engine.settle_rejected_sibling_welcome(message_id, err);
+                        }
+                        true
+                    }
                     Err(_) => self
                         .storage
                         .put_stashed_sibling_welcome(StoredStashedSiblingWelcome {
@@ -396,25 +417,44 @@ impl MdkAccountSession {
         }
     }
 
-    pub(super) fn drain_nested_sibling_join_events(&mut self, effects: &mut MarmotDrainedEffects) {
-        if let Ok(engine) = self.engine_mut() {
-            for nested in engine.drain_events() {
-                if let GroupEvent::GroupJoined {
-                    group_id,
-                    via_welcome,
-                    ..
-                } = nested
-                {
-                    let gid_hex = hex::encode(group_id.as_slice());
-                    if !effects.joined_group_ids.contains(&gid_hex) {
-                        effects.joined_group_ids.push(gid_hex);
-                    }
-                    let wid_hex = hex::encode(via_welcome.as_slice());
-                    if !effects.pending_app_event_ids.contains(&wid_hex) {
-                        effects.pending_app_event_ids.push(wid_hex);
+    pub(super) fn drain_nested_sibling_join_events(
+        &mut self,
+        now_secs: u64,
+        effects: &mut MarmotDrainedEffects,
+    ) {
+        let nested = match self.engine_mut() {
+            Ok(engine) => engine.drain_events(),
+            Err(_) => return,
+        };
+        if nested.is_empty() {
+            return;
+        }
+        let mut nested_acks: Vec<MessageId> = Vec::new();
+        let mut pq_scans: Vec<(GroupId, bool)> = Vec::new();
+        self.project_group_events(
+            nested,
+            now_secs,
+            effects,
+            &mut nested_acks,
+            &mut pq_scans,
+        );
+        let pq_changed = self
+            .storage
+            .with_transaction(|tx| -> Result<bool, StorageError> {
+                if !nested_acks.is_empty() {
+                    tx.delete_pending_application_events(&nested_acks)?;
+                }
+                let mut alerts_changed = false;
+                for (scan_gid, is_join) in &pq_scans {
+                    if self.scan_peer_pq_keys_for_group(scan_gid, *is_join, now_secs) {
+                        alerts_changed = true;
                     }
                 }
-            }
+                Ok(alerts_changed)
+            })
+            .unwrap_or(false);
+        if pq_changed {
+            effects.peer_pq_key_alerts_changed = true;
         }
     }
 
@@ -492,7 +532,19 @@ impl MdkAccountSession {
             }
 
             if let Some(rt_ref) = sw.ratchet_tree.clone() {
-                if rt_ref.validate().is_err() || now_secs >= rt_ref.available_until {
+                if rt_ref.validate().is_err() {
+                    if let Ok(engine) = self.engine_mut() {
+                        let _ = engine.settle_rejected_sibling_welcome(
+                            &carrier_id,
+                            EngineError::InvalidWelcome,
+                        );
+                    }
+                    let _ = self
+                        .storage
+                        .remove_stashed_sibling_welcome(&record.message_id_hex);
+                    continue;
+                }
+                if is_ratchet_tree_deadline_expired(rt_ref.available_until, now_secs) {
                     let _ = self
                         .storage
                         .remove_stashed_sibling_welcome(&record.message_id_hex);
@@ -533,10 +585,15 @@ impl MdkAccountSession {
                         record.held_group_id_hex = Some(hex::encode(group_id.as_slice()));
                         let _ = self.storage.put_stashed_sibling_welcome(record);
                     }
-                    Ok(
-                        RatchetTreeFetchInspection::AlreadyProcessed { .. }
-                        | RatchetTreeFetchInspection::Rejected(_),
-                    ) => {
+                    Ok(RatchetTreeFetchInspection::AlreadyProcessed { .. }) => {
+                        let _ = self
+                            .storage
+                            .remove_stashed_sibling_welcome(&record.message_id_hex);
+                    }
+                    Ok(RatchetTreeFetchInspection::Rejected(err)) => {
+                        if let Ok(engine) = self.engine_mut() {
+                            let _ = engine.settle_rejected_sibling_welcome(&carrier_id, err);
+                        }
                         let _ = self
                             .storage
                             .remove_stashed_sibling_welcome(&record.message_id_hex);
@@ -546,23 +603,32 @@ impl MdkAccountSession {
                 continue;
             }
 
-            match self.engine_mut().and_then(|e| {
-                e.join_sibling_welcome(
+            let retry_inline = match self.engine_mut() {
+                Ok(engine) => engine.join_sibling_welcome(
                     &carrier_id,
                     &sw,
                     Some(MdkTimestamp(record.created_at)),
-                )
-                .map_err(|err| err.to_string())
-            }) {
+                ),
+                Err(_) => continue,
+            };
+            match retry_inline {
                 Ok(SiblingWelcomeJoin::Settled(_)) => {
                     let _ = self
                         .storage
                         .remove_stashed_sibling_welcome(&record.message_id_hex);
-                    self.drain_nested_sibling_join_events(effects);
+                    self.drain_nested_sibling_join_events(now_secs, effects);
                 }
                 Ok(SiblingWelcomeJoin::Held { group_id }) => {
                     record.held_group_id_hex = Some(hex::encode(group_id.as_slice()));
                     let _ = self.storage.put_stashed_sibling_welcome(record);
+                }
+                Err(err) if is_permanent_welcome_rejection(&err) => {
+                    if let Ok(engine) = self.engine_mut() {
+                        let _ = engine.settle_rejected_sibling_welcome(&carrier_id, err);
+                    }
+                    let _ = self
+                        .storage
+                        .remove_stashed_sibling_welcome(&record.message_id_hex);
                 }
                 Err(_) => {}
             }
@@ -619,6 +685,39 @@ impl MdkAccountSession {
             .ratchet_tree
             .clone()
             .ok_or_else(|| "stashed SiblingWelcome missing 0xF2E1 ratchet_tree".to_string())?;
+        if rt_ref.validate().is_err() {
+            if let Ok(engine) = self.engine_mut() {
+                let _ = engine
+                    .settle_rejected_sibling_welcome(&carrier_id, EngineError::InvalidWelcome);
+            }
+            let _ = self.storage.remove_stashed_sibling_welcome(&normalized);
+            let partition_ops = self
+                .storage
+                .take_dirty_partition_ops()
+                .map_err(|e| format!("failed exporting dirty partitions: {e}"))?;
+            return Ok(MarmotMutationResult {
+                identity_pubkey_hex: self.pubkey_hex.clone(),
+                groups: None,
+                pending_welcomes: None,
+                partition_ops,
+                effects: MarmotDrainedEffects::default(),
+            });
+        }
+        let now_secs = self.effective_now_secs();
+        if is_ratchet_tree_deadline_expired(rt_ref.available_until, now_secs) {
+            let _ = self.storage.remove_stashed_sibling_welcome(&normalized);
+            let partition_ops = self
+                .storage
+                .take_dirty_partition_ops()
+                .map_err(|e| format!("failed exporting dirty partitions: {e}"))?;
+            return Ok(MarmotMutationResult {
+                identity_pubkey_hex: self.pubkey_hex.clone(),
+                groups: None,
+                pending_welcomes: None,
+                partition_ops,
+                effects: MarmotDrainedEffects::default(),
+            });
+        }
         let inspection = self
             .engine()?
             .inspect_sibling_welcome_for_ratchet_tree_fetch(
@@ -644,8 +743,24 @@ impl MdkAccountSession {
                     effects: MarmotDrainedEffects::default(),
                 });
             }
-            RatchetTreeFetchInspection::AlreadyProcessed { .. }
-            | RatchetTreeFetchInspection::Rejected(_) => {
+            RatchetTreeFetchInspection::AlreadyProcessed { .. } => {
+                let _ = self.storage.remove_stashed_sibling_welcome(&normalized);
+                let partition_ops = self
+                    .storage
+                    .take_dirty_partition_ops()
+                    .map_err(|e| format!("failed exporting dirty partitions: {e}"))?;
+                return Ok(MarmotMutationResult {
+                    identity_pubkey_hex: self.pubkey_hex.clone(),
+                    groups: None,
+                    pending_welcomes: None,
+                    partition_ops,
+                    effects: MarmotDrainedEffects::default(),
+                });
+            }
+            RatchetTreeFetchInspection::Rejected(err) => {
+                if let Ok(engine) = self.engine_mut() {
+                    let _ = engine.settle_rejected_sibling_welcome(&carrier_id, err);
+                }
                 let _ = self.storage.remove_stashed_sibling_welcome(&normalized);
                 let partition_ops = self
                     .storage
@@ -664,18 +779,64 @@ impl MdkAccountSession {
         let blob_bytes = BASE64_STANDARD
             .decode(ratchet_tree_blob_b64.as_bytes())
             .map_err(|e| format!("invalid sibling ratchet_tree_blob_b64: {e}"))?;
-        let tree_tls = decrypt_and_verify_ratchet_tree_blob(&blob_bytes, &rt_ref, &tree_key)
-            .map_err(|e| format!("sibling ratchet-tree blob verification failed: {e}"))?;
+        let tree_tls = match decrypt_and_verify_ratchet_tree_blob(&blob_bytes, &rt_ref, &tree_key) {
+            Ok(tls) => tls,
+            Err(e) => {
+                // If the downloaded bytes matched `rt_ref.blob_sha256` exactly yet
+                // failed AEAD/TLS verification, the referenced blob is permanently
+                // invalid for this carrier (Rule R4) — settle and discard.
+                if Sha256::digest(&blob_bytes).as_slice() == rt_ref.blob_sha256.as_slice() {
+                    if let Ok(engine) = self.engine_mut() {
+                        let _ = engine.settle_rejected_sibling_welcome(
+                            &carrier_id,
+                            EngineError::InvalidWelcome,
+                        );
+                    }
+                    let _ = self.storage.remove_stashed_sibling_welcome(&normalized);
+                    let partition_ops = self
+                        .storage
+                        .take_dirty_partition_ops()
+                        .map_err(|err| format!("failed exporting dirty partitions: {err}"))?;
+                    return Ok(MarmotMutationResult {
+                        identity_pubkey_hex: self.pubkey_hex.clone(),
+                        groups: None,
+                        pending_welcomes: None,
+                        partition_ops,
+                        effects: MarmotDrainedEffects::default(),
+                    });
+                }
+                return Err(format!("sibling ratchet-tree blob verification failed: {e}"));
+            }
+        };
 
-        let joined = self
-            .engine_mut()?
-            .join_sibling_welcome_with_ratchet_tree(
-                &carrier_id,
-                &sw,
-                Some(MdkTimestamp(stashed.created_at)),
-                Some(&tree_tls),
-            )
-            .map_err(|e| format!("join_sibling_welcome_with_ratchet_tree failed: {e}"))?;
+        let joined = match self.engine_mut()?.join_sibling_welcome_with_ratchet_tree(
+            &carrier_id,
+            &sw,
+            Some(MdkTimestamp(stashed.created_at)),
+            Some(&tree_tls),
+        ) {
+            Ok(j) => j,
+            Err(err) if is_permanent_welcome_rejection(&err) => {
+                if let Ok(engine) = self.engine_mut() {
+                    let _ = engine.settle_rejected_sibling_welcome(&carrier_id, err);
+                }
+                let _ = self.storage.remove_stashed_sibling_welcome(&normalized);
+                let partition_ops = self
+                    .storage
+                    .take_dirty_partition_ops()
+                    .map_err(|e| format!("failed exporting dirty partitions: {e}"))?;
+                return Ok(MarmotMutationResult {
+                    identity_pubkey_hex: self.pubkey_hex.clone(),
+                    groups: None,
+                    pending_welcomes: None,
+                    partition_ops,
+                    effects: MarmotDrainedEffects::default(),
+                });
+            }
+            Err(e) => {
+                return Err(format!("join_sibling_welcome_with_ratchet_tree failed: {e}"));
+            }
+        };
 
         match joined {
             SiblingWelcomeJoin::Held { group_id } => {
@@ -955,10 +1116,11 @@ impl MdkAccountSession {
         }
         let siblings: Vec<SiblingKeyPackage> =
             eligible.iter().map(|(_, _, s)| s.clone()).collect();
+        let forwarded = self.forwarded_invitation_for_group(&gid);
         match self.engine_mut()?.send(SendIntent::AddOwnAccountDevices {
             group_id: gid.clone(),
             siblings,
-            forwarded: ForwardedInvitation::default(),
+            forwarded,
         }) {
             Ok(send_res) => self.send_result_to_staged_commit(&gid, send_res, now_secs),
             Err(err) => {
@@ -971,6 +1133,24 @@ impl MdkAccountSession {
                     .restore_received_sibling_key_packages(restore, now_secs);
                 Err(format!("AddOwnAccountDevices failed: {err}"))
             }
+        }
+    }
+
+    /// Build [`ForwardedInvitation`] from this device's local confirmation state
+    /// for `gid`, mirroring MDK `marmot-app` so sibling devices preserve the
+    /// `pending_confirmation` privacy wall and external inviter identity (`P1-32`).
+    pub(super) fn forwarded_invitation_for_group(&self, gid: &GroupId) -> ForwardedInvitation {
+        let conf = self.storage.get_group_confirmation(gid);
+        let own_bytes = self.pubkey.to_bytes();
+        let inviter = conf
+            .welcomer_account_id_hex
+            .as_deref()
+            .and_then(|hex_str| hex::decode(hex_str).ok())
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+            .filter(|welcomer| welcomer != &own_bytes);
+        ForwardedInvitation {
+            inviter,
+            confirmed: !conf.pending_confirmation,
         }
     }
 

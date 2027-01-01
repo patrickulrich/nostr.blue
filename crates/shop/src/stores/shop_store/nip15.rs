@@ -59,6 +59,9 @@ pub async fn fetch_legacy_nip15_catalog(limit_per_kind: usize) -> Result<Nip15Le
     let mut markets_map: HashMap<String, Nip15Marketplace> = HashMap::new();
 
     for ev in events {
+        if ev.verify().is_err() {
+            continue;
+        }
         match ev.kind.as_u16() {
             KIND_STALL => {
                 if let Ok(s) = parse_stall(&ev) {
@@ -174,7 +177,7 @@ pub async fn fetch_legacy_stall_bundle(naddr_or_coord: &str) -> Result<Option<Ni
             .kind(Kind::Custom(KIND_STALL))
             .author(pubkey)
             .identifier(&d_tag)
-            .limit(1),
+            .limit(20),
         Filter::new()
             .kind(Kind::Custom(KIND_NIP15_PRODUCT))
             .author(pubkey)
@@ -198,6 +201,9 @@ pub async fn fetch_legacy_stall_bundle(naddr_or_coord: &str) -> Result<Option<Ni
     let mut auctions_map: HashMap<String, Nip15Auction> = HashMap::new();
 
     for ev in events {
+        if ev.verify().is_err() {
+            continue;
+        }
         match ev.kind.as_u16() {
             KIND_STALL => {
                 if let Ok(s) = parse_stall(&ev)
@@ -281,6 +287,11 @@ pub async fn fetch_legacy_auction_summary(
         return Ok((Vec::new(), Vec::new(), empty));
     };
 
+    let Ok(auction_author_pk) = PublicKey::from_hex(&auction.pubkey) else {
+        let empty = summarize_auction(auction, &[], &[], now_secs());
+        return Ok((Vec::new(), Vec::new(), empty));
+    };
+
     let filters = vec![
         Filter::new()
             .kind(Kind::Custom(KIND_AUCTION_BID))
@@ -288,6 +299,7 @@ pub async fn fetch_legacy_auction_summary(
             .limit(100),
         Filter::new()
             .kind(Kind::Custom(KIND_AUCTION_BID_STATUS))
+            .author(auction_author_pk)
             .event(auction_ev_id)
             .limit(100),
     ];
@@ -300,23 +312,41 @@ pub async fn fetch_legacy_auction_summary(
     .await
     .map_err(|e| format!("Failed to fetch auction bids: {e}"))?;
 
+    let mut seen_bid_ids = HashSet::new();
+    let mut seen_status_ids = HashSet::new();
     let mut bids = Vec::new();
-    let mut statuses = Vec::new();
+    let mut raw_statuses = Vec::new();
     for ev in events {
+        if ev.verify().is_err() {
+            continue;
+        }
         match ev.kind.as_u16() {
             KIND_AUCTION_BID => {
-                if let Ok(b) = parse_bid(&ev) {
+                if let Ok(b) = parse_bid(&ev)
+                    && b.auction_event_id.eq_ignore_ascii_case(&auction.event_id)
+                    && seen_bid_ids.insert(b.event_id.to_ascii_lowercase())
+                {
                     bids.push(b);
                 }
             }
             KIND_AUCTION_BID_STATUS => {
-                if let Ok(s) = parse_bid_status(&ev) {
-                    statuses.push(s);
+                if let Ok(s) = parse_bid_status(&ev)
+                    && s.merchant_pubkey.eq_ignore_ascii_case(&auction.pubkey)
+                    && s.auction_event_id
+                        .as_deref()
+                        .is_some_and(|aid| aid.eq_ignore_ascii_case(&auction.event_id))
+                    && seen_status_ids.insert(s.event_id.to_ascii_lowercase())
+                {
+                    raw_statuses.push(s);
                 }
             }
             _ => {}
         }
     }
+    let statuses: Vec<Nip15BidStatus> = raw_statuses
+        .into_iter()
+        .filter(|s| seen_bid_ids.contains(&s.bid_event_id.to_ascii_lowercase()))
+        .collect();
     bids.sort_compact_by_key(|b| std::cmp::Reverse(b.amount_sats));
     let summary = summarize_auction(auction, &bids, &statuses, now_secs());
     Ok((bids, statuses, summary))

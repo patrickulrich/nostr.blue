@@ -45,6 +45,10 @@ use crate::{DEFAULT_ELECTRUM_URL, L1_DUST_FLOOR_GRAINS, MIN_RELAY_FEE_PER_BYTE};
 
 const ONCHAIN_STORAGE_DOMAIN: &str = "onchain_state_v1";
 
+/// Maximum allowable future block timestamp drift over local wall clock (20 minutes,
+/// matching consensus `MAX_FUTURE_BLOCK_TIME` in `scruple`).
+pub const MAX_FUTURE_BLOCK_TIME: u64 = 1_200;
+
 /// Aggregated Scruple L1 wallet balance summary (in `grains`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct L1BalanceSummary {
@@ -2103,6 +2107,16 @@ where
             return Ok(None);
         }
         let confirmed = confirmations > 0;
+        if confirmed
+            && !verify_spv_merkle
+            && let Some(min_ts) = min_timestamp_secs
+            && min_ts > 0
+            && tx_ts.is_none_or(|ts| ts <= 0)
+        {
+            return Err(ScrupleError::InvalidResponse(format!(
+                "confirmed transaction {trimmed_txid} missing timestamp for replay validation"
+            )));
+        }
         let mut spv_merkle_verified = false;
         if verify_spv_merkle && confirmed {
             let height = block_height.ok_or_else(|| {
@@ -2115,6 +2129,39 @@ where
             header
                 .verify_integrity()
                 .map_err(|e| ScrupleError::InvalidResponse(format!("SPV header integrity failed: {e}")))?;
+            if header.timestamp == 0 {
+                return Err(ScrupleError::InvalidResponse(format!(
+                    "SPV header at height {height} missing block timestamp"
+                )));
+            }
+            let now_secs = self.clock.now_secs();
+            if now_secs > 0 && header.timestamp > now_secs.saturating_add(MAX_FUTURE_BLOCK_TIME) {
+                return Err(ScrupleError::InvalidResponse(format!(
+                    "SPV header at height {height} has future timestamp {} exceeding local clock {} + {}s",
+                    header.timestamp, now_secs, MAX_FUTURE_BLOCK_TIME
+                )));
+            }
+            let hdr_ts = i64::try_from(header.timestamp).map_err(|_| {
+                ScrupleError::InvalidResponse(format!(
+                    "SPV header at height {height} timestamp overflows i64"
+                ))
+            })?;
+            if let Some(ts) = tx_ts
+                && ts > 0
+                && ts != hdr_ts
+            {
+                return Err(ScrupleError::InvalidResponse(format!(
+                    "Electrum verbose timestamp ({ts}) disagrees with BLAKE3-verified block header timestamp ({hdr_ts}) for tx {trimmed_txid}"
+                )));
+            }
+            if let Some(min_ts) = min_timestamp_secs
+                && min_ts > 0
+                && hdr_ts < min_ts.saturating_sub(600)
+            {
+                return Err(ScrupleError::InvalidArgument(format!(
+                    "transaction {trimmed_txid} confirmed in block at {hdr_ts} predates order creation timestamp {min_ts} (replay rejected)"
+                )));
+            }
             if let Some(ref expected_bh) = block_hash
                 && !expected_bh.trim().is_empty()
                 && !header.hash.eq_ignore_ascii_case(expected_bh.trim())
@@ -3517,5 +3564,267 @@ mod tests {
             engine.state.multisig_vaults[0].next_change_index, prev_before_err,
             "failed post-bump proposal save must roll back next_change_index"
         );
+    }
+
+    #[tokio::test]
+    async fn p2_31_spv_payment_verification_validates_blake3_header_timestamp() {
+        use crate::onchain::tx::{BLOCK_HEADER_BYTES, BLOCK_VERSION};
+
+        fn blake3_domain_test(domain: &[u8], data: &[u8]) -> Hash32 {
+            let mut h = blake3::Hasher::new();
+            h.update(domain);
+            h.update(data);
+            *h.finalize().as_bytes()
+        }
+
+        fn build_header_json(
+            height: u64,
+            prev_hash: Hash32,
+            merkle_root: Hash32,
+            timestamp: u64,
+        ) -> (Hash32, serde_json::Value) {
+            let bits = 0x1e0f_ffffu32;
+            let nonce = 7u64;
+            let mut raw = [0u8; BLOCK_HEADER_BYTES];
+            raw[0] = BLOCK_VERSION;
+            raw[1..33].copy_from_slice(&prev_hash);
+            raw[33..65].copy_from_slice(&merkle_root);
+            raw[65..73].copy_from_slice(&timestamp.to_le_bytes());
+            raw[73..77].copy_from_slice(&bits.to_le_bytes());
+            raw[77..85].copy_from_slice(&nonce.to_le_bytes());
+            let hash = blake3_domain_test(b"scruple-header-v1", &raw);
+            let val = json!({
+                "height": height,
+                "hash": hex::encode(hash),
+                "prev_hash": hex::encode(prev_hash),
+                "merkle_root": hex::encode(merkle_root),
+                "timestamp": timestamp,
+                "target_bits": bits,
+                "nonce": nonce,
+                "hex": hex::encode(raw),
+            });
+            (hash, val)
+        }
+
+        let m = parse_mnemonic_24(GOLDEN_24W).unwrap();
+        let seed = mnemonic_to_master_seed(&m, "");
+        let (in_pk, in_sk) = generate_keypair_from_seed(derive_child_seed(&seed, 0));
+        let in_hash = address_hash_from_pubkey(&in_pk);
+        let (dst_addr, _, _, dst_hash) = derive_l1_keypair(&seed, Network::Mainnet, 1);
+
+        let utxo = Utxo {
+            txid: [0x21u8; 32],
+            output: Output {
+                addr_version: ADDR_VERSION_SQISIGN_L1,
+                addr_hash: in_hash,
+                amount: 100_000,
+            },
+            is_coinbase: false,
+        };
+        let (tx, _fee) = build_and_sign_single_sig_tx(
+            vec![SingleSigInputSpec {
+                outpoint: OutPoint {
+                    height: 10,
+                    tx_index: 1,
+                    out_index: 0,
+                },
+                utxo,
+                pubkey: in_pk,
+                secret_key: zeroize::Zeroizing::new(in_sk.to_vec()),
+            }],
+            vec![Output {
+                addr_version: ADDR_VERSION_SQISIGN_L1,
+                addr_hash: dst_hash,
+                amount: 95_000,
+            }],
+        )
+        .unwrap();
+        let txid = tx.txid();
+        let txid_hex = hex::encode(txid);
+        let raw_hex = hex::encode(tx.to_bytes());
+
+        // Single-tx dual-root Merkle commitment.
+        let leaf = blake3_domain_test(b"scruple-merkle-leaf", &txid);
+        let wt_root = [0x33u8; 32];
+        let mut combined = [0u8; 64];
+        combined[..32].copy_from_slice(&leaf);
+        combined[32..].copy_from_slice(&wt_root);
+        let merkle_root = blake3_domain_test(b"scruple-block-root-v1", &combined);
+
+        let now = 1_796_500_000u64;
+        // Scenario state: (block_header_timestamp, verbose_tx_timestamp)
+        let scenario: Arc<Mutex<(u64, Option<i64>)>> =
+            Arc::new(Mutex::new((now - 3_600, None)));
+
+        struct SpvTimestampTransport {
+            txid_hex: String,
+            raw_hex: String,
+            merkle_root: Hash32,
+            wt_root: Hash32,
+            scenario: Arc<Mutex<(u64, Option<i64>)>>,
+        }
+
+        #[async_trait(?Send)]
+        impl ScrupleTransport for SpvTimestampTransport {
+            async fn get(&self, url: &str) -> Result<HttpResponse, TransportError> {
+                if url.ends_with("/health") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: br#"{"height":105,"tip_hash":"abcd","mempool_txs":0}"#.to_vec(),
+                    });
+                }
+                Ok(HttpResponse {
+                    status: 404,
+                    body: Vec::new(),
+                })
+            }
+
+            async fn post_json(
+                &self,
+                _url: &str,
+                body_json: &str,
+            ) -> Result<HttpResponse, TransportError> {
+                let v: serde_json::Value = serde_json::from_str(body_json).unwrap();
+                let id = v["id"].as_u64().unwrap();
+                let method = v["method"].as_str().unwrap();
+                let (block_ts, vtx_ts) = *self.scenario.lock().unwrap();
+                let (parent_hash, parent_json) =
+                    build_header_json(99, [0xaa; 32], [0xbb; 32], block_ts.saturating_sub(60));
+                let (child_hash, child_json) =
+                    build_header_json(100, parent_hash, self.merkle_root, block_ts);
+                let result = match method {
+                    "server.features" => json!({
+                        "network": "mainnet",
+                        "genesis_hash": hex::encode(expected_genesis_hash(Network::Mainnet)),
+                        "coinbase_maturity": 24,
+                        "dust_floor": 5000,
+                        "min_relay_fee_per_byte": 1
+                    }),
+                    "blockchain.transaction.get" => json!({
+                        "txid": self.txid_hex,
+                        "block_hash": hex::encode(child_hash),
+                        "block_height": 100,
+                        "confirmations": 6,
+                        "double_spend_detected": false,
+                        "status": "confirmed",
+                        "timestamp": vtx_ts,
+                        "hex": self.raw_hex,
+                        "outputs": []
+                    }),
+                    "blockchain.transaction.get_merkle" => json!({
+                        "block_height": 100,
+                        "pos": 0,
+                        "tx_branch": [],
+                        "wt_root": hex::encode(self.wt_root),
+                    }),
+                    "blockchain.block.header" => {
+                        let h = v["params"][0].as_u64().unwrap();
+                        if h == 99 { parent_json } else { child_json }
+                    }
+                    _ => serde_json::Value::Null,
+                };
+                Ok(HttpResponse {
+                    status: 200,
+                    body: serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": result
+                    }))
+                    .unwrap(),
+                })
+            }
+        }
+
+        let engine = ScrupleOnChainEngine::open_from_mnemonic(
+            GOLDEN_24W,
+            Network::Mainnet,
+            "test_p2_31_spv_header_ts",
+            Some("https://electrum.scruple.money"),
+            Arc::new(SpvTimestampTransport {
+                txid_hex: txid_hex.clone(),
+                raw_hex,
+                merkle_root,
+                wt_root,
+                scenario: Arc::clone(&scenario),
+            }),
+            Arc::new(MemStorage::default()),
+            Arc::new(FixedClock(now)),
+        )
+        .await
+        .unwrap();
+
+        // 1. Old confirmed block with omitted `vtx.timestamp` MUST be rejected via header.timestamp.
+        *scenario.lock().unwrap() = (now - 3_600, None);
+        let err_omitted = engine
+            .verify_payment_detailed_strict(
+                &txid_hex,
+                &dst_addr.address,
+                95_000,
+                true,
+                Some(now as i64),
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err_omitted.to_string().contains("replay rejected"),
+            "omitted vtx.timestamp must not bypass replay check: {err_omitted}"
+        );
+
+        // 2. Old confirmed block with spoofed recent `vtx.timestamp` MUST be rejected on header mismatch.
+        *scenario.lock().unwrap() = (now - 3_600, Some(now as i64));
+        let err_spoofed = engine
+            .verify_payment_detailed_strict(
+                &txid_hex,
+                &dst_addr.address,
+                95_000,
+                true,
+                Some(now as i64),
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err_spoofed
+                .to_string()
+                .contains("disagrees with BLAKE3-verified block header timestamp"),
+            "spoofed vtx.timestamp must fail cross-check: {err_spoofed}"
+        );
+
+        // 3. Wildly future header timestamp (> now + MAX_FUTURE_BLOCK_TIME) MUST be rejected.
+        *scenario.lock().unwrap() = (now + MAX_FUTURE_BLOCK_TIME + 60, None);
+        let err_future = engine
+            .verify_payment_detailed_strict(
+                &txid_hex,
+                &dst_addr.address,
+                95_000,
+                true,
+                Some(now as i64),
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err_future.to_string().contains("future timestamp"),
+            "future header timestamp must be rejected: {err_future}"
+        );
+
+        // 4. Valid current BLAKE3-verified header timestamp with matching vtx.timestamp succeeds.
+        *scenario.lock().unwrap() = (now, Some(now as i64));
+        let ok = engine
+            .verify_payment_detailed_strict(
+                &txid_hex,
+                &dst_addr.address,
+                95_000,
+                true,
+                Some(now as i64),
+                &[],
+            )
+            .await
+            .unwrap()
+            .expect("valid SPV payment should verify");
+        assert!(ok.spv_merkle_verified);
+        assert!(ok.confirmed);
+        assert_eq!(ok.paid_grains, 95_000);
     }
 }

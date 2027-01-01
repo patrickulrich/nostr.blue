@@ -25,8 +25,9 @@ use dioxus::prelude::*;
 use nostr::prelude::{EventBuilder, Kind, Tag, ToBech32};
 use nostrblue_protocol::nip52::KIND_CALENDAR_RSVP;
 use nostrblue_protocol::nip99_commerce::{
-    is_assignment_product_suitable_full, EventAssignmentInventory, EventAuthReductionState,
-    EventFulfillmentMethod, EventMarketAuthState, EventMarketOrganizerFee, EventMarketStatus,
+    is_assignment_product_suitable_for_handoff, is_valid_fee_lightning_address,
+    EventAssignmentInventory, EventAuthReductionState, EventFulfillmentMethod,
+    EventMarketAuthState, EventMarketOrganizerFee, EventMarketRoster, EventMarketStatus,
     EventPickupHandoffMode, EventRosterMerchant,
 };
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
@@ -115,6 +116,54 @@ fn format_fee_summary(fee: &EventMarketOrganizerFee, now: u64) -> String {
     summary
 }
 
+/// Compute the fail-closed Add-to-Cart block reason for an Event Market product (`P1-40`).
+/// Active organizer fees with a valid Lightning address are UNLOCKED for split-fee checkout,
+/// while malformed, expired, future-dated, or missing-address fee terms remain blocked fail-closed.
+#[allow(clippy::too_many_arguments)]
+fn compute_event_add_block_reason(
+    roster: &EventMarketRoster,
+    now: u64,
+    occ_active: bool,
+    fulfillment_mode_str: &str,
+    is_org_handoff: bool,
+    organizer_has_dm_inbox: bool,
+    stock_exhausted: bool,
+) -> Option<&'static str> {
+    if roster.organizer_fee_malformed {
+        return Some("Fee metadata invalid");
+    }
+    if roster.created_at > now {
+        return Some("Roster timestamp in future");
+    }
+    if let Some(ref fee) = roster.organizer_fee
+        && fee.is_active()
+    {
+        if fee.is_expired_at(now) {
+            return Some("Event fee expired");
+        }
+        if fee
+            .lightning_address
+            .as_deref()
+            .is_none_or(|a| !is_valid_fee_lightning_address(a))
+        {
+            return Some("Organizer fee address missing");
+        }
+    }
+    if roster.status != EventMarketStatus::Open {
+        return Some("Market closed");
+    }
+    if !occ_active {
+        return Some("Occurrence ended");
+    }
+    if fulfillment_mode_str == "pickup" && is_org_handoff && !organizer_has_dm_inbox {
+        return Some("Organizer inbox unavailable");
+    }
+    if stock_exhausted {
+        return Some("Event stock limit reached");
+    }
+    None
+}
+
 #[component]
 pub fn ShopEventDetail(naddr: String) -> Element {
     let toast = consume_toast();
@@ -127,6 +176,13 @@ pub fn ShopEventDetail(naddr: String) -> Element {
     let mut rsvp_status = use_signal(|| Option::<String>::None);
     let mut rsvp_busy = use_signal(|| false);
     let mut auth_busy_pk = use_signal(|| Option::<String>::None);
+    let mut fee_editor_open = use_signal(|| false);
+    let mut fee_edit_enabled = use_signal(|| false);
+    let mut fee_edit_bps = use_signal(|| "250".to_string());
+    let mut fee_edit_min_sats = use_signal(|| "500".to_string());
+    let mut fee_edit_address = use_signal(String::new);
+    let mut fee_edit_expiry_days = use_signal(String::new);
+    let mut fee_edit_busy = use_signal(|| false);
     let mut assign_panel_open = use_signal(|| false);
     let mut assigning_coord = use_signal(|| Option::<String>::None);
     let mut tracked_qty_by_coord = use_signal(HashMap::<String, String>::new);
@@ -315,12 +371,23 @@ pub fn ShopEventDetail(naddr: String) -> Element {
                         // or fall back to whole-storefront listings when assignments are missing).
                         let market_open = b.roster.status == EventMarketStatus::Open;
                         let occ_active = active_occ.as_ref().is_some_and(|o| o.end_secs > now);
+                        let roster_in_future = b.roster.created_at > now;
                         let fee_malformed = b.roster.organizer_fee_malformed;
                         let fee_active_effective = b
                             .roster
                             .organizer_fee
                             .as_ref()
                             .is_some_and(|f| f.is_effective_at(now));
+                        let fee_missing_addr = b
+                            .roster
+                            .organizer_fee
+                            .as_ref()
+                            .is_some_and(|f| {
+                                f.is_active()
+                                    && f.lightning_address
+                                        .as_deref()
+                                        .is_none_or(|a| !is_valid_fee_lightning_address(a))
+                            });
                         let fee_expired = b
                             .roster
                             .organizer_fee
@@ -360,7 +427,10 @@ pub fn ShopEventDetail(naddr: String) -> Element {
                                                 && x.product_type == ProductType::Variable
                                         })
                                     });
-                                is_assignment_product_suitable_full(
+                                let vendor_handoff = roster_meta_by_pk
+                                    .get(&p.pubkey.to_ascii_lowercase())
+                                    .map(|m| m.handoff_mode);
+                                is_assignment_product_suitable_for_handoff(
                                     p.product_type.as_str(),
                                     p.format.is_digital(),
                                     p.listing_status(),
@@ -370,6 +440,7 @@ pub fn ShopEventDetail(naddr: String) -> Element {
                                     asg.inventory,
                                     &asg.fulfillment_methods,
                                     asg.stock_pool.as_ref(),
+                                    vendor_handoff,
                                 )
                                 .is_ok()
                             })
@@ -541,13 +612,21 @@ pub fn ShopEventDetail(naddr: String) -> Element {
                                         div { class: "rounded-xl border border-destructive/40 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive",
                                             "This Event Market declares a malformed organizer fee tag. Direct cart checkout is blocked fail-closed until the organizer publishes valid fee terms."
                                         }
+                                    } else if roster_in_future {
+                                        div { class: "rounded-xl border border-destructive/40 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive",
+                                            "This Event Market roster has a future created_at timestamp. Checkout is blocked fail-closed until the roster timestamp is current."
+                                        }
                                     } else if fee_expired {
                                         div { class: "rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-700 dark:text-amber-300",
                                             "This Event Market's organizer fee terms have expired. Direct cart checkout is paused until the organizer renews or disables the fee on the roster."
                                         }
+                                    } else if fee_missing_addr {
+                                        div { class: "rounded-xl border border-destructive/40 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive",
+                                            "This Event Market declares an active organizer fee without a valid Lightning address. Checkout is blocked fail-closed until the organizer configures a payout address."
+                                        }
                                     } else if fee_active_effective {
                                         div { class: "rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-700 dark:text-amber-300",
-                                            "This Event Market requires an organizer fee (max(ceil(subtotal × bps / 10,000), min sats)). Direct merchant-only cart checkout is disabled so organizer fees are never bypassed."
+                                            "An organizer fee applies to this Event Market (max(ceil(subtotal × bps / 10,000), min sats)) and will be settled automatically during split-fee checkout."
                                         }
                                     }
                                     if has_organizer_handoff_vendor && !b.organizer_has_dm_inbox {
@@ -685,6 +764,178 @@ pub fn ShopEventDetail(naddr: String) -> Element {
                                             }
                                         }
                                     }
+
+                                    // Organizer Fee Terms Editor (update / renew / disable active fee on v2 30409)
+                                    {
+                                        let b_for_fee_toggle = b.clone();
+                                        let b_for_fee_save = b.clone();
+                                        rsx! {
+                                            div { class: "pt-3 border-t border-amber-500/20 space-y-2.5",
+                                                div { class: "flex flex-wrap items-center justify-between gap-2",
+                                                    div {
+                                                        h3 { class: "text-xs font-bold text-foreground", "Organizer Fee Terms (v2 Kind 30409)" }
+                                                        p { class: "text-[11px] text-muted-foreground", "Update, renew, or disable the organizer fee on a new roster revision." }
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "px-3 py-1.5 rounded-lg text-xs font-semibold border border-border bg-card hover:bg-accent cursor-pointer",
+                                                        onclick: move |_| {
+                                                            let opening = !*fee_editor_open.peek();
+                                                            if opening {
+                                                                if let Some(ref f) = b_for_fee_toggle.roster.organizer_fee {
+                                                                    fee_edit_enabled.set(f.is_active());
+                                                                    fee_edit_bps.set(f.fee_bps.unwrap_or(250).to_string());
+                                                                    fee_edit_min_sats.set(f.min_fee_sats.unwrap_or(500).to_string());
+                                                                    fee_edit_address.set(f.lightning_address.clone().unwrap_or_default());
+                                                                    let rem_days = f.expires_at
+                                                                        .filter(|&exp| exp > now)
+                                                                        .map(|exp| ((exp - now).div_ceil(86_400)).to_string())
+                                                                        .unwrap_or_default();
+                                                                    fee_edit_expiry_days.set(rem_days);
+                                                                } else {
+                                                                    fee_edit_enabled.set(false);
+                                                                    fee_edit_bps.set("250".to_string());
+                                                                    fee_edit_min_sats.set("500".to_string());
+                                                                    fee_edit_address.set(String::new());
+                                                                    fee_edit_expiry_days.set(String::new());
+                                                                }
+                                                            }
+                                                            fee_editor_open.set(opening);
+                                                        },
+                                                        if *fee_editor_open.read() { "Close Fee Editor" } else { "Edit Fee Terms" }
+                                                    }
+                                                }
+                                                if *fee_editor_open.read() {
+                                                    div { class: "p-3 rounded-xl bg-background border border-border/70 space-y-2.5 text-xs",
+                                                        label { class: "inline-flex items-center gap-2 font-medium text-foreground cursor-pointer",
+                                                            input {
+                                                                r#type: "checkbox",
+                                                                checked: *fee_edit_enabled.read(),
+                                                                onchange: move |e| fee_edit_enabled.set(e.checked()),
+                                                            }
+                                                            "Enable organizer split fee"
+                                                        }
+                                                        if *fee_edit_enabled.read() {
+                                                            div { class: "grid grid-cols-1 sm:grid-cols-2 gap-2",
+                                                                div { class: "space-y-1",
+                                                                    label { class: "text-[11px] text-muted-foreground", "Fee (basis points, 250 = 2.5%)" }
+                                                                    input {
+                                                                        r#type: "number",
+                                                                        min: "0",
+                                                                        max: "10000",
+                                                                        class: "w-full px-2.5 py-1.5 rounded-lg border border-border bg-card text-xs text-foreground",
+                                                                        value: "{fee_edit_bps}",
+                                                                        oninput: move |e| fee_edit_bps.set(e.value()),
+                                                                    }
+                                                                }
+                                                                div { class: "space-y-1",
+                                                                    label { class: "text-[11px] text-muted-foreground", "Minimum fee (sats)" }
+                                                                    input {
+                                                                        r#type: "number",
+                                                                        min: "0",
+                                                                        class: "w-full px-2.5 py-1.5 rounded-lg border border-border bg-card text-xs text-foreground",
+                                                                        value: "{fee_edit_min_sats}",
+                                                                        oninput: move |e| fee_edit_min_sats.set(e.value()),
+                                                                    }
+                                                                }
+                                                                div { class: "space-y-1",
+                                                                    label { class: "text-[11px] text-muted-foreground", "Organizer Lightning address" }
+                                                                    input {
+                                                                        r#type: "text",
+                                                                        placeholder: "host@example.com",
+                                                                        class: "w-full px-2.5 py-1.5 rounded-lg border border-border bg-card text-xs text-foreground",
+                                                                        value: "{fee_edit_address}",
+                                                                        oninput: move |e| fee_edit_address.set(e.value()),
+                                                                    }
+                                                                }
+                                                                div { class: "space-y-1",
+                                                                    label { class: "text-[11px] text-muted-foreground", "Expires in days (blank = no expiry)" }
+                                                                    input {
+                                                                        r#type: "number",
+                                                                        min: "1",
+                                                                        placeholder: "Optional",
+                                                                        class: "w-full px-2.5 py-1.5 rounded-lg border border-border bg-card text-xs text-foreground",
+                                                                        value: "{fee_edit_expiry_days}",
+                                                                        oninput: move |e| fee_edit_expiry_days.set(e.value()),
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        div { class: "flex justify-end",
+                                                            button {
+                                                                r#type: "button",
+                                                                disabled: *fee_edit_busy.read(),
+                                                                class: "px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
+                                                                onclick: move |_| {
+                                                                    let enabled = *fee_edit_enabled.peek();
+                                                                    let bps_raw = fee_edit_bps.peek().trim().to_string();
+                                                                    let min_raw = fee_edit_min_sats.peek().trim().to_string();
+                                                                    let addr_raw = fee_edit_address.peek().trim().to_string();
+                                                                    let exp_raw = fee_edit_expiry_days.peek().trim().to_string();
+                                                                    let next_fee = if !enabled {
+                                                                        Some(EventMarketOrganizerFee {
+                                                                            state: "disabled".to_string(),
+                                                                            fee_bps: None,
+                                                                            min_fee_sats: None,
+                                                                            lightning_address: None,
+                                                                            expires_at: None,
+                                                                        })
+                                                                    } else {
+                                                                        let Ok(bps) = bps_raw.parse::<u32>() else {
+                                                                            toast.error("Invalid fee basis points".to_string(), ToastOptions::new().duration(Duration::from_secs(3)));
+                                                                            return;
+                                                                        };
+                                                                        let Ok(min_sats) = min_raw.parse::<u64>() else {
+                                                                            toast.error("Invalid minimum fee sats".to_string(), ToastOptions::new().duration(Duration::from_secs(3)));
+                                                                            return;
+                                                                        };
+                                                                        let expires_at = if exp_raw.is_empty() {
+                                                                            None
+                                                                        } else {
+                                                                            match exp_raw.parse::<u64>().ok().filter(|&d| d > 0) {
+                                                                                Some(days) => Some(crate::platform::timestamp::now_secs().saturating_add(days.saturating_mul(86_400))),
+                                                                                None => {
+                                                                                    toast.error("Expiry days must be a positive integer".to_string(), ToastOptions::new().duration(Duration::from_secs(3)));
+                                                                                    return;
+                                                                                }
+                                                                            }
+                                                                        };
+                                                                        Some(EventMarketOrganizerFee {
+                                                                            state: "active".to_string(),
+                                                                            fee_bps: Some(bps),
+                                                                            min_fee_sats: Some(min_sats),
+                                                                            lightning_address: (!addr_raw.is_empty()).then_some(addr_raw),
+                                                                            expires_at,
+                                                                        })
+                                                                    };
+                                                                    let b_call = b_for_fee_save.clone();
+                                                                    let t = toast;
+                                                                    fee_edit_busy.set(true);
+                                                                    spawn(async move {
+                                                                        match shop_store::publish_event_market_fee_update(&b_call, next_fee).await {
+                                                                            Ok(()) => {
+                                                                                t.success(
+                                                                                    "Published updated Event Market fee terms".to_string(),
+                                                                                    ToastOptions::new().duration(Duration::from_secs(2)),
+                                                                                );
+                                                                                fee_editor_open.set(false);
+                                                                                reload_guard.bump();
+                                                                            }
+                                                                            Err(e) => {
+                                                                                t.error(e, ToastOptions::new().duration(Duration::from_secs(4)));
+                                                                            }
+                                                                        }
+                                                                        fee_edit_busy.set(false);
+                                                                    });
+                                                                },
+                                                                if *fee_edit_busy.read() { "Publishing..." } else { "Save Fee Terms" }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
 
@@ -812,7 +1063,10 @@ pub fn ShopEventDetail(naddr: String) -> Element {
                                                                                 && x.product_type == ProductType::Variable
                                                                         })
                                                                     });
-                                                                let suitability = is_assignment_product_suitable_full(
+                                                                let my_handoff = roster_meta_by_pk
+                                                                    .get(&me_pk.to_ascii_lowercase())
+                                                                    .map(|m| m.handoff_mode);
+                                                                let suitability = is_assignment_product_suitable_for_handoff(
                                                                     mp.product_type.as_str(),
                                                                     mp.format.is_digital(),
                                                                     mp.listing_status(),
@@ -821,7 +1075,8 @@ pub fn ShopEventDetail(naddr: String) -> Element {
                                                                     parent_is_var,
                                                                     inv,
                                                                     &prod_methods,
-                                                                    None,
+                                                                    existing_asg.and_then(|a| a.stock_pool.as_ref()),
+                                                                    my_handoff,
                                                                 );
                                                                 let show_qty_input = !assigned
                                                                     && mp.stock.is_some_and(|s| s > 0)
@@ -1009,7 +1264,7 @@ pub fn ShopEventDetail(naddr: String) -> Element {
                                                 a.stock_pool
                                                     .as_ref()
                                                     .filter(|sp| sp.state.eq_ignore_ascii_case("active"))
-                                                    .map(|sp| sp.quantity)
+                                                    .map(|sp| sp.quantity.saturating_sub(sp.imported_quantity))
                                             });
                                             let effective_limit = [prod.stock, tracked_cap, pool_cap]
                                                 .into_iter()
@@ -1064,26 +1319,15 @@ pub fn ShopEventDetail(naddr: String) -> Element {
                                                 meta.map(|m| handoff_badge(m.handoff_mode).0)
                                                     .unwrap_or("Event Pickup")
                                             };
-                                            let add_block_reason: Option<&'static str> = if fee_malformed {
-                                                Some("Fee metadata invalid")
-                                            } else if fee_expired {
-                                                Some("Event fee expired")
-                                            } else if fee_active_effective {
-                                                Some("Split-fee checkout required")
-                                            } else if !market_open {
-                                                Some("Market closed")
-                                            } else if !occ_active {
-                                                Some("Occurrence ended")
-                                            } else if fulfillment_mode_str == "pickup"
-                                                && is_org_handoff
-                                                && !b.organizer_has_dm_inbox
-                                            {
-                                                Some("Organizer inbox unavailable")
-                                            } else if stock_exhausted {
-                                                Some("Event stock limit reached")
-                                            } else {
-                                                None
-                                            };
+                                            let add_block_reason = compute_event_add_block_reason(
+                                                &b.roster,
+                                                now,
+                                                occ_active,
+                                                fulfillment_mode_str,
+                                                is_org_handoff,
+                                                b.organizer_has_dm_inbox,
+                                                stock_exhausted,
+                                            );
                                             let add_btn_label = if is_digital {
                                                 "Add Digital Item"
                                             } else if fulfillment_mode_str == "shipping" {
@@ -1210,4 +1454,79 @@ async fn publish_event_rsvp(
     .await
     .map_err(|e| format!("Failed to publish RSVP: {e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_roster(fee: Option<EventMarketOrganizerFee>) -> EventMarketRoster {
+        EventMarketRoster {
+            event_id: "1".repeat(64),
+            d_tag: "fair".into(),
+            coordinate: format!("30409:{}:fair", "a".repeat(64)),
+            naddr: String::new(),
+            organizer_pubkey: "a".repeat(64),
+            schedule_coordinate: Some(format!("31923:{}:sched", "a".repeat(64))),
+            status: EventMarketStatus::Open,
+            title: "Fair".into(),
+            summary: None,
+            description: None,
+            banner: None,
+            location: None,
+            geohash: None,
+            pickup_instructions: None,
+            merchant_pubkeys: Vec::new(),
+            merchants: Vec::new(),
+            tags: Vec::new(),
+            protocol_version: 2,
+            prev_event_id: None,
+            organizer_fee: fee,
+            organizer_fee_malformed: false,
+            created_at: 1_700_000_000,
+        }
+    }
+
+    #[test]
+    fn event_add_to_cart_unlocks_valid_active_fee_and_blocks_missing_address_or_future_roster() {
+        let now = 1_750_000_000;
+        let valid_fee = EventMarketOrganizerFee {
+            state: "active".into(),
+            fee_bps: Some(250),
+            min_fee_sats: Some(500),
+            lightning_address: Some("host@example.com".into()),
+            expires_at: Some(1_900_000_000),
+        };
+        let roster_ok = sample_roster(Some(valid_fee.clone()));
+        assert_eq!(
+            compute_event_add_block_reason(&roster_ok, now, true, "pickup", false, true, false),
+            None
+        );
+
+        // Active fee missing Lightning address MUST stay blocked fail-closed (`P1-40`)
+        let mut missing_addr = valid_fee.clone();
+        missing_addr.lightning_address = None;
+        let roster_no_addr = sample_roster(Some(missing_addr));
+        assert_eq!(
+            compute_event_add_block_reason(&roster_no_addr, now, true, "pickup", false, true, false),
+            Some("Organizer fee address missing")
+        );
+
+        // Expired fee stays blocked fail-closed
+        let mut expired = valid_fee;
+        expired.expires_at = Some(now);
+        let roster_expired = sample_roster(Some(expired));
+        assert_eq!(
+            compute_event_add_block_reason(&roster_expired, now, true, "pickup", false, true, false),
+            Some("Event fee expired")
+        );
+
+        // Future roster.created_at > now stays blocked fail-closed
+        let mut future_roster = sample_roster(None);
+        future_roster.created_at = now + 10;
+        assert_eq!(
+            compute_event_add_block_reason(&future_roster, now, true, "pickup", false, true, false),
+            Some("Roster timestamp in future")
+        );
+    }
 }

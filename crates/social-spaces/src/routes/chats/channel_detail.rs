@@ -14,20 +14,70 @@ use crate::components::{
     ArticleCoverUploader, ClientInitializing, Modal, ShareModal, ShareTarget, Sheet, SheetContent,
     SheetHeader, SheetSide, SheetTitle, UserAvatar, WotTogglePill,
 };
-use crate::hooks::{use_author_metadata, use_stale_guard};
-use crate::stores::nostr_client::{fetch_events_db_merge, get_client, CLIENT_INITIALIZED, HAS_SIGNER};
+use crate::hooks::{use_author_metadata, use_stale_guard, StaleGuard};
+use crate::stores::nostr_client::{get_client, FetchProfile, CLIENT_INITIALIZED, HAS_SIGNER};
 use crate::stores::profiles;
 use crate::stores::social::channel_store::{
     self, cache_channel, cache_channel_metadata, channel_creation_by_id_filter,
-    channel_metadata_filter, decode_channel_id, get_cached_channel,
-    get_channel_effective_info_tracked, is_public_chat_joined_tracked, join_public_chat,
-    leave_public_chat, parse_channel_creation, parse_channel_metadata, update_channel_metadata,
-    Channel,
+    channel_metadata_filter, compute_channel_target_relays, decode_channel_id,
+    fetch_channel_events_with_relays, get_cached_channel, get_channel_effective_info_tracked,
+    is_public_chat_joined_tracked, join_public_chat, leave_public_chat, parse_channel_creation,
+    parse_channel_metadata, update_channel_metadata, Channel,
 };
 use crate::utils::{is_valid_http_url, truncate_pubkey};
 use dioxus::prelude::*;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
+
+fn release_and_cleanup_room_relays(relays: Vec<String>, task_name: &'static str) {
+    if relays.is_empty() {
+        return;
+    }
+    crate::stores::relay::room_relays::release_view_relays(&relays);
+    crate::platform::spawn::spawn_forever_catch_unwind(task_name, async move {
+        if let Some(client) = get_client() {
+            crate::stores::relay::room_relays::cleanup_room_relays(&client, &relays).await;
+        }
+    });
+}
+
+async fn attach_and_retain_channel_relays(
+    client: &nostr_sdk::client::Client,
+    candidate_urls: &[String],
+    request_guard: StaleGuard,
+    stamp: u64,
+    mut added_room_relays: Signal<Vec<String>>,
+) {
+    let capped = compute_channel_target_relays(candidate_urls, &[], &[]);
+    if capped.is_empty() {
+        return;
+    }
+    let membership = crate::stores::relay::ensure_room_relays(client, &capped).await;
+    if membership.newly_added.is_empty() {
+        return;
+    }
+    if request_guard.is_stale(stamp) || dioxus::core::Runtime::try_current().is_none() {
+        crate::stores::relay::room_relays::cleanup_room_relays(client, &membership.newly_added)
+            .await;
+        return;
+    }
+    let Ok(mut tracked) = added_room_relays.try_write() else {
+        crate::stores::relay::room_relays::cleanup_room_relays(client, &membership.newly_added)
+            .await;
+        return;
+    };
+    let mut newly_tracked = Vec::new();
+    for url in membership.newly_added {
+        if !tracked.contains(&url) {
+            tracked.push(url.clone());
+            newly_tracked.push(url);
+        }
+    }
+    drop(tracked);
+    if !newly_tracked.is_empty() {
+        crate::stores::relay::room_relays::retain_view_relays(&newly_tracked);
+    }
+}
 
 #[component]
 pub fn ChatDetail(channel_id: String) -> Element {
@@ -58,6 +108,7 @@ pub fn ChatWorkspace(
     let mut show_share_modal = use_signal(|| false);
     let mut toggling_join = use_signal(|| false);
     let mut added_room_relays: Signal<Vec<String>> = use_signal(Vec::new);
+    let mut active_channel_relays: Signal<Vec<String>> = use_signal(Vec::new);
 
     let client_ready = *CLIENT_INITIALIZED.read();
     let has_signer = *HAS_SIGNER.read();
@@ -65,15 +116,18 @@ pub fn ChatWorkspace(
 
     // Clean up any temporarily attached room relays when navigating away.
     use_drop(move || {
-        let to_clean = added_room_relays.peek().clone();
-        if !to_clean.is_empty() {
-            crate::platform::spawn::spawn_forever_catch_unwind("chat_room_relays_cleanup", async move {
-                if let Some(client) = get_client() {
-                    crate::stores::relay::room_relays::cleanup_room_relays(&client, &to_clean)
-                        .await;
-                }
+        let to_clean = added_room_relays
+            .try_write()
+            .ok()
+            .map(|mut w| std::mem::take(&mut *w))
+            .unwrap_or_else(|| {
+                added_room_relays
+                    .try_peek()
+                    .ok()
+                    .map(|r| r.clone())
+                    .unwrap_or_default()
             });
-        }
+        release_and_cleanup_room_relays(to_clean, "chat_room_relays_cleanup");
     });
 
     // Load channel kind:40 + kind:41 metadata and attach relay hints / channel relays
@@ -84,6 +138,14 @@ pub fn ChatWorkspace(
                 return;
             }
             let stamp = request_guard.bump();
+            let prev_relays = added_room_relays
+                .try_write()
+                .ok()
+                .map(|mut w| std::mem::take(&mut *w))
+                .unwrap_or_default();
+            release_and_cleanup_room_relays(prev_relays, "chat_room_relays_switch_cleanup");
+            active_channel_relays.set(Vec::new());
+
             spawn(async move {
                 loading.set(true);
                 channel_info.set(None);
@@ -99,25 +161,34 @@ pub fn ChatWorkspace(
                     }
                 };
 
-                // Attach nevent relay hints if provided
+                // Attach nevent relay hints if provided and retain them against gossip sweep
                 let mut relay_urls: Vec<String> =
                     relay_hints.iter().map(|r| r.to_string()).collect();
                 if !relay_urls.is_empty()
                     && let Some(client) = get_client()
                 {
-                    let membership =
-                        crate::stores::relay::ensure_room_relays(&client, &relay_urls).await;
-                    if !request_guard.is_stale(stamp) && !membership.newly_added.is_empty() {
-                        added_room_relays.write().extend(membership.newly_added);
+                    attach_and_retain_channel_relays(
+                        &client,
+                        &relay_urls,
+                        request_guard,
+                        stamp,
+                        added_room_relays,
+                    )
+                    .await;
+                    if request_guard.is_stale(stamp) {
+                        return;
                     }
+                    active_channel_relays
+                        .set(compute_channel_target_relays(&relay_urls, &[], &[]));
                 }
 
                 let hex_id = event_id.to_hex();
                 let mut loaded_channel = get_cached_channel(&hex_id);
                 if loaded_channel.is_none()
-                    && let Ok(events) = fetch_events_db_merge(
+                    && let Ok(events) = fetch_channel_events_with_relays(
                         channel_creation_by_id_filter(event_id),
-                        Duration::from_secs(10),
+                        &relay_urls,
+                        FetchProfile::Std,
                     )
                     .await
                     && !request_guard.is_stale(stamp)
@@ -135,7 +206,7 @@ pub fn ChatWorkspace(
                 if let Some(ref ch) = loaded_channel {
                     channel_info.set(Some(ch.clone()));
 
-                    // Connect channel's declared relays via room_relays
+                    // Connect channel's declared relays via room_relays and retain them
                     for r in &ch.relays {
                         if !relay_urls.contains(r) {
                             relay_urls.push(r.clone());
@@ -144,17 +215,26 @@ pub fn ChatWorkspace(
                     if !ch.relays.is_empty()
                         && let Some(client) = get_client()
                     {
-                        let membership =
-                            crate::stores::relay::ensure_room_relays(&client, &ch.relays).await;
-                        if !request_guard.is_stale(stamp) && !membership.newly_added.is_empty() {
-                            added_room_relays.write().extend(membership.newly_added);
+                        attach_and_retain_channel_relays(
+                            &client,
+                            &ch.relays,
+                            request_guard,
+                            stamp,
+                            added_room_relays,
+                        )
+                        .await;
+                        if request_guard.is_stale(stamp) {
+                            return;
                         }
                     }
+                    active_channel_relays
+                        .set(compute_channel_target_relays(&relay_urls, &ch.relays, &[]));
 
-                    // Fetch latest creator-signed kind:41 metadata
-                    if let Ok(events) = fetch_events_db_merge(
+                    // Fetch latest creator-signed kind:41 metadata from both pool & channel relays
+                    if let Ok(events) = fetch_channel_events_with_relays(
                         channel_metadata_filter(event_id),
-                        Duration::from_secs(6),
+                        &relay_urls,
+                        FetchProfile::Ui,
                     )
                     .await
                         && !request_guard.is_stale(stamp)
@@ -164,7 +244,33 @@ pub fn ChatWorkspace(
                             .filter_map(|e| parse_channel_metadata(e, &ch.pubkey))
                             .max_by_key(|m| m.updated_at);
                         if let Some(meta) = newest {
+                            let meta_relays = meta.relays.clone();
                             cache_channel_metadata(meta);
+                            if !meta_relays.is_empty() {
+                                for r in &meta_relays {
+                                    if !relay_urls.contains(r) {
+                                        relay_urls.push(r.clone());
+                                    }
+                                }
+                                if let Some(client) = get_client() {
+                                    attach_and_retain_channel_relays(
+                                        &client,
+                                        &meta_relays,
+                                        request_guard,
+                                        stamp,
+                                        added_room_relays,
+                                    )
+                                    .await;
+                                    if request_guard.is_stale(stamp) {
+                                        return;
+                                    }
+                                }
+                                active_channel_relays.set(compute_channel_target_relays(
+                                    &relay_urls,
+                                    &meta_relays,
+                                    &[],
+                                ));
+                            }
                         }
                     }
                 }
@@ -239,6 +345,14 @@ pub fn ChatWorkspace(
 
     let hex_for_join = hex_channel_id.clone();
     let relay_hint_join = ch_relays.first().cloned();
+    let nevent_hint_urls: Vec<String> = decoded
+        .as_ref()
+        .map(|(_, hints)| hints.iter().map(|r| r.to_string()).collect())
+        .unwrap_or_default();
+    let mut merged_declared_relays = active_channel_relays.read().clone();
+    merged_declared_relays.extend(ch_relays.iter().cloned());
+    let channel_relays_for_chat =
+        compute_channel_target_relays(&nevent_hint_urls, &merged_declared_relays, &[]);
 
     let root_height_cls = if embedded {
         "flex flex-col flex-1 min-h-0 bg-background"
@@ -386,6 +500,7 @@ pub fn ChatWorkspace(
                     show_header: false,
                     wot_only: *wot_only.read(),
                     prefetched_channel: loaded_ch.clone(),
+                    channel_relays: channel_relays_for_chat,
                 }
             } else {
                 div { class: "flex-1 flex flex-col items-center justify-center text-muted-foreground p-6 text-center",

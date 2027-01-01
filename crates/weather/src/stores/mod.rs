@@ -81,8 +81,14 @@ pub fn apply_synced_prefs(prefs: WeatherPrefsData) {
 
 /// Pure in-memory reset of all account-scoped weather signals on logout /
 /// account switch (`D9`).
+///
+/// Always bumps runtime-free `WEATHER_FETCH_GEN` and `GPS_INIT_GEN` atomics
+/// first so in-flight weather fetches and GPS geolocation callbacks cannot
+/// repopulate state even if called outside a Dioxus runtime.
 pub fn reset_account_state() {
     use weather_store::WeatherDataStoreStoreExt;
+    weather_store::invalidate_in_flight_fetches();
+    location_store::invalidate_gps_init();
     if dioxus::core::Runtime::try_current().is_some() {
         location_store::LOCATIONS.write().clear();
         *location_store::SELECTED_LOCATION_INDEX.write() = 0;
@@ -140,5 +146,39 @@ mod tests {
         assert!(merged[0].is_current_gps);
         assert_eq!(merged[1].id, "tokyo_35.68");
         assert_eq!(idx, 1);
+    }
+
+    #[test]
+    fn reset_account_state_invalidates_weather_and_gps_generations_off_runtime() {
+        assert!(dioxus::core::Runtime::try_current().is_none());
+        let weather_gen_before = weather_store::current_fetch_gen();
+        let gps_gen_before = location_store::current_gps_init_gen();
+        assert!(location_store::is_gps_init_current(gps_gen_before));
+
+        reset_account_state();
+
+        let weather_gen_after = weather_store::current_fetch_gen();
+        let gps_gen_after = location_store::current_gps_init_gen();
+        assert!(
+            weather_gen_after > weather_gen_before,
+            "reset_account_state must bump WEATHER_FETCH_GEN even outside a Dioxus runtime"
+        );
+        assert!(
+            !weather_store::should_apply_current_fetch(
+                weather_gen_before,
+                weather_gen_after,
+                "gps",
+                Some("gps"),
+            ),
+            "stale pre-reset fetch must be rejected even if the new account also selects 'gps'"
+        );
+        assert!(
+            gps_gen_after > gps_gen_before,
+            "reset_account_state must bump GPS_INIT_GEN even outside a Dioxus runtime"
+        );
+        assert!(
+            !location_store::is_gps_init_current(gps_gen_before),
+            "stale pre-reset GPS init must be rejected across await points"
+        );
     }
 }

@@ -289,12 +289,29 @@ pub async fn sync_filter_with_relays_provenance(
             async move {
                 let res = relay.sync(filter).items(items).opts(opts).await;
                 let prov = match res {
-                    Ok(summary) => RelaySyncProvenance {
-                        received_ids: summary.received,
-                        completed: true,
-                        unsupported: false,
-                        error: None,
-                    },
+                    Ok(summary) => {
+                        let connected =
+                            relay.status() == nostr_sdk::relay::RelayStatus::Connected;
+                        let all_remote_received = summary.received.len() >= summary.remote.len();
+                        let completed = connected && all_remote_received;
+                        let error = if completed {
+                            None
+                        } else if !connected {
+                            Some("relay disconnected during NIP-77 sync".to_string())
+                        } else {
+                            Some(format!(
+                                "incomplete NIP-77 sync ({} received / {} remote)",
+                                summary.received.len(),
+                                summary.remote.len()
+                            ))
+                        };
+                        RelaySyncProvenance {
+                            received_ids: summary.received,
+                            completed,
+                            unsupported: false,
+                            error,
+                        }
+                    }
                     Err(err) => {
                         let msg = err.to_string();
                         let is_unsupported =

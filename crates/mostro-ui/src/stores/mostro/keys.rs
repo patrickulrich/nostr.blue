@@ -44,6 +44,7 @@ pub const MAX_IDENTITY_EPOCH: u32 = 0x7FFF_FFFE;
 const KEY_MNEMONIC: &str = "mostro_mnemonic";
 const KEY_TRADE_INDEX: &str = "mostro_trade_index";
 const KEY_PRIVACY_MODE: &str = "mostro_privacy_mode";
+const KEY_IDENTITY_EPOCH_SEQ: &str = "mostro_identity_epoch_seq";
 
 fn active_account_scope() -> Option<String> {
     dioxus::core::Runtime::try_current()?;
@@ -77,11 +78,20 @@ fn active_identity_epoch_key() -> String {
     )
 }
 
+fn active_identity_epoch_seq_key() -> String {
+    scoped_key(KEY_IDENTITY_EPOCH_SEQ, active_account_scope().as_deref())
+}
+
 fn read_persisted_identity_epoch() -> u32 {
     let key = active_identity_epoch_key();
     storage::get::<u32>(&key)
         .unwrap_or(0)
         .min(MAX_IDENTITY_EPOCH)
+}
+
+fn read_persisted_identity_epoch_seq() -> u64 {
+    let key = active_identity_epoch_seq_key();
+    storage::get::<u64>(&key).unwrap_or(0)
 }
 
 fn read_index_floor(account_pk: Option<&str>, identity_pk_hex: &str) -> u32 {
@@ -149,6 +159,11 @@ pub struct MostroKeys {
     /// Default `0` matches the standard cross-client NIP-06 path; advancing to `1+`
     /// creates a fresh unlinked Mostro identity rooted in the same Funding Key.
     pub identity_epoch: u32,
+    /// Monotonic Lamport sequence bumped on every user-initiated identity epoch
+    /// switch (including returning from Epoch #1+ back to Epoch #0) so peers
+    /// order epoch transitions by `(identity_epoch_seq, identity_epoch)` without
+    /// rejecting Epoch #0 returns or letting lagging Epoch #1 blobs force-revert.
+    pub identity_epoch_seq: u64,
     /// Normalized active Nostr account pubkey that owns these Mostro keys.
     /// Verified on every read/init so keys from a previous account can never
     /// leak across logout or account switch.
@@ -251,11 +266,11 @@ impl MostroKeys {
         self.get_next_trade_key()
     }
 
-    /// Mostro daemon's `users.last_trade_index` is monotonic. When a remote
-    /// restore discovers a higher index, call this to advance the local counter
-    /// past the highest known index. Rejects values outside `0..=MAX_TRADE_INDEX`
-    /// so a malformed daemon reply can never poison local key allocation.
-    pub fn sync_trade_index(&mut self, remote: u32) -> Result<(), String> {
+    fn sync_trade_index_with(
+        &mut self,
+        remote: u32,
+        persist: impl FnOnce(u32) -> Result<(), String>,
+    ) -> Result<(), String> {
         if remote > MAX_TRADE_INDEX {
             return Err(format!(
                 "Refusing out-of-range remote trade index {remote} (max {MAX_TRADE_INDEX})"
@@ -263,14 +278,27 @@ impl MostroKeys {
         }
         if remote >= self.trade_index {
             let next = remote + 1;
-            storage::set(&active_trade_index_key(), &next)
-                .map_err(|e| format!("failed to persist trade index: {e}"))?;
-            let account_pk = active_account_scope();
-            let id_hex = self.identity_keys.public_key().to_hex();
-            persist_index_floor(account_pk.as_deref(), &id_hex, next);
+            // Advance in-memory counter first so even a transient storage error
+            // cannot cause immediate trade-key reuse within this session.
             self.trade_index = next;
+            persist(next)?;
         }
         Ok(())
+    }
+
+    /// Mostro daemon's `users.last_trade_index` is monotonic. When a remote
+    /// restore or cross-device blob sync discovers a higher index, call this to
+    /// advance the local counter past the highest known index. Rejects values
+    /// outside `0..=MAX_TRADE_INDEX` so a malformed reply can never poison local
+    /// key allocation.
+    pub fn sync_trade_index(&mut self, remote: u32) -> Result<(), String> {
+        let account_pk = active_account_scope();
+        let id_hex = self.identity_keys.public_key().to_hex();
+        self.sync_trade_index_with(remote, |next| {
+            persist_index_floor(account_pk.as_deref(), &id_hex, next);
+            storage::set(&active_trade_index_key(), &next)
+                .map_err(|e| format!("failed to persist trade index: {e}"))
+        })
     }
 }
 
@@ -307,18 +335,69 @@ pub fn allocate_next_protocol_trade_keys() -> Result<(Keys, Option<u32>), String
     Ok((keys, Some(idx)))
 }
 
+/// Highest trade index already allocated on the active identity epoch
+/// (`0` if no per-trade key has been allocated yet on this epoch).
+pub fn current_last_allocated_trade_index() -> u32 {
+    if dioxus::core::Runtime::try_current().is_some()
+        && let MostroKeyState::Ready(ref k) = *MOSTRO_KEYS.peek()
+        && k.owner_pubkey_hex == active_account_scope()
+    {
+        return k.trade_index.saturating_sub(1).min(MAX_TRADE_INDEX);
+    }
+    storage::get::<u32>(&active_trade_index_key())
+        .unwrap_or(1)
+        .saturating_sub(1)
+        .min(MAX_TRADE_INDEX)
+}
+
 /// Sync the local trade index past `remote` while holding `TRADE_INDEX_LOCK`,
 /// preventing concurrent `allocate_next_protocol_trade_keys` calls from racing
-/// with `RestoreSession` / `LastTradeIndex` updates.
+/// with `RestoreSession` / `LastTradeIndex` / `MostroPrefsBlob` updates.
+///
+/// Also persists the index floor when `MOSTRO_KEYS` is not yet materialized so
+/// a subsequent `keys::init()` or `restore_mnemonic()` honors the synced floor.
 pub fn sync_trade_index_locked(remote: u32) -> Result<(), String> {
+    if remote > MAX_TRADE_INDEX {
+        return Err(format!(
+            "Refusing out-of-range remote trade index {remote} (max {MAX_TRADE_INDEX})"
+        ));
+    }
+    if remote == 0 {
+        return Ok(());
+    }
     let _guard = trade_index_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let mut state = MOSTRO_KEYS.write();
-    let MostroKeyState::Ready(ref mut k) = *state else {
-        return Ok(());
-    };
-    k.sync_trade_index(remote)
+    let account_pk = active_account_scope();
+    if dioxus::core::Runtime::try_current().is_some() {
+        let mut state = MOSTRO_KEYS.write();
+        if let MostroKeyState::Ready(ref mut k) = *state
+            && k.owner_pubkey_hex == account_pk
+        {
+            return k.sync_trade_index(remote);
+        }
+    }
+    let next = remote
+        .saturating_add(1)
+        .min(MAX_TRADE_INDEX.saturating_add(1));
+    let idx_key = active_trade_index_key();
+    let existing = storage::get::<u32>(&idx_key).unwrap_or(1);
+    let target = existing.max(next);
+    if let Some(mnemonic) = stored_mnemonic()
+        && let Ok(seed) = wallet_keys::Bip39Seed::from_mnemonic(&mnemonic, None)
+    {
+        let epoch = read_persisted_identity_epoch();
+        if let Ok(id_keys) = seed.derive_nostr_hd_key(MOSTRO_ACCOUNT, epoch, 0) {
+            persist_index_floor(
+                account_pk.as_deref(),
+                &id_keys.public_key().to_hex(),
+                target,
+            );
+        }
+    }
+    storage::set(&idx_key, &target)
+        .map_err(|e| format!("failed to persist trade index: {e}"))?;
+    Ok(())
 }
 
 /// Global reactive state. Read with `MOSTRO_KEYS()`, write via `*MOSTRO_KEYS.write()`.
@@ -421,6 +500,7 @@ fn materialize_with_seed(
     mnemonic: &str,
     seed: &wallet_keys::Bip39Seed,
     identity_epoch: u32,
+    identity_epoch_seq: u64,
 ) -> Result<MostroKeys, String> {
     let epoch = identity_epoch.min(MAX_IDENTITY_EPOCH);
     let storage_branch = seed.derive_nostr_hd_branch(MOSTRO_ACCOUNT, 0)?;
@@ -487,6 +567,7 @@ fn materialize_with_seed(
         identity_keys,
         storage_keys,
         identity_epoch: epoch,
+        identity_epoch_seq,
         owner_pubkey_hex: account_pk,
         privacy_mode,
         trade_branch,
@@ -495,8 +576,9 @@ fn materialize_with_seed(
 
 fn materialize(mnemonic: &str) -> Result<MostroKeys, String> {
     let epoch = read_persisted_identity_epoch();
+    let seq = read_persisted_identity_epoch_seq();
     let seed = wallet_keys::Bip39Seed::from_mnemonic(mnemonic, None)?;
-    materialize_with_seed(mnemonic, &seed, epoch)
+    materialize_with_seed(mnemonic, &seed, epoch, seq)
 }
 
 /// Active BIP-32 Mostro identity epoch (`0` = standard `m/44'/1237'/38383'/0/{index}`).
@@ -510,69 +592,167 @@ pub fn current_identity_epoch() -> u32 {
     read_persisted_identity_epoch()
 }
 
-/// Outcome of reconciling a remote `MostroPrefsBlob`'s `identity_epoch`
-/// against the local active epoch.
+/// Monotonic sequence number for the active account's identity epoch switches.
+pub fn current_identity_epoch_seq() -> u64 {
+    if dioxus::core::Runtime::try_current().is_some()
+        && let MostroKeyState::Ready(ref k) = *MOSTRO_KEYS.peek()
+        && k.owner_pubkey_hex == active_account_scope()
+    {
+        return k.identity_epoch_seq;
+    }
+    read_persisted_identity_epoch_seq()
+}
+
+/// Pure ordering outcome for `(identity_epoch_seq, identity_epoch)` comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EpochOrder {
+    /// Remote `(seq, epoch)` is strictly older than local — reject completely.
+    Stale,
+    /// Same active BIP-32 branch (either identical `(seq, epoch)` or a newer
+    /// `seq` landing back on the same epoch) — merge same-epoch state safely
+    /// and advance local `identity_epoch_seq` to `adopt_seq`.
+    SameEpoch { adopt_seq: u64 },
+    /// Remote `(seq, epoch)` is strictly newer and selects a different BIP-32
+    /// branch (including returning from Epoch #1+ back to Epoch #0).
+    SwitchEpoch { from: u32, to: u32, adopt_seq: u64 },
+}
+
+/// Pure comparison of local vs remote `(identity_epoch_seq, identity_epoch)`.
+///
+/// Orders strictly by `(seq, epoch)`:
+/// - Legacy blobs (`local_seq == 0 && remote_seq == 0`) compare `remote_epoch`
+///   against `local_epoch` for backward compatibility.
+/// - Upgraded switches bump `identity_epoch_seq` monotonically, so returning
+///   from Epoch #1 (`seq=1`) back to Epoch #0 (`seq=2`) cleanly switches peers
+///   to Epoch #0 while lagging Epoch #1 replays (`seq=1` or legacy `seq=0`) are
+///   rejected as `EpochOrder::Stale`.
+pub fn compare_epoch_version(
+    local_epoch: u32,
+    local_seq: u64,
+    remote_epoch: u32,
+    remote_seq: u64,
+) -> EpochOrder {
+    let local_epoch = local_epoch.min(MAX_IDENTITY_EPOCH);
+    let remote_epoch = remote_epoch.min(MAX_IDENTITY_EPOCH);
+    match (remote_seq, remote_epoch).cmp(&(local_seq, local_epoch)) {
+        std::cmp::Ordering::Less => EpochOrder::Stale,
+        std::cmp::Ordering::Equal => EpochOrder::SameEpoch {
+            adopt_seq: local_seq,
+        },
+        std::cmp::Ordering::Greater => {
+            if remote_epoch == local_epoch {
+                EpochOrder::SameEpoch {
+                    adopt_seq: remote_seq,
+                }
+            } else {
+                EpochOrder::SwitchEpoch {
+                    from: local_epoch,
+                    to: remote_epoch,
+                    adopt_seq: remote_seq,
+                }
+            }
+        }
+    }
+}
+
+/// Outcome of reconciling a remote `MostroPrefsBlob`'s `(identity_epoch, identity_epoch_seq)`
+/// against the local active epoch state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EpochSyncOutcome {
-    /// Remote epoch matches local epoch — safe to merge trades/ledger normally.
+    /// Remote epoch matches local epoch (or updates `seq` on the same epoch) —
+    /// safe to merge trades/ledger normally.
     Same,
-    /// Remote epoch is strictly newer (`remote > local`) — local epoch was
-    /// advanced and prior-epoch identity-bound session caches were cleared so
-    /// prior-epoch trades/ledger cannot resurrect into the newer epoch.
+    /// Remote `(seq, epoch)` is strictly newer and switched the active BIP-32
+    /// branch (including returning to Epoch #0 with a higher `seq`) — local epoch
+    /// was switched and prior-epoch identity-bound session caches were cleared so
+    /// prior-epoch trades/ledger cannot resurrect into the new epoch.
     Advanced { from: u32, to: u32 },
-    /// Remote epoch is strictly older (`remote < local`) — rejected so a
-    /// lagging relay blob cannot regress the epoch or merge older-epoch data.
+    /// Remote `(seq, epoch)` is strictly older — rejected so a lagging relay blob
+    /// cannot force-revert the epoch or wipe/merge stale-epoch data.
     RejectedStale { local: u32, remote: u32 },
-    /// Advancing to the newer epoch failed (e.g. keys not initialized yet).
+    /// Switching to the newer epoch failed (e.g. keys not initialized yet).
     Failed { local: u32, remote: u32 },
 }
 
-/// Apply a synced `identity_epoch` from `MostroPrefsBlob` on another device.
+/// Apply a synced `(identity_epoch, identity_epoch_seq)` from `MostroPrefsBlob`
+/// on another device.
 ///
-/// Rejects older epochs (`remote < local`) and wipes prior-epoch identity-bound
-/// session caches whenever advancing to a strictly newer epoch (`remote > local`).
-pub fn apply_epoch_from_blob(remote_epoch: u32) -> EpochSyncOutcome {
+/// Orders transitions by `(identity_epoch_seq, identity_epoch)`: rejects stale
+/// replays without mutating local caches, adopts newer `seq` on the same branch
+/// without wiping same-epoch caches, and switches branches + clears prior-epoch
+/// session caches whenever a newer `seq` (or legacy higher epoch) changes branch.
+pub fn apply_epoch_from_blob(remote_epoch: u32, remote_seq: u64) -> EpochSyncOutcome {
     let clamped = remote_epoch.min(MAX_IDENTITY_EPOCH);
-    let local = current_identity_epoch();
-    if clamped == local {
-        return EpochSyncOutcome::Same;
-    }
-    if clamped < local {
-        log::info!(
-            "mostro: rejecting older-epoch MostroPrefsBlob (remote epoch {clamped} < local epoch {local})"
-        );
-        return EpochSyncOutcome::RejectedStale {
-            local,
-            remote: clamped,
-        };
-    }
-    match set_identity_epoch_inner(clamped, false) {
-        Ok(applied) => {
-            let account_pk = active_account_scope();
-            super::reset_identity_session_caches(account_pk.as_deref());
-            EpochSyncOutcome::Advanced {
-                from: local,
-                to: applied,
-            }
-        }
-        Err(e) => {
-            log::warn!("mostro: failed to apply synced identity_epoch {clamped}: {e}");
-            EpochSyncOutcome::Failed {
-                local,
+    let local_epoch = current_identity_epoch();
+    let local_seq = current_identity_epoch_seq();
+    match compare_epoch_version(local_epoch, local_seq, clamped, remote_seq) {
+        EpochOrder::Stale => {
+            log::info!(
+                "mostro: rejecting stale-epoch MostroPrefsBlob (remote epoch={clamped} seq={remote_seq}, local epoch={local_epoch} seq={local_seq})"
+            );
+            EpochSyncOutcome::RejectedStale {
+                local: local_epoch,
                 remote: clamped,
             }
         }
+        EpochOrder::SameEpoch { adopt_seq } => {
+            if adopt_seq > local_seq {
+                let _guard = trade_index_lock()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let account_pk = active_account_scope();
+                if dioxus::core::Runtime::try_current().is_some() {
+                    let mut state = MOSTRO_KEYS.write();
+                    if let MostroKeyState::Ready(ref mut k) = *state
+                        && k.owner_pubkey_hex == account_pk
+                    {
+                        k.identity_epoch_seq = k.identity_epoch_seq.max(adopt_seq);
+                    }
+                }
+                let persisted = read_persisted_identity_epoch_seq().max(adopt_seq);
+                let _ = storage::set(&active_identity_epoch_seq_key(), &persisted);
+            }
+            EpochSyncOutcome::Same
+        }
+        EpochOrder::SwitchEpoch {
+            from,
+            to,
+            adopt_seq,
+        } => match set_identity_epoch_inner(to, Some(adopt_seq), false) {
+            Ok(applied) => {
+                let account_pk = active_account_scope();
+                super::reset_identity_session_caches(account_pk.as_deref());
+                EpochSyncOutcome::Advanced {
+                    from,
+                    to: applied,
+                }
+            }
+            Err(e) => {
+                log::warn!(
+                    "mostro: failed to apply synced identity_epoch {to} (seq={adopt_seq}): {e}"
+                );
+                EpochSyncOutcome::Failed {
+                    local: from,
+                    remote: to,
+                }
+            }
+        },
     }
 }
 
 /// Switch the active account's Mostro BIP-32 identity branch to `target_epoch`
 /// (`m/44'/1237'/38383'/{target_epoch}/{index}`) using the SAME mnemonic (never
-/// generating or altering the Unified 24-Word Funding Key).
+/// generating or altering the Unified 24-Word Funding Key), incrementing the
+/// monotonic `identity_epoch_seq` so returning to Epoch #0 propagates cleanly.
 pub fn set_identity_epoch(target_epoch: u32) -> Result<u32, String> {
-    set_identity_epoch_inner(target_epoch, true)
+    set_identity_epoch_inner(target_epoch, None, true)
 }
 
-fn set_identity_epoch_inner(target_epoch: u32, bump_keys_version: bool) -> Result<u32, String> {
+fn set_identity_epoch_inner(
+    target_epoch: u32,
+    explicit_seq: Option<u64>,
+    bump_keys_version: bool,
+) -> Result<u32, String> {
     if target_epoch > MAX_IDENTITY_EPOCH {
         return Err(format!(
             "Identity epoch {target_epoch} exceeds BIP-32 unhardened ceiling ({MAX_IDENTITY_EPOCH})"
@@ -581,30 +761,48 @@ fn set_identity_epoch_inner(target_epoch: u32, bump_keys_version: bool) -> Resul
     let _guard = trade_index_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let mnemonic = stored_mnemonic().ok_or_else(|| "Mostro keys not initialized".to_string())?;
+    let account_pk = active_account_scope();
+    let in_memory_state = if dioxus::core::Runtime::try_current().is_some() {
+        match &*MOSTRO_KEYS.peek() {
+            MostroKeyState::Ready(cur) if cur.owner_pubkey_hex == account_pk => Some((
+                cur.mnemonic.0.clone(),
+                cur.identity_keys.public_key().to_hex(),
+                cur.trade_index,
+                cur.identity_epoch_seq,
+            )),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let mnemonic = stored_mnemonic()
+        .or_else(|| in_memory_state.as_ref().map(|(m, _, _, _)| m.clone()))
+        .ok_or_else(|| "Mostro keys not initialized".to_string())?;
     let seed = wallet_keys::Bip39Seed::from_mnemonic(&mnemonic, None)?;
     let new_id_keys = seed.derive_nostr_hd_key(MOSTRO_ACCOUNT, target_epoch, 0)?;
     let new_id_hex = new_id_keys.public_key().to_hex();
-    let account_pk = active_account_scope();
 
     // Save current identity's monotonic high-water floor BEFORE switching branches.
-    if dioxus::core::Runtime::try_current().is_some()
-        && let MostroKeyState::Ready(ref cur) = *MOSTRO_KEYS.peek()
-    {
-        persist_index_floor(
-            account_pk.as_deref(),
-            &cur.identity_keys.public_key().to_hex(),
-            cur.trade_index,
-        );
+    if let Some((_, ref cur_id_hex, cur_trade_index, _)) = in_memory_state {
+        persist_index_floor(account_pk.as_deref(), cur_id_hex, cur_trade_index);
     }
+
+    let prev_seq = read_persisted_identity_epoch_seq()
+        .max(in_memory_state.as_ref().map_or(0, |(_, _, _, seq)| *seq));
+    let target_seq = match explicit_seq {
+        Some(seq) => seq.max(prev_seq),
+        None => prev_seq.saturating_add(1),
+    };
 
     storage::set(&active_identity_epoch_key(), &target_epoch)
         .map_err(|e| format!("failed to persist identity epoch: {e}"))?;
+    storage::set(&active_identity_epoch_seq_key(), &target_seq)
+        .map_err(|e| format!("failed to persist identity epoch sequence: {e}"))?;
     let next_index = read_index_floor(account_pk.as_deref(), &new_id_hex).max(1);
     storage::set(&active_trade_index_key(), &next_index)
         .map_err(|e| format!("failed to persist trade index for epoch {target_epoch}: {e}"))?;
 
-    let keys = materialize_with_seed(&mnemonic, &seed, target_epoch)?;
+    let keys = materialize_with_seed(&mnemonic, &seed, target_epoch, target_seq)?;
     if dioxus::core::Runtime::try_current().is_some() {
         *MOSTRO_KEYS.write() = MostroKeyState::Ready(keys);
         if bump_keys_version {
@@ -721,15 +919,30 @@ pub fn import_mnemonic(words: &str) -> Result<(), String> {
         );
     }
 
+    let prev_seq = read_persisted_identity_epoch_seq().max(
+        if dioxus::core::Runtime::try_current().is_some() {
+            match &*MOSTRO_KEYS.peek() {
+                MostroKeyState::Ready(cur) if cur.owner_pubkey_hex == account_pk => {
+                    cur.identity_epoch_seq
+                }
+                _ => 0,
+            }
+        } else {
+            0
+        },
+    );
+    let next_seq = prev_seq.saturating_add(1);
+
     crate::platform::secure_storage::set_secret(&active_mnemonic_key(), trimmed)
         .map_err(|e| format!("failed to persist mnemonic: {e}"))?;
     let _ = storage::set(&active_identity_epoch_key(), &0u32);
+    let _ = storage::set(&active_identity_epoch_seq_key(), &next_seq);
     let next_index = read_index_floor(account_pk.as_deref(), &new_id_hex).max(1);
     storage::set(&active_trade_index_key(), &next_index)
         .map_err(|e| format!("failed to set trade index: {e}"))?;
 
     // Reload the keys to refresh the global state.
-    let keys = materialize_with_seed(trimmed, &seed, 0)?;
+    let keys = materialize_with_seed(trimmed, &seed, 0, next_seq)?;
     if dioxus::core::Runtime::try_current().is_some() {
         *MOSTRO_KEYS.write() = MostroKeyState::Ready(keys);
         // Bump so the app-shell watcher re-publishes the main blob with the new
@@ -797,6 +1010,7 @@ pub fn purge_account_storage(pubkey_hex: &str) {
     let _ = storage::delete(&scoped_key(KEY_TRADE_INDEX, Some(&pk)));
     let _ = storage::delete(&scoped_key(KEY_PRIVACY_MODE, Some(&pk)));
     let _ = storage::delete(&nostrblue_core::lifecycle::mostro_storage_keys::identity_epoch_key(Some(&pk)));
+    let _ = storage::delete(&scoped_key(KEY_IDENTITY_EPOCH_SEQ, Some(&pk)));
     let floor_idx =
         nostrblue_core::lifecycle::mostro_storage_keys::index_floor_index_key(Some(&pk));
     if let Ok(json) = storage::get::<String>(&floor_idx)
@@ -937,7 +1151,8 @@ pub fn restore_mnemonic(words: &str) -> Result<(), String> {
     crate::platform::secure_storage::set_secret(&active_mnemonic_key(), trimmed)
         .map_err(|e| format!("failed to persist restored mnemonic: {e}"))?;
     let epoch = read_persisted_identity_epoch();
-    let keys = materialize_with_seed(trimmed, &seed, epoch)?;
+    let seq = read_persisted_identity_epoch_seq();
+    let keys = materialize_with_seed(trimmed, &seed, epoch, seq)?;
     if dioxus::core::Runtime::try_current().is_some() {
         *MOSTRO_KEYS.write() = MostroKeyState::Ready(keys);
         bump_version();
@@ -1022,6 +1237,7 @@ mod tests {
             identity_keys: id.clone(),
             storage_keys: id.clone(),
             identity_epoch: 0,
+            identity_epoch_seq: 0,
             owner_pubkey_hex: None,
             privacy_mode: true,
             trade_branch,
@@ -1087,6 +1303,7 @@ mod tests {
             identity_keys: id.clone(),
             storage_keys: id,
             identity_epoch: 0,
+            identity_epoch_seq: 0,
             owner_pubkey_hex: None,
             privacy_mode: false,
             trade_branch,
@@ -1207,6 +1424,7 @@ mod tests {
             identity_keys: epoch1_id.clone(),
             storage_keys: storage_k.clone(),
             identity_epoch: 1,
+            identity_epoch_seq: 0,
             owner_pubkey_hex: None,
             privacy_mode: false,
             trade_branch,
@@ -1221,5 +1439,165 @@ mod tests {
         // the next allocation must fail closed before overflowing BIP-32 unhardened space.
         assert!(mk.allocate_next_trade_key_with(|_| Ok(())).is_ok());
         assert!(mk.allocate_next_trade_key_with(|_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn test_compare_epoch_version_supports_epoch_zero_return_and_rejects_lagging_epoch_one() {
+        // Legacy blobs (seq == 0 on both sides) retain monotonic epoch comparison.
+        assert_eq!(
+            compare_epoch_version(0, 0, 0, 0),
+            EpochOrder::SameEpoch { adopt_seq: 0 }
+        );
+        assert_eq!(
+            compare_epoch_version(0, 0, 1, 0),
+            EpochOrder::SwitchEpoch {
+                from: 0,
+                to: 1,
+                adopt_seq: 0,
+            }
+        );
+        assert_eq!(compare_epoch_version(1, 0, 0, 0), EpochOrder::Stale);
+
+        // Device A switches Epoch #0 -> #1 (seq=1) -> #0 (seq=2).
+        // Device B at (epoch=1, seq=1) cleanly transitions back to Epoch #0 (seq=2).
+        assert_eq!(
+            compare_epoch_version(1, 1, 0, 2),
+            EpochOrder::SwitchEpoch {
+                from: 1,
+                to: 0,
+                adopt_seq: 2,
+            }
+        );
+        // Device A at (epoch=0, seq=2) rejects lagging Epoch #1 (seq=1) and legacy (seq=0).
+        assert_eq!(compare_epoch_version(0, 2, 1, 1), EpochOrder::Stale);
+        assert_eq!(compare_epoch_version(0, 2, 1, 0), EpochOrder::Stale);
+        // Pre-upgrade peer at (epoch=1, seq=0) adopts upgraded return to Epoch #0 (seq=1).
+        assert_eq!(
+            compare_epoch_version(1, 0, 0, 1),
+            EpochOrder::SwitchEpoch {
+                from: 1,
+                to: 0,
+                adopt_seq: 1,
+            }
+        );
+        // Fresh device already on Epoch #0 (seq=0) adopts seq=2 without switching/wiping.
+        assert_eq!(
+            compare_epoch_version(0, 0, 0, 2),
+            EpochOrder::SameEpoch { adopt_seq: 2 }
+        );
+    }
+
+    #[test]
+    fn test_sync_trade_index_with_and_last_allocated_high_water() {
+        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
+
+        let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let id = wallet_keys::derive_nostr_hd_key(words, None, MOSTRO_ACCOUNT, 0, 0).unwrap();
+        let k6 = wallet_keys::derive_nostr_hd_key(words, None, MOSTRO_ACCOUNT, 0, 6).unwrap();
+        let trade_branch =
+            wallet_keys::NostrHdBranchKey::from_mnemonic(words, None, MOSTRO_ACCOUNT, 0).unwrap();
+        let mut mk = MostroKeys {
+            mnemonic: crate::utils::zeroize_string::ZeroizeString(words.to_string()),
+            trade_index: 1,
+            identity_keys: id.clone(),
+            storage_keys: id,
+            identity_epoch: 0,
+            identity_epoch_seq: 0,
+            owner_pubkey_hex: None,
+            privacy_mode: true,
+            trade_branch,
+        };
+        // Syncing past Device A's allocated indices 1..=5 moves next allocation to 6.
+        assert!(mk.sync_trade_index_with(5, |_| Ok(())).is_ok());
+        assert_eq!(mk.trade_index, 6);
+        // Out-of-range index must be rejected without modifying trade_index.
+        assert!(mk.sync_trade_index_with(MAX_TRADE_INDEX + 1, |_| Ok(())).is_err());
+        assert_eq!(mk.trade_index, 6);
+        // Lower remote index is a no-op.
+        assert!(mk.sync_trade_index_with(3, |_| Ok(())).is_ok());
+        assert_eq!(mk.trade_index, 6);
+
+        *MOSTRO_KEYS.write() = MostroKeyState::Ready(mk.clone());
+        assert_eq!(current_last_allocated_trade_index(), 5);
+
+        let next_key = mk.allocate_next_trade_key_with(|_| Ok(())).unwrap();
+        assert_eq!(next_key.public_key().to_hex(), k6.public_key().to_hex());
+        assert_eq!(mk.trade_index, 7);
+
+        clear_memory();
+    }
+
+    #[test]
+    fn test_apply_epoch_from_blob_rejects_stale_epoch1_without_wiping_epoch0() {
+        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
+
+        let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let id = wallet_keys::derive_nostr_hd_key(words, None, MOSTRO_ACCOUNT, 0, 0).unwrap();
+        let trade_branch =
+            wallet_keys::NostrHdBranchKey::from_mnemonic(words, None, MOSTRO_ACCOUNT, 0).unwrap();
+        let mk = MostroKeys {
+            mnemonic: crate::utils::zeroize_string::ZeroizeString(words.to_string()),
+            trade_index: 8,
+            identity_keys: id.clone(),
+            storage_keys: id,
+            identity_epoch: 0,
+            identity_epoch_seq: 2,
+            owner_pubkey_hex: None,
+            privacy_mode: false,
+            trade_branch,
+        };
+        *MOSTRO_KEYS.write() = MostroKeyState::Ready(mk);
+
+        let epoch0_trade = super::super::trade_store::Trade::new_pending_at(
+            1_700_000_000,
+            "epoch0-order".to_string(),
+            "epoch0-order".to_string(),
+            "maker".to_string(),
+            super::super::trade_store::TradeRole::Maker,
+            "sell".to_string(),
+            "100".to_string(),
+            "USD".to_string(),
+            Some(100_000),
+            0.0,
+            vec!["Wise".to_string()],
+            Some(7),
+        );
+        super::super::trade_store::replace_all_trades(vec![epoch0_trade]);
+
+        // Lagging Epoch #1 replay (seq=1) and legacy Epoch #1 (seq=0) MUST be rejected
+        // without force-reverting to Epoch #1 or wiping the Epoch #0 trade cache.
+        assert_eq!(
+            apply_epoch_from_blob(1, 1),
+            EpochSyncOutcome::RejectedStale {
+                local: 0,
+                remote: 1,
+            }
+        );
+        assert_eq!(
+            apply_epoch_from_blob(1, 0),
+            EpochSyncOutcome::RejectedStale {
+                local: 0,
+                remote: 1,
+            }
+        );
+        assert_eq!(current_identity_epoch(), 0);
+        assert_eq!(current_identity_epoch_seq(), 2);
+        assert_eq!(try_get().unwrap().trade_index, 8);
+        assert_eq!(super::super::trade_store::TRADES.peek().len(), 1);
+        assert_eq!(
+            super::super::trade_store::TRADES.peek()[0].order_id,
+            "epoch0-order"
+        );
+
+        // Same Epoch #0 with higher seq=3 adopts seq cleanly without wiping trades.
+        assert_eq!(apply_epoch_from_blob(0, 3), EpochSyncOutcome::Same);
+        assert_eq!(current_identity_epoch(), 0);
+        assert_eq!(current_identity_epoch_seq(), 3);
+        assert_eq!(super::super::trade_store::TRADES.peek().len(), 1);
+
+        super::super::trade_store::clear_memory();
+        clear_memory();
     }
 }

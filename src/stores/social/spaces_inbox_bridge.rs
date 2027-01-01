@@ -121,11 +121,20 @@ fn relay_host_label(relay_url: &str) -> String {
 /// Return all joined NIP-29 groups hosted on `relay_url` (for `GroupedByRelay` folder view).
 pub fn groups_for_relay_tracked(relay_url: &str) -> Vec<Nip29InboxGroup> {
     let norm = normalize_relay_url(relay_url);
+    let now = crate::platform::timestamp::now_secs();
     let mut out: Vec<Nip29InboxGroup> = SPACES_INBOX_GROUPS
         .read()
         .iter()
         .filter(|g| normalize_relay_url(&g.relay_url) == norm)
         .cloned()
+        .map(|mut g| {
+            g.last_activity_ts =
+                crate::stores::social::unified_messages::clamp_inbox_activity_ts(
+                    g.last_activity_ts,
+                    now,
+                );
+            g
+        })
         .collect();
     out.sort_compact_by(|a, b| {
         b.last_activity_ts
@@ -448,7 +457,10 @@ async fn fetch_nip29_inbox_groups(
             let (last_activity_ts, last_preview, last_sender_pubkey) =
                 if let Some(last) = room_msgs.last() {
                     (
-                        last.created_at.as_secs(),
+                        crate::stores::social::unified_messages::clamp_inbox_activity_ts(
+                            last.created_at.as_secs(),
+                            now,
+                        ),
                         sanitize_chat_preview(&last.content, 100),
                         Some(last.pubkey.to_hex()),
                     )
@@ -634,7 +646,10 @@ async fn fetch_nip28_inbox_channels(
         let (last_activity_ts, last_preview, last_sender_pubkey) =
             if let Some(last) = ch_msgs.last() {
                 (
-                    last.created_at.as_secs(),
+                    crate::stores::social::unified_messages::clamp_inbox_activity_ts(
+                        last.created_at.as_secs(),
+                        now,
+                    ),
                     sanitize_chat_preview(&last.content, 100),
                     Some(last.pubkey.to_hex()),
                 )
@@ -724,6 +739,7 @@ fn project_spaces_rows_pure(
     channels: &[Nip28InboxChannel],
     prefs: &dms::DmPrefsData,
 ) -> Vec<UnifiedChatRow> {
+    let now = crate::platform::timestamp::now_secs();
     let mut rows = Vec::new();
 
     if prefs.enabled_chat_feeds.contains(&ChatFeedType::Nip29) {
@@ -764,7 +780,10 @@ fn project_spaces_rows_pure(
                             .filter(|url| crate::utils::validation::is_public_media_url(url))
                             .map(|url| UnifiedChatAvatar::ImageUrl(url.to_string()))
                             .unwrap_or_else(|| UnifiedChatAvatar::RelayIcon(relay_host_label(&g.relay_url))),
-                        last_activity_ts: g.last_activity_ts,
+                        last_activity_ts: crate::stores::social::unified_messages::clamp_inbox_activity_ts(
+                            g.last_activity_ts,
+                            now,
+                        ),
                         unread_count: g.unread_count,
                         unread_mention_count: 0,
                         notification_mode,
@@ -803,8 +822,20 @@ fn project_spaces_rows_pure(
                         UnifiedChatBucket::Known
                     };
                     let host = relay_host_label(&relay_url);
-                    let newest = items.iter().max_by_key(|g| g.last_activity_ts);
-                    let last_activity_ts = newest.map(|g| g.last_activity_ts).unwrap_or(0);
+                    let newest = items.iter().max_by_key(|g| {
+                        crate::stores::social::unified_messages::clamp_inbox_activity_ts(
+                            g.last_activity_ts,
+                            now,
+                        )
+                    });
+                    let last_activity_ts = newest
+                        .map(|g| {
+                            crate::stores::social::unified_messages::clamp_inbox_activity_ts(
+                                g.last_activity_ts,
+                                now,
+                            )
+                        })
+                        .unwrap_or(0);
                     let unread_total: u32 = items
                         .iter()
                         .fold(0u32, |acc, g| acc.saturating_add(g.unread_count));
@@ -872,7 +903,10 @@ fn project_spaces_rows_pure(
                     .filter(|url| crate::utils::validation::is_public_media_url(url))
                     .map(|url| UnifiedChatAvatar::ImageUrl(url.to_string()))
                     .unwrap_or_else(|| UnifiedChatAvatar::MultiUser(Vec::new())),
-                last_activity_ts: ch.last_activity_ts,
+                last_activity_ts: crate::stores::social::unified_messages::clamp_inbox_activity_ts(
+                    ch.last_activity_ts,
+                    now,
+                ),
                 unread_count: ch.unread_count,
                 unread_mention_count: 0,
                 notification_mode,

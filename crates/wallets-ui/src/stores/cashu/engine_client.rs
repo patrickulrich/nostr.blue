@@ -176,10 +176,12 @@ mod imp {
             };
         }
 
-        // If `shutdown_sync()` ran while this call was waiting on `HOST.lock()`,
-        // abort so an outgoing account's in-flight `Init` or RPC can never revive
-        // a logged-out native store.
-        if latest_shutdown > call_shutdown_seq {
+        // If `shutdown_sync()` ran or the session changed while waiting on `HOST.lock()`,
+        // abort so an outgoing account's in-flight `Init` or RPC can never touch or
+        // revive a logged-out or switched native store.
+        if latest_shutdown > call_shutdown_seq
+            || !crate::stores::auth_store::session_current(call_session_gen)
+        {
             return CashuWorkerOutcome::Err {
                 error: CashuEngineError::new(
                     CashuErrorKind::NotInitialized,
@@ -189,14 +191,6 @@ mod imp {
         }
 
         if is_init {
-            if !crate::stores::auth_store::session_current(call_session_gen) {
-                return CashuWorkerOutcome::Err {
-                    error: CashuEngineError::new(
-                        CashuErrorKind::NotInitialized,
-                        "Session changed before Cashu wallet initialization",
-                    ),
-                };
-            }
             if let CashuWorkerRequest::Init {
                 ref account_pubkey_hex,
                 ..
@@ -230,21 +224,24 @@ mod imp {
 
         let outcome = guard.dispatch(req).await;
 
-        // If logout or account switch occurred while `Init` was awaiting DB/repo
-        // open, tear down synchronously under the lock before returning.
-        if is_init {
-            let post_shutdown = SHUTDOWN_SEQ.load(Ordering::SeqCst);
-            if post_shutdown > call_shutdown_seq
-                || !crate::stores::auth_store::session_current(call_session_gen)
-            {
-                teardown_host_locked(&mut guard, post_shutdown);
-                return CashuWorkerOutcome::Err {
-                    error: CashuEngineError::new(
-                        CashuErrorKind::NotInitialized,
-                        "Cashu wallet shut down during initialization",
-                    ),
-                };
-            }
+        // If logout or account switch occurred while ANY request was awaiting the
+        // native engine, tear down synchronously under the lock and reject the stale
+        // response so callers can never contaminate the incoming account.
+        let post_shutdown = SHUTDOWN_SEQ.load(Ordering::SeqCst);
+        if post_shutdown > call_shutdown_seq
+            || !crate::stores::auth_store::session_current(call_session_gen)
+        {
+            teardown_host_locked(&mut guard, post_shutdown);
+            return CashuWorkerOutcome::Err {
+                error: CashuEngineError::new(
+                    CashuErrorKind::NotInitialized,
+                    if is_init {
+                        "Cashu wallet shut down during initialization"
+                    } else {
+                        "Cashu wallet shut down during request"
+                    },
+                ),
+            };
         }
 
         outcome
@@ -255,11 +252,18 @@ mod imp {
         quote_id: String,
         kind: NativeQuoteSubscriptionKind,
     ) -> Result<(mpsc::Receiver<NativeQuoteNotification>, oneshot::Sender<()>), String> {
+        let call_session_gen = crate::stores::auth_store::session_generation();
+        let call_shutdown_seq = SHUTDOWN_SEQ.load(Ordering::SeqCst);
         let repo = {
             let mut guard = HOST.lock().await;
             let latest_shutdown = SHUTDOWN_SEQ.load(Ordering::SeqCst);
             if APPLIED_SHUTDOWN_SEQ.load(Ordering::SeqCst) < latest_shutdown {
                 teardown_host_locked(&mut guard, latest_shutdown);
+            }
+            if latest_shutdown > call_shutdown_seq
+                || !crate::stores::auth_store::session_current(call_session_gen)
+            {
+                return Err("Cashu wallet was shut down".to_string());
             }
             guard
                 .wallet_repo()
@@ -273,11 +277,18 @@ mod imp {
         mint_url: &str,
         y_values: Vec<String>,
     ) -> Result<(mpsc::Receiver<CashuProofStateEntry>, oneshot::Sender<()>), String> {
+        let call_session_gen = crate::stores::auth_store::session_generation();
+        let call_shutdown_seq = SHUTDOWN_SEQ.load(Ordering::SeqCst);
         let repo = {
             let mut guard = HOST.lock().await;
             let latest_shutdown = SHUTDOWN_SEQ.load(Ordering::SeqCst);
             if APPLIED_SHUTDOWN_SEQ.load(Ordering::SeqCst) < latest_shutdown {
                 teardown_host_locked(&mut guard, latest_shutdown);
+            }
+            if latest_shutdown > call_shutdown_seq
+                || !crate::stores::auth_store::session_current(call_session_gen)
+            {
+                return Err("Cashu wallet was shut down".to_string());
             }
             guard
                 .wallet_repo()
@@ -293,6 +304,8 @@ mod imp {
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::rc::Rc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::LazyLock;
     use std::time::Duration;
 
     use dioxus::signals::ReadableExt;
@@ -303,12 +316,23 @@ mod imp {
         CashuEngineError, CashuErrorKind, CashuWorkerOutcome, CashuWorkerRequest,
         CashuWorkerResponse,
     };
+    use tokio::sync::Mutex as AsyncMutex;
     use wasm_bindgen::closure::Closure;
     use wasm_bindgen::{JsCast, JsValue};
     use web_sys::{ErrorEvent, MessageEvent, Worker, WorkerOptions, WorkerType};
 
     const DEFAULT_WORKER_TIMEOUT_SECS: u64 = 120;
     const RESTORE_WORKER_TIMEOUT_SECS: u64 = 360;
+
+    /// Client-side FIFO mutex serializing Web Worker RPC dispatch (`P1-18`).
+    ///
+    /// Acquired strictly BEFORE `post_message` and BEFORE arming `timeout_fut`
+    /// so a 120s RPC queued behind a 360s `RestoreWalletProofs` or `Init` does
+    /// not expire while waiting at the head of the line and kill the shared
+    /// worker. `CashuWorkerRequest::Close` and `shutdown_sync()` deliberately
+    /// bypass this mutex so shutdown can never deadlock.
+    static WORKER_RPC_LOCK: LazyLock<AsyncMutex<()>> = LazyLock::new(|| AsyncMutex::new(()));
+    static SHUTDOWN_SEQ: AtomicU64 = AtomicU64::new(0);
 
     struct WorkerState {
         worker: Worker,
@@ -500,14 +524,36 @@ mod imp {
     }
 
     pub fn shutdown_sync() {
+        SHUTDOWN_SEQ.fetch_add(1, Ordering::SeqCst);
         terminate_and_reset_worker("Cashu wallet shut down", false);
     }
 
     pub async fn call(req: CashuWorkerRequest) -> CashuWorkerOutcome {
+        // `Close` bypasses the FIFO RPC mutex so shutdown can never deadlock
+        // behind an in-flight restore or slow mint call.
         if matches!(req, CashuWorkerRequest::Close) {
             shutdown_sync();
             return CashuWorkerOutcome::Ok {
                 response: CashuWorkerResponse::Unit,
+            };
+        }
+
+        let call_session_gen = crate::stores::auth_store::session_generation();
+        let call_shutdown_seq = SHUTDOWN_SEQ.load(Ordering::SeqCst);
+
+        // Serialize requests through a FIFO mutex BEFORE `post_message` and BEFORE
+        // starting `timeout_fut` so each RPC's timeout measures its own execution
+        // rather than queue wait time behind a 360s restore/init (`P1-18`).
+        let _rpc_guard = WORKER_RPC_LOCK.lock().await;
+
+        if SHUTDOWN_SEQ.load(Ordering::SeqCst) > call_shutdown_seq
+            || !crate::stores::auth_store::session_current(call_session_gen)
+        {
+            return CashuWorkerOutcome::Err {
+                error: CashuEngineError::new(
+                    CashuErrorKind::NotInitialized,
+                    "Cashu wallet was shut down",
+                ),
             };
         }
 
@@ -524,6 +570,16 @@ mod imp {
             _ => None,
         };
         let is_init = init_owner.is_some();
+        if let Some(Some(ref req_owner)) = init_owner
+            && active_owner_pubkey_hex().as_deref() != Some(req_owner.as_str())
+        {
+            return CashuWorkerOutcome::Err {
+                error: CashuEngineError::new(
+                    CashuErrorKind::NotInitialized,
+                    "Active account no longer matches Cashu wallet init request",
+                ),
+            };
+        }
         let owner_mismatch = CASHU_WORKER.with(|cell| {
             let slot = cell.borrow();
             let Some(st) = slot.as_ref() else {
@@ -636,6 +692,20 @@ mod imp {
             }
         };
 
+        if SHUTDOWN_SEQ.load(Ordering::SeqCst) > call_shutdown_seq
+            || !crate::stores::auth_store::session_current(call_session_gen)
+        {
+            if is_init {
+                terminate_and_reset_worker("Cashu wallet shut down during initialization", false);
+            }
+            return CashuWorkerOutcome::Err {
+                error: CashuEngineError::new(
+                    CashuErrorKind::NotInitialized,
+                    "Cashu wallet shut down during request",
+                ),
+            };
+        }
+
         let outcome = serde_json::from_str::<CashuWorkerOutcome>(&raw_result).unwrap_or_else(|e| {
             CashuWorkerOutcome::Err {
                 error: CashuEngineError::generic(format!(
@@ -700,5 +770,48 @@ mod tests {
             js_src.contains("cashu_wasm_init") && js_src.contains("cashu_wasm_call"),
             "JS worker must call cashu_wasm_init and cashu_wasm_call"
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn fifo_mutex_serializes_rpcs_in_order_before_arming_timeout() {
+        use std::sync::Arc;
+        use tokio::sync::{oneshot, Mutex};
+
+        let lock = Arc::new(Mutex::new(()));
+        let order = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let (release_first_tx, release_first_rx) = oneshot::channel::<()>();
+        let (first_entered_tx, first_entered_rx) = oneshot::channel::<()>();
+
+        let l1 = Arc::clone(&lock);
+        let o1 = Arc::clone(&order);
+        let h1 = tokio::spawn(async move {
+            let _g = l1.lock().await;
+            let _ = first_entered_tx.send(());
+            let _ = release_first_rx.await;
+            o1.lock().await.push(1);
+        });
+
+        first_entered_rx.await.unwrap();
+
+        let l2 = Arc::clone(&lock);
+        let o2 = Arc::clone(&order);
+        let h2 = tokio::spawn(async move {
+            let _g = l2.lock().await;
+            o2.lock().await.push(2);
+        });
+        tokio::task::yield_now().await;
+
+        let l3 = Arc::clone(&lock);
+        let o3 = Arc::clone(&order);
+        let h3 = tokio::spawn(async move {
+            let _g = l3.lock().await;
+            o3.lock().await.push(3);
+        });
+        tokio::task::yield_now().await;
+
+        let _ = release_first_tx.send(());
+        let _ = tokio::join!(h1, h2, h3);
+        assert_eq!(*order.lock().await, vec![1, 2, 3]);
     }
 }

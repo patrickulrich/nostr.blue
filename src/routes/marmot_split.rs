@@ -22,17 +22,20 @@ fn ensure_marmot_chunk_initialized() {
 
 #[derive(Clone, PartialEq)]
 pub enum MarmotChunkArgs {
+    DMs,
     Home,
     New,
     Group { group_id: String },
     GroupInfo { group_id: String },
     Devices,
     EmbeddedChat { group_id: String },
+    ActiveCallOverlay,
 }
 
 fn render_marmot_chunk(args: MarmotChunkArgs) -> Element {
     ensure_marmot_chunk_initialized();
     match args {
+        MarmotChunkArgs::DMs => rsx! { crate::routes::dms::DMs {} },
         MarmotChunkArgs::Home => rsx! { nostrblue_marmot_ui::routes::MarmotHome {} },
         MarmotChunkArgs::New => rsx! { nostrblue_marmot_ui::routes::MarmotNew {} },
         MarmotChunkArgs::Group { group_id } => {
@@ -45,6 +48,9 @@ fn render_marmot_chunk(args: MarmotChunkArgs) -> Element {
         MarmotChunkArgs::EmbeddedChat { group_id } => {
             rsx! { nostrblue_marmot_ui::routes::MarmotChatEmbedded { group_id } }
         }
+        MarmotChunkArgs::ActiveCallOverlay => {
+            rsx! { crate::components::ActiveCallOverlay {} }
+        }
     }
 }
 
@@ -55,12 +61,31 @@ crate::define_vertical_loader!(
 );
 
 #[component]
+pub fn DMs() -> Element {
+    rsx! {
+        crate::components::PrivacyLockGate {
+            scope: crate::stores::privacy_lock::LockScope::Messages,
+            label: Some("Messages".to_string()),
+            LazyVerticalBoundary {
+                loader: MARMOT_LOADER,
+                args: MarmotChunkArgs::DMs,
+                label: "Messages".to_string(),
+            }
+        }
+    }
+}
+
+#[component]
 pub fn MarmotHome() -> Element {
     rsx! {
-        LazyVerticalBoundary {
-            loader: MARMOT_LOADER,
-            args: MarmotChunkArgs::Home,
-            label: "Marmot".to_string(),
+        crate::components::PrivacyLockGate {
+            scope: crate::stores::privacy_lock::LockScope::Messages,
+            label: Some("Messages".to_string()),
+            LazyVerticalBoundary {
+                loader: MARMOT_LOADER,
+                args: MarmotChunkArgs::Home,
+                label: "Marmot".to_string(),
+            }
         }
     }
 }
@@ -68,10 +93,14 @@ pub fn MarmotHome() -> Element {
 #[component]
 pub fn MarmotNew() -> Element {
     rsx! {
-        LazyVerticalBoundary {
-            loader: MARMOT_LOADER,
-            args: MarmotChunkArgs::New,
-            label: "New Encrypted Chat".to_string(),
+        crate::components::PrivacyLockGate {
+            scope: crate::stores::privacy_lock::LockScope::Messages,
+            label: Some("Messages".to_string()),
+            LazyVerticalBoundary {
+                loader: MARMOT_LOADER,
+                args: MarmotChunkArgs::New,
+                label: "New Encrypted Chat".to_string(),
+            }
         }
     }
 }
@@ -79,10 +108,14 @@ pub fn MarmotNew() -> Element {
 #[component]
 pub fn MarmotGroup(group_id: String) -> Element {
     rsx! {
-        LazyVerticalBoundary {
-            loader: MARMOT_LOADER,
-            args: MarmotChunkArgs::Group { group_id },
-            label: "Encrypted Chat".to_string(),
+        crate::components::PrivacyLockGate {
+            scope: crate::stores::privacy_lock::LockScope::Messages,
+            label: Some("Messages".to_string()),
+            LazyVerticalBoundary {
+                loader: MARMOT_LOADER,
+                args: MarmotChunkArgs::Group { group_id },
+                label: "Encrypted Chat".to_string(),
+            }
         }
     }
 }
@@ -90,10 +123,14 @@ pub fn MarmotGroup(group_id: String) -> Element {
 #[component]
 pub fn MarmotGroupInfo(group_id: String) -> Element {
     rsx! {
-        LazyVerticalBoundary {
-            loader: MARMOT_LOADER,
-            args: MarmotChunkArgs::GroupInfo { group_id },
-            label: "Group Info".to_string(),
+        crate::components::PrivacyLockGate {
+            scope: crate::stores::privacy_lock::LockScope::Messages,
+            label: Some("Messages".to_string()),
+            LazyVerticalBoundary {
+                loader: MARMOT_LOADER,
+                args: MarmotChunkArgs::GroupInfo { group_id },
+                label: "Group Info".to_string(),
+            }
         }
     }
 }
@@ -101,10 +138,14 @@ pub fn MarmotGroupInfo(group_id: String) -> Element {
 #[component]
 pub fn MarmotDevices() -> Element {
     rsx! {
-        LazyVerticalBoundary {
-            loader: MARMOT_LOADER,
-            args: MarmotChunkArgs::Devices,
-            label: "Marmot Devices".to_string(),
+        crate::components::PrivacyLockGate {
+            scope: crate::stores::privacy_lock::LockScope::Messages,
+            label: Some("Messages".to_string()),
+            LazyVerticalBoundary {
+                loader: MARMOT_LOADER,
+                args: MarmotChunkArgs::Devices,
+                label: "Marmot Devices".to_string(),
+            }
         }
     }
 }
@@ -116,6 +157,18 @@ pub fn MarmotChatEmbedded(group_id: String) -> Element {
             loader: MARMOT_LOADER,
             args: MarmotChunkArgs::EmbeddedChat { group_id },
             label: "Encrypted Chat".to_string(),
+            compact: true,
+        }
+    }
+}
+
+#[component]
+pub fn ActiveCallOverlayLazy() -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: MARMOT_LOADER,
+            args: MarmotChunkArgs::ActiveCallOverlay,
+            label: "Active Call".to_string(),
             compact: true,
         }
     }

@@ -147,6 +147,32 @@ pub fn classify_spam(
     SpamVerdict::Clean
 }
 
+/// Returns `true` when an untrusted reply arrived faster than `threshold_secs`
+/// after its parent event (a common automated reply-bot signature).
+///
+/// Returns `true` only when `threshold_secs > 0`, `!is_trusted_or_followed`,
+/// `reply_created_at >= parent_created_at`, and
+/// `reply_created_at - parent_created_at < u64::from(threshold_secs)`.
+pub fn is_too_fast_reply(
+    reply_created_at: u64,
+    parent_created_at: u64,
+    is_trusted_or_followed: bool,
+    threshold_secs: u16,
+) -> bool {
+    threshold_secs > 0
+        && !is_trusted_or_followed
+        && reply_created_at >= parent_created_at
+        && reply_created_at - parent_created_at < u64::from(threshold_secs)
+}
+
+/// Returns `true` when an event with `report_count` distinct follow-authored
+/// NIP-56 reports meets or exceeds the auto-collapse `threshold`.
+///
+/// A `threshold` of `0` disables auto-collapse (warning banner only).
+pub fn should_auto_collapse_reported(report_count: usize, threshold: u8) -> bool {
+    threshold > 0 && report_count >= usize::from(threshold)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +214,41 @@ mod tests {
             classify_spam(&ev3, false, &mut window),
             SpamVerdict::DuplicateCampaign { authors: 3 }
         );
+    }
+
+    #[test]
+    fn fast_reply_filter_respects_threshold_trust_and_clock_skew() {
+        // Disabled (`threshold == 0`) never triggers.
+        assert!(!is_too_fast_reply(1_000, 1_000, false, 0));
+
+        // Untrusted replies strictly faster than threshold are flagged.
+        assert!(is_too_fast_reply(1_000, 1_000, false, 5));
+        assert!(is_too_fast_reply(1_004, 1_000, false, 5));
+
+        // Exact boundary (`delta == threshold`) and slower replies are allowed.
+        assert!(!is_too_fast_reply(1_005, 1_000, false, 5));
+        assert!(!is_too_fast_reply(1_050, 1_000, false, 5));
+
+        // Trusted / followed accounts are always exempt.
+        assert!(!is_too_fast_reply(1_000, 1_000, true, 15));
+        assert!(!is_too_fast_reply(1_002, 1_000, true, 15));
+
+        // Clock-skewed reply timestamp predating parent must not underflow or trigger.
+        assert!(!is_too_fast_reply(995, 1_000, false, 10));
+    }
+
+    #[test]
+    fn auto_collapse_reported_handles_banner_only_and_thresholds() {
+        assert!(!should_auto_collapse_reported(0, 0));
+        assert!(!should_auto_collapse_reported(10, 0));
+
+        assert!(!should_auto_collapse_reported(0, 1));
+        assert!(should_auto_collapse_reported(1, 1));
+
+        assert!(!should_auto_collapse_reported(1, 2));
+        assert!(should_auto_collapse_reported(2, 2));
+        assert!(should_auto_collapse_reported(5, 3));
+        assert!(!should_auto_collapse_reported(4, 5));
+        assert!(should_auto_collapse_reported(5, 5));
     }
 }

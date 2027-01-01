@@ -648,6 +648,43 @@ pub fn calculate_merchant_flat_shipping_minor(
     Ok((base_minor, extra_total))
 }
 
+/// Build a normalized `30405:<merchant>:<d>` -> `Vec<30406:<merchant>:<d>>` shipping
+/// inheritance map from a set of collections (admitting only same-author `30406:` refs).
+pub fn build_collection_shipping_map_from_collections<'a>(
+    collections: impl IntoIterator<Item = &'a ProductCollection>,
+) -> HashMap<String, Vec<String>> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for col in collections {
+        let col_key = normalize_shop_coord(&col.coordinate);
+        if col_key.is_empty() {
+            continue;
+        }
+        let col_author = col.pubkey.trim().to_ascii_lowercase();
+        let entry = map.entry(col_key).or_default();
+        for raw_ship in &col.shipping_options {
+            let norm_ship = normalize_shop_coord(raw_ship);
+            let same_author_shipping =
+                nostrblue_protocol::nip99_commerce::parse_coord_parts(&norm_ship).is_some_and(
+                    |(k, pk, _)| {
+                        k == nostrblue_protocol::nip99_commerce::KIND_SHIPPING && pk == col_author
+                    },
+                );
+            if same_author_shipping && !entry.contains(&norm_ship) {
+                entry.push(norm_ship);
+            }
+        }
+    }
+    map
+}
+
+/// Build a cached `30405:` -> `Vec<30406:>` shipping inheritance map from
+/// `MY_COLLECTIONS` and `ALL_COLLECTIONS` using `.peek()`.
+pub(super) fn cached_collection_shipping_map() -> HashMap<String, Vec<String>> {
+    let my_cols = MY_COLLECTIONS.peek().clone();
+    let all_cols = ALL_COLLECTIONS.peek().clone();
+    build_collection_shipping_map_from_collections(my_cols.iter().chain(all_cols.iter()))
+}
+
 /// Recalculate cart totals separately for Bitcoin (sats), Scruple (grains), and Bitcoin Cash (bch-sat).
 /// Layers AT MOST ONE flat shipping cost per `(merchant, asset)` group (never per line item).
 pub(super) fn recalculate_cart_total() {
@@ -666,7 +703,7 @@ pub(super) fn recalculate_cart_total() {
             .push(item);
     }
 
-    let empty_cols = HashMap::new();
+    let collection_shipping_map = cached_collection_shipping_map();
     for ((_, asset), group_items) in merchant_groups {
         let mut subtotal: u64 = 0;
         for item in &group_items {
@@ -694,8 +731,12 @@ pub(super) fn recalculate_cart_total() {
             .find_map(|i| i.selected_shipping.as_deref())
             && let Some(shipping) = get_cached_shipping(ship_ref)
             && !shipping.is_policy_table()
-            && let Ok((base, extra)) =
-                calculate_merchant_flat_shipping_minor(&shipping, &shipped_items, asset, &empty_cols)
+            && let Ok((base, extra)) = calculate_merchant_flat_shipping_minor(
+                &shipping,
+                &shipped_items,
+                asset,
+                &collection_shipping_map,
+            )
         {
             subtotal = subtotal.saturating_add(base).saturating_add(extra);
         }
@@ -887,5 +928,66 @@ mod tests {
         assert_eq!(cart.len(), 2);
         assert_eq!(cart[0].event_occurrence_coord, None);
         assert_eq!(cart[1].event_occurrence_coord.as_deref(), Some(occ_sun.as_str()));
+    }
+
+    #[test]
+    fn build_collection_shipping_map_filters_same_author_and_resolves_extra_cost() {
+        let merchant_pk = "a".repeat(64);
+        let attacker_pk = "b".repeat(64);
+        let col_coord = format!("30405:{merchant_pk}:holiday");
+        let ship_coord = format!("30406:{merchant_pk}:us-std");
+        let foreign_ship = format!("30406:{attacker_pk}:evil-std");
+        let col = ProductCollection {
+            d_tag: "holiday".into(),
+            event_id: "ev-col".into(),
+            pubkey: merchant_pk.clone(),
+            naddr: col_coord.clone(),
+            coordinate: col_coord.clone(),
+            created_at: 100,
+            title: "Holiday".into(),
+            products: Vec::new(),
+            description: None,
+            summary: None,
+            image: None,
+            location: None,
+            geohash: None,
+            shipping_options: vec![ship_coord.clone(), foreign_ship.clone()],
+        };
+        let map = build_collection_shipping_map_from_collections([&col]);
+        assert_eq!(map.get(&col_coord), Some(&vec![ship_coord.clone()]));
+
+        let mut p = make_product("gift", 5_000.0);
+        p.shipping_option_refs = vec![ProductShippingOptionRef {
+            coordinate: col_coord,
+            d_tag: Some("holiday".into()),
+            extra_cost: Some(400.0),
+            extra_cost_malformed: false,
+        }];
+        let item = CartItem {
+            product: p,
+            quantity: 2,
+            selected_shipping: Some(ship_coord.clone()),
+            event_market_coord: None,
+            event_occurrence_coord: None,
+            fulfillment_mode: Some("shipping".into()),
+        };
+        let shipping = ShippingOption {
+            coordinate: ship_coord,
+            pubkey: merchant_pk,
+            base_price: 1_500.0,
+            currency: "SATS".into(),
+            countries: vec!["US".into()],
+            service: ShippingService::Standard,
+            ..Default::default()
+        };
+        let (base, extra) = calculate_merchant_flat_shipping_minor(
+            &shipping,
+            &[&item],
+            PaymentAsset::BtcSats,
+            &map,
+        )
+        .unwrap();
+        assert_eq!(base, 1_500);
+        assert_eq!(extra, 800);
     }
 }

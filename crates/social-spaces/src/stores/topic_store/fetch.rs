@@ -258,13 +258,32 @@ pub async fn fetch_subscribed_feed(
     }
 }
 
-/// Fetch a user's topic subscriptions (kind 10073)
-pub async fn fetch_subscriptions(pubkey: PublicKey) -> std::result::Result<Vec<String>, String> {
-    *LOADING_SUBSCRIPTIONS.write() = true;
-    let filter = subscriptions_filter(pubkey);
-    let result =
-        crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await;
-    *LOADING_SUBSCRIPTIONS.write() = false;
+fn active_session_pubkey() -> Option<String> {
+    if dioxus::core::Runtime::try_current().is_some() {
+        crate::stores::auth_store::AUTH_STATE.peek().pubkey.clone()
+    } else {
+        crate::stores::auth_store::mirrored_pubkey()
+    }
+}
+
+fn commit_topic_subscriptions_if_current(
+    session_gen: u64,
+    requested_pubkey: PublicKey,
+    result: std::result::Result<Vec<NostrEvent>, String>,
+) -> std::result::Result<Vec<String>, String> {
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
+    let expected_hex = requested_pubkey.to_hex();
+    if !active_session_pubkey()
+        .as_deref()
+        .is_some_and(|pk| pk.eq_ignore_ascii_case(&expected_hex))
+    {
+        return Err("Account session changed".to_string());
+    }
+    if dioxus::core::Runtime::try_current().is_some() {
+        *LOADING_SUBSCRIPTIONS.write() = false;
+    }
 
     match result {
         Ok(events) => {
@@ -276,10 +295,12 @@ pub async fn fetch_subscriptions(pubkey: PublicKey) -> std::result::Result<Vec<S
                 .unwrap_or_default();
 
             // Update the subscriptions cache
-            let mut cache = SUBSCRIBED_TOPICS.write();
-            cache.clear();
-            for topic in &topics {
-                cache.insert(topic.clone());
+            if dioxus::core::Runtime::try_current().is_some() {
+                let mut cache = SUBSCRIBED_TOPICS.write();
+                cache.clear();
+                for topic in &topics {
+                    cache.insert(topic.clone());
+                }
             }
 
             log::info!("Fetched {} topic subscriptions", topics.len());
@@ -290,6 +311,18 @@ pub async fn fetch_subscriptions(pubkey: PublicKey) -> std::result::Result<Vec<S
             Err(e)
         }
     }
+}
+
+/// Fetch a user's topic subscriptions (kind 10073)
+pub async fn fetch_subscriptions(pubkey: PublicKey) -> std::result::Result<Vec<String>, String> {
+    let session_gen = crate::stores::auth_store::session_generation();
+    if dioxus::core::Runtime::try_current().is_some() {
+        *LOADING_SUBSCRIPTIONS.write() = true;
+    }
+    let filter = subscriptions_filter(pubkey);
+    let result =
+        crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await;
+    commit_topic_subscriptions_if_current(session_gen, pubkey, result)
 }
 
 /// Fetch vote counts for a batch of events
@@ -639,4 +672,88 @@ pub async fn discover_unsubscribed_topics(
     topics.truncate(limit);
     log::info!("Discovered {} unsubscribed topics", topics.len());
     Ok(topics)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::event::{EventBuilder, FinalizeEvent};
+    use nostr::nips::nip73::ExternalContentId;
+
+    fn subscription_event(keys: &Keys, topics: &[&str]) -> NostrEvent {
+        let tags: Vec<Tag> = topics
+            .iter()
+            .map(|t| {
+                Tag::from(Nip22Tag::ExternalContent {
+                    content: ExternalContentId::Hashtag((*t).to_string()),
+                    hint: None,
+                    uppercase: true,
+                })
+            })
+            .collect();
+        EventBuilder::new(Kind::Custom(KIND_TOPIC_SUBSCRIPTION), "")
+            .tags(tags)
+            .finalize(keys)
+            .unwrap()
+    }
+
+    #[test]
+    fn stale_session_or_mismatched_pubkey_blocks_topic_subscriptions_write() {
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
+            let account_a = Keys::generate();
+            let account_b = Keys::generate();
+            let ev_a = subscription_event(&account_a, &["secret-topic-a"]);
+            let ev_b = subscription_event(&account_b, &["rust", "nostr"]);
+
+            *crate::stores::auth_store::AUTH_STATE.write() = crate::stores::auth_store::AuthState {
+                pubkey: Some(account_b.public_key().to_hex()),
+                is_authenticated: true,
+                login_method: Some(crate::stores::auth_store::LoginMethod::PrivateKey),
+            };
+            SUBSCRIBED_TOPICS.write().clear();
+            *LOADING_SUBSCRIPTIONS.write() = true;
+
+            let current_gen = crate::stores::auth_store::session_generation();
+            let stale_gen = current_gen.wrapping_add(1);
+
+            // 1. Superseded session generation must not reset LOADING_SUBSCRIPTIONS or write topics.
+            assert!(commit_topic_subscriptions_if_current(
+                stale_gen,
+                account_b.public_key(),
+                Ok(vec![ev_a.clone()]),
+            )
+            .is_err());
+            assert!(SUBSCRIBED_TOPICS.peek().is_empty());
+            assert!(*LOADING_SUBSCRIPTIONS.peek());
+
+            // 2. Even with current generation, Account A's pubkey must not overwrite Account B's state.
+            assert!(commit_topic_subscriptions_if_current(
+                current_gen,
+                account_a.public_key(),
+                Ok(vec![ev_a]),
+            )
+            .is_err());
+            assert!(SUBSCRIBED_TOPICS.peek().is_empty());
+            assert!(*LOADING_SUBSCRIPTIONS.peek());
+
+            // 3. Matching generation + active pubkey commits cleanly and stops loading.
+            let committed = commit_topic_subscriptions_if_current(
+                current_gen,
+                account_b.public_key(),
+                Ok(vec![ev_b]),
+            )
+            .expect("current session should commit");
+            assert_eq!(committed, vec!["rust".to_string(), "nostr".to_string()]);
+            assert!(SUBSCRIBED_TOPICS.peek().contains("rust"));
+            assert!(SUBSCRIBED_TOPICS.peek().contains("nostr"));
+            assert!(!*LOADING_SUBSCRIPTIONS.peek());
+
+            reset_account_state();
+            *crate::stores::auth_store::AUTH_STATE.write() =
+                crate::stores::auth_store::AuthState::default();
+        });
+    }
 }

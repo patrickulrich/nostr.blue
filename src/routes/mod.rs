@@ -89,7 +89,6 @@ use knowledge_base_split::{
 };
 #[cfg(feature = "scripture")]
 use faith_split::{FaithBibleChapter, FaithBibleSearch, FaithHome, FaithQuranSearch, FaithQuranSurah};
-use bookmarks::Bookmarks;
 #[cfg(any(
     feature = "cashu",
     feature = "scruple",
@@ -112,24 +111,25 @@ use code_split::{
     CodeRepoSettings, CodeRepoTree, CodeRepoUpload, CodeRepositories, CodeSearch, CodeSettings,
     CodeSnippetNew, CodeSnippets, CodeStars, CodeUserProfile,
 };
-use dms::DMs;
-use marmot_split::{MarmotDevices, MarmotGroup, MarmotGroupInfo, MarmotHome, MarmotNew};
+use marmot_split::{DMs, MarmotDevices, MarmotGroup, MarmotGroupInfo, MarmotHome, MarmotNew};
 use events_places_split::{Calendar, CalendarEventDetail, CalendarEventNew, Events, Maps};
 #[cfg(feature = "places")]
 use events_places_split::{DeflockHome, OsmPlace, PlaceGuide, PlacesHome, PlacesMap};
 use explore::Explore;
 use extras_split::{
-    About, AboutDonate, Attestations, BadgeNew, BadgesHome, BlossomPage, Cookies, Csae, DVM,
-    GameDetail, GameSubmit, GamesHub, HighlightNew, Highlights, PackNew, PacksHome, PinBoardEdit,
-    PinBoardNew, PinBoardsHome, PinNew, PollNew, Polls, Privacy, PublishQueue, RecipeChef,
-    RecipeCookMode, RecipeFork, RecipeKitchen, RecipeNew, RecipesAll, RecipesByTag, RecipesHome,
-    RelayDetail, RelayExplorer, Settings, SettingsAccount, SettingsAppearance, SettingsApps,
-    SettingsBlocklist, SettingsMessages, SettingsMuted, SettingsNotifications, SettingsPrivacy,
-    SettingsRelays,
+    About, AboutDonate, Attestations, BadgeNew, BadgesHome, BlossomPage, Bookmarks, Cookies, Csae,
+    DVM, GameDetail, GameSubmit, GamesHub, HighlightNew, Highlights, ListDetail, Lists,
+    ListsQuietFollows, PackNew, PacksHome, PhotoNew, PinBoardEdit, PinBoardNew, PinBoardsHome,
+    PinNew, PollNew, Polls, Privacy, PublishQueue, RecipeChef, RecipeCookMode, RecipeFork,
+    RecipeKitchen, RecipeNew, RecipesAll, RecipesByTag, RecipesHome, RelayDetail, RelayExplorer,
+    Settings, SettingsAccount, SettingsAppearance, SettingsApps, SettingsBlocklist,
+    SettingsMessages, SettingsMuted, SettingsNotifications, SettingsPrivacy, SettingsRelays,
     SettingsSafety, SettingsSystem, SettingsTrust, ShareIntake, SiteBrowser, SiteNew, SitesHome,
-    Terms, UserPins, VoiceMessageNew, VoiceMessages, WebBookmarks, WorkoutDetail, WorkoutNew,
-    Workouts, ZapGoalsHome, ZapGoalsNew,
+    StoryNew, Terms, UserPins, VoiceMessageNew, VoiceMessages, WebBookmarks, WorkoutDetail,
+    WorkoutNew, Workouts, ZapGoalsHome, ZapGoalsNew,
 };
+#[cfg(feature = "ai_chat")]
+use extras_split::SettingsAi;
 use protocol_open::ProtocolOpen;
 use welcome_split::Welcome;
 #[cfg(feature = "chess")]
@@ -138,8 +138,6 @@ use extras_split::{ChessGameDetail, ChessGameNew, ChessHome};
 use extras_split::{NestCreate, NestServers, NestsHome};
 use hashtag::Hashtag;
 use home::Home;
-use list_detail::ListDetail;
-use lists::{Lists, ListsQuietFollows};
 use audio_split::{
     MusicAlbum, MusicAlbums, MusicArtist, MusicArtists, MusicHome, MusicLeaderboard,
     MusicPlaylistNew, MusicPlaylists, MusicRadio, MusicRssAlbum, MusicRssArtist, MusicSearch,
@@ -159,9 +157,7 @@ use mostro_split::{
     MostroHome, MostroMyTrades, MostroNodeInfo, MostroNotifications, MostroOrderDetail,
     MostroTradeDetail, SettingsMostro,
 };
-use photo_new::PhotoNew;
 use photos::{Photos};
-use story_new::StoryNew;
 use search::Search;
 #[cfg(any(
     feature = "cashu",
@@ -177,8 +173,6 @@ use wallets_split::SettingsPaymentsLazy as SettingsPayments;
     feature = "spark"
 )))]
 use settings::SettingsPayments;
-#[cfg(feature = "ai_chat")]
-use settings::SettingsAi;
 #[cfg(feature = "marketplace")]
 pub use shop_split::ShopBrowseQuery;
 #[cfg(feature = "marketplace")]

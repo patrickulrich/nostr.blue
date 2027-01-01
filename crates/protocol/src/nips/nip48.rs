@@ -36,10 +36,11 @@ pub fn extract_proxy_tags(event: &Event) -> Vec<ProxyInfo> {
         .tags
         .iter()
         .filter_map(|tag| {
-            // 0.44 TagStandard::Proxy required exactly ["proxy", <id>, <protocol>]
-            if tag.kind() == "proxy" && tag.as_slice().len() == 3 {
-                let id = tag.content()?;
-                let protocol = tag.as_slice().get(2)?.as_str();
+            // NIP-48: ["proxy", <id>, <protocol>, ...] (allow optional trailing hints)
+            let slice = tag.as_slice();
+            if tag.kind() == "proxy" && slice.len() >= 3 {
+                let id = slice.get(1).map(|s| s.trim()).filter(|s| !s.is_empty())?;
+                let protocol = slice.get(2).map(|s| s.trim()).filter(|s| !s.is_empty())?;
                 Some(ProxyInfo {
                     id: id.to_string(),
                     protocol: Protocol::from(protocol),
@@ -82,5 +83,35 @@ mod tests {
             get_protocol_display_name(&Protocol::Custom("custom".to_string())),
             "External",
         );
+    }
+
+    #[test]
+    fn extract_proxy_tags_accepts_extra_fields_and_rejects_empty_values() {
+        let keys = Keys::generate();
+        let ev = EventBuilder::new(Kind::TextNote, "bridged")
+            .tag(Tag::custom(
+                "proxy",
+                ["https://social.example/objects/1", "activitypub"],
+            ))
+            .tag(Tag::custom(
+                "proxy",
+                [
+                    "at://did:plc:abc/app.bsky.feed.post/1",
+                    "atproto",
+                    "extra-hint",
+                ],
+            ))
+            .tag(Tag::custom("proxy", ["", "web"]))
+            .tag(Tag::custom("proxy", ["https://web.example/post", "   "]))
+            .tag(Tag::custom("proxy", ["https://missing-proto.example"]))
+            .finalize(&keys)
+            .unwrap();
+
+        let tags = extract_proxy_tags(&ev);
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags[0].id, "https://social.example/objects/1");
+        assert_eq!(tags[0].protocol, Protocol::ActivityPub);
+        assert_eq!(tags[1].id, "at://did:plc:abc/app.bsky.feed.post/1");
+        assert_eq!(tags[1].protocol, Protocol::ATProto);
     }
 }

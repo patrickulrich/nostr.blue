@@ -11,10 +11,33 @@ use std::time::Duration;
 use crate::components::modal::DialogTitle;
 use crate::components::Modal;
 use crate::components::modal::ModalSize;
+fn is_ur_fragment(raw: &str) -> bool {
+    raw.trim()
+        .get(..3)
+        .is_some_and(|p| p.eq_ignore_ascii_case("ur:"))
+}
+
 #[component]
-pub fn CashuReceiveModal(on_close: EventHandler<()>) -> Element {
+pub fn CashuReceiveModal(
+    on_close: EventHandler<()>,
+    #[props(default)] initial_token: Option<String>,
+) -> Element {
     let open = use_signal(|| true);
-    let mut token_string = use_signal(String::new);
+    let initial_trimmed = initial_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let initial_is_ur = initial_trimmed.as_deref().is_some_and(is_ur_fragment);
+    let initial_prefill_token = if initial_is_ur {
+        String::new()
+    } else {
+        initial_trimmed
+            .as_deref()
+            .map(|s| nostrblue_protocol::cashu_types::strip_cashu_uri_prefix(s).to_string())
+            .unwrap_or_default()
+    };
+    let mut token_string = use_signal(|| initial_prefill_token.clone());
     let mut is_receiving = use_signal(|| false);
     let mut is_previewing = use_signal(|| false);
     let mut error_message = use_signal(|| Option::<String>::None);
@@ -23,8 +46,37 @@ pub fn CashuReceiveModal(on_close: EventHandler<()>) -> Element {
     let mut trust_prompt_mint = use_signal(|| Option::<String>::None);
     let mut preview_task = use_signal(|| None::<Task>);
     let mut show_trust_prompt = use_signal(|| false);
-    let mut show_scanner = use_signal(|| false);
+    let mut show_scanner = use_signal(|| initial_is_ur);
     let toast = consume_toast();
+
+    // Auto-preview a prefilled token (from QR / `/wallet` ClaimToken) on mount so
+    // the user sees mint/amount and unknown-mint status before clicking Receive (`P2-23`).
+    use_effect(move || {
+        let initial = initial_prefill_token.clone();
+        if initial.starts_with("cashuA") || initial.starts_with("cashuB") {
+            is_previewing.set(true);
+            let snapshot = initial.clone();
+            let new_task = spawn(async move {
+                match cashu::preview_token(snapshot.clone()).await {
+                    Ok(p) => {
+                        if token_string.peek().trim() == snapshot {
+                            preview.set(Some(p));
+                            error_message.set(None);
+                            is_previewing.set(false);
+                        }
+                    }
+                    Err(e) => {
+                        if token_string.peek().trim() == snapshot {
+                            preview.set(None);
+                            error_message.set(Some(e));
+                            is_previewing.set(false);
+                        }
+                    }
+                }
+            });
+            preview_task.set(Some(new_task));
+        }
+    });
     let on_token_change = move |evt: FormEvent| {
         let value = evt.value();
         token_string.set(value.clone());
@@ -497,5 +549,19 @@ pub fn CashuReceiveModal(on_close: EventHandler<()>) -> Element {
                 },
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_ur_fragment;
+
+    #[test]
+    fn ur_fragment_detection_triggers_live_scanner_path() {
+        assert!(is_ur_fragment("ur:bytes/1-5/lpadao"));
+        assert!(is_ur_fragment("  UR:BYTES/2-5/abc "));
+        assert!(!is_ur_fragment("cashuBo2Ft..."));
+        assert!(!is_ur_fragment("cashuAeyJ0b2tlbiI6W119"));
+        assert!(!is_ur_fragment(""));
     }
 }

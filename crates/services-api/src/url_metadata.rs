@@ -42,6 +42,15 @@ pub fn cache_url_metadata(url: &str, meta: &UrlMetadata) {
         .put(url.to_string(), meta.clone());
 }
 
+/// Clear all cached Open Graph metadata (called on account logout/switch so
+/// cached entries from a previous account cannot leak across sessions).
+pub fn clear_url_metadata_cache() {
+    URL_METADATA_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
 /// Maximum bytes of an HTML document read for metadata extraction.
 ///
 /// Open Graph and Twitter tags live in the document head; a body past this
@@ -609,5 +618,21 @@ mod tests {
         assert!(metadata_target_url("https://user:pw@example.com/").is_err());
         assert!(metadata_target_url("javascript:alert(1)").is_err());
         assert!(metadata_target_url("").is_err());
+    }
+
+    #[test]
+    fn clear_url_metadata_cache_removes_all_entries() {
+        let url = "https://example.com/clear-cache-test";
+        cache_url_metadata(
+            url,
+            &UrlMetadata {
+                title: Some("Cached".to_string()),
+                url: url.to_string(),
+                ..Default::default()
+            },
+        );
+        assert!(get_cached_url_metadata(url).is_some());
+        clear_url_metadata_cache();
+        assert!(get_cached_url_metadata(url).is_none());
     }
 }

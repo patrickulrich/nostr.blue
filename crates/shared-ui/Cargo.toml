@@ -27,6 +27,7 @@ e2e = ["nostrblue-core/e2e"]
 cashu = ["nostrblue-core/cashu", "nostrblue-protocol/cashu"]
 scruple = ["nostrblue-core/scruple"]
 bch = ["nostrblue-core/bch"]
+btc = ["nostrblue-core/btc"]
 spark = ["nostrblue-core/spark"]
 full = [
     "nostrblue-core/full",

@@ -34,6 +34,8 @@ log = { workspace = true }
 nostr = { workspace = true, features = ["std", "nip04", "nip44", "nip59", "nip47", "nip49", "nip98", "os-rng"] }
 nostr-blossom = { workspace = true }
 pulldown-cmark = "0.13"
+# MIT-licensed pull parser converting LaTeX equations to MathML Core (verified in registry LICENSE).
+pulldown-latex = "0.8"
 rand = { workspace = true }
 regex = { workspace = true }
 secp256k1 = { workspace = true }

@@ -16,6 +16,7 @@ use nostrblue_services_api::pmtiles_extract::{
     self, ExtractPlan, PmtilesHeader, PmtilesTileType,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const STORAGE_KEY: &str = "nostr_blue_map_packs_v1";
 
@@ -59,6 +60,8 @@ pub static MAP_PACKS: GlobalSignal<Vec<MapPack>> = Signal::global(Vec::new);
 pub static MAP_DOWNLOAD_PROGRESS: GlobalSignal<Option<MapDownloadProgress>> =
     Signal::global(|| None);
 
+static MAP_PACKS_INITIALIZED: AtomicBool = AtomicBool::new(false);
+
 pub fn is_safe_pack_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
@@ -87,12 +90,45 @@ pub fn init_map_packs() {
         let dir = maps_dir();
         packs.retain(|p| dir.join(format!("{}.pmtiles", p.id)).is_file());
     }
-    *MAP_PACKS.write() = packs;
+    let changed = *MAP_PACKS.peek() != packs;
+    if changed {
+        *MAP_PACKS.write() = packs;
+    }
+    MAP_PACKS_INITIALIZED.store(true, Ordering::Release);
+}
+
+/// Idempotently hydrate `MAP_PACKS` from device-local storage once per session
+/// before reading or mutating the catalog (for example when `/settings/downloads`
+/// mounts before `/maps`, `/places`, or `/events`).
+pub fn ensure_map_packs_initialized() {
+    if MAP_PACKS_INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
+    init_map_packs();
 }
 
 /// Total storage consumed by offline map packs on this device.
 pub fn total_map_pack_bytes() -> u64 {
+    ensure_map_packs_initialized();
     MAP_PACKS.read().iter().map(|p| p.bytes).sum()
+}
+
+#[cfg(feature = "native")]
+fn resolve_pack_url_with_port(
+    pack_id: &str,
+    maps_root: &std::path::Path,
+    port: Option<&dyn crate::lifecycle::DownloadsRuntimePort>,
+) -> Result<String, String> {
+    if !is_safe_pack_id(pack_id) {
+        return Err("Invalid offline map pack ID.".into());
+    }
+    let file = maps_root.join(format!("{pack_id}.pmtiles"));
+    if !file.is_file() {
+        return Err("Offline map pack file is missing on this device.".into());
+    }
+    let rel = format!("maps/{pack_id}.pmtiles");
+    port.and_then(|p| p.local_url_for_rel(&rel))
+        .ok_or_else(|| "Local offline tile server could not be started.".to_string())
 }
 
 /// Resolve an offline pack ID into a MapLibre-loadable URL:
@@ -104,14 +140,8 @@ pub fn resolve_pack_url(pack_id: &str) -> Result<String, String> {
     }
     #[cfg(feature = "native")]
     {
-        let file = maps_dir().join(format!("{pack_id}.pmtiles"));
-        if !file.is_file() {
-            return Err("Offline map pack file is missing on this device.".into());
-        }
-        let rel = format!("maps/{pack_id}.pmtiles");
-        crate::lifecycle::downloads_runtime_port()
-            .and_then(|p| p.local_url_for_rel(&rel))
-            .ok_or_else(|| "Local offline tile server could not be started.".to_string())
+        let port = crate::lifecycle::downloads_runtime_port();
+        resolve_pack_url_with_port(pack_id, &maps_dir(), port.as_deref())
     }
     #[cfg(not(feature = "native"))]
     {
@@ -127,18 +157,30 @@ pub fn maps_dir() -> std::path::PathBuf {
         .join("maps")
 }
 
+/// Evaluate whether an offline map download is permitted on the current network.
+///
+/// Fails closed (`require_wifi = true`) whenever the downloads runtime port has
+/// not been registered yet so a metered download can never bypass the user's
+/// Wi-Fi-only policy on cold boot.
+#[cfg_attr(not(any(feature = "mobile_platform", test)), allow(dead_code))]
+fn evaluate_network_policy(wifi_only: Option<bool>, is_metered: bool) -> Result<(), String> {
+    let require_wifi = wifi_only.unwrap_or(true);
+    if require_wifi && is_metered {
+        return Err(
+            "Wi-Fi only downloads enabled. Connect to Wi-Fi or turn off Wi-Fi only in Settings → Downloads."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 fn check_network_policy() -> Result<(), String> {
     #[cfg(feature = "mobile_platform")]
     {
-        if crate::lifecycle::downloads_runtime_port().is_some_and(|p| p.is_wifi_only())
-            && crate::platform::mobile::is_network_metered()
-        {
-            return Err(
-                "Wi-Fi only downloads enabled. Connect to Wi-Fi or turn off Wi-Fi only in Settings → Downloads."
-                    .into(),
-            );
-        }
+        let wifi_only = crate::lifecycle::downloads_runtime_port().map(|p| p.is_wifi_only());
+        evaluate_network_policy(wifi_only, crate::platform::mobile::is_network_metered())
     }
+    #[cfg(not(feature = "mobile_platform"))]
     Ok(())
 }
 
@@ -450,6 +492,7 @@ fn register_saved_pack(
         source_url,
         tile_type: header.tile_type as u8,
     };
+    ensure_map_packs_initialized();
     let mut packs = MAP_PACKS.write();
     packs.retain(|p| p.id != pack.id);
     packs.insert(0, pack.clone());
@@ -581,6 +624,7 @@ pub async fn download_area_extract(name: String, plan: ExtractPlan) -> Result<Ma
 
 /// Delete a downloaded offline map pack and fall back to Auto basemap if active.
 pub async fn delete_pack(id: &str) -> Result<(), String> {
+    ensure_map_packs_initialized();
     remove_pack_bytes(id).await?;
     {
         let mut packs = MAP_PACKS.write();
@@ -602,6 +646,7 @@ pub async fn use_pack_as_basemap(id: String) -> Result<(), String> {
     if !is_safe_pack_id(&id) {
         return Err("Invalid offline map pack ID".into());
     }
+    ensure_map_packs_initialized();
     if !MAP_PACKS.read().iter().any(|p| p.id == id) {
         return Err("Offline map pack not found".into());
     }
@@ -613,6 +658,8 @@ pub async fn use_pack_as_basemap(id: String) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    static TEST_MAP_PACKS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn pack_id_validation_rejects_traversal() {
         assert!(is_safe_pack_id("pack-1700000000-ab12cd34"));
@@ -621,5 +668,188 @@ mod tests {
         assert!(!is_safe_pack_id("../etc/passwd"));
         assert!(!is_safe_pack_id("a/b"));
         assert!(!is_safe_pack_id("pack.pmtiles"));
+    }
+
+    #[test]
+    fn evaluate_network_policy_fails_closed_when_port_missing_on_metered_network() {
+        // Missing runtime port must fail closed on metered connections.
+        assert!(evaluate_network_policy(None, true).is_err());
+        // Explicit wifi-only policy blocks metered downloads.
+        assert!(evaluate_network_policy(Some(true), true).is_err());
+        // Explicit opt-out allows metered downloads.
+        assert!(evaluate_network_policy(Some(false), true).is_ok());
+        // Unmetered (Wi-Fi) downloads are always allowed.
+        assert!(evaluate_network_policy(None, false).is_ok());
+        assert!(evaluate_network_policy(Some(true), false).is_ok());
+        assert!(evaluate_network_policy(Some(false), false).is_ok());
+    }
+
+    #[test]
+    fn ensure_map_packs_initialized_marks_catalog_hydrated_once() {
+        let _lock = TEST_MAP_PACKS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
+        MAP_PACKS_INITIALIZED.store(false, Ordering::SeqCst);
+        ensure_map_packs_initialized();
+        assert!(MAP_PACKS_INITIALIZED.load(Ordering::Acquire));
+        // Subsequent calls are idempotent no-ops and preserve in-memory entries.
+        let seeded = MapPack {
+            id: "pack-test-idempotent".to_string(),
+            name: "Idempotent".to_string(),
+            bounds: None,
+            min_zoom: 0,
+            max_zoom: 8,
+            bytes: 1234,
+            created_at: 1,
+            source_url: None,
+            tile_type: PmtilesTileType::Mvt as u8,
+        };
+        *MAP_PACKS.write() = vec![seeded.clone()];
+        ensure_map_packs_initialized();
+        assert_eq!(*MAP_PACKS.peek(), vec![seeded]);
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn register_saved_pack_hydrates_existing_packs_before_persisting() {
+        use nostrblue_services_api::pmtiles_extract::PmtilesCompression;
+
+        let _lock = TEST_MAP_PACKS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
+
+        let prev_storage = storage::get::<Vec<MapPack>>(STORAGE_KEY).ok();
+        let pid = std::process::id();
+        let existing_id = format!("pack-test-existing-{pid}");
+        let new_id = format!("pack-test-new-{pid}");
+        let dir = maps_dir();
+        std::fs::create_dir_all(&dir).expect("create maps dir");
+        let existing_file = dir.join(format!("{existing_id}.pmtiles"));
+        let new_file = dir.join(format!("{new_id}.pmtiles"));
+        std::fs::write(&existing_file, b"pmtiles-existing").expect("write existing pack");
+        std::fs::write(&new_file, b"pmtiles-new").expect("write new pack");
+
+        struct Cleanup {
+            prev: Option<Vec<MapPack>>,
+            files: Vec<std::path::PathBuf>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for f in &self.files {
+                    let _ = std::fs::remove_file(f);
+                }
+                match &self.prev {
+                    Some(prev) => {
+                        let _ = storage::set(STORAGE_KEY, prev);
+                    }
+                    None => {
+                        let _ = storage::delete(STORAGE_KEY);
+                    }
+                }
+                MAP_PACKS_INITIALIZED.store(false, Ordering::SeqCst);
+            }
+        }
+        let _cleanup = Cleanup {
+            prev: prev_storage,
+            files: vec![existing_file, new_file],
+        };
+
+        let existing_pack = MapPack {
+            id: existing_id.clone(),
+            name: "Existing Region".to_string(),
+            bounds: None,
+            min_zoom: 0,
+            max_zoom: 10,
+            bytes: 4096,
+            created_at: 100,
+            source_url: None,
+            tile_type: PmtilesTileType::Mvt as u8,
+        };
+        storage::set(STORAGE_KEY, std::slice::from_ref(&existing_pack))
+            .expect("seed persisted packs");
+
+        // Simulate cold boot directly to /settings/downloads: MAP_PACKS is empty
+        // and MAP_PACKS_INITIALIZED is false.
+        *MAP_PACKS.write() = Vec::new();
+        MAP_PACKS_INITIALIZED.store(false, Ordering::SeqCst);
+
+        let header = PmtilesHeader {
+            spec_version: 3,
+            root_dir_offset: 127,
+            root_dir_length: 0,
+            json_metadata_offset: 127,
+            json_metadata_length: 0,
+            leaf_dirs_offset: 127,
+            leaf_dirs_length: 0,
+            tile_data_offset: 127,
+            tile_data_length: 0,
+            addressed_tiles_count: 1,
+            tile_entries_count: 1,
+            tile_contents_count: 1,
+            clustered: true,
+            internal_compression: PmtilesCompression::Gzip,
+            tile_compression: PmtilesCompression::Gzip,
+            tile_type: PmtilesTileType::Mvt,
+            min_zoom: 0,
+            max_zoom: 12,
+            min_lon: -10.0,
+            min_lat: 40.0,
+            max_lon: 10.0,
+            max_lat: 55.0,
+            center_zoom: 5,
+            center_lon: 0.0,
+            center_lat: 47.5,
+        };
+        let saved = register_saved_pack(new_id.clone(), "New Region".to_string(), &header, 8192, None);
+        assert_eq!(saved.id, new_id);
+
+        let in_mem = MAP_PACKS.peek().clone();
+        assert!(
+            in_mem.iter().any(|p| p.id == existing_id),
+            "pre-existing pack must survive register_saved_pack after cold boot"
+        );
+        assert!(in_mem.iter().any(|p| p.id == new_id));
+
+        let persisted: Vec<MapPack> = storage::get(STORAGE_KEY).expect("read persisted packs");
+        assert!(persisted.iter().any(|p| p.id == existing_id));
+        assert!(persisted.iter().any(|p| p.id == new_id));
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn resolve_pack_url_with_port_succeeds_when_port_registered_and_fails_when_absent() {
+        struct StubPort {
+            dir: std::path::PathBuf,
+        }
+        impl crate::lifecycle::DownloadsRuntimePort for StubPort {
+            fn local_url_for_rel(&self, rel: &str) -> Option<String> {
+                Some(format!("http://127.0.0.1:43210/tok/{rel}"))
+            }
+            fn media_dir(&self) -> std::path::PathBuf {
+                self.dir.clone()
+            }
+            fn is_wifi_only(&self) -> bool {
+                true
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "nostrblue-maps-port-test-{}",
+            std::process::id()
+        ));
+        let maps_root = tmp.join("maps");
+        std::fs::create_dir_all(&maps_root).expect("create temp maps dir");
+        let pack_file = maps_root.join("pack-stub.pmtiles");
+        std::fs::write(&pack_file, b"pmtiles").expect("write temp pack");
+
+        let stub = StubPort { dir: tmp.clone() };
+        let url = resolve_pack_url_with_port("pack-stub", &maps_root, Some(&stub))
+            .expect("registered port resolves local pack URL");
+        assert_eq!(url, "http://127.0.0.1:43210/tok/maps/pack-stub.pmtiles");
+
+        let missing = resolve_pack_url_with_port("pack-stub", &maps_root, None);
+        assert!(missing.is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

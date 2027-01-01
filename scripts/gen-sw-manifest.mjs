@@ -151,6 +151,7 @@ for (const sidecar of [
   'qr-sdk',
   'marmot-sdk',
   'bch-sdk',
+  'btc-sdk',
   'cashu-sdk',
 ]) {
   const verFile = path.join(publicDir, sidecar, 'version.json');

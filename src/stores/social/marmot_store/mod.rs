@@ -77,6 +77,9 @@ const MAX_SYNC_PAGES_PER_GROUP: usize = 10;
 /// Overlap window subtracted from persisted per-`(group, relay)` sync cursors
 /// so out-of-order clock skew never drops recent events.
 const SYNC_CURSOR_OVERLAP_SECS: u64 = 300;
+/// Maximum future clock skew permitted when clamping persisted sync cursors
+/// and inbox watermarks (`P1-30`).
+const MAX_SYNC_CURSOR_FUTURE_SKEW_SECS: u64 = 300;
 /// Minimum interval between scheduled MDK maintenance passes (seconds).
 const MAINTENANCE_PASS_MIN_INTERVAL_SECS: u64 = 300;
 /// Policy A inline-Welcome size threshold (64 KiB, matching MDK
@@ -187,6 +190,7 @@ static LOADED_PUBKEY: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static HANDLED_WELCOMES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static IN_FLIGHT_WELCOMES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static SEEN_EVENTS: OnceLock<Mutex<BoundedSeenSet<String>>> = OnceLock::new();
+static AUTHENTICATED_EVENTS: OnceLock<Mutex<BoundedSeenSet<String>>> = OnceLock::new();
 static MESSAGES_SAVE_GEN: AtomicU64 = AtomicU64::new(0);
 static LAST_WRITTEN_MESSAGES_GEN: AtomicU64 = AtomicU64::new(0);
 static INIT_MUTEX: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
@@ -258,6 +262,10 @@ fn in_flight_welcomes_lock() -> &'static Mutex<HashSet<String>> {
 
 fn seen_events_lock() -> &'static Mutex<BoundedSeenSet<String>> {
     SEEN_EVENTS.get_or_init(|| Mutex::new(BoundedSeenSet::new(SEEN_EVENTS_CAPACITY)))
+}
+
+fn authenticated_events_lock() -> &'static Mutex<BoundedSeenSet<String>> {
+    AUTHENTICATED_EVENTS.get_or_init(|| Mutex::new(BoundedSeenSet::new(SEEN_EVENTS_CAPACITY)))
 }
 
 fn armed_convergence_timers_lock() -> &'static Mutex<HashSet<String>> {
@@ -531,8 +539,13 @@ pub fn active_subscription_targets_by_relay() -> Vec<(String, Vec<String>)> {
     let mut fallback_cache: Option<Vec<String>> = None;
     for g in groups.iter() {
         // Keep removed (non-disbanded) groups subscribed so fork restoration
-        // (`LocalGroupCopyRestored`) can receive winning canonical commits.
-        if g.lifecycle == GroupLifecycle::Disbanded {
+        // (`LocalGroupCopyRestored`) can receive winning canonical commits,
+        // but NEVER dial or subscribe to untrusted relays of groups still
+        // awaiting explicit user invitation confirmation (`P2-40`).
+        if g.lifecycle == GroupLifecycle::Disbanded
+            || g.pending_confirmation
+            || g.quarantined_reason.is_some()
+        {
             continue;
         }
         let mut h_routes: Vec<&str> = Vec::with_capacity(1 + g.past_nostr_group_ids.len());
@@ -594,6 +607,9 @@ pub fn reset() {
     }
     if let Ok(mut seen) = seen_events_lock().lock() {
         seen.clear();
+    }
+    if let Ok(mut authed) = authenticated_events_lock().lock() {
+        authed.clear();
     }
     if let Ok(mut timers) = armed_convergence_timers_lock().lock() {
         timers.clear();

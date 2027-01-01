@@ -248,9 +248,38 @@ impl NativeMarmotStore {
         Ok(loaded)
     }
 
+    /// Coalesce duplicate `partition_key` ops within one batch, retaining only
+    /// the op with the highest `export_seq` (later op wins on equal `export_seq`,
+    /// including `0`) so a single batch can never apply an older sequence after
+    /// a newer one or execute both a PUT and DELETE for the same partition.
+    pub fn coalesce_partition_ops(ops: &[StoragePartitionOp]) -> Vec<&StoragePartitionOp> {
+        let mut best: HashMap<String, (u64, usize, &StoragePartitionOp)> =
+            HashMap::with_capacity(ops.len());
+        for (idx, op) in ops.iter().enumerate() {
+            let pkey = op.partition_key();
+            let seq = op.export_seq();
+            match best.get_mut(&pkey) {
+                Some(entry) => {
+                    if seq >= entry.0 {
+                        *entry = (seq, idx, op);
+                    }
+                }
+                None => {
+                    best.insert(pkey, (seq, idx, op));
+                }
+            }
+        }
+        let mut winners: Vec<(usize, &StoragePartitionOp)> = best
+            .into_values()
+            .map(|(_, idx, op)| (idx, op))
+            .collect();
+        winners.sort_by_key(|(idx, _)| *idx);
+        winners.into_iter().map(|(_, op)| op).collect()
+    }
+
     /// Atomically commit all dirty `StoragePartitionOp`s inside one `BEGIN IMMEDIATE` transaction,
-    /// dropping any stale full-partition op whose non-zero `export_seq` was superseded by a
-    /// newer committed write for the same partition key.
+    /// coalescing duplicate `partition_key` ops (keeping highest `export_seq`) and dropping any
+    /// stale full-partition op whose non-zero `export_seq` was superseded by a newer committed write.
     pub fn apply_partition_ops(
         &mut self,
         ops: &[StoragePartitionOp],
@@ -259,10 +288,11 @@ impl NativeMarmotStore {
         if ops.is_empty() {
             return Ok(());
         }
+        let coalesced = Self::coalesce_partition_ops(ops);
         let mut prepared_puts: Vec<(String, [u8; 12], Vec<u8>)> = Vec::new();
         let mut prepared_deletes: Vec<String> = Vec::new();
         let mut seq_advances: Vec<(String, u64)> = Vec::new();
-        for op in ops {
+        for op in coalesced {
             let pkey = op.partition_key();
             let seq = op.export_seq();
             if seq > 0

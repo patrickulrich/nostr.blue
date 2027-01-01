@@ -48,8 +48,9 @@ pub fn PlaceCard(props: PlaceCardProps) -> Element {
     let photo = crate::services::places_directory::photos(&p.photos)
         .next()
         .or(p.logo_url.as_deref())
+        .map(str::trim)
         .filter(|s| {
-            crate::utils::validation::is_valid_http_url(s)
+            crate::utils::validation::is_public_media_url(s)
                 && !crate::platform::http::is_full_proxy_active()
         })
         .map(str::to_string);

@@ -12,7 +12,9 @@
 
 use nostrblue_protocol::CompactSortExt;
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
-use crate::stores::nostr_client::{fetch_events_db_merge, get_client, HAS_SIGNER};
+use crate::stores::nostr_client::{
+    fetch_events_db_merge, fetch_with_client, get_client, FetchProfile, FetchTarget, HAS_SIGNER,
+};
 use crate::stores::publish_queue::types::QueueEventType;
 use crate::stores::replaceable_publish::{
     publish_verified_replaceable, wait_for_delivery, ListMutation,
@@ -27,6 +29,9 @@ use std::time::Duration;
 
 const CHANNEL_CACHE_CAP: usize = 300;
 const METADATA_CACHE_CAP: usize = 300;
+/// Cap on untrusted per-channel relay hints / kind-40/41 declared relays so a
+/// single channel event cannot fan out across unbounded relays.
+pub const MAX_CHANNEL_RELAYS: usize = 8;
 
 /// Parsed NIP-28 channel (`kind:40`).
 #[derive(Clone, Debug, PartialEq)]
@@ -404,9 +409,143 @@ pub fn parse_channel_reaction(event: &Event) -> Option<(String, String, String)>
     Some((target_id, emoji, event.pubkey.to_hex().to_ascii_lowercase()))
 }
 
-/// Chunked historical `kind:7` fetch for a slice of channel message IDs (`<= 100` per filter).
+// ─── Channel Target Relay Routing ───────────────────────────────────────────
+
+/// Combine `nevent` relay hints, declared kind-40/41 channel relays, and the
+/// user's baseline READ/WRITE relays into a deduplicated, normalized relay list
+/// (`wss://` or localhost `ws://` only).
+///
+/// Channel-specific relays (`nevent_hints` followed by `declared_relays`) are
+/// capped at [`MAX_CHANNEL_RELAYS`] before merging `user_relays` so untrusted
+/// channel metadata cannot widen fan-out unboundedly while never dropping the
+/// user's own baseline relays.
+pub fn compute_channel_target_relays(
+    nevent_hints: &[String],
+    declared_relays: &[String],
+    user_relays: &[String],
+) -> Vec<String> {
+    let clean_hints: Vec<String> = nevent_hints.iter().map(|s| s.trim().to_string()).collect();
+    let clean_declared: Vec<String> = declared_relays
+        .iter()
+        .map(|s| s.trim().to_string())
+        .collect();
+    let clean_user: Vec<String> = user_relays.iter().map(|s| s.trim().to_string()).collect();
+
+    let mut channel_specific = crate::stores::relay::room_relays::effective_room_relays(
+        &[],
+        &clean_hints,
+        &clean_declared,
+    );
+    channel_specific.truncate(MAX_CHANNEL_RELAYS);
+    crate::stores::relay::room_relays::effective_room_relays(
+        &channel_specific,
+        &[],
+        &clean_user,
+    )
+}
+
+/// Build `FetchTarget::Targeted` entries for a channel's extra relays (capped
+/// at [`MAX_CHANNEL_RELAYS`], deduplicated, valid `wss://` or localhost `ws://`).
+pub fn build_channel_fetch_targets(
+    channel_relays: &[String],
+    filter: &Filter,
+) -> Vec<(RelayUrl, Vec<Filter>)> {
+    compute_channel_target_relays(channel_relays, &[], &[])
+        .into_iter()
+        .filter_map(|u| RelayUrl::parse(&u).ok())
+        .map(|url| (url, vec![filter.clone()]))
+        .collect()
+}
+
+/// Compute the extra channel relays passed to `enqueue_builder_to_relays_and_outbox`,
+/// which merges them with the user's NIP-65 WRITE outbox relays.
+pub fn channel_publish_extra_relays(
+    primary_relay: Option<&RelayUrl>,
+    channel_relays: &[String],
+) -> Vec<String> {
+    let primary: Vec<String> = primary_relay
+        .map(|u| vec![u.to_string()])
+        .unwrap_or_default();
+    compute_channel_target_relays(&primary, channel_relays, &[])
+}
+
+/// Read the user's baseline READ relays safely (returns empty outside a Dioxus
+/// runtime so unit tests / detached background tasks never panic).
+pub fn current_user_read_relays() -> Vec<String> {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return Vec::new();
+    }
+    crate::stores::relay::nip65::get_read_relays()
+}
+
+/// Fetch `filter` from BOTH the local DB + user READ pool (`fetch_events_db_merge`)
+/// AND any channel-specific relays (`FetchTarget::Targeted`) currently in the
+/// pool (including `GOSSIP`-only room relays added via `ensure_room_relays`),
+/// deduplicating merged events by `EventId`.
+pub async fn fetch_channel_events_with_relays(
+    filter: Filter,
+    channel_relays: &[String],
+    profile: FetchProfile,
+) -> std::result::Result<Vec<Event>, String> {
+    let targets = build_channel_fetch_targets(channel_relays, &filter);
+    if targets.is_empty() {
+        return fetch_events_db_merge(filter, profile.timeout()).await;
+    }
+
+    let pool_fut = fetch_events_db_merge(filter.clone(), profile.timeout());
+    let targeted_fut = async {
+        let Some(client) = get_client() else {
+            return Err("Client not initialized".to_string());
+        };
+        let members: HashSet<RelayUrl> = client.relays().all().await.into_keys().collect();
+        let member_targets: Vec<(RelayUrl, Vec<Filter>)> = targets
+            .into_iter()
+            .filter(|(url, _)| members.contains(url))
+            .collect();
+        if member_targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        fetch_with_client(&client, FetchTarget::Targeted(member_targets), profile)
+            .await
+            .map_err(|e| e.to_string())
+    };
+
+    let (pool_res, targeted_res) = futures::join!(pool_fut, targeted_fut);
+    let mut seen = HashSet::new();
+    let mut merged = Vec::new();
+    let mut any_ok = false;
+    let mut first_err: Option<String> = None;
+
+    for res in [pool_res, targeted_res] {
+        match res {
+            Ok(events) => {
+                any_ok = true;
+                for ev in events {
+                    if seen.insert(ev.id) {
+                        merged.push(ev);
+                    }
+                }
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+
+    if any_ok {
+        Ok(merged)
+    } else {
+        Err(first_err.unwrap_or_else(|| "Channel relay fetch failed".to_string()))
+    }
+}
+
+/// Chunked historical `kind:7` fetch for a slice of channel message IDs (`<= 100` per filter),
+/// querying both DB/user READ relays and any channel-specific target relays.
 pub async fn fetch_channel_reactions(
     message_ids: &[EventId],
+    channel_relays: &[String],
 ) -> std::result::Result<Vec<Event>, String> {
     if message_ids.is_empty() {
         return Ok(Vec::new());
@@ -425,7 +564,9 @@ pub async fn fetch_channel_reactions(
             .kind(Kind::Reaction)
             .events(chunk.to_vec())
             .limit(chunk.len().saturating_mul(10).clamp(100, 1000));
-        if let Ok(events) = fetch_events_db_merge(filter, Duration::from_secs(8)).await {
+        if let Ok(events) =
+            fetch_channel_events_with_relays(filter, channel_relays, FetchProfile::Ui).await
+        {
             for ev in events {
                 if seen_ev.insert(ev.id) {
                     combined.push(ev);
@@ -562,14 +703,17 @@ pub async fn batch_fetch_channel_metadata(channels: &[Channel]) {
     }
 }
 
-/// Fetch a chronological page of `kind:42` messages for a channel (supports scroll-up `until`).
+/// Fetch a chronological page of `kind:42` messages for a channel (supports scroll-up `until`),
+/// querying both DB/user READ relays and any channel-specific target relays.
 pub async fn fetch_channel_messages_page(
     channel_id: EventId,
     limit: usize,
     until: Option<u64>,
+    channel_relays: &[String],
 ) -> std::result::Result<Vec<Event>, String> {
     let filter = channel_messages_filter_until(channel_id, limit, until);
-    let events = fetch_events_db_merge(filter, Duration::from_secs(10)).await?;
+    let events =
+        fetch_channel_events_with_relays(filter, channel_relays, FetchProfile::Std).await?;
     let mut sorted: Vec<Event> = events.into_iter().collect();
     sorted.sort_compact_by_key(|e| (e.created_at, e.id));
     Ok(sorted)
@@ -648,10 +792,25 @@ pub async fn search_channels(
 
 // ─── NIP-51 kind:10005 Public Chats List ────────────────────────────────────
 
+fn commit_user_public_chats_if_current(
+    session_gen: u64,
+    ids: &[String],
+) -> std::result::Result<(), String> {
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
+    if dioxus::core::Runtime::try_current().is_some() {
+        *USER_PUBLIC_CHATS.write() = ids.to_vec();
+        *USER_PUBLIC_CHATS_LOADED.write() = true;
+    }
+    Ok(())
+}
+
 /// Fetch the signed-in user's `kind:10005` (`Kind::PublicChats`) channel list,
 /// merging both public `e` tags and NIP-44 encrypted private items in `.content`.
 pub async fn fetch_user_public_chats() -> std::result::Result<Vec<String>, String> {
-    if !*HAS_SIGNER.peek() {
+    let session_gen = crate::stores::auth_store::session_generation();
+    if dioxus::core::Runtime::try_current().is_none() || !*HAS_SIGNER.peek() {
         return Ok(Vec::new());
     }
     let pk_hex = crate::stores::auth_store::get_pubkey().ok_or("Not signed in")?;
@@ -662,6 +821,9 @@ pub async fn fetch_user_public_chats() -> std::result::Result<Vec<String>, Strin
         .author(pk)
         .limit(1);
     let events = fetch_events_db_merge(filter, Duration::from_secs(10)).await?;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
     let mut ids: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
@@ -680,29 +842,31 @@ pub async fn fetch_user_public_chats() -> std::result::Result<Vec<String>, Strin
             }
         }
         // Optional NIP-44 encrypted private items in content (`[["e", "<id>", ...], ...]`)
-        if !ev.content.trim().is_empty()
-            && let Ok(private_tags) =
-                crate::utils::self_encrypt::decrypt_from_self_signer::<Vec<Vec<String>>>(
-                    &ev.content,
-                )
-                .await
-        {
-            for tag_vec in private_tags {
-                if tag_vec.first().map(String::as_str) == Some("e")
-                    && let Some(raw_id) = tag_vec.get(1)
-                    && EventId::from_hex(raw_id).is_ok()
-                {
-                    let norm = raw_id.to_ascii_lowercase();
-                    if seen.insert(norm.clone()) {
-                        ids.push(norm);
+        if !ev.content.trim().is_empty() {
+            let decrypted = crate::utils::self_encrypt::decrypt_from_self_signer::<Vec<Vec<String>>>(
+                &ev.content,
+            )
+            .await;
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return Err("Account session changed".to_string());
+            }
+            if let Ok(private_tags) = decrypted {
+                for tag_vec in private_tags {
+                    if tag_vec.first().map(String::as_str) == Some("e")
+                        && let Some(raw_id) = tag_vec.get(1)
+                        && EventId::from_hex(raw_id).is_ok()
+                    {
+                        let norm = raw_id.to_ascii_lowercase();
+                        if seen.insert(norm.clone()) {
+                            ids.push(norm);
+                        }
                     }
                 }
             }
         }
     }
 
-    *USER_PUBLIC_CHATS.write() = ids.clone();
-    *USER_PUBLIC_CHATS_LOADED.write() = true;
+    commit_user_public_chats_if_current(session_gen, &ids)?;
     Ok(ids)
 }
 
@@ -838,6 +1002,7 @@ pub async fn hide_channel_message(
     message_id: &str,
     reason: Option<&str>,
 ) -> std::result::Result<(), String> {
+    let session_gen = crate::stores::auth_store::session_generation();
     let eid = EventId::from_hex(message_id).map_err(|e| format!("Invalid message ID: {e}"))?;
     let body = serde_json::json!({
         "reason": reason.unwrap_or("Hidden by user"),
@@ -847,9 +1012,13 @@ pub async fn hide_channel_message(
     crate::stores::publish_queue::enqueue_builder(builder, QueueEventType::Channel)
         .await
         .map_err(|e| format!("Failed to hide message: {e}"))?;
-    HIDDEN_CHANNEL_MESSAGES
-        .write()
-        .insert(eid.to_hex().to_ascii_lowercase());
+    if crate::stores::auth_store::session_current(session_gen)
+        && dioxus::core::Runtime::try_current().is_some()
+    {
+        HIDDEN_CHANNEL_MESSAGES
+            .write()
+            .insert(eid.to_hex().to_ascii_lowercase());
+    }
     Ok(())
 }
 
@@ -858,6 +1027,7 @@ pub async fn mute_channel_user(
     pubkey_hex: &str,
     reason: Option<&str>,
 ) -> std::result::Result<(), String> {
+    let session_gen = crate::stores::auth_store::session_generation();
     let pk = PublicKey::parse(pubkey_hex).map_err(|e| format!("Invalid pubkey: {e}"))?;
     let body = serde_json::json!({
         "reason": reason.unwrap_or("Muted in public chat"),
@@ -867,9 +1037,13 @@ pub async fn mute_channel_user(
     crate::stores::publish_queue::enqueue_builder(builder, QueueEventType::Channel)
         .await
         .map_err(|e| format!("Failed to mute user: {e}"))?;
-    MUTED_CHANNEL_USERS
-        .write()
-        .insert(pk.to_hex().to_ascii_lowercase());
+    if crate::stores::auth_store::session_current(session_gen)
+        && dioxus::core::Runtime::try_current().is_some()
+    {
+        MUTED_CHANNEL_USERS
+            .write()
+            .insert(pk.to_hex().to_ascii_lowercase());
+    }
     Ok(())
 }
 
@@ -896,10 +1070,20 @@ pub fn decode_channel_id(
         .map_err(|e| format!("Invalid channel ID: {e}"))
 }
 
-/// Get the best relay URL for sending channel messages.
-pub async fn get_channel_relay_url(relay_hints: &[RelayUrl]) -> RelayUrl {
+/// Get the best relay URL for sending channel messages (prefers `nevent` hints,
+/// then declared kind-40/41 channel relays, then a connected pool relay).
+pub async fn get_channel_relay_url(
+    relay_hints: &[RelayUrl],
+    declared_relays: &[String],
+) -> RelayUrl {
     if let Some(url) = relay_hints.first() {
         return url.clone();
+    }
+    if let Some(url) = compute_channel_target_relays(declared_relays, &[], &[])
+        .into_iter()
+        .find_map(|r| RelayUrl::parse(&r).ok())
+    {
+        return url;
     }
     if let Some(client) = get_client()
         && let Some((url, _)) = client.relays().await.into_iter().next()
@@ -911,13 +1095,16 @@ pub async fn get_channel_relay_url(relay_hints: &[RelayUrl]) -> RelayUrl {
 
 // ─── Publish Helpers ────────────────────────────────────────────────────────
 
-/// Send a `kind:42` channel message with proper NIP-10 `root` + optional `reply` tags.
+/// Send a `kind:42` channel message with proper NIP-10 `root` + optional `reply` tags,
+/// routed to the channel's target relays plus the user's NIP-65 WRITE outbox.
 pub async fn send_channel_message(
     channel_id: EventId,
     relay_url: RelayUrl,
     content: &str,
     reply_to: Option<(EventId, PublicKey)>,
+    channel_relays: &[String],
 ) -> std::result::Result<Event, String> {
+    let extra_relays = channel_publish_extra_relays(Some(&relay_url), channel_relays);
     let mut builder = EventBuilder::new(Kind::ChannelMessage, content)
         .tag(Tag::from(nostr::nips::nip10::Nip10Tag::Event {
             id: channel_id,
@@ -938,24 +1125,35 @@ pub async fn send_channel_message(
             .tag(Tag::public_key(reply_author));
     }
 
-    let event = crate::stores::publish_queue::enqueue_builder(builder, QueueEventType::Channel)
-        .await
-        .map_err(|e| format!("Failed to sign: {e}"))?;
+    let event = crate::stores::publish_queue::enqueue_builder_to_relays_and_outbox(
+        builder,
+        QueueEventType::Channel,
+        &extra_relays,
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {e}"))?;
     Ok(event)
 }
 
-/// Publish a NIP-25 `kind:7` reaction on a channel message.
+/// Publish a NIP-25 `kind:7` reaction on a channel message, routed to the
+/// channel's target relays plus the user's NIP-65 WRITE outbox.
 pub async fn send_channel_reaction(
     message: &Event,
     emoji: &str,
+    channel_relays: &[String],
 ) -> std::result::Result<Event, String> {
+    let extra_relays = channel_publish_extra_relays(None, channel_relays);
     let builder = EventBuilder::new(Kind::Reaction, emoji)
         .tag(Tag::event(message.id))
         .tag(Tag::public_key(message.pubkey))
         .tag(Tag::custom("k", vec![Kind::ChannelMessage.as_u16().to_string()]));
-    crate::stores::publish_queue::enqueue_builder(builder, QueueEventType::Channel)
-        .await
-        .map_err(|e| format!("Failed to react: {e}"))
+    crate::stores::publish_queue::enqueue_builder_to_relays_and_outbox(
+        builder,
+        QueueEventType::Channel,
+        &extra_relays,
+    )
+    .await
+    .map_err(|e| format!("Failed to react: {e}"))
 }
 
 fn build_channel_json(
@@ -1011,9 +1209,14 @@ pub async fn create_channel(
             builder = builder.tag(Tag::hashtag(clean));
         }
     }
-    let event = crate::stores::publish_queue::enqueue_builder(builder, QueueEventType::Channel)
-        .await
-        .map_err(|e| format!("Failed to sign: {e}"))?;
+    let extra_relays = channel_publish_extra_relays(None, relays);
+    let event = crate::stores::publish_queue::enqueue_builder_to_relays_and_outbox(
+        builder,
+        QueueEventType::Channel,
+        &extra_relays,
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {e}"))?;
 
     if let Some(ch) = parse_channel_creation(&event) {
         cache_channel(ch);
@@ -1041,9 +1244,14 @@ pub async fn update_channel_metadata(
             builder = builder.tag(Tag::hashtag(clean));
         }
     }
-    let event = crate::stores::publish_queue::enqueue_builder(builder, QueueEventType::Channel)
-        .await
-        .map_err(|e| format!("Failed to update channel metadata: {e}"))?;
+    let extra_relays = channel_publish_extra_relays(None, relays);
+    let event = crate::stores::publish_queue::enqueue_builder_to_relays_and_outbox(
+        builder,
+        QueueEventType::Channel,
+        &extra_relays,
+    )
+    .await
+    .map_err(|e| format!("Failed to update channel metadata: {e}"))?;
 
     let meta = ChannelMetadataUpdate {
         channel_id: channel_id.to_hex(),
@@ -1172,5 +1380,115 @@ mod tests {
             parse_channel_reaction(&custom).map(|(_, e, _)| e).as_deref(),
             Some(":shaka:")
         );
+    }
+
+    #[test]
+    fn compute_channel_target_relays_merges_hints_declared_and_user_relays_with_cap() {
+        let hints = vec![
+            "wss://hint.example/".to_string(),
+            "ws://remote.insecure.example".to_string(),
+            "https://not-ws.example".to_string(),
+        ];
+        let declared = vec![
+            "wss://hint.example".to_string(),
+            "  wss://channel.example/  ".to_string(),
+            "ws://localhost:7777".to_string(),
+        ];
+        let user = vec![
+            "wss://channel.example".to_string(),
+            "wss://user-read.example/".to_string(),
+        ];
+        let merged = compute_channel_target_relays(&hints, &declared, &user);
+        assert_eq!(
+            merged,
+            vec![
+                "wss://hint.example".to_string(),
+                "wss://channel.example".to_string(),
+                "ws://localhost:7777".to_string(),
+                "wss://user-read.example".to_string(),
+            ]
+        );
+
+        // Untrusted channel relays are capped at MAX_CHANNEL_RELAYS while user baseline relays survive.
+        let many_declared: Vec<String> = (0..15)
+            .map(|i| format!("wss://declared-{i}.example"))
+            .collect();
+        let bounded = compute_channel_target_relays(&[], &many_declared, &user);
+        assert_eq!(bounded.len(), MAX_CHANNEL_RELAYS + user.len());
+        assert!(bounded.contains(&"wss://user-read.example".to_string()));
+    }
+
+    #[test]
+    fn targeted_fetch_and_publish_relays_include_nevent_hints_and_declared_relays() {
+        let channel_id = EventId::from_byte_array([9u8; 32]);
+        let filter = channel_messages_filter_until(channel_id, 50, None);
+        let relays = vec![
+            "wss://custom-room.example/".to_string(),
+            "wss://custom-room.example".to_string(),
+            "http://bad.example".to_string(),
+        ];
+        let targets = build_channel_fetch_targets(&relays, &filter);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(
+            targets[0].0,
+            RelayUrl::parse("wss://custom-room.example").unwrap()
+        );
+        assert_eq!(targets[0].1.len(), 1);
+
+        let primary = RelayUrl::parse("wss://hint-room.example").unwrap();
+        let publish_extra = channel_publish_extra_relays(Some(&primary), &relays);
+        assert_eq!(
+            publish_extra,
+            vec![
+                "wss://hint-room.example".to_string(),
+                "wss://custom-room.example".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn retain_view_relays_exempts_channel_relays_until_released() {
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
+            let urls = vec!["wss://channel-retain-guard.example".to_string()];
+            let canonical =
+                HashSet::from(["wss://channel-retain-guard.example/".to_string()]);
+            assert!(
+                crate::stores::relay::room_relays::active_view_relay_urls().is_disjoint(&canonical)
+            );
+            crate::stores::relay::room_relays::retain_view_relays(&urls);
+            assert!(
+                crate::stores::relay::room_relays::active_view_relay_urls().is_superset(&canonical)
+            );
+            crate::stores::relay::room_relays::release_view_relays(&urls);
+            assert!(
+                crate::stores::relay::room_relays::active_view_relay_urls().is_disjoint(&canonical)
+            );
+        });
+    }
+
+    #[test]
+    fn stale_session_generation_blocks_user_public_chats_write() {
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
+            reset_account_state();
+            let current_gen = crate::stores::auth_store::session_generation();
+            let stale_gen = current_gen.wrapping_add(1);
+            let leaked = vec![EventId::from_byte_array([0xab; 32]).to_hex()];
+
+            assert!(commit_user_public_chats_if_current(stale_gen, &leaked).is_err());
+            assert!(USER_PUBLIC_CHATS.peek().is_empty());
+            assert!(!*USER_PUBLIC_CHATS_LOADED.peek());
+
+            assert!(commit_user_public_chats_if_current(current_gen, &leaked).is_ok());
+            assert_eq!(*USER_PUBLIC_CHATS.peek(), leaked);
+            assert!(*USER_PUBLIC_CHATS_LOADED.peek());
+
+            reset_account_state();
+        });
     }
 }

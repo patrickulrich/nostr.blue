@@ -77,15 +77,18 @@ pub async fn load_live_directory_page(
     until: Option<u64>,
     status: LiveStreamStatusFilter,
 ) -> Result<LiveDirectoryPage, String> {
+    crate::stores::video_store::ensure_video_live_reset_hook_registered();
     let client = nostr_client::get_client().ok_or("Client not initialized")?;
 
-    // Resolve contacts once if authenticated (bind snapshot before `if let` so
-    // the GlobalSignal read guard is dropped prior to `.await`).
-    let pubkey_opt = auth_store::AUTH_STATE.read().pubkey.clone();
+    // Capture session generation and peek active pubkey before any `.await` so
+    // an account switch or logout while contacts/relays are in flight never
+    // overwrites `FOLLOWING_LIVE_STREAMS` / `FOLLOWING_LIVE_LOADED`.
+    let session_gen = auth_store::session_generation();
+    let pubkey_opt = auth_store::AUTH_STATE.peek().pubkey.clone();
     let followed_opt: Option<(HashSet<String>, Vec<PublicKey>)> =
         if let Some(pubkey_str) = pubkey_opt {
             match nostr_client::fetch_contacts(pubkey_str).await {
-                Ok(contacts) if !contacts.is_empty() => {
+                Ok(contacts) if !contacts.is_empty() && auth_store::session_current(session_gen) => {
                     let set = parse_followed_pubkeys(&contacts);
                     let pks: Vec<PublicKey> = contacts
                         .iter()
@@ -167,9 +170,16 @@ pub async fn load_live_directory_page(
 
     let now = crate::platform::timestamp::now_secs();
 
+    let session_still_current = auth_store::session_current(session_gen);
+    let active_followed = if session_still_current {
+        followed_opt.as_ref()
+    } else {
+        None
+    };
+
     // Build friend-watching map from kind-1311 chat authors + followed participants
     let mut friends_by_coord: HashMap<String, Vec<String>> = HashMap::new();
-    if let Some((ref followed_set, _)) = followed_opt {
+    if let Some((followed_set, _)) = active_followed {
         for chat in &friend_chats {
             let pk = chat.pubkey.to_hex();
             if !followed_set.contains(&pk) {
@@ -206,7 +216,7 @@ pub async fn load_live_directory_page(
         }
     }
 
-    let (has_following_section, following_events) = if let Some((ref followed_set, _)) = followed_opt {
+    let (has_following_section, following_events) = if let Some((followed_set, _)) = active_followed {
         let global_matching: Vec<Event> = global_merged
             .iter()
             .filter(|ev| {
@@ -221,8 +231,7 @@ pub async fn load_live_directory_page(
         let mut filtered = filter_live_streams_by_status_at(merged_following, status, now);
         sort_live_streams(&mut filtered, LiveStreamSortOrder::Recommended, &friends_by_coord, now);
         if until.is_none() && status == LiveStreamStatusFilter::Live {
-            *live_store::FOLLOWING_LIVE_STREAMS.write() = filtered.clone();
-            *live_store::FOLLOWING_LIVE_LOADED.write() = true;
+            live_store::commit_following_live_streams_if_current(session_gen, filtered.clone());
         }
         (true, filtered)
     } else {
@@ -656,5 +665,32 @@ mod tests {
         );
         assert_eq!(only_replays.len(), 1);
         assert_eq!(only_replays[0].id, replay.id);
+    }
+
+    #[test]
+    fn test_live_discovery_session_guard_suppresses_stale_following_writes() {
+        let vdom = dioxus::prelude::VirtualDom::new(dioxus::prelude::VNode::empty);
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
+
+        live_store::reset_account_state();
+        let keys = Keys::generate();
+        let ev = live_event(&keys, "followed-stream", 20_000);
+        let current_gen = auth_store::session_generation();
+        let stale_gen = current_gen.wrapping_add(1);
+
+        assert!(!live_store::commit_following_live_streams_if_current(
+            stale_gen,
+            vec![ev.clone()],
+        ));
+        assert!(live_store::FOLLOWING_LIVE_STREAMS.peek().is_empty());
+        assert!(!*live_store::FOLLOWING_LIVE_LOADED.peek());
+
+        assert!(live_store::commit_following_live_streams_if_current(
+            current_gen,
+            vec![ev],
+        ));
+        assert_eq!(live_store::FOLLOWING_LIVE_STREAMS.peek().len(), 1);
+        assert!(*live_store::FOLLOWING_LIVE_LOADED.peek());
+        live_store::reset_account_state();
     }
 }

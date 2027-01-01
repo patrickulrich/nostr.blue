@@ -22,6 +22,7 @@ pub struct GifUploadModalProps {
 /// Upload server options
 #[derive(Clone, PartialEq)]
 enum UploadServer {
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
     NostrBuild,
     Blossom,
 }
@@ -462,15 +463,18 @@ pub fn GifUploadModal(props: GifUploadModalProps) -> Element {
                             disabled: *uploading.read(),
                             onchange: move |evt| {
                                 match evt.value().as_str() {
+                                    #[cfg(feature = "web")]
                                     "nostr.build" => upload_server.set(UploadServer::NostrBuild),
                                     "blossom" => upload_server.set(UploadServer::Blossom),
                                     _ => {}
                                 }
                             },
-                            option {
-                                value: "nostr.build",
-                                selected: *upload_server.read() == UploadServer::NostrBuild,
-                                "nostr.build (Recommended)"
+                            if cfg!(feature = "web") {
+                                option {
+                                    value: "nostr.build",
+                                    selected: *upload_server.read() == UploadServer::NostrBuild,
+                                    "nostr.build (Recommended)"
+                                }
                             }
                             option {
                                 value: "blossom",

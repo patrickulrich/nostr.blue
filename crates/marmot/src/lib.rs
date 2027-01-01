@@ -11,6 +11,7 @@ pub mod mdk_facade;
 pub mod mdk_storage;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native_store;
+pub mod push_v2;
 pub mod worker_dispatch;
 
 pub use nostrblue_protocol::local_blob::{open_local_blob, seal_local_blob};

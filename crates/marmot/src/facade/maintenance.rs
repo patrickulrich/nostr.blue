@@ -19,6 +19,8 @@ impl MdkAccountSession {
         const MAX_SIZE_JITTER_SECS: u64 = 15 * 60;
 
         self.last_known_now_secs = now_secs;
+        // Heal any pre-existing future-skewed persisted sync cursors durably.
+        let _ = self.storage.update_group_sync_cursors_clamped(&[], now_secs);
         let _ = self.engine()?.ratchet_tree_custody().reconcile(now_secs);
         let periodic_policy = self
             .storage
@@ -277,7 +279,7 @@ impl MdkAccountSession {
 
     pub fn get_group_sync_cursors(&self) -> Result<Vec<(String, String, u64)>, String> {
         self.storage
-            .get_group_sync_cursors()
+            .get_group_sync_cursors_clamped(self.effective_now_secs())
             .map_err(|e| format!("get_group_sync_cursors failed: {e}"))
     }
 
@@ -287,7 +289,7 @@ impl MdkAccountSession {
     ) -> Result<Vec<StoragePartitionOp>, String> {
         let changed = self
             .storage
-            .update_group_sync_cursors(updates)
+            .update_group_sync_cursors_clamped(updates, self.effective_now_secs())
             .map_err(|e| format!("update_group_sync_cursors failed: {e}"))?;
         if !changed {
             return Ok(Vec::new());

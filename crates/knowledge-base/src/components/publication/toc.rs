@@ -105,12 +105,16 @@ fn DynamicTocList(
         use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(tree.sections.clone())));
     *latest_tree_sections.borrow_mut() = tree.sections.clone();
     let latest_tree_sections_for_effect = latest_tree_sections.clone();
+    let root_seen_on_for_effect = tree.root.seen_on.clone();
+    let root_author_for_effect = tree.root.event.pubkey.to_hex();
 
     use_effect(use_reactive(
         (&refs_key, &section_refs, &auto_update),
         move |(_key, refs_for_effect, auto_update)| {
             let token = guard.bump();
             let tree_sections_snapshot = latest_tree_sections_for_effect.borrow().clone();
+            let parent_seen_on = root_seen_on_for_effect.clone();
+            let parent_author = root_author_for_effect.clone();
             // Seed synchronously from `tree.sections` + `SECTIONS_CACHE` honoring version pinning.
             let mut initial = std::collections::HashMap::new();
             let mut missing = Vec::new();
@@ -143,7 +147,14 @@ fn DynamicTocList(
             }
             loading.set(true);
             spawn(async move {
-                match publication_store::fetch_sections_batch(&missing, auto_update).await {
+                match publication_store::fetch_sections_batch_with_fallback(
+                    &missing,
+                    auto_update,
+                    &parent_seen_on,
+                    Some(&parent_author),
+                )
+                .await
+                {
                     Ok(fetched) => {
                         if guard.is_stale(token) {
                             return;

@@ -1297,15 +1297,19 @@ pub async fn send_scruple_tip(req: SendScrupleTipRequest) -> Result<SendScrupleT
 
         match publish_res {
             Ok(()) => {
-                if let ScrupleWorkerOutcome::Ok {
-                    response: ScrupleWorkerResponse::SnapshotOpt { snapshot: Some(snap) },
-                } = call_scruple_engine(ScrupleWorkerRequest::RemoveStoredUnsentTip {
-                    id: recovery_tip_id,
-                })
-                .await
-                    && auth_store::session_current(session_gen)
-                {
-                    apply_snapshot_to_signals(*snap);
+                if auth_store::session_current(session_gen) {
+                    let _cleanup_op = acquire_operation("Finalizing sent Scruple tip…").await;
+                    if auth_store::session_current(session_gen)
+                        && let ScrupleWorkerOutcome::Ok {
+                            response: ScrupleWorkerResponse::SnapshotOpt { snapshot: Some(snap) },
+                        } = call_scruple_engine(ScrupleWorkerRequest::RemoveStoredUnsentTip {
+                            id: recovery_tip_id,
+                        })
+                        .await
+                        && auth_store::session_current(session_gen)
+                    {
+                        apply_snapshot_to_signals(*snap);
+                    }
                 }
                 Ok(SendScrupleTipResult {
                     amount_grains: send_res.amount_grains,
@@ -1314,15 +1318,19 @@ pub async fn send_scruple_tip(req: SendScrupleTipRequest) -> Result<SendScrupleT
             Err(err) => {
                 let mut updated = unsent_rec;
                 updated.last_error = err.clone();
-                if let ScrupleWorkerOutcome::Ok {
-                    response: ScrupleWorkerResponse::SnapshotOpt { snapshot: Some(snap) },
-                } = call_scruple_engine(ScrupleWorkerRequest::UpsertStoredUnsentTip {
-                    record: updated,
-                })
-                .await
-                    && auth_store::session_current(session_gen)
-                {
-                    apply_snapshot_to_signals(*snap);
+                if auth_store::session_current(session_gen) {
+                    let _upsert_op = acquire_operation("Saving stranded Scruple tip…").await;
+                    if auth_store::session_current(session_gen)
+                        && let ScrupleWorkerOutcome::Ok {
+                            response: ScrupleWorkerResponse::SnapshotOpt { snapshot: Some(snap) },
+                        } = call_scruple_engine(ScrupleWorkerRequest::UpsertStoredUnsentTip {
+                            record: updated,
+                        })
+                        .await
+                        && auth_store::session_current(session_gen)
+                    {
+                        apply_snapshot_to_signals(*snap);
+                    }
                 }
                 Err(format!(
                     "{err}. Your P2PK tip token was saved encrypted in Scruple Wallet for safe retry."
@@ -1335,9 +1343,14 @@ pub async fn send_scruple_tip(req: SendScrupleTipRequest) -> Result<SendScrupleT
 
 /// Retry publishing a stranded B12 unsent `kind:9322` Scruple tip from encrypted vault storage.
 pub async fn retry_publish_unsent_tip(id: &str) -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
     let tip = match call_scruple_engine_result(
         ScrupleWorkerRequest::GetStoredUnsentTip { id: id.to_string() },
-        apply_snapshot_to_signals,
+        |snap| {
+            if auth_store::session_current(session_gen) {
+                apply_snapshot_to_signals(snap);
+            }
+        },
     )
     .await
     .map_err(|e| e.to_string())?
@@ -1345,11 +1358,17 @@ pub async fn retry_publish_unsent_tip(id: &str) -> Result<(), String> {
         ScrupleWorkerResponse::StoredUnsentTip { record } => record,
         _ => return Err("Stranded tip not found".to_string()),
     };
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed while retrying tip".to_string());
+    }
 
     let target_relays = match fetch_tip_config(&tip.recipient_pubkey, false).await {
         Ok(Some(cfg)) => resolve_recipient_tip_relays(&cfg).await,
         _ => Vec::new(),
     };
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed while retrying tip".to_string());
+    }
     let first_relay_hint = target_relays.first().map(String::as_str);
 
     // For anonymous retries with a fresh ephemeral key, omit `salt` so context binding does not mismatch.
@@ -1396,20 +1415,33 @@ pub async fn retry_publish_unsent_tip(id: &str) -> Result<(), String> {
         .map_err(|e| format!("Failed to publish stranded tip: {e}"))?;
     }
 
-    if let ScrupleWorkerOutcome::Ok {
-        response: ScrupleWorkerResponse::SnapshotOpt { snapshot: Some(snap) },
-    } = call_scruple_engine(ScrupleWorkerRequest::RemoveStoredUnsentTip { id: id.to_string() }).await
-    {
-        apply_snapshot_to_signals(*snap);
+    if auth_store::session_current(session_gen) {
+        let _op = acquire_operation("Clearing retried Scruple tip…").await;
+        if auth_store::session_current(session_gen)
+            && let ScrupleWorkerOutcome::Ok {
+                response: ScrupleWorkerResponse::SnapshotOpt { snapshot: Some(snap) },
+            } = call_scruple_engine(ScrupleWorkerRequest::RemoveStoredUnsentTip {
+                id: id.to_string(),
+            })
+            .await
+            && auth_store::session_current(session_gen)
+        {
+            apply_snapshot_to_signals(*snap);
+        }
     }
     Ok(())
 }
 
 /// Reclaim a stranded P2PK tip via `P2pkWitness::Refund` if it carries an elapsed `locktime > 0`.
 pub async fn reclaim_unsent_tip_refund(id: &str) -> Result<u64, String> {
+    let session_gen = auth_store::session_generation();
     let tip = match call_scruple_engine_result(
         ScrupleWorkerRequest::GetStoredUnsentTip { id: id.to_string() },
-        apply_snapshot_to_signals,
+        |snap| {
+            if auth_store::session_current(session_gen) {
+                apply_snapshot_to_signals(snap);
+            }
+        },
     )
     .await
     .map_err(|e| e.to_string())?
@@ -1424,11 +1456,19 @@ pub async fn reclaim_unsent_tip_refund(id: &str) -> Result<u64, String> {
         );
     }
     let note = super::init::reclaim_expired_p2pk_token(&tip.token).await?;
-    if let ScrupleWorkerOutcome::Ok {
-        response: ScrupleWorkerResponse::SnapshotOpt { snapshot: Some(snap) },
-    } = call_scruple_engine(ScrupleWorkerRequest::RemoveStoredUnsentTip { id: id.to_string() }).await
-    {
-        apply_snapshot_to_signals(*snap);
+    if auth_store::session_current(session_gen) {
+        let _op = acquire_operation("Clearing reclaimed Scruple tip…").await;
+        if auth_store::session_current(session_gen)
+            && let ScrupleWorkerOutcome::Ok {
+                response: ScrupleWorkerResponse::SnapshotOpt { snapshot: Some(snap) },
+            } = call_scruple_engine(ScrupleWorkerRequest::RemoveStoredUnsentTip {
+                id: id.to_string(),
+            })
+            .await
+            && auth_store::session_current(session_gen)
+        {
+            apply_snapshot_to_signals(*snap);
+        }
     }
     Ok(note.amount)
 }
@@ -1436,9 +1476,14 @@ pub async fn reclaim_unsent_tip_refund(id: &str) -> Result<u64, String> {
 /// Retrieve the raw `scashA...` token string for a stranded unsent tip from the encrypted vault
 /// (for manual delivery).
 pub async fn get_unsent_tip_token(id: &str) -> Result<String, String> {
+    let session_gen = auth_store::session_generation();
     match call_scruple_engine_result(
         ScrupleWorkerRequest::GetStoredUnsentTip { id: id.to_string() },
-        apply_snapshot_to_signals,
+        |snap| {
+            if auth_store::session_current(session_gen) {
+                apply_snapshot_to_signals(snap);
+            }
+        },
     )
     .await
     .map_err(|e| e.to_string())?
@@ -1451,9 +1496,16 @@ pub async fn get_unsent_tip_token(id: &str) -> Result<String, String> {
 /// Remove a stranded unsent tip entry from the encrypted vault after the user confirms manual
 /// delivery or abandonment.
 pub async fn dismiss_unsent_tip(id: &str) -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
+    let _op = acquire_operation("Dismissing stranded Scruple tip…").await;
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
     if let ScrupleWorkerOutcome::Ok {
         response: ScrupleWorkerResponse::SnapshotOpt { snapshot: Some(snap) },
-    } = call_scruple_engine(ScrupleWorkerRequest::RemoveStoredUnsentTip { id: id.to_string() }).await
+    } = call_scruple_engine(ScrupleWorkerRequest::RemoveStoredUnsentTip { id: id.to_string() })
+        .await
+        && auth_store::session_current(session_gen)
     {
         apply_snapshot_to_signals(*snap);
     }
@@ -1710,11 +1762,178 @@ pub async fn fetch_and_claim_incoming_tips() -> Result<usize, String> {
     fetch_and_claim_incoming_tips_with_options(false).await
 }
 
+fn is_tip_already_claimed_error(e: &ScrupleError) -> bool {
+    let lower = e.to_string().to_ascii_lowercase();
+    matches!(e, ScrupleError::Api { code: 4002, .. })
+        || lower.contains("already spent")
+        || lower.contains("already been claimed")
+        || lower.contains("already claimed")
+        || lower.contains("double spend")
+}
+
+/// Result of manually claiming an individual pending `kind:9322` Scruple tip (`P2-29`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimPendingTipResult {
+    pub amount_grains: u64,
+    pub already_claimed: bool,
+}
+
+/// Claim a single persisted `PendingScrupleTip` by its Nostr `event_id` (`P2-29`).
+///
+/// Used by Settings -> Manual Tip Claiming so clicking "Claim" updates `pending_tips`,
+/// marks note commitments claimed, persists state, and advances `tip_cursor` safely.
+pub async fn claim_pending_tip(event_id: &str) -> Result<ClaimPendingTipResult, String> {
+    let target_id = event_id.trim().to_string();
+    if target_id.is_empty() {
+        return Err("Missing tip event ID".to_string());
+    }
+    let session_gen = auth_store::session_generation();
+    run_detached_wallet_op("scruple_claim_pending_tip", async move {
+        if active_compartment_is_sub_seed() {
+            return Err(
+                "Switch back to your Root Scruple compartment before claiming incoming tips."
+                    .to_string(),
+            );
+        }
+        let my_pk_hex = auth_store::get_pubkey()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Sign in before claiming Scruple tips".to_string())?;
+
+        let _op = acquire_operation("Claiming Scruple tip…").await;
+        if !auth_store::session_current(session_gen) {
+            return Err("Account session changed while claiming tip".to_string());
+        }
+        if active_compartment_is_sub_seed() {
+            return Err(
+                "Switch back to your Root Scruple compartment before claiming incoming tips."
+                    .to_string(),
+            );
+        }
+
+        let mut updated_pending = SCRUPLE_WALLET.resolve().pending_tips().peek().clone();
+        let Some(existing) = updated_pending
+            .iter()
+            .find(|p| p.event_id == target_id)
+            .cloned()
+        else {
+            return Err("Pending tip not found".to_string());
+        };
+        if matches!(existing.status, PendingTipStatus::Claimed) {
+            return Ok(ClaimPendingTipResult {
+                amount_grains: existing.amount_grains,
+                already_claimed: true,
+            });
+        }
+        if matches!(existing.status, PendingTipStatus::Claiming) {
+            return Err("This tip is already being claimed".to_string());
+        }
+
+        let (claim_keys, commitments) =
+            nostrblue_protocol::scruple_tips::decode_scash_token_offline(&existing.raw_token)
+                .map(|tok| extract_token_claim_keys_and_cms(&tok))
+                .unwrap_or_default();
+
+        let mut claiming_tip = existing.clone();
+        claiming_tip.status = PendingTipStatus::Claiming;
+        updated_pending.retain(|p| p.event_id != target_id);
+        updated_pending.push(claiming_tip);
+        updated_pending.sort_compact_by_key(|a| std::cmp::Reverse(a.created_at));
+        SCRUPLE_WALLET
+            .resolve()
+            .pending_tips()
+            .set(updated_pending.clone());
+
+        let ctx = tip_activity_ctx(&existing);
+        let claim_res = call_scruple_engine_result(
+            ScrupleWorkerRequest::ReceiveEcashTokenWithTipContext {
+                raw_token: existing.raw_token.clone(),
+                tip_ctx: ctx,
+            },
+            |snap| {
+                if auth_store::session_current(session_gen) {
+                    apply_snapshot_to_signals(snap);
+                }
+            },
+        )
+        .await;
+
+        if !auth_store::session_current(session_gen) {
+            return Err("Account session changed while claiming tip".to_string());
+        }
+
+        let mut final_tip = existing.clone();
+        let outcome = match claim_res {
+            Ok(ScrupleWorkerResponse::NoteWithSnapshot { note, snapshot }) => {
+                apply_snapshot_to_signals(*snapshot);
+                if !claim_keys.is_empty() || !commitments.is_empty() {
+                    mark_tip_notes_claimed(&my_pk_hex, &claim_keys, &commitments);
+                }
+                final_tip.status = PendingTipStatus::Claimed;
+                Ok(ClaimPendingTipResult {
+                    amount_grains: note.amount,
+                    already_claimed: false,
+                })
+            }
+            Ok(_) => {
+                if !claim_keys.is_empty() || !commitments.is_empty() {
+                    mark_tip_notes_claimed(&my_pk_hex, &claim_keys, &commitments);
+                }
+                final_tip.status = PendingTipStatus::Claimed;
+                Ok(ClaimPendingTipResult {
+                    amount_grains: existing.amount_grains,
+                    already_claimed: false,
+                })
+            }
+            Err(e) => {
+                if is_tip_already_claimed_error(&e) {
+                    if !claim_keys.is_empty() || !commitments.is_empty() {
+                        mark_tip_notes_claimed(&my_pk_hex, &claim_keys, &commitments);
+                    }
+                    final_tip.status = PendingTipStatus::Claimed;
+                    Ok(ClaimPendingTipResult {
+                        amount_grains: existing.amount_grains,
+                        already_claimed: true,
+                    })
+                } else {
+                    let msg = e.to_string();
+                    final_tip.status = PendingTipStatus::Failed(msg.clone());
+                    Err(msg)
+                }
+            }
+        };
+
+        // Re-read current pending_tips so concurrent discoveries aren't clobbered.
+        let mut latest_pending = SCRUPLE_WALLET.resolve().pending_tips().peek().clone();
+        latest_pending.retain(|p| p.event_id != target_id);
+        latest_pending.push(final_tip);
+        latest_pending.sort_compact_by_key(|a| std::cmp::Reverse(a.created_at));
+        latest_pending.truncate(100);
+        save_pending_tips(&my_pk_hex, &latest_pending);
+
+        let cursor_key = tip_cursor_storage_key(&my_pk_hex);
+        let saved_cursor: u64 = crate::platform::storage::get(&cursor_key).unwrap_or(0);
+        let max_seen_ts = latest_pending
+            .iter()
+            .map(|t| t.created_at)
+            .max()
+            .unwrap_or(0);
+        let safe_cursor = compute_safe_tip_cursor(saved_cursor, max_seen_ts, &latest_pending);
+        if safe_cursor > saved_cursor {
+            let _ = crate::platform::storage::set(&cursor_key, &safe_cursor);
+        }
+        SCRUPLE_WALLET.resolve().pending_tips().set(latest_pending);
+        outcome
+    })
+    .await
+}
+
 /// Variant of [`fetch_and_claim_incoming_tips`] allowing `ignore_cursor = true` during
 /// full 24-word wallet restore so historical unclaimed tips are always rediscovered (`P0-9`).
 pub async fn fetch_and_claim_incoming_tips_with_options(
     ignore_cursor: bool,
 ) -> Result<usize, String> {
+    let session_gen = auth_store::session_generation();
     if active_compartment_is_sub_seed() {
         return Ok(0);
     }
@@ -1738,7 +1957,12 @@ pub async fn fetch_and_claim_incoming_tips_with_options(
         ScrupleWorkerOutcome::Ok {
             response: ScrupleWorkerResponse::SnapshotOpt { snapshot: Some(snap) },
         } => {
-            if snap.subseed_index.is_some() || snap.storage_namespace.is_some() {
+            if !auth_store::session_current(session_gen)
+                || !snap.owner_pubkey.eq_ignore_ascii_case(&my_pk_hex)
+                || snap.subseed_index.is_some()
+                || snap.storage_namespace.is_some()
+                || active_compartment_is_sub_seed()
+            {
                 return Ok(0);
             }
             let feds: Vec<String> = snap
@@ -1773,6 +1997,9 @@ pub async fn fetch_and_claim_incoming_tips_with_options(
     let mut events = nostr_client::fetch(filter.clone(), FetchProfile::Ui)
         .await
         .unwrap_or_default();
+    if !auth_store::session_current(session_gen) || active_compartment_is_sub_seed() {
+        return Ok(0);
+    }
 
     // Also query any explicit `kind:10022` custom tip relays if configured.
     let raw_custom_relays: Vec<String> = SCRUPLE_WALLET
@@ -1784,6 +2011,9 @@ pub async fn fetch_and_claim_incoming_tips_with_options(
         .unwrap_or_else(|| SCRUPLE_WALLET.resolve().prefs().peek().tip_relays.clone());
     if let Some(client) = nostr_client::get_client() {
         let custom_relays = prepare_custom_tip_relays(&client, &raw_custom_relays).await;
+        if !auth_store::session_current(session_gen) || active_compartment_is_sub_seed() {
+            return Ok(0);
+        }
         if !custom_relays.is_empty() {
             let targets: Vec<(RelayUrl, Vec<Filter>)> = custom_relays
                 .into_iter()
@@ -1795,6 +2025,9 @@ pub async fn fetch_and_claim_incoming_tips_with_options(
                 events.extend(extra);
             }
         }
+    }
+    if !auth_store::session_current(session_gen) || active_compartment_is_sub_seed() {
+        return Ok(0);
     }
 
     // Deduplicate fetched events by event ID.
@@ -1893,6 +2126,9 @@ pub async fn fetch_and_claim_incoming_tips_with_options(
     }
 
     if to_claim.is_empty() {
+        if !auth_store::session_current(session_gen) {
+            return Ok(0);
+        }
         let safe_cursor = compute_safe_tip_cursor(
             saved_cursor.unwrap_or(0),
             max_seen_ts,
@@ -1905,6 +2141,9 @@ pub async fn fetch_and_claim_incoming_tips_with_options(
     }
 
     if !auto_claim {
+        if !auth_store::session_current(session_gen) {
+            return Ok(0);
+        }
         for cand in to_claim {
             if !updated_pending
                 .iter()
@@ -1969,6 +2208,13 @@ pub async fn fetch_and_claim_incoming_tips_with_options(
     }
 
     for batch in all_batches {
+        // Acquire exclusive operation gate FIRST and re-verify session + Root compartment
+        // before mutating UI status or submitting any tip swap (`P1-26` / `P1-27`).
+        let _op = acquire_operation("Claiming incoming Scruple tips…").await;
+        if !auth_store::session_current(session_gen) || active_compartment_is_sub_seed() {
+            return Ok(claimed_count);
+        }
+
         // Persist `PendingTipStatus::Claiming` into the reactive store BEFORE awaiting STARK prove (`P1-7`).
         for cand in &batch {
             let mut claiming_tip = cand.tip.clone();
@@ -1982,7 +2228,6 @@ pub async fn fetch_and_claim_incoming_tips_with_options(
             .pending_tips()
             .set(updated_pending.clone());
 
-        let _op = acquire_operation("Claiming incoming Scruple tips…").await;
         if batch.len() > 1 {
             let raw_tokens: Vec<String> = batch.iter().map(|c| c.tip.raw_token.clone()).collect();
             let tip_ctxs: Vec<TipActivityContext> =
@@ -1992,9 +2237,16 @@ pub async fn fetch_and_claim_incoming_tips_with_options(
                     raw_tokens,
                     tip_ctxs,
                 },
-                apply_snapshot_to_signals,
+                |snap| {
+                    if auth_store::session_current(session_gen) {
+                        apply_snapshot_to_signals(snap);
+                    }
+                },
             )
             .await;
+            if !auth_store::session_current(session_gen) {
+                return Ok(claimed_count);
+            }
             if let Ok(ScrupleWorkerResponse::Snapshot { snapshot }) = batch_res {
                 apply_snapshot_to_signals(*snapshot);
                 for mut cand in batch {
@@ -2011,15 +2263,25 @@ pub async fn fetch_and_claim_incoming_tips_with_options(
         }
 
         for mut cand in batch {
+            if !auth_store::session_current(session_gen) || active_compartment_is_sub_seed() {
+                return Ok(claimed_count);
+            }
             let ctx = tip_activity_ctx(&cand.tip);
             let claim_res = call_scruple_engine_result(
                 ScrupleWorkerRequest::ReceiveEcashTokenWithTipContext {
                     raw_token: cand.tip.raw_token.clone(),
                     tip_ctx: ctx,
                 },
-                apply_snapshot_to_signals,
+                |snap| {
+                    if auth_store::session_current(session_gen) {
+                        apply_snapshot_to_signals(snap);
+                    }
+                },
             )
             .await;
+            if !auth_store::session_current(session_gen) {
+                return Ok(claimed_count);
+            }
 
             match claim_res {
                 Ok(ScrupleWorkerResponse::NoteWithSnapshot { snapshot, .. }) => {
@@ -2034,23 +2296,11 @@ pub async fn fetch_and_claim_incoming_tips_with_options(
                     claimed_count += 1;
                 }
                 Err(e) => {
-                    let msg = e.to_string();
-                    let lower = msg.to_ascii_lowercase();
-                    // Already spent/claimed (SIP-0002 code 4002 NULLIFIER_ALREADY_SPENT, local
-                    // duplicate claim, or double spend). Never treat 4003 (NULLIFIER_PENDING) or
-                    // 1003 (BODY_TOO_LARGE) as claimed.
-                    let is_already_claimed = matches!(
-                        &e,
-                        ScrupleError::Api { code: 4002, .. }
-                    ) || lower.contains("already spent")
-                        || lower.contains("already been claimed")
-                        || lower.contains("already claimed")
-                        || lower.contains("double spend");
-                    if is_already_claimed {
+                    if is_tip_already_claimed_error(&e) {
                         mark_tip_notes_claimed(&my_pk_hex, &cand.claim_keys, &cand.commitments);
                         cand.tip.status = PendingTipStatus::Claimed;
                     } else {
-                        cand.tip.status = PendingTipStatus::Failed(msg);
+                        cand.tip.status = PendingTipStatus::Failed(e.to_string());
                     }
                 }
             }
@@ -2059,6 +2309,9 @@ pub async fn fetch_and_claim_incoming_tips_with_options(
         }
     }
 
+    if !auth_store::session_current(session_gen) {
+        return Ok(claimed_count);
+    }
     updated_pending.sort_compact_by_key(|a| std::cmp::Reverse(a.created_at));
     updated_pending.truncate(100);
     save_pending_tips(&my_pk_hex, &updated_pending);
@@ -2133,5 +2386,22 @@ mod pr0d_tip_tests {
             .iter()
             .all(|u| u.as_str().starts_with("wss://relay")));
         assert!(!filtered.iter().any(|u| u.as_str().contains("relay9")));
+    }
+
+    #[test]
+    fn p2_29_already_claimed_classifier_distinguishes_4002_from_transient_errors() {
+        assert!(is_tip_already_claimed_error(&ScrupleError::Api {
+            status: 409,
+            code: 4002,
+            detail: "NULLIFIER_ALREADY_SPENT".into(),
+        }));
+        assert!(!is_tip_already_claimed_error(&ScrupleError::Api {
+            status: 409,
+            code: 4003,
+            detail: "NULLIFIER_PENDING".into(),
+        }));
+        assert!(!is_tip_already_claimed_error(&ScrupleError::Transport(
+            "gateway offline".into()
+        )));
     }
 }

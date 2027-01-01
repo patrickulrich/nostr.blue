@@ -1,6 +1,8 @@
 pub mod account_roster;
 pub mod auth_store;
+pub mod bolt12_store;
 pub mod bookmarks;
+pub mod call_store;
 #[cfg(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "spark"))]
 pub mod clink_store;
 pub mod content;
@@ -20,6 +22,8 @@ pub mod notification_dispatcher;
 pub mod nwc_store;
 pub mod onboarding_keys;
 pub mod payto_targets_cache;
+pub mod pow_queue;
+pub mod privacy_lock;
 pub mod profiles;
 pub mod publish_queue;
 #[allow(clippy::disallowed_methods)] // DRY wrapper: sanctioned raw SDK access lives here (see clippy.toml)

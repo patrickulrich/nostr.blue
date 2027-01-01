@@ -263,6 +263,10 @@ pub mod derivation_paths {
     /// Spark Bitcoin L2 + Lightning BIP-32 HD derivation (`0'` Identity, `1'` Signing,
     /// `2'` Deposit, `3'` Static Deposit, `4'` HTLC Preimage; Mainnet account `1'`).
     pub const SPARK_BIP32_PATH: &str = "m/8797555'/1'/{0'|1'|2'|3'|4'}";
+
+    /// Bitcoin L1 Funding Key Native SegWit v0 (BIP-84 P2WPKH, `bc1q…`, `0` = receive, `1` = change).
+    /// Intentionally excludes Taproot/BIP-86 so unspent Funding Key pubkeys remain HASH160-hidden.
+    pub const BTC_BIP84_PATH: &str = "m/84'/0'/0'/{0|1}/{index}";
 }
 
 /// Stable string IDs for payment rails persisted in `UserPrefsBlob`.
@@ -274,6 +278,8 @@ pub mod rail_ids {
     pub const CASHU_DIRECT: &str = "cashu_direct";
     pub const CASHU_LIGHTNING: &str = "cashu_lightning";
     pub const SPARK: &str = "spark";
+    pub const BTC_ONCHAIN_FUNDING: &str = "btc_onchain_funding";
+    pub const BTC_ONCHAIN_NIPBC: &str = "btc_onchain_nipbc";
     pub const SCRUPLE_ECASH: &str = "scruple_ecash";
     pub const SCRUPLE_ONCHAIN: &str = "scruple_onchain";
     pub const BCH_ONCHAIN: &str = "bch_onchain";
@@ -408,6 +414,30 @@ pub const PAYMENT_RAIL_CATALOG: &[PaymentRailSpec] = &[
         asset: PaymentAssetKind::BtcSats,
         uses_funding_key: true,
         derivation_path: Some(derivation_paths::SPARK_BIP32_PATH),
+        supports_send: true,
+        supports_receive: true,
+    },
+    PaymentRailSpec {
+        id: rail_ids::BTC_ONCHAIN_FUNDING,
+        label: "Bitcoin On-Chain (Funding Key · SegWit)",
+        short_label: "BTC On-Chain (SegWit)",
+        description: "Self-custodial BIP-84 Native SegWit v0 (bc1q) Bitcoin L1 wallet rooted in your Funding Key; sends standard BTC, BIP-352 Silent Payments, and NIP-BC On-Chain Zaps.",
+        category: PaymentRailCategory::BuiltInFundingKey,
+        asset: PaymentAssetKind::BtcSats,
+        uses_funding_key: true,
+        derivation_path: Some(derivation_paths::BTC_BIP84_PATH),
+        supports_send: true,
+        supports_receive: true,
+    },
+    PaymentRailSpec {
+        id: rail_ids::BTC_ONCHAIN_NIPBC,
+        label: "Bitcoin On-Chain (NIP-BC · Nostr Key)",
+        short_label: "BTC NIP-BC",
+        description: "Deterministic BIP-341 Taproot (bc1p) wallet derived from your Nostr identity key for receiving NIP-BC On-Chain Zaps (kind:8333) and sweeping to SegWit.",
+        category: PaymentRailCategory::ExternalWallet,
+        asset: PaymentAssetKind::BtcSats,
+        uses_funding_key: false,
+        derivation_path: None,
         supports_send: true,
         supports_receive: true,
     },

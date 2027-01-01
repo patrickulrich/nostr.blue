@@ -67,13 +67,10 @@ pub async fn load_slot<B: PrefsBlob>() -> SlotLoad<B> {
         return SlotLoad::Unavailable;
     }
     let generation = crate::stores::auth_store::session_generation();
-    let (client, pubkey) = match (
-        crate::stores::nostr_client::get_client(),
-        crate::stores::nostr_client::get_cached_pubkey(),
-    ) {
-        (Some(client), Ok(pubkey)) => (client, pubkey),
-        _ => {
-            mark_failed("client or account not ready", slot.load_state);
+    let pubkey = match crate::stores::nostr_client::get_cached_pubkey() {
+        Ok(pubkey) => pubkey,
+        Err(_) => {
+            mark_failed("account not ready", slot.load_state);
             return SlotLoad::Unavailable;
         }
     };
@@ -93,6 +90,19 @@ pub async fn load_slot<B: PrefsBlob>() -> SlotLoad<B> {
         &format!("user_prefs::load_{}_prefs", slot.name),
     )
     .await;
+    if !crate::stores::auth_store::session_current(generation) {
+        log::info!(
+            "load {}: session changed while waiting for user relays, aborting",
+            slot.name
+        );
+        return SlotLoad::Unavailable;
+    }
+    // Acquire client AFTER `wait_for_user_relays` (R7) so a `rebuild_client()`
+    // during the wait never leaves the fetch bound to a shut-down `Arc<Client>`.
+    let Some(client) = crate::stores::nostr_client::get_client() else {
+        mark_failed("client not ready", slot.load_state);
+        return SlotLoad::Unavailable;
+    };
 
     // Step 3: fetch via quorum-EOSE.
     let filter = nostr::filter::Filter::new()

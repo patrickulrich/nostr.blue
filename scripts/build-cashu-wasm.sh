@@ -39,7 +39,7 @@ if command -v wasm-opt >/dev/null 2>&1; then
 fi
 
 # Emit a deterministic content-hash stamp so upgrades never pair mismatched JS/WASM sidecar assets.
-CASHU_HASH="$(sha256sum "$OUT_DIR/nostrblue_cashu_wasm.js" "$OUT_DIR/nostrblue_cashu_wasm_bg.wasm" | sha256sum | awk '{print substr($1,1,16)}')"
+CASHU_HASH="$( (cd "$OUT_DIR" && sha256sum nostrblue_cashu_wasm.js nostrblue_cashu_wasm_bg.wasm) | sha256sum | awk '{print substr($1,1,16)}' )"
 printf '{"hash":"%s"}\n' "$CASHU_HASH" > "$OUT_DIR/version.json"
 
 ls -lh "$OUT_DIR"

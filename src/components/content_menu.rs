@@ -54,6 +54,19 @@ impl ContentMenuType {
             ContentMenuType::Citation => Some(PinContentType::Article),
         }
     }
+    /// Default Nostr event kind associated with this content type, when unambiguous.
+    pub fn default_kind(self) -> Option<u16> {
+        match self {
+            ContentMenuType::Article | ContentMenuType::Recipe => Some(30023),
+            #[cfg(feature = "marketplace")]
+            ContentMenuType::Product => Some(30402),
+            #[cfg(feature = "places")]
+            ContentMenuType::Place => Some(37515),
+            ContentMenuType::Wiki => Some(30818),
+            ContentMenuType::Publication => Some(30040),
+            ContentMenuType::Citation => None,
+        }
+    }
 }
 #[derive(Props, Clone, PartialEq)]
 pub struct ContentMenuProps {
@@ -119,6 +132,17 @@ pub fn ContentMenu(props: ContentMenuProps) -> Element {
         }
         None
     });
+    let resolved_target_kind: Option<u16> = (!clean_naddr.is_empty())
+        .then(|| Nip19Coordinate::from_bech32(&clean_naddr).ok())
+        .flatten()
+        .map(|coord| coord.coordinate.kind.as_u16())
+        .or_else(|| {
+            resolved_assertion_ref.as_ref().and_then(|aref| match aref {
+                AssertionRef::Address(addr) => addr.split(':').next()?.parse::<u16>().ok(),
+                _ => None,
+            })
+        })
+        .or_else(|| content_type.default_kind());
     let clean_naddr_copy = clean_naddr.clone();
     let has_copyable_link = !clean_naddr.is_empty() || !event_id_hex.is_empty();
     let event_id_hex_copy = event_id_hex.clone();
@@ -220,11 +244,37 @@ pub fn ContentMenu(props: ContentMenuProps) -> Element {
                                         is_open.set(false);
                                         let eid = eid.clone();
                                         spawn(async move {
-                                            match crate::stores::social::ots_store::stamp_event_with_ots(&eid, None).await {
+                                            match crate::stores::social::ots_store::stamp_event_with_ots(
+                                                &eid,
+                                                resolved_target_kind,
+                                            )
+                                            .await
+                                            {
+                                                Ok(crate::stores::social::ots_store::OtsVerdict::Verified {
+                                                    block_height,
+                                                    ..
+                                                }) => toast_api.success(
+                                                    "Bitcoin timestamp verified".to_string(),
+                                                    ToastOptions::new()
+                                                        .description(format!(
+                                                            "NIP-03 proof published (BTC #{block_height})"
+                                                        ))
+                                                        .duration(Duration::from_secs(4))
+                                                        .permanent(false),
+                                                ),
+                                                Ok(crate::stores::social::ots_store::OtsVerdict::Pending { .. }) => {
+                                                    toast_api.success(
+                                                        "Timestamp queued".to_string(),
+                                                        ToastOptions::new()
+                                                            .description("Saved locally; NIP-03 kind 1040 will publish once confirmed on Bitcoin")
+                                                            .duration(Duration::from_secs(4))
+                                                            .permanent(false),
+                                                    );
+                                                }
                                                 Ok(_) => toast_api.success(
                                                     "Timestamp submitted".to_string(),
                                                     ToastOptions::new()
-                                                        .description("NIP-03 OpenTimestamps proof published")
+                                                        .description("OpenTimestamps status updated")
                                                         .duration(Duration::from_secs(3))
                                                         .permanent(false),
                                                 ),

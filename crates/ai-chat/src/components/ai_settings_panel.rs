@@ -8,8 +8,10 @@ use crate::stores::ai_provider_store::{
     sanitize_provider_input, AiProviderConfig, AiProviderKind, AiProviderState, CustomAiProvider,
     CustomMcpServer, ProviderAuth, CUSTOM_PROVIDER_PRESETS,
 };
+use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::hooks::{use_provider_state_sync, ProviderStateSync};
 use dioxus::prelude::*;
+use nostrblue_core::prefs_types::Nip78LoadState;
 use regex::Regex;
 use std::sync::LazyLock;
 use url::Url;
@@ -47,15 +49,72 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
             .await
             .map_err(dioxus::CapturedError::from_display)
     });
+    let load_guard = use_stale_guard();
+    let mcp_test_guard = use_stale_guard();
+    let mut last_account_key = use_signal(crate::stores::ai_chat_store::current_account_key);
+    let mut last_nip78_state = use_signal(|| ai_provider_store::AI_PROVIDER_STATE.peek().clone());
     let provider_state_ready = matches!(provider_state_load.read().as_ref(), Some(Ok(_)));
+
+    // Reactively reset all form inputs, in-memory credentials, and load state
+    // when the active Nostr account switches in-place, or reload when NIP-78
+    // credentials hydrate or reset.
+    use_effect(move || {
+        let account_key = crate::stores::ai_chat_store::current_account_key();
+        let nip78_state = ai_provider_store::AI_PROVIDER_STATE.read().clone();
+        if *last_account_key.peek() != account_key {
+            last_account_key.set(account_key);
+            last_nip78_state.set(nip78_state);
+            load_guard.bump();
+            mcp_test_guard.bump();
+            state.set(AiProviderState::default());
+            provider_state_load.set(None);
+            save_error.set(None);
+            editing_provider_id.set(None);
+            name.set(String::new());
+            provider_id.set(String::new());
+            base_url.set(String::new());
+            api_key.set(String::new());
+            provider_kind.set(AiProviderKind::OpenAiCompatible);
+            model_name.set(String::new());
+            mcp_name.set(String::new());
+            mcp_endpoint.set(String::new());
+            mcp_bearer.set(String::new());
+            mcp_error.set(None);
+            mcp_test_status.set(None);
+            mcp_testing.set(false);
+            test_connection_action.reset();
+            return;
+        }
+        let nip78_changed = *last_nip78_state.peek() != nip78_state;
+        let has_pending = ai_provider_store::has_pending_relay_state();
+        if nip78_changed || has_pending {
+            let should_reload = matches!(
+                nip78_state,
+                Nip78LoadState::Loaded | Nip78LoadState::LoadedDefaults
+            ) || has_pending;
+            last_nip78_state.set(nip78_state);
+            if should_reload {
+                load_guard.bump();
+                provider_state_load.set(None);
+            }
+        }
+    });
 
     use_effect(move || {
         if provider_state_load.read().is_some() {
             return;
         }
+        let stamp = load_guard.bump();
+        let session_gen = crate::stores::auth_store::session_generation();
 
         spawn(async move {
-            match ai_provider_store::load_provider_state().await {
+            let outcome = ai_provider_store::load_provider_state().await;
+            if load_guard.is_stale(stamp)
+                || !crate::stores::auth_store::session_current(session_gen)
+            {
+                return;
+            }
+            match outcome {
                 Ok(mut loaded_state) => {
                     let resolved = resolve_providers(&loaded_state);
                     if !resolved
@@ -152,7 +211,7 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                                                 class: "rounded-lg border border-border px-3 py-2 text-sm transition hover:bg-accent",
                                                 disabled: !provider_state_ready || *is_saving.read(),
                                                 onclick: move |_| {
-                                                    let mut next_state = state.read().clone();
+                                                    let mut next_state = state.peek().clone();
                                                     next_state.selected_provider_id = provider_id_for_use.clone();
                                                     save.call((next_state, None));
                                                 },
@@ -184,13 +243,13 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                                                 class: "rounded-lg border border-red-500/20 px-3 py-2 text-sm text-red-600 transition hover:bg-red-500/10 dark:text-red-400",
                                                 disabled: !provider_state_ready || *is_saving.read(),
                                                 onclick: move |_| {
-                                                    let mut next_state = state.read().clone();
+                                                    let mut next_state = state.peek().clone();
                                                     next_state.custom_providers.retain(|item| item.id != provider_id_for_delete);
                                                     next_state.selected_model_by_provider.remove(&provider_id_for_delete);
                                                     if next_state.selected_provider_id == provider_id_for_delete {
                                                         next_state.selected_provider_id = ppq_provider(None).id;
                                                     }
-                                                    let should_reset_editor = editing_provider_id.read().as_deref()
+                                                    let should_reset_editor = editing_provider_id.peek().as_deref()
                                                         == Some(provider_id_for_delete.as_str());
                                                     save.call((next_state, if should_reset_editor { Some(reset_editor) } else { None }));
                                                 },
@@ -384,16 +443,16 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                                 &normalize_base_url(&base_url.read()),
                             ) && api_key.read().trim().is_empty()),
                         onclick: move |_| {
-                            let url = normalize_base_url(&base_url.read());
-                            let key = sanitize_provider_input(&api_key.read());
-                            let kind = provider_kind.read().clone();
+                            let url = normalize_base_url(&base_url.peek());
+                            let key = sanitize_provider_input(&api_key.peek());
+                            let kind = provider_kind.peek().clone();
                             let auth = match kind {
                                 AiProviderKind::Anthropic => ProviderAuth::XApiKey(key),
                                 AiProviderKind::Ppq | AiProviderKind::OpenAiCompatible => ProviderAuth::BearerToken(key),
                             };
                             let probe = AiProviderConfig {
                                 id: "probe".to_string(),
-                                name: sanitize_provider_input(&name.read()),
+                                name: sanitize_provider_input(&name.peek()),
                                 base_url: url,
                                 provider_kind: kind,
                                 auth,
@@ -410,14 +469,14 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                         class: "rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-60",
                         disabled: !provider_state_ready || *is_saving.read(),
                         onclick: move |_| {
-                            let editing = editing_provider_id.read().clone();
-                            let current_name = name.read().clone();
-                            let current_provider_id = provider_id.read().clone();
-                            let current_base_url = base_url.read().clone();
-                            let current_api_key = api_key.read().clone();
-                            let current_kind = provider_kind.read().clone();
-                            let current_model = model_name.read().clone();
-                            let current_state = state.read().clone();
+                            let editing = editing_provider_id.peek().clone();
+                            let current_name = name.peek().clone();
+                            let current_provider_id = provider_id.peek().clone();
+                            let current_base_url = base_url.peek().clone();
+                            let current_api_key = api_key.peek().clone();
+                            let current_kind = provider_kind.peek().clone();
+                            let current_model = model_name.peek().clone();
+                            let current_state = state.peek().clone();
                             match build_custom_provider(
                                 &current_name,
                                 &current_provider_id,
@@ -511,7 +570,7 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                             checked: state.read().enable_brainstorm_mcp,
                             disabled: !provider_state_ready || *is_saving.read(),
                             onchange: move |evt| {
-                                let mut next_state = state.read().clone();
+                                let mut next_state = state.peek().clone();
                                 next_state.enable_brainstorm_mcp = evt.checked();
                                 save.call((next_state, None));
                             },
@@ -564,6 +623,8 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                                                         let ep = srv_endpoint_test.clone();
                                                         let tok = srv_token_test.clone();
                                                         let label = srv_name_test.clone();
+                                                        let stamp = mcp_test_guard.bump();
+                                                        let session_gen = crate::stores::auth_store::session_generation();
                                                         spawn(async move {
                                                             mcp_testing.set(true);
                                                             mcp_test_status.set(Some((true, format!("Testing {label}..."))));
@@ -576,7 +637,18 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                                                                 .await
                                                                 .ok()
                                                                 .and_then(|i| i.session_id);
-                                                            match mcp_client::list_tools(&ep, sid.as_deref(), &auth, allow_priv).await {
+                                                            if mcp_test_guard.is_stale(stamp)
+                                                                || !crate::stores::auth_store::session_current(session_gen)
+                                                            {
+                                                                return;
+                                                            }
+                                                            let outcome = mcp_client::list_tools(&ep, sid.as_deref(), &auth, allow_priv).await;
+                                                            if mcp_test_guard.is_stale(stamp)
+                                                                || !crate::stores::auth_store::session_current(session_gen)
+                                                            {
+                                                                return;
+                                                            }
+                                                            match outcome {
                                                                 Ok(tools) => {
                                                                     mcp_test_status.set(Some((
                                                                         true,
@@ -601,7 +673,7 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                                                     class: "rounded-lg border border-border px-2.5 py-1.5 text-xs transition hover:bg-accent",
                                                     disabled: !provider_state_ready || *is_saving.read(),
                                                     onclick: move |_| {
-                                                        let mut next_state = state.read().clone();
+                                                        let mut next_state = state.peek().clone();
                                                         if let Some(item) = next_state.custom_mcp_servers.iter_mut().find(|s| s.id == srv_id_toggle) {
                                                             item.enabled = !item.enabled;
                                                         }
@@ -615,7 +687,7 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                                                     class: "rounded-lg border border-red-500/20 px-2.5 py-1.5 text-xs text-red-600 transition hover:bg-red-500/10 dark:text-red-400",
                                                     disabled: !provider_state_ready || *is_saving.read(),
                                                     onclick: move |_| {
-                                                        let mut next_state = state.read().clone();
+                                                        let mut next_state = state.peek().clone();
                                                         next_state.custom_mcp_servers.retain(|s| s.id != srv_id_del);
                                                         crate::services::ai_tools::clear_mcp_cache();
                                                         save.call((next_state, None));
@@ -690,9 +762,9 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                         class: "rounded-lg border border-border px-3 py-2 text-sm font-medium transition hover:bg-accent disabled:opacity-60",
                         disabled: !provider_state_ready || *is_saving.read(),
                         onclick: move |_| {
-                            let label = sanitize_provider_input(&mcp_name.read());
-                            let raw_ep = mcp_endpoint.read().trim().to_string();
-                            let token = sanitize_provider_input(&mcp_bearer.read());
+                            let label = sanitize_provider_input(&mcp_name.peek());
+                            let raw_ep = mcp_endpoint.peek().trim().to_string();
+                            let token = sanitize_provider_input(&mcp_bearer.peek());
                             if label.is_empty() {
                                 mcp_error.set(Some("Server name is required".to_string()));
                                 return;
@@ -716,7 +788,7 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                                 if slug.is_empty() { "mcp" } else { slug.as_str() },
                                 crate::platform::timestamp::now_millis() % 100_000
                             );
-                            let mut next_state = state.read().clone();
+                            let mut next_state = state.peek().clone();
                             next_state.custom_mcp_servers.push(CustomMcpServer {
                                 id,
                                 name: label,

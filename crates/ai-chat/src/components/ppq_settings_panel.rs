@@ -249,8 +249,12 @@ pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> 
                 if api_key.is_empty() {
                     continue;
                 }
+                let session_gen = nostrblue_core::stores::auth_store::session_generation();
+                let account_key = crate::stores::ai_chat_store::current_account_key();
                 if let Ok(updated) = ppq::get_topup_status(&api_key, &inv.invoice_id).await {
-                    let account_key = crate::stores::ai_chat_store::current_account_key();
+                    if !nostrblue_core::stores::auth_store::session_current(session_gen) {
+                        continue;
+                    }
                     if updated.is_settled() {
                         clear_pending_ppq_invoice(&account_key);
                         topup_invoice.set(None);

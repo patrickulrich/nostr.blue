@@ -33,6 +33,13 @@ use crate::stores::social::{dms, wot_store};
 use crate::stores::{auth_store, profiles};
 use crate::utils::format::format_npub_short;
 
+/// Clamp a sender-asserted inbox activity timestamp to `now_secs + MAX_CURSOR_FUTURE_SKEW_SECS`
+/// so future-dated DMs, Marmot messages, pending welcomes, or Spaces posts cannot
+/// pin a conversation to the top of the unified inbox forever (`P2-42`).
+pub(crate) fn clamp_inbox_activity_ts(raw_ts: u64, now_secs: u64) -> u64 {
+    raw_ts.min(now_secs.saturating_add(dms::MAX_CURSOR_FUTURE_SKEW_SECS))
+}
+
 fn is_visible_marmot_preview_kind(kind: u16) -> bool {
     matches!(
         kind,
@@ -218,6 +225,7 @@ fn build_direct_rows(
 ) -> Vec<UnifiedChatRow> {
     let convos = dms::CONVERSATIONS.resolve().snapshot_entries();
     let decrypted_store = dms::DECRYPTED_BY_PARTNER.resolve();
+    let now = crate::platform::timestamp::now_secs();
     let mut rows = Vec::with_capacity(convos.len());
 
     for (_, convo) in convos {
@@ -288,13 +296,20 @@ fn build_direct_rows(
         };
 
         let last_msg = convo.messages.last();
-        let last_activity_ts = last_msg.map(|m| m.created_at().as_secs()).unwrap_or(0);
+        let last_activity_ts = last_msg
+            .map(|m| clamp_inbox_activity_ts(m.created_at().as_secs(), now))
+            .unwrap_or(0);
         let preview_sender_pubkey = last_msg.map(|m| m.sender().to_hex());
         let decrypted_preview = decrypted_store
             .peek_entry(&convo.pubkey)
-            .and_then(|list| list.last().map(|(_, txt)| txt.clone()));
-        let preview = if let Some(plain) = decrypted_preview {
-            sanitize_chat_preview(&plain, 80)
+            .and_then(|list| list.last().map(|(_, body)| body.clone()));
+        let preview = if let Some(body) = decrypted_preview {
+            match body {
+                dms::DecryptedMessageBody::Plaintext(plain) => sanitize_chat_preview(&plain, 80),
+                dms::DecryptedMessageBody::DecryptFailed { .. } => {
+                    "Unable to decrypt — open to retry".to_string()
+                }
+            }
         } else if let Some(msg) = last_msg {
             if msg.encrypted_file_attachment().is_some() {
                 "Encrypted attachment".to_string()
@@ -498,8 +513,13 @@ fn build_marmot_rows(
                 let replace = match latest_visible {
                     None => true,
                     Some(prev) => {
-                        (m.created_at, m.event_id.as_str())
-                            >= (prev.created_at, prev.event_id.as_str())
+                        (
+                            clamp_inbox_activity_ts(m.created_at, now),
+                            m.event_id.as_str(),
+                        ) >= (
+                            clamp_inbox_activity_ts(prev.created_at, now),
+                            prev.event_id.as_str(),
+                        )
                     }
                 };
                 if replace {
@@ -545,7 +565,11 @@ fn build_marmot_rows(
                     "Encrypted message".to_string()
                 }
             };
-            (text, Some(last.sender_pubkey_hex.clone()), last.created_at)
+            (
+                text,
+                Some(last.sender_pubkey_hex.clone()),
+                clamp_inbox_activity_ts(last.created_at, now),
+            )
         } else if g.lifecycle == GroupLifecycle::Disbanded {
             ("This group has been disbanded".to_string(), None, 0)
         } else {
@@ -636,7 +660,7 @@ fn build_marmot_rows(
                 mls_group_id_hex: w.info.mls_group_id_hex.clone(),
                 blob_hash_hex: String::new(),
             },
-            last_activity_ts: w.created_at,
+            last_activity_ts: clamp_inbox_activity_ts(w.created_at, now),
             unread_count: 0,
             unread_mention_count: 0,
             notification_mode,
@@ -671,6 +695,7 @@ pub fn sync_unified_inbox() {
     let drafts = dms::DM_DRAFTS.resolve().snapshot_entries();
     let deliveries = dms::DM_DELIVERY_STATUS.resolve().snapshot_entries();
 
+    let now = crate::platform::timestamp::now_secs();
     let mut all_rows = build_direct_rows(&our_hex, &prefs, &drafts, &deliveries);
     all_rows.extend(build_marmot_rows(&our_hex, &prefs, &read_map, &drafts));
     all_rows.extend(crate::stores::social::spaces_inbox_bridge::build_spaces_rows(&prefs));
@@ -679,7 +704,10 @@ pub fn sync_unified_inbox() {
     let mut active_ids: HashSet<UnifiedChatId> = HashSet::with_capacity(all_rows.len());
     let mut next_index: Vec<UnifiedChatIndexEntry> = Vec::with_capacity(all_rows.len());
 
-    for row in all_rows {
+    for mut row in all_rows {
+        // Centrally enforce future-skew clamping across all inbox sources
+        // (Direct DMs, Marmot groups, pending welcomes, and Spaces).
+        row.last_activity_ts = clamp_inbox_activity_ts(row.last_activity_ts, now);
         let id = row.id.clone();
         active_ids.insert(id.clone());
         next_index.push(UnifiedChatIndexEntry {
@@ -1078,6 +1106,118 @@ mod tests {
 
             store.clear_entries();
             *MARMOT_GROUPS.write() = Vec::new();
+        });
+    }
+
+    #[test]
+    fn future_dated_timestamps_are_clamped_across_all_inbox_sources() {
+        use nostr::event::{EventBuilder, FinalizeEvent};
+        use nostr::key::Keys;
+        use nostr::types::Timestamp;
+        use nostrblue_core::lifecycle::PendingMarmotWelcome;
+        use nostrblue_protocol::marmot_types::MarmotPendingWelcomeInfo;
+
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let rt = vdom.runtime();
+        let _guard = dioxus::core::RuntimeGuard::new(rt.clone());
+        rt.in_scope(dioxus::core::ScopeId::ROOT, || {
+            let now = crate::platform::timestamp::now_secs();
+            let future_ts = now.saturating_add(10_000_000);
+            let max_allowed = now.saturating_add(dms::MAX_CURSOR_FUTURE_SKEW_SECS);
+            let me_keys = Keys::generate();
+            let peer_keys = Keys::generate();
+            let me = me_keys.public_key().to_hex();
+            let peer = peer_keys.public_key().to_hex();
+
+            auth_store::AUTH_STATE.write().pubkey = Some(me.clone());
+            let mut prefs = dms::DmPrefsData::default();
+            prefs.enabled_chat_feeds.push(ChatFeedType::Nip29);
+            prefs.enabled_chat_feeds.push(ChatFeedType::Nip28);
+            *dms::DM_PREFS.write() = prefs;
+
+            // 1. Future-dated Direct DM
+            let future_dm = EventBuilder::new(nostr::event::Kind::EncryptedDirectMessage, "x?iv=AA==")
+                .custom_created_at(Timestamp::from(future_ts))
+                .finalize(&peer_keys)
+                .unwrap();
+            dms::upsert_message(
+                dms::ConversationMessage::Nip04 { event: future_dm },
+                peer.clone(),
+            );
+
+            // 2. Future-dated Marmot group message
+            *MARMOT_GROUPS.write() = vec![sample_group("g_future")];
+            MARMOT_MESSAGES.resolve().insert_entry(
+                "g_future".to_string(),
+                vec![sample_msg("g_future", &"ef".repeat(32), &peer, future_ts, None)],
+            );
+
+            // 3. Future-dated Marmot pending welcome
+            *MARMOT_PENDING_WELCOMES.write() = vec![PendingMarmotWelcome::from(
+                MarmotPendingWelcomeInfo {
+                    welcome_id_hex: "aa".repeat(32),
+                    mls_group_id_hex: "cc".repeat(32),
+                    group_name: "Future Invite".to_string(),
+                    group_description: String::new(),
+                    welcomer_pubkey_hex: Some(peer.clone()),
+                    relays: vec!["wss://relay.example.com".to_string()],
+                    ciphersuite: 0x0001,
+                    is_post_quantum: false,
+                    requires_ratchet_tree_fetch: false,
+                    ratchet_tree_urls: Vec::new(),
+                    ratchet_tree_sha256_hex: None,
+                    ratchet_tree_size: None,
+                    is_rejoin: false,
+                    created_at: future_ts,
+                },
+            )];
+
+            // 4. Future-dated Spaces (NIP-29 & NIP-28)
+            *crate::stores::social::spaces_inbox_bridge::SPACES_INBOX_GROUPS.write() = vec![
+                crate::stores::social::spaces_inbox_bridge::Nip29InboxGroup {
+                    relay_url: "wss://groups.example.com".to_string(),
+                    group_id: "future-room".to_string(),
+                    name: "Future Group".to_string(),
+                    picture: None,
+                    last_activity_ts: future_ts,
+                    last_preview: "from the year 2030".to_string(),
+                    last_sender_pubkey: Some(peer.clone()),
+                    unread_count: 0,
+                },
+            ];
+            *crate::stores::social::spaces_inbox_bridge::SPACES_INBOX_CHANNELS.write() = vec![
+                crate::stores::social::spaces_inbox_bridge::Nip28InboxChannel {
+                    channel_id: "ee".repeat(32),
+                    name: "Future Channel".to_string(),
+                    picture: None,
+                    last_activity_ts: future_ts,
+                    last_preview: "from the future".to_string(),
+                    last_sender_pubkey: Some(peer.clone()),
+                    unread_count: 0,
+                },
+            ];
+
+            sync_unified_inbox();
+            let index = UNIFIED_CHAT_INDEX.peek().clone();
+            assert_eq!(index.len(), 5, "all 5 sources should project into unified inbox");
+            for entry in &index {
+                assert!(
+                    entry.last_activity_ts <= max_allowed.saturating_add(5),
+                    "entry {:?} had unclamped future timestamp {} (max {})",
+                    entry.id,
+                    entry.last_activity_ts,
+                    max_allowed
+                );
+            }
+
+            // Clean up global state
+            reset();
+            crate::stores::social::spaces_inbox_bridge::reset();
+            MARMOT_MESSAGES.resolve().clear_entries();
+            *MARMOT_GROUPS.write() = Vec::new();
+            *MARMOT_PENDING_WELCOMES.write() = Vec::new();
+            dms::clear_caches();
+            auth_store::AUTH_STATE.write().pubkey = None;
         });
     }
 }

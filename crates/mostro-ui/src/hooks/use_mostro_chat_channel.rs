@@ -533,12 +533,12 @@ pub fn use_mostro_chat_channel_with_visibility(
                 let (Some(identity), Some(shared)) = (identity, shared) else {
                     return Err("Chat encryption key not ready".to_string());
                 };
-                let key = {
-                    let secret = shared.secret_key().to_secret_bytes();
-                    attachment_key_from_shared_secret(&secret)
+                let (encrypted, nonce) = {
+                    let secret = zeroize::Zeroizing::new(shared.secret_key().to_secret_bytes());
+                    let key = zeroize::Zeroizing::new(attachment_key_from_shared_secret(&secret));
+                    encrypt_attachment(&bytes, &key)
+                        .map_err(|e| format!("Attachment encryption failed: {e}"))?
                 };
-                let (encrypted, nonce) = encrypt_attachment(&bytes, &key)
-                    .map_err(|e| format!("Attachment encryption failed: {e}"))?;
                 // Upload opaque ciphertext strictly as `application/octet-stream`
                 // to dedicated Mostro opaque-blob Blossom servers (`M21`).
                 let url = upload_encrypted_mostro_blob(&encrypted, &identity).await?;

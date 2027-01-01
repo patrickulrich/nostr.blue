@@ -11,9 +11,13 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.Message
 import android.util.Log
 import android.util.Base64
 import android.util.Base64InputStream
+import android.view.View
 import android.view.WindowManager
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.ActivityResult
@@ -40,6 +44,13 @@ import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.drawable.Icon
 import android.util.Rational
+import android.webkit.ConsoleMessage
+import android.webkit.GeolocationPermissions
+import android.webkit.JsPromptResult
+import android.webkit.JsResult
+import android.webkit.PermissionRequest
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -48,7 +59,8 @@ import android.webkit.WebViewClient
 
 import java.util.Locale
 import java.util.UUID
-import java.net.URLDecoder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -161,6 +173,10 @@ class MainActivity : WryActivity() {
                         syncSafeAreaInsets(view)
                     }
                 }
+                val currentChrome = webView.webChromeClient
+                if (currentChrome != null && currentChrome !is OriginGuardedWebChromeClient) {
+                    webView.webChromeClient = OriginGuardedWebChromeClient(currentChrome, this)
+                }
             }
             ViewCompat.requestApplyInsets(webView)
             syncSafeAreaInsets(webView)
@@ -214,6 +230,189 @@ class MainActivity : WryActivity() {
             if (view != null && request != null && error != null) {
                 delegate.onReceivedError(view, request, error)
             }
+        }
+    }
+
+    /**
+     * Delegating [WebChromeClient] wrapping wry's `RustWebChromeClient` so
+     * file chooser, geolocation, console logging, JS dialogs, custom views,
+     * and title callbacks continue working identically, while strictly gating
+     * `RESOURCE_AUDIO_CAPTURE` / `RESOURCE_VIDEO_CAPTURE` WebView permission
+     * grants to trusted first-party app origins (`https://dioxus.localhost` /
+     * `http://dioxus.localhost`) and immediately denying sandboxed nsite or
+     * external origins.
+     */
+    private class OriginGuardedWebChromeClient(
+        private val delegate: WebChromeClient,
+        private val activity: MainActivity,
+    ) : WebChromeClient() {
+        override fun onPermissionRequest(request: PermissionRequest?) {
+            if (request == null) return
+            val origin = request.origin
+            if (!isTrustedAppOrigin(origin)) {
+                Log.w(TAG, "Denied WebView media permission request from untrusted origin: $origin")
+                request.deny()
+                return
+            }
+            val resources = request.resources ?: emptyArray()
+            val mediaResources = resources.filter {
+                it == PermissionRequest.RESOURCE_AUDIO_CAPTURE ||
+                    it == PermissionRequest.RESOURCE_VIDEO_CAPTURE
+            }.toTypedArray()
+            if (mediaResources.isEmpty()) {
+                Log.w(TAG, "Denied non-media WebView permission request from $origin")
+                request.deny()
+                return
+            }
+            val needsAudio = PermissionRequest.RESOURCE_AUDIO_CAPTURE in mediaResources
+            val needsVideo = PermissionRequest.RESOURCE_VIDEO_CAPTURE in mediaResources
+            val hasAudio = !needsAudio || ContextCompat.checkSelfPermission(
+                activity,
+                android.Manifest.permission.RECORD_AUDIO,
+            ) == PackageManager.PERMISSION_GRANTED
+            val hasVideo = !needsVideo || ContextCompat.checkSelfPermission(
+                activity,
+                android.Manifest.permission.CAMERA,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (hasAudio && hasVideo) {
+                request.grant(mediaResources)
+            } else {
+                // Delegate to wry's RustWebChromeClient so its registered runtime
+                // permission launcher prompts cleanly for RECORD_AUDIO / CAMERA.
+                delegate.onPermissionRequest(request)
+            }
+        }
+
+        override fun onPermissionRequestCanceled(request: PermissionRequest?) {
+            delegate.onPermissionRequestCanceled(request)
+        }
+
+        override fun onShowFileChooser(
+            webView: WebView?,
+            filePathCallback: ValueCallback<Array<Uri>>?,
+            fileChooserParams: FileChooserParams?,
+        ): Boolean {
+            if (webView == null || filePathCallback == null || fileChooserParams == null) {
+                return false
+            }
+            return delegate.onShowFileChooser(webView, filePathCallback, fileChooserParams)
+        }
+
+        override fun onGeolocationPermissionsShowPrompt(
+            origin: String?,
+            callback: GeolocationPermissions.Callback?,
+        ) {
+            if (origin == null || callback == null) return
+            if (!isTrustedAppOrigin(Uri.parse(origin))) {
+                Log.w(TAG, "Denied geolocation permission request from untrusted origin: $origin")
+                callback.invoke(origin, false, false)
+                return
+            }
+            delegate.onGeolocationPermissionsShowPrompt(origin, callback)
+        }
+
+        override fun onGeolocationPermissionsHidePrompt() {
+            delegate.onGeolocationPermissionsHidePrompt()
+        }
+
+        override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+            if (consoleMessage == null) return false
+            return delegate.onConsoleMessage(consoleMessage)
+        }
+
+        override fun onProgressChanged(view: WebView?, newProgress: Int) {
+            delegate.onProgressChanged(view, newProgress)
+        }
+
+        override fun onReceivedTitle(view: WebView?, title: String?) {
+            if (view != null && title != null) {
+                delegate.onReceivedTitle(view, title)
+            }
+        }
+
+        override fun onReceivedIcon(view: WebView?, icon: Bitmap?) {
+            delegate.onReceivedIcon(view, icon)
+        }
+
+        override fun onReceivedTouchIconUrl(view: WebView?, url: String?, precomposed: Boolean) {
+            delegate.onReceivedTouchIconUrl(view, url, precomposed)
+        }
+
+        override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+            if (view != null && callback != null) {
+                delegate.onShowCustomView(view, callback)
+            }
+        }
+
+        override fun onHideCustomView() {
+            delegate.onHideCustomView()
+        }
+
+        override fun onJsAlert(
+            view: WebView?,
+            url: String?,
+            message: String?,
+            result: JsResult?,
+        ): Boolean {
+            if (view == null || url == null || message == null || result == null) {
+                return false
+            }
+            return delegate.onJsAlert(view, url, message, result)
+        }
+
+        override fun onJsConfirm(
+            view: WebView?,
+            url: String?,
+            message: String?,
+            result: JsResult?,
+        ): Boolean {
+            if (view == null || url == null || message == null || result == null) {
+                return false
+            }
+            return delegate.onJsConfirm(view, url, message, result)
+        }
+
+        override fun onJsPrompt(
+            view: WebView?,
+            url: String?,
+            message: String?,
+            defaultValue: String?,
+            result: JsPromptResult?,
+        ): Boolean {
+            if (view == null || url == null || message == null || defaultValue == null || result == null) {
+                return false
+            }
+            return delegate.onJsPrompt(view, url, message, defaultValue, result)
+        }
+
+        override fun onJsBeforeUnload(
+            view: WebView?,
+            url: String?,
+            message: String?,
+            result: JsResult?,
+        ): Boolean = delegate.onJsBeforeUnload(view, url, message, result)
+
+        override fun onCreateWindow(
+            view: WebView?,
+            isDialog: Boolean,
+            isUserGesture: Boolean,
+            resultMsg: Message?,
+        ): Boolean = delegate.onCreateWindow(view, isDialog, isUserGesture, resultMsg)
+
+        override fun onRequestFocus(view: WebView?) {
+            delegate.onRequestFocus(view)
+        }
+
+        override fun onCloseWindow(window: WebView?) {
+            delegate.onCloseWindow(window)
+        }
+
+        override fun getDefaultVideoPoster(): Bitmap? = delegate.defaultVideoPoster
+
+        override fun getVideoLoadingProgressView(): View? = delegate.videoLoadingProgressView
+
+        override fun getVisitedHistory(callback: ValueCallback<Array<String>>?) {
+            delegate.getVisitedHistory(callback)
         }
     }
 
@@ -301,6 +500,11 @@ class MainActivity : WryActivity() {
                                         if (launchedOperationNonce == null || itemId == launchedOperationNonce) {
                                             matchedId = itemId
                                             matchedResult = obj.optString("result", "").takeIf { it.isNotEmpty() }
+                                                ?: if (requestType == REQUEST_SIGN_PSBT) {
+                                                    obj.optString("signature", "").takeIf { it.isNotEmpty() }
+                                                } else {
+                                                    null
+                                                }
                                             matchedEvent = obj.optString("event", "").takeIf { it.isNotEmpty() }
                                             if (obj.has("rejected")) {
                                                 matchedRejected = obj.optBoolean("rejected", false)
@@ -321,7 +525,14 @@ class MainActivity : WryActivity() {
                             pendingOperationResult = if (unmatchedBatch) {
                                 null
                             } else {
-                                matchedResult ?: result.data?.getStringExtra("result")
+                                matchedResult
+                                    ?: result.data?.getStringExtra("result")
+                                        ?.takeIf { it.isNotEmpty() || requestType != REQUEST_SIGN_PSBT }
+                                    ?: if (requestType == REQUEST_SIGN_PSBT) {
+                                        result.data?.getStringExtra("signature")?.takeIf { it.isNotEmpty() }
+                                    } else {
+                                        null
+                                    }
                             }
                             pendingOperationEvent = if (unmatchedBatch) {
                                 null
@@ -453,21 +664,30 @@ class MainActivity : WryActivity() {
         synchronized(lock) {
             instance = this
         }
+        BiometricLockHelper.setActiveActivity(this)
         val isLaunchFromHistory =
             ((intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
         val hasSavedState = savedInstanceState != null
+        val handledOAuthRedirect = CloudAuthBridge.handleOAuthRedirectIntent(
+            intent = intent,
+            isLaunchFromHistory = isLaunchFromHistory,
+            hasSavedState = hasSavedState,
+        )
+        handleCallActionIntent(intent)
         handleNotificationIntent(intent)
-        handleScrupleDeepLinkIntent(
-            intent = intent,
-            isLaunchFromHistory = isLaunchFromHistory,
-            hasSavedState = hasSavedState,
-        )
-        IncomingIntentBridge.handleIntent(
-            activity = this,
-            intent = intent,
-            isLaunchFromHistory = isLaunchFromHistory,
-            hasSavedState = hasSavedState,
-        )
+        if (!handledOAuthRedirect) {
+            handleScrupleDeepLinkIntent(
+                intent = intent,
+                isLaunchFromHistory = isLaunchFromHistory,
+                hasSavedState = hasSavedState,
+            )
+            IncomingIntentBridge.handleIntent(
+                activity = this,
+                intent = intent,
+                isLaunchFromHistory = isLaunchFromHistory,
+                hasSavedState = hasSavedState,
+            )
+        }
         registerNetworkCallback()
         Log.d(TAG, "MainActivity created, instance stored")
     }
@@ -477,18 +697,26 @@ class MainActivity : WryActivity() {
         setIntent(intent)
         val isLaunchFromHistory =
             (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+        val handledOAuthRedirect = CloudAuthBridge.handleOAuthRedirectIntent(
+            intent = intent,
+            isLaunchFromHistory = isLaunchFromHistory,
+            hasSavedState = false,
+        )
+        handleCallActionIntent(intent)
         handleNotificationIntent(intent)
-        handleScrupleDeepLinkIntent(
-            intent = intent,
-            isLaunchFromHistory = isLaunchFromHistory,
-            hasSavedState = false,
-        )
-        IncomingIntentBridge.handleIntent(
-            activity = this,
-            intent = intent,
-            isLaunchFromHistory = isLaunchFromHistory,
-            hasSavedState = false,
-        )
+        if (!handledOAuthRedirect) {
+            handleScrupleDeepLinkIntent(
+                intent = intent,
+                isLaunchFromHistory = isLaunchFromHistory,
+                hasSavedState = false,
+            )
+            IncomingIntentBridge.handleIntent(
+                activity = this,
+                intent = intent,
+                isLaunchFromHistory = isLaunchFromHistory,
+                hasSavedState = false,
+            )
+        }
     }
 
     private fun handleScrupleDeepLinkIntent(
@@ -526,6 +754,42 @@ class MainActivity : WryActivity() {
         } catch (_: UnsatisfiedLinkError) {}
     }
 
+    private fun handleCallActionIntent(intent: Intent?) {
+        val action = intent?.getStringExtra(EXTRA_CALL_ACTION)?.trim()
+        val callId = intent?.getStringExtra(EXTRA_CALL_ID)?.trim().orEmpty()
+        val token = intent?.getStringExtra(EXTRA_CALL_ACTION_TOKEN)
+        intent?.removeExtra(EXTRA_CALL_ACTION)
+        intent?.removeExtra(EXTRA_CALL_ID)
+        intent?.removeExtra(EXTRA_CALL_IS_VIDEO)
+        intent?.removeExtra(EXTRA_CALL_ACTION_TOKEN)
+        if (action.isNullOrEmpty() || token.isNullOrEmpty()) {
+            return
+        }
+        val expectedToken = getOrCreateInternalRouteToken(applicationContext)
+        val tokenValid = MessageDigest.isEqual(
+            token.toByteArray(Charsets.UTF_8),
+            expectedToken.toByteArray(Charsets.UTF_8),
+        )
+        if (!tokenValid) {
+            Log.w(TAG, "Rejected unauthenticated call action intent")
+            return
+        }
+        when (action) {
+            CallForegroundService.ACTION_ACCEPT_CALL -> {
+                CallForegroundService.stopRingtoneOnly()
+                dispatchNativeCallAction("accept", callId)
+            }
+            CallForegroundService.ACTION_DECLINE -> {
+                dispatchNativeCallAction("decline", callId)
+                notifyNativeCallEnded(applicationContext)
+            }
+            CallForegroundService.ACTION_END -> {
+                dispatchNativeCallAction("hangup", callId)
+                notifyNativeCallEnded(applicationContext)
+            }
+        }
+    }
+
     private fun handleNotificationIntent(intent: Intent?) {
         val route = intent?.getStringExtra(EXTRA_INTERNAL_ROUTE)?.trim()
         val token = intent?.getStringExtra(EXTRA_INTERNAL_ROUTE_TOKEN)
@@ -534,9 +798,10 @@ class MainActivity : WryActivity() {
         if (route.isNullOrEmpty() || token.isNullOrEmpty()) {
             return
         }
+        val expectedToken = getOrCreateInternalRouteToken(applicationContext)
         val tokenValid = MessageDigest.isEqual(
             token.toByteArray(Charsets.UTF_8),
-            internalRouteToken.toByteArray(Charsets.UTF_8)
+            expectedToken.toByteArray(Charsets.UTF_8)
         )
         if (!tokenValid || !isSafeInternalRoute(route)) {
             Log.w(TAG, "Rejected unauthenticated or invalid internal route intent")
@@ -562,6 +827,16 @@ class MainActivity : WryActivity() {
         } catch (_: UnsatisfiedLinkError) {}
     }
 
+    override fun onResume() {
+        super.onResume()
+        CloudAuthBridge.onActivityResumed()
+    }
+
+    override fun onPause() {
+        CloudAuthBridge.onActivityPaused()
+        super.onPause()
+    }
+
     override fun onStop() {
         isActivityForeground = false
         try {
@@ -585,6 +860,7 @@ class MainActivity : WryActivity() {
             window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } catch (_: Exception) {}
         TextToSpeechBridge.shutdown()
+        BiometricLockHelper.setActiveActivity(null)
         synchronized(lock) {
             if (instance === this) {
                 instance = null
@@ -659,6 +935,14 @@ class MainActivity : WryActivity() {
         private set
 
     @Volatile
+    var isCallActive: Boolean = false
+        private set
+
+    @Volatile
+    var isCallVideo: Boolean = false
+        private set
+
+    @Volatile
     var isInPipMode: Boolean = false
         private set
 
@@ -666,6 +950,13 @@ class MainActivity : WryActivity() {
 
     private fun setNestActive(active: Boolean) {
         synchronized(pipLock) { isNestActive = active }
+    }
+
+    internal fun setCallActive(active: Boolean, isVideo: Boolean) {
+        synchronized(pipLock) {
+            isCallActive = active
+            isCallVideo = active && isVideo
+        }
     }
 
     private val ACTION_PIP_TOGGLE_MUTE = "dev.dioxus.main.PIP_TOGGLE_MUTE"
@@ -696,8 +987,10 @@ class MainActivity : WryActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        val active = synchronized(pipLock) { isNestActive }
-        if (active) {
+        val (nestActive, callActive) = synchronized(pipLock) { Pair(isNestActive, isCallActive) }
+        if (callActive) {
+            enterCallPip()
+        } else if (nestActive) {
             enterPip()
         }
     }
@@ -719,6 +1012,37 @@ class MainActivity : WryActivity() {
             enterPictureInPictureMode(params)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to enter PIP mode", e)
+        }
+    }
+
+    private fun enterCallPip() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return
+        try {
+            val aspect = if (isCallVideo) Rational(9, 16) else Rational(16, 9)
+            val hangupIntent = Intent(this, CallForegroundService::class.java).apply {
+                action = CallForegroundService.ACTION_END
+                putExtra(CallForegroundService.EXTRA_FROM_NOTIFICATION, true)
+            }
+            val hangupPi = PendingIntent.getService(
+                this,
+                4205,
+                hangupIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            val hangupAction = RemoteAction(
+                Icon.createWithResource(this, R.drawable.ic_call_end),
+                "Hang up",
+                "Hang up call",
+                hangupPi,
+            )
+            val params = PictureInPictureParams.Builder()
+                .setAspectRatio(aspect)
+                .setActions(listOf(hangupAction))
+                .build()
+            enterPictureInPictureMode(params)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to enter call PIP mode", e)
         }
     }
 
@@ -787,6 +1111,44 @@ class MainActivity : WryActivity() {
         @JvmStatic
         external fun notifyIncomingShare(seq: Long, payloadJson: String)
 
+        @JvmStatic
+        external fun notifyNativeCallAction(action: String, callId: String)
+
+        private val pendingNativeCallActions = ArrayDeque<Pair<String, String>>()
+
+        internal fun dispatchNativeCallAction(action: String, callId: String) {
+            var delivered = false
+            try {
+                notifyNativeCallAction(action, callId)
+                delivered = true
+            } catch (_: UnsatisfiedLinkError) {}
+            if (!delivered) {
+                synchronized(lock) {
+                    if (pendingNativeCallActions.size >= 32) {
+                        pendingNativeCallActions.removeFirst()
+                    }
+                    pendingNativeCallActions.addLast(Pair(action, callId))
+                }
+            }
+        }
+
+        @JvmStatic
+        fun takePendingNativeCallActions(): String {
+            val items = synchronized(lock) {
+                val copy = pendingNativeCallActions.toList()
+                pendingNativeCallActions.clear()
+                copy
+            }
+            val arr = JSONArray()
+            for ((action, callId) in items) {
+                val pair = JSONArray()
+                pair.put(action)
+                pair.put(callId)
+                arr.put(pair)
+            }
+            return arr.toString()
+        }
+
         private var pendingNotificationRoute: String? = null
 
         @JvmStatic
@@ -828,7 +1190,18 @@ class MainActivity : WryActivity() {
         private var nestServiceActive: Boolean = false
 
         @Volatile
+        private var callServiceActive: Boolean = false
+
+        @Volatile
         private var notificationRelayServiceActive: Boolean = false
+
+        private fun isTrustedAppOrigin(origin: Uri?): Boolean {
+            if (origin == null) return false
+            val scheme = origin.scheme?.lowercase(Locale.ROOT) ?: return false
+            if (scheme != "https" && scheme != "http") return false
+            val host = origin.host?.lowercase(Locale.ROOT) ?: return false
+            return host == "dioxus.localhost"
+        }
 
         private fun isValidNsiteKey(key: String): Boolean {
             if (!key.startsWith("s-") || key.length != 34) return false
@@ -909,6 +1282,7 @@ class MainActivity : WryActivity() {
         private const val TEMP_FILE_PRESERVE_MILLIS = 5 * 60 * 1000L
         private const val REQUEST_LOGIN = "get_public_key"
         private const val REQUEST_SIGN_EVENT = "sign_event"
+        private const val REQUEST_SIGN_PSBT = "sign_psbt"
         private const val REQUEST_NIP04_ENCRYPT = "nip04_encrypt"
         private const val REQUEST_NIP04_DECRYPT = "nip04_decrypt"
         private const val REQUEST_NIP44_ENCRYPT = "nip44_encrypt"
@@ -970,6 +1344,9 @@ class MainActivity : WryActivity() {
                     NativeAudioBridge.isForegroundServiceActive() ||
                         activity.isNestActive ||
                         nestServiceActive ||
+                        activity.isCallActive ||
+                        callServiceActive ||
+                        CallForegroundService.isCallActive() ||
                         notificationRelayServiceActive
                 if (hasActiveForegroundService) {
                     Log.i(TAG, "Foreground service active; moving task to back instead of finishing Activity")
@@ -1004,11 +1381,41 @@ class MainActivity : WryActivity() {
 
         private const val EXTRA_INTERNAL_ROUTE = "nostr_blue_route"
         private const val EXTRA_INTERNAL_ROUTE_TOKEN = "nostr_blue_route_token"
+        private const val EXTRA_CALL_ACTION = "nostr_blue_call_action"
+        private const val EXTRA_CALL_ID = "nostr_blue_call_id"
+        private const val EXTRA_CALL_IS_VIDEO = "nostr_blue_call_is_video"
+        private const val EXTRA_CALL_ACTION_TOKEN = "nostr_blue_call_action_token"
+        private const val INTERNAL_ROUTE_PREFS_NAME = "nostr_blue_internal_route"
+        private const val KEY_INTERNAL_ROUTE_TOKEN = "token"
+        private val internalRouteTokenLock = Any()
+        @Volatile
+        private var cachedInternalRouteToken: String? = null
 
-        private val internalRouteToken: String by lazy {
-            val bytes = ByteArray(32)
-            SecureRandom().nextBytes(bytes)
-            bytes.joinToString("") { "%02x".format(it) }
+        private fun isValidInternalRouteToken(token: String?): Boolean =
+            token != null && token.length == 64 && token.all { c ->
+                c in '0'..'9' || c in 'a'..'f'
+            }
+
+        private fun getOrCreateInternalRouteToken(context: Context): String {
+            cachedInternalRouteToken?.let { return it }
+            synchronized(internalRouteTokenLock) {
+                cachedInternalRouteToken?.let { return it }
+                val appCtx = context.applicationContext ?: context
+                val prefs = appCtx.getSharedPreferences(INTERNAL_ROUTE_PREFS_NAME, Context.MODE_PRIVATE)
+                val existing = prefs.getString(KEY_INTERNAL_ROUTE_TOKEN, null)
+                if (isValidInternalRouteToken(existing)) {
+                    cachedInternalRouteToken = existing
+                    return existing!!
+                }
+                val bytes = ByteArray(32)
+                SecureRandom().nextBytes(bytes)
+                val generated = bytes.joinToString("") { "%02x".format(it) }
+                // Synchronously commit once per install so notification PendingIntents
+                // survive immediate process eviction and cold launch.
+                prefs.edit().putString(KEY_INTERNAL_ROUTE_TOKEN, generated).commit()
+                cachedInternalRouteToken = generated
+                return generated
+            }
         }
 
         private fun isSafeInternalRoute(route: String): Boolean {
@@ -1022,8 +1429,114 @@ class MainActivity : WryActivity() {
             return Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 putExtra(EXTRA_INTERNAL_ROUTE, safeRoute)
-                putExtra(EXTRA_INTERNAL_ROUTE_TOKEN, internalRouteToken)
+                putExtra(EXTRA_INTERNAL_ROUTE_TOKEN, getOrCreateInternalRouteToken(context))
             }
+        }
+
+        fun createCallActionIntent(
+            context: Context,
+            action: String,
+            callId: String,
+            isVideo: Boolean,
+        ): Intent {
+            return Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_NEW_TASK
+                putExtra(EXTRA_CALL_ACTION, action)
+                putExtra(EXTRA_CALL_ID, callId)
+                putExtra(EXTRA_CALL_IS_VIDEO, isVideo)
+                putExtra(EXTRA_CALL_ACTION_TOKEN, getOrCreateInternalRouteToken(context))
+            }
+        }
+
+        internal fun onCallServiceStopped() {
+            callServiceActive = false
+            synchronized(lock) { instance }?.setCallActive(false, false)
+        }
+
+        @JvmStatic
+        fun notifyNativeCallRinging(
+            context: Context,
+            callId: String,
+            callerName: String,
+            isVideo: Boolean,
+        ) {
+            try {
+                val intent = Intent(context, CallForegroundService::class.java).apply {
+                    action = CallForegroundService.ACTION_RINGING
+                    putExtra(CallForegroundService.EXTRA_CALL_ID, callId)
+                    putExtra(CallForegroundService.EXTRA_PEER_NAME, callerName)
+                    putExtra(CallForegroundService.EXTRA_IS_VIDEO, isVideo)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+                callServiceActive = true
+            } catch (e: Exception) {
+                Log.w(TAG, "notifyNativeCallRinging failed", e)
+            }
+        }
+
+        @JvmStatic
+        fun notifyNativeCallConnected(
+            context: Context,
+            callId: String,
+            peerName: String,
+            isVideo: Boolean,
+        ) {
+            try {
+                val intent = Intent(context, CallForegroundService::class.java).apply {
+                    action = CallForegroundService.ACTION_CONNECTED
+                    putExtra(CallForegroundService.EXTRA_CALL_ID, callId)
+                    putExtra(CallForegroundService.EXTRA_PEER_NAME, peerName)
+                    putExtra(CallForegroundService.EXTRA_IS_VIDEO, isVideo)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+                callServiceActive = true
+                synchronized(lock) { instance }?.setCallActive(true, isVideo)
+            } catch (e: Exception) {
+                Log.w(TAG, "notifyNativeCallConnected failed", e)
+            }
+        }
+
+        @JvmStatic
+        fun notifyNativeCallEnded(context: Context) {
+            try {
+                callServiceActive = false
+                synchronized(lock) { instance }?.setCallActive(false, false)
+                context.stopService(Intent(context, CallForegroundService::class.java))
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.cancel(CallForegroundService.NOTIFICATION_ID)
+            } catch (e: Exception) {
+                Log.w(TAG, "notifyNativeCallEnded failed", e)
+            }
+        }
+
+        @JvmStatic
+        fun setNativeAudioRoute(context: Context, route: String) {
+            try {
+                CallForegroundService.applyAudioRoute(context, route)
+            } catch (e: Exception) {
+                Log.w(TAG, "setNativeAudioRoute failed", e)
+            }
+        }
+
+        @JvmStatic
+        fun enterNativeCallPip(@Suppress("UNUSED_PARAMETER") context: Context): Boolean {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+            val activity = synchronized(lock) { instance } ?: return false
+            if (!activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+                return false
+            }
+            activity.runOnUiThread { activity.enterCallPip() }
+            return true
         }
 
         private fun isFossFlavor(): Boolean =
@@ -1475,6 +1988,70 @@ class MainActivity : WryActivity() {
         }
 
         /**
+         * Sign a BIP-174 PSBT via ContentResolver (background, requires prior user approval
+         * in a NIP-55 external Android signer that supports `SIGN_PSBT`).
+         *
+         * @param context Android context
+         * @param signerPackage Package name of the NIP-55 external Android signer
+         * @param psbt Base64 or hex encoded unsigned BIP-174 PSBT
+         * @param currentUser Hex public key of the currently logged-in user
+         * @return Signed PSBT string from `"result"` or `"signature"` column, or null if not pre-approved or rejected
+         */
+        @JvmStatic
+        fun signPsbtContentResolver(
+            context: Context,
+            signerPackage: String,
+            psbt: String,
+            currentUser: String
+        ): String? {
+            if (validateSignerPackage(context, signerPackage) != null) {
+                return null
+            }
+            return try {
+                val uri = Uri.parse("content://$signerPackage.SIGN_PSBT")
+                val cursor = context.contentResolver.query(
+                    uri,
+                    arrayOf(psbt, "", currentUser),
+                    null,
+                    null,
+                    null
+                ) ?: run {
+                    Log.w(TAG, "signPsbtContentResolver: cursor is null for $signerPackage")
+                    return null
+                }
+
+                cursor.use {
+                    if (!it.moveToFirst()) {
+                        null
+                    } else if (isRejectedResponse(it)) {
+                        Log.d(TAG, "signPsbtContentResolver: rejected by $signerPackage")
+                        null
+                    } else {
+                        val resultIndex = it.getColumnIndex("result")
+                        val fromResult = if (resultIndex > -1 && !it.isNull(resultIndex)) {
+                            it.getString(resultIndex)?.takeIf { s -> s.isNotBlank() }
+                        } else {
+                            null
+                        }
+                        if (fromResult != null) {
+                            fromResult
+                        } else {
+                            val signatureIndex = it.getColumnIndex("signature")
+                            if (signatureIndex > -1 && !it.isNull(signatureIndex)) {
+                                it.getString(signatureIndex)?.takeIf { s -> s.isNotBlank() }
+                            } else {
+                                null
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "signPsbtContentResolver failed for $signerPackage", e)
+                null
+            }
+        }
+
+        /**
          * NIP-04 encrypt via ContentResolver.
          */
         @JvmStatic
@@ -1770,6 +2347,21 @@ class MainActivity : WryActivity() {
             signerPackage,
             REQUEST_SIGN_EVENT,
             eventJson,
+            mapOf("current_user" to currentUser, "id" to nonce, "nb_nonce" to nonce)
+        )
+
+        @JvmStatic
+        fun launchSignPsbtIntent(
+            context: Context,
+            signerPackage: String,
+            psbt: String,
+            currentUser: String,
+            nonce: String
+        ): String = launchSignerOperationIntent(
+            context,
+            signerPackage,
+            REQUEST_SIGN_PSBT,
+            psbt,
             mapOf("current_user" to currentUser, "id" to nonce, "nb_nonce" to nonce)
         )
 
@@ -2594,6 +3186,191 @@ class MainActivity : WryActivity() {
         @JvmStatic
         fun getMediaHttpClient(): okhttp3.OkHttpClient = driveHttpClient
 
+        private fun isOnionHost(host: String): Boolean {
+            val clean = host.trim().trim('[', ']').trimEnd('.')
+            return clean.length > ".onion".length && clean.endsWith(".onion", ignoreCase = true)
+        }
+
+        private fun hexNibble(b: Int): Int = when (b) {
+            in '0'.code..'9'.code -> b - '0'.code
+            in 'a'.code..'f'.code -> b - 'a'.code + 10
+            in 'A'.code..'F'.code -> b - 'A'.code + 10
+            else -> -1
+        }
+
+        private fun percentDecode(input: String): String {
+            val bytes = input.toByteArray(Charsets.UTF_8)
+            val out = java.io.ByteArrayOutputStream(bytes.size)
+            var i = 0
+            while (i < bytes.size) {
+                if (bytes[i] == '%'.code.toByte() && i + 2 < bytes.size) {
+                    val hi = hexNibble(bytes[i + 1].toInt() and 0xFF)
+                    val lo = hexNibble(bytes[i + 2].toInt() and 0xFF)
+                    if (hi >= 0 && lo >= 0) {
+                        out.write((hi shl 4) or lo)
+                        i += 3
+                        continue
+                    }
+                }
+                out.write(bytes[i].toInt() and 0xFF)
+                i += 1
+            }
+            return String(out.toByteArray(), Charsets.UTF_8)
+        }
+
+        private fun redactProxyUrlForLog(raw: String): String {
+            val trimmed = raw.trim()
+            val schemeIdx = trimmed.indexOf("://")
+            if (schemeIdx >= 0) {
+                val scheme = trimmed.substring(0, schemeIdx)
+                val rest = trimmed.substring(schemeIdx + 3)
+                val slashIdx = rest.indexOf('/')
+                val authority = if (slashIdx >= 0) rest.substring(0, slashIdx) else rest
+                val suffix = if (slashIdx >= 0) rest.substring(slashIdx) else ""
+                val atIdx = authority.lastIndexOf('@')
+                if (atIdx >= 0) {
+                    return "$scheme://***@${authority.substring(atIdx + 1)}$suffix"
+                }
+                return trimmed
+            }
+            val atIdx = trimmed.lastIndexOf('@')
+            return if (atIdx >= 0) "***@${trimmed.substring(atIdx + 1)}" else trimmed
+        }
+
+        private class HttpsProxySocket(
+            private val proxyHost: String,
+            private val proxyPort: Int,
+        ) : java.net.Socket() {
+            @Volatile
+            private var tlsSocket: javax.net.ssl.SSLSocket? = null
+            @Volatile
+            private var pendingSoTimeout: Int = 0
+            @Volatile
+            private var pendingTcpNoDelay: Boolean? = null
+
+            private fun requireTls(): javax.net.ssl.SSLSocket =
+                tlsSocket ?: throw IOException("HTTPS proxy socket is not connected")
+
+            override fun connect(endpoint: java.net.SocketAddress?, timeout: Int) {
+                val effectiveTimeout = if (timeout > 0) timeout else 15_000
+                val plain = java.net.Socket()
+                val ssl: javax.net.ssl.SSLSocket
+                try {
+                    val proxyAddr = endpoint ?: java.net.InetSocketAddress(proxyHost, proxyPort)
+                    plain.connect(proxyAddr, effectiveTimeout)
+                    val sslFactory =
+                        javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory
+                    ssl = sslFactory.createSocket(
+                        plain,
+                        proxyHost,
+                        proxyPort,
+                        true
+                    ) as javax.net.ssl.SSLSocket
+                } catch (e: Exception) {
+                    try {
+                        plain.close()
+                    } catch (_: Exception) {
+                    }
+                    throw if (e is IOException) e else IOException("HTTPS proxy socket setup failed", e)
+                }
+                try {
+                    val params = ssl.sslParameters
+                    params.endpointIdentificationAlgorithm = "HTTPS"
+                    ssl.sslParameters = params
+                    ssl.soTimeout = effectiveTimeout
+                    ssl.startHandshake()
+                    if (!javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier()
+                            .verify(proxyHost, ssl.session)
+                    ) {
+                        throw javax.net.ssl.SSLPeerUnverifiedException(
+                            "HTTPS proxy certificate hostname mismatch for $proxyHost"
+                        )
+                    }
+                    ssl.soTimeout = pendingSoTimeout
+                    pendingTcpNoDelay?.let { ssl.tcpNoDelay = it }
+                    tlsSocket = ssl
+                } catch (e: Exception) {
+                    try {
+                        ssl.close()
+                    } catch (_: Exception) {
+                    }
+                    throw if (e is IOException) e else IOException("HTTPS proxy TLS handshake failed", e)
+                }
+            }
+
+            override fun connect(endpoint: java.net.SocketAddress?) = connect(endpoint, 0)
+            override fun getInputStream(): java.io.InputStream = requireTls().inputStream
+            override fun getOutputStream(): java.io.OutputStream = requireTls().outputStream
+            override fun close() {
+                tlsSocket?.close()
+                super.close()
+            }
+            override fun isClosed(): Boolean = tlsSocket?.isClosed ?: super.isClosed()
+            override fun isConnected(): Boolean = tlsSocket?.isConnected ?: false
+            override fun isBound(): Boolean = tlsSocket?.isBound ?: false
+            override fun isInputShutdown(): Boolean = tlsSocket?.isInputShutdown ?: false
+            override fun isOutputShutdown(): Boolean = tlsSocket?.isOutputShutdown ?: false
+            override fun shutdownInput() {
+                try {
+                    tlsSocket?.shutdownInput()
+                } catch (_: UnsupportedOperationException) {
+                }
+            }
+            override fun shutdownOutput() {
+                try {
+                    tlsSocket?.shutdownOutput()
+                } catch (_: UnsupportedOperationException) {
+                }
+            }
+            override fun setSoTimeout(timeout: Int) {
+                pendingSoTimeout = timeout
+                tlsSocket?.soTimeout = timeout
+            }
+            override fun getSoTimeout(): Int = tlsSocket?.soTimeout ?: pendingSoTimeout
+            override fun setTcpNoDelay(on: Boolean) {
+                pendingTcpNoDelay = on
+                tlsSocket?.tcpNoDelay = on
+            }
+            override fun getTcpNoDelay(): Boolean =
+                tlsSocket?.tcpNoDelay ?: (pendingTcpNoDelay ?: false)
+            override fun getInetAddress(): java.net.InetAddress? = tlsSocket?.inetAddress
+            override fun getLocalAddress(): java.net.InetAddress =
+                tlsSocket?.localAddress ?: super.getLocalAddress()
+            override fun getPort(): Int = tlsSocket?.port ?: 0
+            override fun getLocalPort(): Int = tlsSocket?.localPort ?: -1
+            override fun getRemoteSocketAddress(): java.net.SocketAddress? =
+                tlsSocket?.remoteSocketAddress
+            override fun getLocalSocketAddress(): java.net.SocketAddress? =
+                tlsSocket?.localSocketAddress
+        }
+
+        private class HttpsProxySocketFactory(
+            private val proxyHost: String,
+            private val proxyPort: Int,
+        ) : javax.net.SocketFactory() {
+            override fun createSocket(): java.net.Socket = HttpsProxySocket(proxyHost, proxyPort)
+            override fun createSocket(host: String, port: Int): java.net.Socket =
+                HttpsProxySocket(proxyHost, proxyPort).apply {
+                    connect(java.net.InetSocketAddress.createUnresolved(host, port), 15_000)
+                }
+            override fun createSocket(
+                host: String,
+                port: Int,
+                localHost: java.net.InetAddress,
+                localPort: Int,
+            ): java.net.Socket = createSocket(host, port)
+            override fun createSocket(host: java.net.InetAddress, port: Int): java.net.Socket =
+                HttpsProxySocket(proxyHost, proxyPort).apply {
+                    connect(java.net.InetSocketAddress(host, port), 15_000)
+                }
+            override fun createSocket(
+                address: java.net.InetAddress,
+                port: Int,
+                localAddress: java.net.InetAddress,
+                localPort: Int,
+            ): java.net.Socket = createSocket(address, port)
+        }
+
         private class Socks5hSocket(
             private val proxyHost: String,
             private val proxyPort: Int,
@@ -2605,11 +3382,14 @@ class MainActivity : WryActivity() {
                 val target = endpoint as? java.net.InetSocketAddress
                     ?: throw IOException("Unsupported socket endpoint: $endpoint")
                 val targetHost = target.hostString
-                if (onionOnly && !targetHost.endsWith(".onion", ignoreCase = true)) {
+                val isOnion = isOnionHost(targetHost)
+                if (onionOnly && !isOnion) {
                     super.connect(target, timeout)
                     return
                 }
-                val hostBytes = targetHost.toByteArray(Charsets.UTF_8)
+                val cleanHost = targetHost.trim().trim('[', ']')
+                val dialHost = if (isOnion) cleanHost.trimEnd('.') else cleanHost
+                val hostBytes = dialHost.toByteArray(Charsets.UTF_8)
                 if (hostBytes.isEmpty() || hostBytes.size > 255) {
                     throw IOException("Invalid SOCKS5h target host length: ${hostBytes.size}")
                 }
@@ -2627,27 +3407,29 @@ class MainActivity : WryActivity() {
                         if (uBytes.size > 255 || pBytes.size > 255) {
                             throw IOException("SOCKS5h credentials exceed RFC 1929 255-byte limit")
                         }
-                        // RFC 1928 method negotiation: VER=5, NMETHODS=1, USERNAME/PASSWORD(0x02)
-                        out.write(byteArrayOf(0x05, 0x01, 0x02))
+                        // RFC 1928 method negotiation: VER=5, NMETHODS=2, NO AUTH(0x00), USERNAME/PASSWORD(0x02)
+                        out.write(byteArrayOf(0x05, 0x02, 0x00, 0x02))
                         out.flush()
                         val ver = inp.readUnsignedByte()
                         val method = inp.readUnsignedByte()
-                        if (ver != 0x05 || method != 0x02) {
+                        if (ver != 0x05 || (method != 0x00 && method != 0x02)) {
                             throw IOException("SOCKS5h auth negotiation failed: ver=$ver method=$method")
                         }
-                        // RFC 1929 username/password subnegotiation
-                        val authReq = ByteArray(3 + uBytes.size + pBytes.size)
-                        authReq[0] = 0x01
-                        authReq[1] = uBytes.size.toByte()
-                        System.arraycopy(uBytes, 0, authReq, 2, uBytes.size)
-                        authReq[2 + uBytes.size] = pBytes.size.toByte()
-                        System.arraycopy(pBytes, 0, authReq, 3 + uBytes.size, pBytes.size)
-                        out.write(authReq)
-                        out.flush()
-                        val authVer = inp.readUnsignedByte()
-                        val authStatus = inp.readUnsignedByte()
-                        if (authVer != 0x01 || authStatus != 0x00) {
-                            throw IOException("SOCKS5h authentication rejected: ver=$authVer status=$authStatus")
+                        if (method == 0x02) {
+                            // RFC 1929 username/password subnegotiation
+                            val authReq = ByteArray(3 + uBytes.size + pBytes.size)
+                            authReq[0] = 0x01
+                            authReq[1] = uBytes.size.toByte()
+                            System.arraycopy(uBytes, 0, authReq, 2, uBytes.size)
+                            authReq[2 + uBytes.size] = pBytes.size.toByte()
+                            System.arraycopy(pBytes, 0, authReq, 3 + uBytes.size, pBytes.size)
+                            out.write(authReq)
+                            out.flush()
+                            val authVer = inp.readUnsignedByte()
+                            val authStatus = inp.readUnsignedByte()
+                            if (authVer != 0x01 || authStatus != 0x00) {
+                                throw IOException("SOCKS5h authentication rejected: ver=$authVer status=$authStatus")
+                            }
                         }
                     } else {
                         // RFC 1928 method negotiation: VER=5, NMETHODS=1, NO AUTH(0x00)
@@ -2728,7 +3510,7 @@ class MainActivity : WryActivity() {
 
         private class RemoteOnlyDns(private val onionOnly: Boolean) : okhttp3.Dns {
             override fun lookup(hostname: String): List<java.net.InetAddress> {
-                if (onionOnly && !hostname.endsWith(".onion", ignoreCase = true)) {
+                if (onionOnly && !isOnionHost(hostname)) {
                     return okhttp3.Dns.SYSTEM.lookup(hostname)
                 }
                 return listOf(java.net.InetAddress.getByAddress(hostname, byteArrayOf(10, 0, 0, 1)))
@@ -2742,9 +3524,16 @@ class MainActivity : WryActivity() {
             val password: String?
         )
 
-        private fun parseProxyEndpoint(authority: String): ProxyEndpoint? {
-            val clean = authority.trim().trimEnd('/')
-            if (clean.isEmpty() || clean.contains('/') || clean.any { it.isWhitespace() || it.isISOControl() }) {
+        private fun parseProxyEndpoint(authority: String, defaultPort: Int? = null): ProxyEndpoint? {
+            val trimmed = authority.trim()
+            if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() || it.isISOControl() }) {
+                return null
+            }
+            val clean = trimmed
+                .substringBefore('/')
+                .substringBefore('?')
+                .substringBefore('#')
+            if (clean.isEmpty()) {
                 return null
             }
             var username: String? = null
@@ -2755,38 +3544,56 @@ class MainActivity : WryActivity() {
                 val hostPart = clean.substring(atIdx + 1)
                 val sep = userInfo.indexOf(':')
                 val rawUser = if (sep >= 0) userInfo.substring(0, sep) else userInfo
-                val rawPass = if (sep >= 0) userInfo.substring(sep + 1) else ""
-                try {
-                    username = URLDecoder.decode(rawUser, "UTF-8")
-                    password = URLDecoder.decode(rawPass, "UTF-8")
-                } catch (_: Exception) {
-                    return null
-                }
-                if (username.isEmpty() && password.isEmpty()) return null
+                val rawPass = if (sep >= 0) userInfo.substring(sep + 1) else null
+                username = if (rawUser.isNotEmpty()) percentDecode(rawUser) else null
+                password = rawPass?.let { percentDecode(it) }
                 hostPart
             } else {
                 clean
             }
-            val colon = hostPort.lastIndexOf(':')
-            if (colon <= 0) return null
-            val host = hostPort.substring(0, colon).trim('[', ']')
-            val port = hostPort.substring(colon + 1).toIntOrNull() ?: return null
-            if (port !in 1..65535 || host.isEmpty() || host.contains('@')) return null
+            if (hostPort.isEmpty() || hostPort.contains('@')) return null
+            val host: String
+            val port: Int
+            if (hostPort.startsWith('[')) {
+                val closeIdx = hostPort.indexOf(']')
+                if (closeIdx <= 1) return null
+                host = hostPort.substring(1, closeIdx)
+                val rest = hostPort.substring(closeIdx + 1)
+                port = when {
+                    rest.isEmpty() -> defaultPort ?: return null
+                    rest.startsWith(':') -> rest.substring(1).toIntOrNull() ?: return null
+                    else -> return null
+                }
+            } else {
+                val colon = hostPort.lastIndexOf(':')
+                if (colon >= 0) {
+                    if (hostPort.indexOf(':') != colon || colon == 0) return null
+                    host = hostPort.substring(0, colon)
+                    port = hostPort.substring(colon + 1).toIntOrNull() ?: return null
+                } else {
+                    host = hostPort
+                    port = defaultPort ?: return null
+                }
+            }
+            if (port !in 1..65535 || host.isEmpty()) return null
             return ProxyEndpoint(host, port, username, password)
         }
 
         private fun buildDriveHttpClientForSpec(spec: String?): okhttp3.OkHttpClient {
             val builder = okhttp3.OkHttpClient.Builder()
-                .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
-                .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
-                .writeTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(30, TimeUnit.SECONDS)
+                .writeTimeout(30, TimeUnit.SECONDS)
             val trimmed = spec?.trim().orEmpty()
             if (trimmed.isEmpty()) {
                 return builder.build()
             }
             return when {
-                trimmed.startsWith("http://") -> {
-                    val parsed = parseProxyEndpoint(trimmed.removePrefix("http://"))
+                trimmed.startsWith("http://", ignoreCase = true) -> {
+                    val parsed = parseProxyEndpoint(
+                        trimmed.substring("http://".length),
+                        defaultPort = 80
+                    )
                     if (parsed == null) {
                         buildFailClosedClient("Invalid HTTP proxy configuration")
                     } else {
@@ -2811,8 +3618,39 @@ class MainActivity : WryActivity() {
                         builder.build()
                     }
                 }
-                trimmed.startsWith("onion://") -> {
-                    val parsed = parseProxyEndpoint(trimmed.removePrefix("onion://"))
+                trimmed.startsWith("https://", ignoreCase = true) -> {
+                    val parsed = parseProxyEndpoint(
+                        trimmed.substring("https://".length),
+                        defaultPort = 443
+                    )
+                    if (parsed == null) {
+                        buildFailClosedClient("Invalid HTTPS proxy configuration")
+                    } else {
+                        builder
+                            .proxy(
+                                java.net.Proxy(
+                                    java.net.Proxy.Type.HTTP,
+                                    java.net.InetSocketAddress.createUnresolved(parsed.host, parsed.port)
+                                )
+                            )
+                            .socketFactory(HttpsProxySocketFactory(parsed.host, parsed.port))
+                        if (parsed.username != null || parsed.password != null) {
+                            val creds = Credentials.basic(parsed.username.orEmpty(), parsed.password.orEmpty())
+                            builder.proxyAuthenticator { _, response ->
+                                if (response.request.header("Proxy-Authorization") != null) {
+                                    null
+                                } else {
+                                    response.request.newBuilder()
+                                        .header("Proxy-Authorization", creds)
+                                        .build()
+                                }
+                            }
+                        }
+                        builder.build()
+                    }
+                }
+                trimmed.startsWith("onion://", ignoreCase = true) -> {
+                    val parsed = parseProxyEndpoint(trimmed.substring("onion://".length))
                     if (parsed == null) {
                         buildFailClosedClient("Invalid onion proxy configuration")
                     } else {
@@ -2831,10 +3669,16 @@ class MainActivity : WryActivity() {
                             .build()
                     }
                 }
-                trimmed.startsWith("socks5h://") || trimmed.startsWith("socks5://") || !trimmed.contains("://") -> {
-                    val raw = trimmed
-                        .removePrefix("socks5h://")
-                        .removePrefix("socks5://")
+                trimmed.startsWith("socks5h://", ignoreCase = true) ||
+                    trimmed.startsWith("socks5://", ignoreCase = true) ||
+                    !trimmed.contains("://") -> {
+                    val raw = when {
+                        trimmed.startsWith("socks5h://", ignoreCase = true) ->
+                            trimmed.substring("socks5h://".length)
+                        trimmed.startsWith("socks5://", ignoreCase = true) ->
+                            trimmed.substring("socks5://".length)
+                        else -> trimmed
+                    }
                     val parsed = parseProxyEndpoint(raw)
                     if (parsed == null) {
                         buildFailClosedClient("Invalid SOCKS5h proxy configuration")
@@ -2872,37 +3716,95 @@ class MainActivity : WryActivity() {
             AutoMediaBridge.setHttpClient(client)
         }
 
+        private fun buildWebViewProxyConfig(ruleUrl: String): ProxyConfig =
+            ProxyConfig.Builder()
+                .addProxyRule(ruleUrl)
+                .addBypassRule("127.0.0.1")
+                .addBypassRule("localhost")
+                .addBypassRule("*.localhost")
+                .addBypassRule("dioxus.localhost")
+                .addBypassRule("nsite.localhost")
+                .build()
+
         @JvmStatic
         fun setWebViewProxy(bridgeUrl: String?) {
-            try {
-                if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-                    Log.w(TAG, "WebView PROXY_OVERRIDE not supported on this device")
+            val trimmed = bridgeUrl?.trim().orEmpty()
+            val safeLogUrl = redactProxyUrlForLog(trimmed)
+            val mainLooper = Looper.getMainLooper()
+            val onMainThread = Looper.myLooper() == mainLooper
+            val latch = if (onMainThread) null else CountDownLatch(1)
+
+            val applyTask = Runnable {
+                try {
+                    if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+                        Log.w(TAG, "WebView PROXY_OVERRIDE not supported on this device")
+                        latch?.countDown()
+                        return@Runnable
+                    }
+                    val controller = ProxyController.getInstance()
+                    val executor = java.util.concurrent.Executor { r -> r.run() }
+                    if (trimmed.isEmpty()) {
+                        controller.clearProxyOverride(executor) {
+                            Log.i(TAG, "Cleared Android WebView proxy override")
+                            latch?.countDown()
+                        }
+                    } else {
+                        // Fail closed (no .addDirect() fallback) while bypassing only local
+                        // loopback & Dioxus/nsite internal hosts.
+                        try {
+                            val config = buildWebViewProxyConfig(trimmed)
+                            controller.setProxyOverride(config, executor) {
+                                Log.i(TAG, "Applied Android WebView proxy override via $safeLogUrl")
+                                latch?.countDown()
+                            }
+                        } catch (e: Exception) {
+                            Log.e(
+                                TAG,
+                                "Failed to apply Android WebView proxy override ($safeLogUrl); installing fail-closed rule",
+                                e
+                            )
+                            try {
+                                val failClosed = buildWebViewProxyConfig("http://127.0.0.1:1")
+                                controller.setProxyOverride(failClosed, executor) {
+                                    Log.w(
+                                        TAG,
+                                        "Installed fail-closed Android WebView proxy override (http://127.0.0.1:1)"
+                                    )
+                                    latch?.countDown()
+                                }
+                            } catch (fallbackErr: Exception) {
+                                Log.e(
+                                    TAG,
+                                    "Failed to install fail-closed Android WebView proxy override",
+                                    fallbackErr
+                                )
+                                latch?.countDown()
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to update Android WebView proxy override", e)
+                    latch?.countDown()
+                }
+            }
+
+            if (onMainThread) {
+                applyTask.run()
+            } else {
+                val posted = Handler(mainLooper).post(applyTask)
+                if (!posted) {
+                    Log.e(TAG, "Failed to post Android WebView proxy override to main Looper")
                     return
                 }
-                val controller = ProxyController.getInstance()
-                val executor = java.util.concurrent.Executor { r -> r.run() }
-                val trimmed = bridgeUrl?.trim().orEmpty()
-                if (trimmed.isEmpty()) {
-                    controller.clearProxyOverride(executor) {
-                        Log.i(TAG, "Cleared Android WebView proxy override")
-                    }
-                } else {
-                    // Fail closed (no .addDirect() fallback) while bypassing only local
-                    // loopback & Dioxus/nsite internal hosts.
-                    val config = ProxyConfig.Builder()
-                        .addProxyRule(trimmed)
-                        .addBypassRule("127.0.0.1")
-                        .addBypassRule("localhost")
-                        .addBypassRule("*.localhost")
-                        .addBypassRule("dioxus.localhost")
-                        .addBypassRule("nsite.localhost")
-                        .build()
-                    controller.setProxyOverride(config, executor) {
-                        Log.i(TAG, "Applied Android WebView proxy override via $trimmed")
-                    }
+                val completed = try {
+                    latch!!.await(2, TimeUnit.SECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    false
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to update Android WebView proxy override", e)
+                if (!completed) {
+                    Log.w(TAG, "Timed out waiting for Android WebView proxy override application (2s)")
+                }
             }
         }
 
@@ -3263,12 +4165,16 @@ class MainActivity : WryActivity() {
                     launchIntent,
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
+                val lockedRedacted = BiometricLockHelper.isLockedForNotificationRedaction(context)
+                val isPrivateChatPath = path.startsWith("/dms") || path.startsWith("/marmot")
+                val safeTitle = if (lockedRedacted && isPrivateChatPath) "Encrypted message" else title
+                val safeBody = if (lockedRedacted && isPrivateChatPath) "Unlock nostr.blue to view" else body
                 val notif = androidx.core.app.NotificationCompat.Builder(
                     context,
                     NotificationRelayService.ALERT_CHANNEL_ID
                 )
-                    .setContentTitle(title)
-                    .setContentText(body)
+                    .setContentTitle(safeTitle)
+                    .setContentText(safeBody)
                     .setSmallIcon(android.R.drawable.ic_dialog_info)
                     .setAutoCancel(true)
                     .setContentIntent(pi)

@@ -10,6 +10,7 @@ use dioxus::prelude::*;
 use nostr::nips::nip47::{LookupInvoiceResponse, TransactionState, TransactionType};
 use nostrblue_ui::use_stale_guard;
 use nostrblue_protocol::nip99_commerce::format_sats_exact;
+use zeroize::Zeroize;
 
 use crate::components::icons::{
     AlertTriangleIcon, BoltIcon, CheckCircleIcon, DownloadIcon, LinkIcon, RefreshIcon, SendIcon,
@@ -21,8 +22,27 @@ use crate::components::wallet_shared::{
     WalletAmountInput,
 };
 use crate::components::{ConfirmModal, CopyButton, QrCodeSvg};
-use crate::stores::nwc_store::{self, ConnectionStatus, NwcPayOutcome, NWC_BALANCE, NWC_INFO, NWC_STATUS};
+use crate::stores::nwc_store::{
+    self, ConnectionStatus, NwcPayOutcome, NWC_BALANCE, NWC_CONNECTION_GEN, NWC_INFO, NWC_STATUS,
+};
 use crate::utils::bolt11::{validate_invoice, InvoiceExpectation};
+
+fn validate_manual_bolt11_invoice(raw: &str) -> Result<(String, u64), String> {
+    let cleaned = nostrblue_protocol::nips::spark_uri::strip_lightning_uri_prefix(raw)
+        .trim()
+        .to_string();
+    let parsed = validate_invoice(&cleaned, InvoiceExpectation::default())?;
+    let Some(msats) = parsed.amount_milli_satoshis() else {
+        return Err("Amountless invoices are not supported here for safety.".to_string());
+    };
+    if msats == 0 || !msats.is_multiple_of(1000) {
+        return Err(
+            "Invoice must specify a positive whole-satoshi amount (0-msat and sub-satoshi invoices are not supported here)."
+                .to_string(),
+        );
+    }
+    Ok((cleaned, msats / 1000))
+}
 
 /// Cross-hub prefill intent routed into [`NwcWalletWorkspace`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,6 +155,44 @@ pub fn NwcWalletWorkspace(
     let mut receipt_open = use_signal(|| false);
     let mut active_receipt = use_signal(|| Option::<TxReceiptDetails>::None);
     let tx_fetch_guard = use_stale_guard();
+
+    // Zeroize any pasted NWC secret URI when unmounting.
+    use_drop(move || {
+        if let Ok(mut u) = uri_input.try_write() {
+            u.zeroize();
+        }
+    });
+
+    // Clear wallet-scoped receive QR, active settlement polls, cached history,
+    // and send/ambiguous locks whenever NWC disconnects or switches wallets.
+    let mut last_conn_state =
+        use_signal(|| (nwc_store::NWC_CLIENT.peek().is_some(), *NWC_CONNECTION_GEN.peek()));
+    use_effect(move || {
+        let connected = nwc_store::is_connected();
+        let conn_gen = *NWC_CONNECTION_GEN.read();
+        let current = (connected, conn_gen);
+        if *last_conn_state.peek() == current {
+            return;
+        }
+        last_conn_state.set(current);
+        receive_poll_guard.bump();
+        tx_fetch_guard.bump();
+        generated_invoice.set(None);
+        receive_settled.set(false);
+        receive_error.set(None);
+        creating_invoice.set(false);
+        transactions.set(Vec::new());
+        txs_error.set(None);
+        loading_txs.set(false);
+        pending_pay_invoice.set(None);
+        review_open.set(false);
+        review_details.set(None);
+        ambiguous_warning.set(None);
+        send_error.set(None);
+        send_success.set(None);
+        receipt_open.set(false);
+        active_receipt.set(None);
+    });
 
     // Route incoming prefill actions from `/wallet` Universal QR.
     use_effect(move || {
@@ -293,7 +351,7 @@ pub fn NwcWalletWorkspace(
                             spawn(async move {
                                 match nwc_store::connect_nwc(&uri, remember).await {
                                     Ok(()) => {
-                                        uri_input.set(String::new());
+                                        uri_input.write().zeroize();
                                     }
                                     Err(e) => {
                                         connect_error.set(Some(e));
@@ -609,19 +667,8 @@ pub fn NwcWalletWorkspace(
                                         class: "px-5 py-2.5 rounded-xl bg-primary text-primary-foreground text-sm font-semibold hover:bg-primary/90 transition cursor-pointer disabled:opacity-50",
                                         onclick: move |_| {
                                             let raw = invoice_input.peek().trim().to_string();
-                                            let cleaned = raw
-                                                .strip_prefix("lightning:")
-                                                .or_else(|| raw.strip_prefix("LIGHTNING:"))
-                                                .unwrap_or(&raw)
-                                                .trim()
-                                                .to_string();
-                                            match validate_invoice(&cleaned, InvoiceExpectation::default()) {
-                                                Ok(parsed) => {
-                                                    let Some(msats) = parsed.amount_milli_satoshis() else {
-                                                        send_error.set(Some("Amountless invoices are not supported here for safety.".to_string()));
-                                                        return;
-                                                    };
-                                                    let sats = msats / 1000;
+                                            match validate_manual_bolt11_invoice(&raw) {
+                                                Ok((cleaned, sats)) => {
                                                     send_error.set(None);
                                                     pending_pay_invoice.set(Some(cleaned.clone()));
                                                     review_details.set(Some(PreSendReviewDetails {
@@ -676,6 +723,9 @@ pub fn NwcWalletWorkspace(
                                         disabled: *creating_invoice.read() || receive_amount_sats.read().is_none(),
                                         class: "px-5 py-2.5 rounded-xl bg-primary text-primary-foreground text-sm font-semibold hover:bg-primary/90 transition cursor-pointer disabled:opacity-50",
                                         onclick: move |_| {
+                                            if *creating_invoice.peek() {
+                                                return;
+                                            }
                                             let Some(sats) = *receive_amount_sats.peek() else {
                                                 return;
                                             };
@@ -688,6 +738,9 @@ pub fn NwcWalletWorkspace(
                                             spawn(async move {
                                                 match nwc_store::make_invoice(sats.saturating_mul(1000), desc_opt, Some(3600)).await {
                                                     Ok(resp) => {
+                                                        if receive_poll_guard.is_stale(stamp) {
+                                                            return;
+                                                        }
                                                         let bolt11 = resp.invoice.clone();
                                                         let hash = resp.payment_hash.clone();
                                                         generated_invoice.set(Some((bolt11.clone(), hash.clone())));
@@ -711,8 +764,10 @@ pub fn NwcWalletWorkspace(
                                                         }
                                                     }
                                                     Err(e) => {
-                                                        receive_error.set(Some(e));
-                                                        creating_invoice.set(false);
+                                                        if !receive_poll_guard.is_stale(stamp) {
+                                                            receive_error.set(Some(e));
+                                                            creating_invoice.set(false);
+                                                        }
                                                     }
                                                 }
                                             });
@@ -919,9 +974,17 @@ pub fn NwcWalletWorkspace(
                     }
                 },
                 on_confirm: move |_| {
+                    if *sending.peek() || ambiguous_warning.peek().is_some() {
+                        return;
+                    }
                     let Some(inv) = pending_pay_invoice.peek().clone() else {
                         return;
                     };
+                    if let Err(e) = validate_manual_bolt11_invoice(&inv) {
+                        send_error.set(Some(e));
+                        review_open.set(false);
+                        return;
+                    }
                     sending.set(true);
                     send_error.set(None);
                     send_success.set(None);
@@ -960,11 +1023,82 @@ pub fn NwcWalletWorkspace(
                     confirm_text: Some("Disconnect".to_string()),
                     on_confirm: move |_| {
                         confirm_disconnect.set(false);
+                        receive_poll_guard.bump();
+                        tx_fetch_guard.bump();
+                        generated_invoice.set(None);
+                        receive_settled.set(false);
+                        receive_error.set(None);
+                        creating_invoice.set(false);
+                        transactions.set(Vec::new());
+                        txs_error.set(None);
+                        loading_txs.set(false);
+                        pending_pay_invoice.set(None);
+                        review_open.set(false);
+                        review_details.set(None);
+                        ambiguous_warning.set(None);
+                        send_error.set(None);
+                        send_success.set(None);
+                        receipt_open.set(false);
+                        active_receipt.set(None);
                         nwc_store::disconnect_nwc(false);
                     },
                     on_cancel: move |_| confirm_disconnect.set(false),
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bitcoin::hashes::{sha256, Hash};
+    use bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use lightning_invoice::{Currency, InvoiceBuilder};
+
+    fn signed_invoice(msats: Option<u64>, created_offset_secs: i64, expiry_secs: u64) -> String {
+        let secp = Secp256k1::new();
+        let sk = SecretKey::from_slice(&[0x33; 32]).unwrap();
+        let hash = sha256::Hash::hash(b"nwc-workspace-test-invoice");
+        let now = crate::platform::timestamp::now_secs() as i64;
+        let ts = (now + created_offset_secs).max(1) as u64;
+        let mut builder = InvoiceBuilder::new(Currency::Bitcoin)
+            .description("NWC test".to_string())
+            .payment_hash(hash)
+            .payment_secret(lightning_invoice::PaymentSecret([0x44; 32]))
+            .duration_since_epoch(std::time::Duration::from_secs(ts))
+            .expiry_time(std::time::Duration::from_secs(expiry_secs));
+        if let Some(m) = msats {
+            builder = builder.amount_milli_satoshis(m);
+        }
+        builder
+            .min_final_cltv_expiry_delta(40)
+            .build_signed(|msg_hash| secp.sign_ecdsa_recoverable(msg_hash, &sk))
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn manual_bolt11_validator_strips_mixed_case_and_rejects_subsat_zero_and_expired() {
+        let ok_inv = signed_invoice(Some(21_000), 0, 3600);
+        let (cleaned, sats) =
+            validate_manual_bolt11_invoice(&format!("  Lightning:{ok_inv}  ")).expect("valid");
+        assert_eq!(cleaned, ok_inv);
+        assert_eq!(sats, 21);
+
+        let zero_inv = signed_invoice(Some(0), 0, 3600);
+        assert!(validate_manual_bolt11_invoice(&zero_inv).is_err());
+
+        let subsat_inv = signed_invoice(Some(500), 0, 3600);
+        assert!(validate_manual_bolt11_invoice(&subsat_inv).is_err());
+
+        let fractional_inv = signed_invoice(Some(1_999), 0, 3600);
+        assert!(validate_manual_bolt11_invoice(&fractional_inv).is_err());
+
+        let amountless_inv = signed_invoice(None, 0, 3600);
+        assert!(validate_manual_bolt11_invoice(&amountless_inv).is_err());
+
+        let expired_inv = signed_invoice(Some(10_000), -7200, 60);
+        assert!(validate_manual_bolt11_invoice(&expired_inv).is_err());
     }
 }

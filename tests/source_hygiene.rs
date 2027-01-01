@@ -1568,6 +1568,8 @@ fn android_variant_feature_boundaries() {
         "\"scruple_native\"",
         "\"bch\"",
         "\"bch_native\"",
+        "\"btc\"",
+        "\"btc_native\"",
         "\"spark\"",
         "\"spark_native\"",
         "\"direct_digital_payments\"",
@@ -1591,6 +1593,8 @@ fn android_variant_feature_boundaries() {
         "\"cashu\"",
         "\"scruple\"",
         "\"bch\"",
+        "\"btc\"",
+        "\"btc_native\"",
         "\"spark\"",
         "\"spark_native\"",
         "\"direct_digital_payments\"",
@@ -1609,7 +1613,7 @@ fn android_variant_feature_boundaries() {
             "`mobile` (FOSS APK) feature must not enable {forbidden}: {mobile_rhs}"
         );
     }
-    for required in ["\"full\"", "\"cashu\"", "\"cashu_native\"", "\"scruple_native\"", "\"bch_native\"", "\"spark_native\""] {
+    for required in ["\"full\"", "\"cashu\"", "\"cashu_native\"", "\"scruple_native\"", "\"bch_native\"", "\"btc_native\"", "\"spark_native\""] {
         assert!(
             mobile_rhs.contains(required),
             "`mobile` (FOSS APK) feature must enable {required}: {mobile_rhs}"

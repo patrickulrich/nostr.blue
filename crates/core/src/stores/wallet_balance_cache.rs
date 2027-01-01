@@ -27,6 +27,10 @@ pub struct CachedWalletBalances {
     #[serde(default)]
     pub cashu_other_units: BTreeMap<String, u64>,
     pub nwc_sats: Option<u64>,
+    #[serde(default)]
+    pub btc_onchain_funding_sats: Option<u64>,
+    #[serde(default)]
+    pub btc_onchain_nipbc_sats: Option<u64>,
     pub bch_sats: Option<u64>,
     pub scruple_ecash_grains: Option<u64>,
     pub scruple_l1_grains: Option<u64>,
@@ -172,6 +176,21 @@ pub fn update_nwc_sats(sats: u64) {
 
 pub fn clear_nwc_sats() {
     update_field(|s| s.nwc_sats = None);
+}
+
+pub fn update_btc_onchain_funding_sats(sats: u64) {
+    update_field(|s| s.btc_onchain_funding_sats = Some(sats));
+}
+
+pub fn update_btc_onchain_nipbc_sats(sats: u64) {
+    update_field(|s| s.btc_onchain_nipbc_sats = Some(sats));
+}
+
+pub fn clear_btc_onchain_sats() {
+    update_field(|s| {
+        s.btc_onchain_funding_sats = None;
+        s.btc_onchain_nipbc_sats = None;
+    });
 }
 
 pub fn update_bch_sats(sats: u64) {

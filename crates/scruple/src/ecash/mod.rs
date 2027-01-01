@@ -26,8 +26,8 @@ pub use htlc::{verify_htlc_locktime_margin, HtlcInvoice, MIN_HTLC_LOCKTIME_MARGI
 pub use state::{
     CompletedReceiveEntry, EcashNote, EcashNoteState, EcashTxKind, EcashTxRecord, EcashWalletState,
     FederationRecord, HtlcSecretRecord, OutgoingTokenRecord, OutgoingTokenStatus,
-    PendingMeltRecord, PendingMintQuoteRecord, PendingReceiveRecord, PendingSendRecord,
-    ScruplePayMerchantConnectorRecord, StoredUnsentTipRecord,
+    PendingMeltRecord, PendingMintQuoteRecord, PendingReceiveMode, PendingReceiveRecord,
+    PendingSendRecord, ScruplePayMerchantConnectorRecord, StoredUnsentTipRecord,
 };
 pub use token::{
     decode_token_offline, DecodedLock, DecodedScrupleNote, DecodedScrupleToken,

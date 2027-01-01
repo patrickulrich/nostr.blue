@@ -803,28 +803,61 @@ async fn refresh_10002_from_network(pubkey: &str) -> Option<Vec<String>> {
     }
 }
 
-/// Whether a relay URL can ever be dialed from this app — mirrors the SDK
-/// gossip `GossipAllowedRelays { onion: false, without_tls: false }`
-/// predicate (v2 boot-stall plan): `.onion` hosts need a SOCKS proxy
-/// (configured nowhere in this app), and non-TLS `ws://` is blocked by
-/// browsers (mixed content) and Android (cleartext). Filtering at the
-/// coverage record funnels keeps doomed URLs out of sync targets, ephemeral
-/// fetches and coverage ranking.
-pub fn is_connectable_relay_url(url: &str) -> bool {
+/// Whether a remote/untrusted relay URL is publicly connectable:
+/// - Active compile-time-gated E2E relay override (`is_active_e2e_relay_url`).
+/// - `.onion` hosts (`ws://` or `wss://`) ONLY when a native SOCKS5/Tor proxy
+///   is configured.
+/// - Clearnet relays MUST use `wss://` AND target a public internet host
+///   (`is_public_relay_url`, rejecting loopback, RFC1918, link-local, metadata,
+///   `localhost`, `*.localhost`, `*.local`, and IPv4-mapped private IPv6).
+/// - Never allows embedded credentials or `LOCAL_RELAYS` bypass (used by
+///   `EphemeralAdmissionPolicy`, `ephemeral_client`, and untrusted relay hints).
+pub fn is_connectable_public_relay_url(url: &str) -> bool {
     if crate::stores::relay::e2e_override::is_active_e2e_relay_url(url) {
         return true;
     }
     let proxy_enabled = crate::stores::nostr_client::is_native_proxy_configured();
-    match nostr::types::url::RelayUrl::parse(url) {
-        Ok(parsed) => {
-            if parsed.is_onion() {
-                proxy_enabled
-            } else {
-                parsed.scheme().is_secure()
-            }
-        }
-        Err(_) => false,
+    let Ok(parsed) = nostr::types::url::RelayUrl::parse(url) else {
+        return false;
+    };
+    let Ok(std_url) = url::Url::parse(url) else {
+        return false;
+    };
+    if !std_url.username().is_empty() || std_url.password().is_some() {
+        return false;
     }
+    if parsed
+        .domain()
+        .is_some_and(crate::platform::http::is_onion_host)
+    {
+        return proxy_enabled;
+    }
+    parsed.scheme().is_secure() && crate::utils::relay::is_public_relay_url(url)
+}
+
+/// Whether a relay URL may be dialed by the main relay pool:
+/// accepts any [`is_connectable_public_relay_url`] PLUS explicitly
+/// user-configured entries in `LOCAL_RELAYS` (excluding `.onion` without an
+/// active proxy and excluding embedded credentials).
+pub fn is_connectable_relay_url(url: &str) -> bool {
+    if is_connectable_public_relay_url(url) {
+        return true;
+    }
+    if crate::services::admission_policy::is_configured_local_relay(url)
+        && let Ok(parsed) = nostr::types::url::RelayUrl::parse(url)
+        && let Ok(std_url) = url::Url::parse(url)
+        && std_url.username().is_empty()
+        && std_url.password().is_none()
+    {
+        if parsed
+            .domain()
+            .is_some_and(crate::platform::http::is_onion_host)
+        {
+            return crate::stores::nostr_client::is_native_proxy_configured();
+        }
+        return true;
+    }
+    false
 }
 
 fn record_user_relay_entry(pubkey: &str, entry: UserRelayEntry) {
@@ -1187,9 +1220,9 @@ pub fn record_relay_hint(pubkey: &str, relay_url: &str) {
         return;
     }
     let url = canonical_relay_url(&crate::utils::relay::upgrade_to_secure_relay_url(url));
-    // v2 boot-stall plan: `upgrade_to_secure_relay_url` handles ws→wss, but
-    // `wss://*.onion` still can't dial without a proxy — keep it out of the hint ring.
-    if !is_connectable_relay_url(&url) {
+    // Reject non-public/SSRF, clearnet ws://, and unproxied .onion relay hints
+    // (never allowlisting LOCAL_RELAYS for untrusted external event/TLV hints).
+    if !is_connectable_public_relay_url(&url) {
         return;
     }
     if RELAY_COVERAGE
@@ -1401,15 +1434,12 @@ async fn connect_ephemeral_relays_owned(client: Client, urls: Vec<String>) -> Ep
         let mut state = lock_ephemeral_state();
         for raw_url in &urls {
             let url = crate::utils::relay::upgrade_to_secure_relay_url(raw_url);
+            if !is_connectable_public_relay_url(&url) {
+                continue;
+            }
             let Ok(parsed) = nostr::types::url::Url::parse(&url) else {
                 continue;
             };
-            // `.onion` hosts require a native SOCKS5/Tor proxy.
-            if parsed.host_str().is_some_and(|host| host.ends_with(".onion"))
-                && !crate::stores::nostr_client::is_native_proxy_configured()
-            {
-                continue;
-            }
             let normalized = crate::utils::relay::normalize_known_relay_url(&url);
             if !seen_in_call.insert(normalized.clone()) {
                 continue;
@@ -1639,19 +1669,19 @@ async fn connect_ephemeral_relays_owned(client: Client, urls: Vec<String>) -> Ep
 }
 
 static EPHEMERAL_WRITE_GRANTS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    std::sync::Mutex<std::collections::HashMap<(u64, String), usize>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 /// Synchronous-Drop RAII guard granting temporary `RelayCapabilities::GOSSIP`
 /// write permission on pre-existing `READ`-only or `DISCOVERY`-only pool relays
 /// during targeted `send_event().to(...)` calls.
 ///
-/// Refcounted across concurrent callers so overlapping targeted writes never
-/// strip each other's `GOSSIP` bit, and releasing in `Drop` is 100% synchronous
-/// (no task spawn or Dioxus runtime required).
+/// Keyed by `(client_generation, normalized_url)` so overlapping writes across
+/// a `rebuild_client()` boundary never suppress adding `GOSSIP` on the new
+/// client's `Relay` handle or strip it when the old client's grant drops.
 #[derive(Default)]
 pub struct TemporaryWriteGrant {
-    grants: Vec<(String, nostr_sdk::relay::Relay)>,
+    grants: Vec<(u64, String, nostr_sdk::relay::Relay)>,
 }
 
 impl Drop for TemporaryWriteGrant {
@@ -1662,13 +1692,14 @@ impl Drop for TemporaryWriteGrant {
         let mut map = EPHEMERAL_WRITE_GRANTS
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        for (normalized, relay) in self.grants.drain(..) {
-            match map.get_mut(&normalized) {
+        for (client_gen, normalized, relay) in self.grants.drain(..) {
+            let key = (client_gen, normalized);
+            match map.get_mut(&key) {
                 Some(count) if *count > 1 => {
                     *count -= 1;
                 }
                 Some(_) => {
-                    map.remove(&normalized);
+                    map.remove(&key);
                     relay
                         .capabilities()
                         .remove(nostr_sdk::relay::RelayCapabilities::GOSSIP);
@@ -1681,10 +1712,20 @@ impl Drop for TemporaryWriteGrant {
 
 /// Acquire refcounted temporary `GOSSIP` write grants on any pool member in
 /// `urls` that currently lacks `can_write()` (e.g. `READ`-only or `DISCOVERY`-only
-/// indexers) or already holds an active temporary write grant.
+/// indexers) or already holds an active temporary write grant for the active
+/// `client_generation`.
 pub async fn acquire_temporary_write_grants(
     client: &Client,
     urls: &[String],
+) -> TemporaryWriteGrant {
+    let client_gen = crate::stores::nostr_client::client_generation();
+    acquire_temporary_write_grants_for_gen(client, urls, client_gen).await
+}
+
+async fn acquire_temporary_write_grants_for_gen(
+    client: &Client,
+    urls: &[String],
+    client_gen: u64,
 ) -> TemporaryWriteGrant {
     let mut grants = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -1702,15 +1743,18 @@ pub async fn acquire_temporary_write_grants(
         let mut map = EPHEMERAL_WRITE_GRANTS
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(count) = map.get_mut(&normalized) {
+        // Bound map growth if an old generation's grant was ever forgotten.
+        map.retain(|(g, _), _| client_gen.saturating_sub(*g) <= 8);
+        let key = (client_gen, normalized.clone());
+        if let Some(count) = map.get_mut(&key) {
             *count = count.saturating_add(1);
-            grants.push((normalized, relay));
+            grants.push((client_gen, normalized, relay));
         } else if !relay.capabilities().load().can_write() {
             relay
                 .capabilities()
                 .add(nostr_sdk::relay::RelayCapabilities::GOSSIP);
-            map.insert(normalized.clone(), 1);
-            grants.push((normalized, relay));
+            map.insert(key, 1);
+            grants.push((client_gen, normalized, relay));
         }
     }
     TemporaryWriteGrant { grants }
@@ -2181,30 +2225,129 @@ mod tests {
         PublicKey::parse(hex).unwrap()
     }
 
-    /// v2 boot-stall plan: the coverage record funnels must reject URLs
-    /// that can never be dialed — `.onion` (no SOCKS proxy configured) and
-    /// non-TLS `ws://` (blocked by browsers/Android). Mirrors the SDK
-    /// gossip `GossipAllowedRelays { onion: false, without_tls: false }`
-    /// predicate so app-side routing and gossip routing agree.
     #[test]
     fn connectable_relay_urls() {
+        let _lock = crate::stores::nostr_client::proxy_test_lock();
+        crate::stores::nostr_client::set_proxy_mirror(None);
+        crate::services::admission_policy::seed_local_relays_for_tests(&[]);
+
         assert!(is_connectable_relay_url("wss://nos.lol"));
         assert!(is_connectable_relay_url("wss://relay.example.com/"));
-        assert!(is_connectable_relay_url(
-            "wss://relay.damus.io",
-        ));
-        // Plain ws:// is not secure.
+        assert!(is_connectable_relay_url("wss://relay.damus.io"));
+        assert!(is_connectable_public_relay_url("wss://relay.damus.io"));
+
+        // Plain clearnet ws:// is not secure.
         assert!(!is_connectable_relay_url("ws://relay.jb55.com"));
+        assert!(!is_connectable_public_relay_url("ws://relay.jb55.com"));
+
+        // Loopback, RFC1918, link-local, metadata, and IPv4-mapped private wss:// must be rejected.
+        for ssrf in [
+            "wss://127.0.0.1:8443",
+            "wss://[::1]:8443",
+            "wss://localhost:8443",
+            "wss://foo.localhost:8443",
+            "wss://169.254.169.254/",
+            "wss://192.168.1.1/",
+            "wss://10.0.0.1/",
+            "wss://[::ffff:127.0.0.1]:8443",
+            "wss://user:pass@relay.damus.io",
+        ] {
+            assert!(
+                !is_connectable_relay_url(ssrf),
+                "is_connectable_relay_url must reject {ssrf}"
+            );
+            assert!(
+                !is_connectable_public_relay_url(ssrf),
+                "is_connectable_public_relay_url must reject {ssrf}"
+            );
+        }
+
         // Onion hosts can't dial without a SOCKS proxy.
-        assert!(!is_connectable_relay_url(
-            "wss://spunnu5rjf6us3x4sh532dvetq2zybdnp3p5fhdpek4c433rezrq26qd.onion/"
-        ));
-        assert!(!is_connectable_relay_url(
-            "ws://2jsnlhfnelig5acq6iacydmzdbdmg7xwunm4xl6qwbvzacw4lwrjmlyd.onion"
-        ));
+        let onion_wss =
+            "wss://spunnu5rjf6us3x4sh532dvetq2zybdnp3p5fhdpek4c433rezrq26qd.onion/";
+        let onion_ws =
+            "ws://2jsnlhfnelig5acq6iacydmzdbdmg7xwunm4xl6qwbvzacw4lwrjmlyd.onion";
+        assert!(!is_connectable_relay_url(onion_wss));
+        assert!(!is_connectable_relay_url(onion_ws));
+
+        // When a native proxy is configured, both ws://*.onion and wss://*.onion are
+        // connectable, while clearnet ws:// remains rejected.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            crate::stores::nostr_client::set_proxy_mirror(Some(
+                "socks5h://127.0.0.1:9050".to_string(),
+            ));
+            assert!(is_connectable_relay_url(onion_ws));
+            assert!(is_connectable_relay_url(onion_wss));
+            assert!(is_connectable_public_relay_url(onion_ws));
+            assert!(!is_connectable_relay_url("ws://relay.jb55.com"));
+            crate::stores::nostr_client::set_proxy_mirror(None);
+        }
+
+        // Explicit LOCAL_RELAYS allowlists the exact local relay for main-pool
+        // connections, while `is_connectable_public_relay_url` still rejects it.
+        crate::services::admission_policy::seed_local_relays_for_tests(&[
+            "ws://127.0.0.1:7777",
+            "wss://192.168.1.42:8443",
+        ]);
+        assert!(is_connectable_relay_url("ws://127.0.0.1:7777"));
+        assert!(is_connectable_relay_url("ws://127.0.0.1:7777/"));
+        assert!(is_connectable_relay_url("wss://192.168.1.42:8443"));
+        assert!(!is_connectable_relay_url("ws://127.0.0.1:7778"));
+        assert!(!is_connectable_public_relay_url("ws://127.0.0.1:7777"));
+        assert!(!is_connectable_public_relay_url("wss://192.168.1.42:8443"));
+        crate::services::admission_policy::seed_local_relays_for_tests(&[]);
+
         // Junk never enters the coverage map.
         assert!(!is_connectable_relay_url("not a url"));
         assert!(!is_connectable_relay_url("http://example.com"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn temporary_write_grants_are_scoped_by_client_generation() {
+        let relay_url = "wss://indexer-gen-test.example";
+        let client1 = Client::default();
+        client1
+            .add_relay(relay_url)
+            .capabilities(RelayCapabilities::DISCOVERY)
+            .await
+            .unwrap();
+        let client2 = Client::default();
+        client2
+            .add_relay(relay_url)
+            .capabilities(RelayCapabilities::DISCOVERY)
+            .await
+            .unwrap();
+
+        let parsed = RelayUrl::parse(relay_url).unwrap();
+        let r1 = client1.relay(parsed.clone()).await.unwrap().unwrap();
+        let r2 = client2.relay(parsed.clone()).await.unwrap().unwrap();
+        assert!(!r1.capabilities().load().can_write());
+        assert!(!r2.capabilities().load().can_write());
+
+        let urls = vec![relay_url.to_string()];
+        let grant1 = acquire_temporary_write_grants_for_gen(&client1, &urls, 1001).await;
+        assert!(r1.capabilities().load().can_write());
+
+        // Advancing client_generation on a rebuilt Client must still grant GOSSIP
+        // write capability on Client 2 even while Client 1's grant is active.
+        let grant2 = acquire_temporary_write_grants_for_gen(&client2, &urls, 1002).await;
+        assert!(
+            r2.capabilities().load().can_write(),
+            "Client 2 must receive GOSSIP write capability across client rebuilds"
+        );
+
+        // Dropping Client 1's grant strips Client 1 only, never Client 2.
+        drop(grant1);
+        assert!(!r1.capabilities().load().can_write());
+        assert!(
+            r2.capabilities().load().can_write(),
+            "Dropping Client 1 grant must not strip Client 2 write capability"
+        );
+
+        drop(grant2);
+        assert!(!r2.capabilities().load().can_write());
     }
 
     fn coverage_fixture() -> RelayCoverageMap {

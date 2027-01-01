@@ -89,6 +89,26 @@ pub async fn send_dm(recipient_pubkey: String, content: String) -> Result<Publis
     send_dm_full(recipient_pubkey, content, None, subject, None).await
 }
 
+static LAST_SEND_WARNING: std::sync::LazyLock<std::sync::Mutex<Option<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+/// Consume any non-blocking warning produced by the most recent DM send (e.g.,
+/// sent to recipient's inbox relays while own self-copy relays are unconfigured).
+pub fn take_last_send_warning() -> Option<String> {
+    LAST_SEND_WARNING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
+
+pub(super) fn clear_last_send_warning() {
+    *LAST_SEND_WARNING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn set_last_send_warning(warning: Option<String>) {
+    *LAST_SEND_WARNING.lock().unwrap_or_else(|e| e.into_inner()) = warning;
+}
+
 pub(super) struct ResolvedNip17Delivery {
     sender_pk: PublicKey,
     recipient_pks: Vec<PublicKey>,
@@ -97,6 +117,9 @@ pub(super) struct ResolvedNip17Delivery {
     /// delivery reports honest `Partial { ok, total }` rather than `Sent`).
     unreachable_recipients: Vec<PublicKey>,
     own_urls: Vec<String>,
+    /// Non-blocking warning surfaced when recipient delivery proceeds without
+    /// configured own self-copy inbox relays.
+    self_copy_warning: Option<String>,
     signer_arc: std::sync::Arc<dyn crate::stores::signer::BlueSigner>,
 }
 
@@ -104,11 +127,11 @@ pub(super) async fn resolve_nip17_delivery(
     conversation_key: &str,
 ) -> Result<ResolvedNip17Delivery, String> {
     let client = nostr_client::NOSTR_CLIENT
-        .read()
+        .peek()
         .as_ref()
         .ok_or("Client not initialized")?
         .clone();
-    if !*nostr_client::HAS_SIGNER.read() {
+    if !*nostr_client::HAS_SIGNER.peek() {
         return Err("No signer attached".to_string());
     }
     let mut recipient_pks: Vec<PublicKey> = Vec::new();
@@ -128,50 +151,83 @@ pub(super) async fn resolve_nip17_delivery(
         .map_err(|e| format!("Failed to get sender pubkey: {}", e))?;
     nostr_client::ensure_relays_ready(&client).await;
 
-    // Resolve each recipient's kind-10050 inbox relays (NIP-17: never broadcast
-    // private messages to public write relays).
+    // Resolve each recipient's kind-10050 inbox relays via unauthenticated
+    // discovery queries (NIP-17: never broadcast private messages to public write relays).
     let mut recipient_targets: Vec<(PublicKey, Vec<String>)> = Vec::new();
     let mut unreachable_recipients: Vec<PublicKey> = Vec::new();
+    let mut last_discovery_err: Option<String> = None;
     for &r_pk in &recipient_pks {
         // Never duplicate sender self-wrap: the sender's own copy is always
         // delivered to `own_urls` below (including for note-to-self DMs).
         if r_pk == sender_pk {
             continue;
         }
-        let urls = relay_urls(&recipient_inbox_relays(&client, r_pk).await);
-        if urls.is_empty() {
-            if recipient_pks.len() == 1 {
-                return Err(
-                    "Recipient has no inbox relays configured (NIP-17 kind 10050). \
-                     They may not be able to receive private messages. \
-                     Ask them to set up inbox relays in their Nostr client."
-                        .to_string(),
-                );
+        match lookup_recipient_inbox_relays(&client, r_pk).await {
+            InboxRelayLookup::Found(urls) if !urls.is_empty() => {
+                recipient_targets.push((r_pk, relay_urls(&urls)));
             }
-            log::warn!(
-                "Group DM participant {} has no kind-10050 inbox relays; marking unreachable",
-                r_pk.to_hex()
-            );
-            unreachable_recipients.push(r_pk);
-            continue;
+            InboxRelayLookup::DiscoveryUnavailable(reason) => {
+                if recipient_pks.len() == 1 {
+                    return Err(format!(
+                        "Could not reach discovery relays to look up recipient's NIP-17 inbox relays ({reason}). \
+                         Check your connection and try again."
+                    ));
+                }
+                log::warn!(
+                    "Group DM discovery lookup failed for {}: {}",
+                    r_pk.to_hex(),
+                    reason
+                );
+                last_discovery_err = Some(reason);
+                unreachable_recipients.push(r_pk);
+            }
+            InboxRelayLookup::Found(_) | InboxRelayLookup::NotConfigured => {
+                if recipient_pks.len() == 1 {
+                    return Err(
+                        "Recipient has no inbox relays configured (NIP-17 kind 10050). \
+                         They may not be able to receive private messages. \
+                         Ask them to set up inbox relays in their Nostr client."
+                            .to_string(),
+                    );
+                }
+                log::warn!(
+                    "Group DM participant {} has no kind-10050 inbox relays; marking unreachable",
+                    r_pk.to_hex()
+                );
+                unreachable_recipients.push(r_pk);
+            }
         }
-        recipient_targets.push((r_pk, urls));
     }
     let is_self_dm = recipient_pks.iter().all(|pk| *pk == sender_pk);
     if !is_self_dm && recipient_targets.is_empty() {
+        if let Some(reason) = last_discovery_err {
+            return Err(format!(
+                "Could not resolve recipient NIP-17 inbox relays ({reason})."
+            ));
+        }
         return Err(
             "No recipients have NIP-17 inbox relays configured (kind 10050).".to_string(),
         );
     }
 
     let own_urls = own_inbox_relay_urls(&client).await;
-    if own_urls.is_empty() {
-        return Err(
-            "You have no inbox relays configured (NIP-17 kind 10050), so your copy of \
-             the message cannot be stored. Set inbox relays in Settings → Relays."
+    let self_copy_warning = if own_urls.is_empty() {
+        if is_self_dm {
+            return Err(
+                "You have no inbox relays configured (NIP-17 kind 10050), so your note to self \
+                 cannot be stored. Set inbox relays in Settings → Relays."
+                    .to_string(),
+            );
+        }
+        Some(
+            "Message delivered to recipient's inbox relays, but your own inbox relays (kind 10050) \
+             are not configured so your sent copy will not sync to other devices. Configure DM relays \
+             in Settings → Relays."
                 .to_string(),
-        );
-    }
+        )
+    } else {
+        None
+    };
 
     Ok(ResolvedNip17Delivery {
         sender_pk,
@@ -179,6 +235,7 @@ pub(super) async fn resolve_nip17_delivery(
         recipient_targets,
         unreachable_recipients,
         own_urls,
+        self_copy_warning,
         signer_arc: signer_type.as_nostr_signer(),
     })
 }
@@ -240,13 +297,15 @@ pub(super) async fn deliver_nip17_rumor(
         );
     }
 
-    let total_wraps = expected_recipient_wraps + 1;
+    let has_own_relays = !delivery.own_urls.is_empty();
+    let total_wraps = expected_recipient_wraps + usize::from(has_own_relays);
     let mut enqueued_wraps = 0usize;
-    let mut enqueued_recipient_wraps = 0usize;
     let mut enqueued_self_wrap = false;
     let mut local_failed_recipients: Vec<String> = Vec::new();
     let mut last_err: Option<String> = None;
     let mut first_event_id = String::new();
+    let mut first_recipient_wrap: Option<nostr::event::Event> = None;
+    clear_last_send_warning();
 
     for (idx, (r_pk, urls)) in delivery.recipient_targets.into_iter().enumerate() {
         match crate::stores::signer::gift_wrap(&*delivery.signer_arc, r_pk, rumor.clone()).await {
@@ -254,6 +313,9 @@ pub(super) async fn deliver_nip17_rumor(
                 let wrap_hex = wrap.id.to_hex();
                 if first_event_id.is_empty() {
                     first_event_id = wrap_hex.clone();
+                }
+                if first_recipient_wrap.is_none() {
+                    first_recipient_wrap = Some(wrap.clone());
                 }
                 // Register wrap ID BEFORE enqueueing so even an immediate
                 // relay callback recognizes this wrap as belonging to the
@@ -281,7 +343,6 @@ pub(super) async fn deliver_nip17_rumor(
                 {
                     Ok(_) => {
                         enqueued_wraps += 1;
-                        enqueued_recipient_wraps += 1;
                     }
                     Err(e) => {
                         local_failed_recipients.push(wrap_hex);
@@ -299,16 +360,21 @@ pub(super) async fn deliver_nip17_rumor(
         }
     }
 
-    // Sender's own copy -> sender's kind-10050 inbox relays.
-    let sender_gift_wrap =
+    // Sender's own copy -> sender's kind-10050 inbox relays (skipped with a
+    // non-blocking warning when own relays are unconfigured on non-self DMs).
+    let sender_gift_wrap = if has_own_relays {
         match crate::stores::signer::gift_wrap(&*delivery.signer_arc, delivery.sender_pk, rumor.clone()).await {
             Ok(wrap) => Some(wrap),
             Err(e) => {
                 last_err = Some(format!("Failed to create sender gift wrap: {e}"));
                 None
             }
-        };
-    let optimistic = sender_gift_wrap.as_ref().and_then(|wrap| {
+        }
+    } else {
+        None
+    };
+    let optimistic_wrap = sender_gift_wrap.as_ref().or(first_recipient_wrap.as_ref());
+    let optimistic = optimistic_wrap.and_then(|wrap| {
         build_sent_dm_multi(
             &rumor,
             wrap.clone(),
@@ -352,30 +418,20 @@ pub(super) async fn deliver_nip17_rumor(
         }
     }
 
-    // Keep status as `Sending` while queued wraps are in flight on relays (`A6`).
-    // Only record immediate local wrap/enqueue failures here; real relay `OK`
-    // transitions happen via `record_wrap_delivery_outcome` in `publish_queue`.
+    // Record immediate local wrap/enqueue failures and recompute aggregate
+    // status so multi-recipient DMs never stick in `Sending` when earlier wraps
+    // already resolved before a later recipient failed locally (`P3-05`).
     if let Some(rid) = rumor_id {
-        use crate::stores::entity_store::EntityStoreExt;
-        let store = DM_DELIVERY_STATUS.resolve();
-        if let Some(mut rec) = store.peek_entry(&rid) {
-            for key in local_failed_recipients {
-                rec.recipient_wrap_outcomes.insert(key, false);
-            }
-            let all_required_failed_locally = if expected_recipient_wraps == 0 {
-                !enqueued_self_wrap
-            } else {
-                enqueued_recipient_wraps == 0
-            };
-            if all_required_failed_locally {
-                rec.status = DmDeliveryStatus::Failed(
-                    last_err
-                        .clone()
-                        .unwrap_or_else(|| "Failed to queue encrypted DM".to_string()),
-                );
-            }
-            store.insert_entry(rid, rec);
-        }
+        apply_local_delivery_failures(
+            rid,
+            local_failed_recipients,
+            expected_recipient_wraps == 0 && !enqueued_self_wrap,
+            last_err.clone(),
+        );
+    }
+
+    if enqueued_wraps > 0 && delivery.self_copy_warning.is_some() {
+        set_last_send_warning(delivery.self_copy_warning);
     }
 
     match optimistic {
@@ -657,12 +713,16 @@ pub async fn send_dm_media_with_options(
             .await
             .map_err(|e| format!("Encrypted attachment upload failed (not sent unencrypted): {e}"))?;
 
-    let file_tags = nostrblue_protocol::nip17_media::build_nip17_file_tags_with_thumbhash(
+    let file_tags = nostrblue_protocol::nip17_media::build_nip17_file_tags_with_options(
         &clean_mime,
         &encrypted,
-        dim.as_deref(),
-        blurhash.as_deref(),
-        thumbhash.as_deref(),
+        &nostrblue_protocol::nip17_media::Nip17FileTagOptions {
+            dim: dim.as_deref(),
+            blurhash: blurhash.as_deref(),
+            thumbhash: thumbhash.as_deref(),
+            filename: (!filename.trim().is_empty()).then_some(filename.trim()),
+            ..Default::default()
+        },
     );
     let rumor = build_nip17_file_rumor(
         delivery.sender_pk,
@@ -692,25 +752,69 @@ pub async fn send_dm_media_with_options(
     .await
 }
 
-/// Send a gift-wrapped private NIP-17 reaction (kind 7 rumor) to a DM message.
-pub async fn send_dm_reaction(
-    conversation_key: String,
+/// Build a clean NIP-17 kind-7 private reaction rumor (without NIP-89 client
+/// tags), preserving optional NIP-30 `["emoji", shortcode, url]` tags for
+/// custom emoji reactions.
+pub(crate) fn build_nip17_reaction_rumor(
+    sender_pk: PublicKey,
+    recipients: &[PublicKey],
     target_rumor_id: EventId,
-    emoji: String,
-) -> Result<(), String> {
+    emoji: &str,
+    custom_emoji: Option<(&str, &str)>,
+) -> UnsignedEvent {
     use nostr::event::{EventBuilder, FinalizeUnsignedEvent, Tag};
-    let client = nostr_client::NOSTR_CLIENT
-        .read()
-        .as_ref()
-        .ok_or("Client not initialized")?
-        .clone();
-    if !*nostr_client::HAS_SIGNER.read() {
-        return Err("No signer attached".to_string());
+    let content = {
+        let trimmed = emoji.trim();
+        if trimmed.is_empty() {
+            "+".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let mut tags: Vec<Tag> = recipients.iter().map(|pk| Tag::public_key(*pk)).collect();
+    tags.push(Tag::event(target_rumor_id));
+    if let Some((shortcode, url_str)) = custom_emoji {
+        let sc = shortcode.trim();
+        let url = url_str.trim();
+        if crate::utils::custom_emoji::is_valid_shortcode(sc)
+            && nostrblue_protocol::validation::is_public_media_url(url)
+        {
+            tags.push(Tag::custom("emoji", [sc.to_string(), url.to_string()]));
+        }
     }
-    let signer_type = crate::stores::signer::get_signer()
-        .ok_or("Failed to get signer: no signer available")?;
-    let sender_pk = crate::stores::nostr_client::get_cached_pubkey()
-        .map_err(|e| format!("Failed to get sender pubkey: {}", e))?;
+    let mut rumor = EventBuilder::new(Kind::Reaction, content)
+        .tags(tags)
+        .finalize_unsigned(sender_pk);
+    rumor.ensure_id();
+    rumor
+}
+
+/// Build a clean NIP-17 gift-wrapped private NIP-09 (`kind:5`) deletion rumor
+/// carrying recipient `p` tags, target rumor `e` tags, and optional `k` kind tag.
+pub(crate) fn build_nip17_deletion_rumor(
+    sender_pk: PublicKey,
+    recipients: &[PublicKey],
+    target_rumor_ids: &[EventId],
+    target_kind: Option<Kind>,
+    reason: Option<&str>,
+) -> UnsignedEvent {
+    use nostr::event::{EventBuilder, FinalizeUnsignedEvent, Tag};
+    let mut tags: Vec<Tag> = recipients.iter().map(|pk| Tag::public_key(*pk)).collect();
+    for id in target_rumor_ids {
+        tags.push(Tag::event(*id));
+    }
+    if let Some(kind) = target_kind {
+        tags.push(Tag::custom("k", [kind.as_u16().to_string()]));
+    }
+    let content = reason.map(str::trim).unwrap_or("").to_string();
+    let mut rumor = EventBuilder::new(Kind::EventDeletion, content)
+        .tags(tags)
+        .finalize_unsigned(sender_pk);
+    rumor.ensure_id();
+    rumor
+}
+
+fn parse_conversation_recipients(conversation_key: &str) -> Result<Vec<PublicKey>, String> {
     let mut recipient_pks: Vec<PublicKey> = conversation_key
         .split(',')
         .map(str::trim)
@@ -720,57 +824,346 @@ pub async fn send_dm_reaction(
     recipient_pks.sort();
     recipient_pks.dedup();
     if recipient_pks.is_empty() {
-        return Err("No valid recipients for DM reaction".to_string());
+        return Err("No valid recipients in conversation".to_string());
     }
-    let mut tags: Vec<Tag> = recipient_pks.iter().map(|pk| Tag::public_key(*pk)).collect();
-    tags.push(Tag::event(target_rumor_id));
-    let mut rumor = EventBuilder::new(Kind::Reaction, emoji.clone())
-        .tags(tags)
-        .finalize_unsigned(sender_pk);
-    rumor.ensure_id();
+    Ok(recipient_pks)
+}
+
+/// Wrap an identical private control rumor (`kind:7` reaction or `kind:5`
+/// deletion) for every conversation peer's `10050` inbox relays AND our own
+/// `10050` inbox relays. Returns `Ok(partial_warning)` once required delivery
+/// succeeds, or `Err(reason)` if required delivery fails completely.
+async fn deliver_private_control_rumor(
+    client: &nostr_sdk::client::Client,
+    signer_arc: &std::sync::Arc<dyn crate::stores::signer::BlueSigner>,
+    sender_pk: PublicKey,
+    recipient_pks: &[PublicKey],
+    rumor: UnsignedEvent,
+    action_label: &str,
+) -> Result<Option<String>, String> {
+    let is_self_dm = recipient_pks.iter().all(|pk| *pk == sender_pk);
+    let mut enqueued_recipients = 0usize;
+    let mut enqueued_self = false;
+    let mut errors: Vec<String> = Vec::new();
+
+    for &r_pk in recipient_pks {
+        if r_pk == sender_pk {
+            // Self copy is wrapped once below via `own_inbox_relay_urls`.
+            continue;
+        }
+        let urls = match lookup_recipient_inbox_relays(client, r_pk).await {
+            InboxRelayLookup::Found(found) if !found.is_empty() => relay_urls(&found),
+            InboxRelayLookup::DiscoveryUnavailable(reason) => {
+                errors.push(format!(
+                    "Discovery relays unavailable while routing {action_label} ({reason})"
+                ));
+                continue;
+            }
+            InboxRelayLookup::Found(_) | InboxRelayLookup::NotConfigured => {
+                errors.push(
+                    "Recipient has no NIP-17 inbox relays configured (kind 10050)".to_string(),
+                );
+                continue;
+            }
+        };
+        match crate::stores::signer::gift_wrap(&**signer_arc, r_pk, rumor.clone()).await {
+            Ok(wrap) => {
+                match crate::stores::publish_queue::enqueue_targeted(
+                    wrap,
+                    crate::stores::publish_queue::types::QueueEventType::DirectMessage,
+                    urls,
+                    std::collections::HashMap::new(),
+                )
+                .await
+                {
+                    Ok(_) => enqueued_recipients += 1,
+                    Err(e) => errors.push(format!("Failed to queue {action_label}: {e}")),
+                }
+            }
+            Err(e) => errors.push(format!("Failed to wrap {action_label}: {e}")),
+        }
+    }
+
+    let own_urls = own_inbox_relay_urls(client).await;
+    if !own_urls.is_empty() {
+        match crate::stores::signer::gift_wrap(&**signer_arc, sender_pk, rumor).await {
+            Ok(wrap) => {
+                match crate::stores::publish_queue::enqueue_targeted(
+                    wrap,
+                    crate::stores::publish_queue::types::QueueEventType::DirectMessage,
+                    own_urls,
+                    std::collections::HashMap::new(),
+                )
+                .await
+                {
+                    Ok(_) => enqueued_self = true,
+                    Err(e) => errors.push(format!("Failed to queue your copy of {action_label}: {e}")),
+                }
+            }
+            Err(e) => errors.push(format!("Failed to wrap your copy of {action_label}: {e}")),
+        }
+    } else if is_self_dm {
+        errors.push("You have no NIP-17 inbox relays configured (kind 10050)".to_string());
+    }
+
+    let delivered_required = if is_self_dm {
+        enqueued_self
+    } else {
+        enqueued_recipients > 0
+    };
+    if !delivered_required {
+        return Err(errors
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| format!("Failed to send private DM {action_label}")));
+    }
+    if !errors.is_empty() {
+        return Ok(Some(format!(
+            "{action_label} sent with partial delivery issues: {}",
+            errors.join("; ")
+        )));
+    }
+    Ok(None)
+}
+
+/// Send a gift-wrapped private NIP-17 reaction (kind 7 rumor) to a DM message,
+/// returning the reaction rumor `EventId` so callers can target it for unreact.
+pub async fn send_dm_reaction(
+    conversation_key: String,
+    target_rumor_id: EventId,
+    emoji: String,
+) -> Result<EventId, String> {
+    send_dm_reaction_with_custom_emoji(conversation_key, target_rumor_id, emoji, None).await
+}
+
+/// Send a gift-wrapped private NIP-17 reaction (kind 7 rumor) supporting
+/// multi-emoji reactions per sender and optional NIP-30 custom emoji tags
+/// (`["emoji", shortcode, url]`).
+pub async fn send_dm_reaction_with_custom_emoji(
+    conversation_key: String,
+    target_rumor_id: EventId,
+    emoji: String,
+    custom_emoji: Option<(String, String)>,
+) -> Result<EventId, String> {
+    let client = nostr_client::NOSTR_CLIENT
+        .peek()
+        .as_ref()
+        .ok_or("Client not initialized")?
+        .clone();
+    if !*nostr_client::HAS_SIGNER.peek() {
+        return Err("No signer attached".to_string());
+    }
+    let signer_type = crate::stores::signer::get_signer()
+        .ok_or("Failed to get signer: no signer available")?;
+    let sender_pk = crate::stores::nostr_client::get_cached_pubkey()
+        .map_err(|e| format!("Failed to get sender pubkey: {}", e))?;
+    let recipient_pks = parse_conversation_recipients(&conversation_key)?;
+
+    // Resolve installed NIP-30 custom emoji URL synchronously before awaiting
+    // when the caller passed a `:shortcode:` string without an explicit tag.
+    let resolved_custom: Option<(String, String)> = match custom_emoji {
+        Some((sc, url))
+            if crate::utils::custom_emoji::is_valid_shortcode(sc.trim())
+                && nostrblue_protocol::validation::is_public_media_url(url.trim()) =>
+        {
+            Some((sc.trim().to_string(), url.trim().to_string()))
+        }
+        _ => {
+            let trimmed = emoji.trim();
+            if let Some(sc) = trimmed
+                .strip_prefix(':')
+                .and_then(|s| s.strip_suffix(':'))
+                .filter(|s| crate::utils::custom_emoji::is_valid_shortcode(s))
+                && dioxus::core::Runtime::try_current().is_some()
+            {
+                let map = crate::utils::custom_emoji::installed_custom_emoji_with_set();
+                map.get(sc).and_then(|(url, _)| {
+                    nostrblue_protocol::validation::is_public_media_url(url.trim())
+                        .then(|| (sc.to_string(), url.trim().to_string()))
+                })
+            } else {
+                None
+            }
+        }
+    };
+
+    let rumor = build_nip17_reaction_rumor(
+        sender_pk,
+        &recipient_pks,
+        target_rumor_id,
+        &emoji,
+        resolved_custom
+            .as_ref()
+            .map(|(sc, url)| (sc.as_str(), url.as_str())),
+    );
+    let reaction_rumor_id = rumor
+        .id
+        .ok_or_else(|| "Failed to compute reaction rumor ID".to_string())?;
+    let created_at = rumor.created_at.as_secs();
+    let emoji_url = resolved_custom.as_ref().map(|(_, url)| url.clone());
+    let norm_emoji = normalize_dm_reaction_emoji(&emoji);
 
     let signer_arc = signer_type.as_nostr_signer();
-    for &r_pk in &recipient_pks {
-        if r_pk == sender_pk {
-            // Self-DM copy is wrapped once below via `own_inbox_relay_urls`.
-            continue;
-        }
-        let urls = relay_urls(&recipient_inbox_relays(&client, r_pk).await);
-        if urls.is_empty() {
-            continue;
-        }
-        if let Ok(wrap) = crate::stores::signer::gift_wrap(&*signer_arc, r_pk, rumor.clone()).await {
-            let _ = crate::stores::publish_queue::enqueue_targeted(
-                wrap,
-                crate::stores::publish_queue::types::QueueEventType::DirectMessage,
-                urls,
-                std::collections::HashMap::new(),
-            )
-            .await;
-        }
-    }
-    let own_urls = own_inbox_relay_urls(&client).await;
-    if !own_urls.is_empty()
-        && let Ok(wrap) =
-            crate::stores::signer::gift_wrap(&*signer_arc, sender_pk, rumor).await
-        {
-            let _ = crate::stores::publish_queue::enqueue_targeted(
-                wrap,
-                crate::stores::publish_queue::types::QueueEventType::DirectMessage,
-                own_urls,
-                std::collections::HashMap::new(),
-            )
-            .await;
-        }
+    let partial_warning = deliver_private_control_rumor(
+        &client,
+        &signer_arc,
+        sender_pk,
+        &recipient_pks,
+        rumor,
+        "reaction",
+    )
+    .await?;
+
     let participants: Vec<String> = recipient_pks.iter().map(|p| p.to_hex()).collect();
     upsert_dm_reaction(
         conversation_key,
         participants,
         target_rumor_id,
-        sender_pk,
-        emoji,
-        crate::platform::timestamp::now_secs(),
+        DmReaction {
+            rumor_id: reaction_rumor_id,
+            sender: sender_pk,
+            emoji: norm_emoji,
+            emoji_url,
+            created_at,
+        },
     );
+
+    if let Some(warn) = partial_warning {
+        return Err(warn);
+    }
+    Ok(reaction_rumor_id)
+}
+
+/// Remove one of the signed-in user's reactions on a DM message by sending a
+/// gift-wrapped private NIP-09 (`kind:5`) deletion targeting `reaction_rumor_id`.
+pub async fn unreact_dm_message(
+    conversation_id: String,
+    target_msg_id: EventId,
+    reaction_rumor_id: EventId,
+) -> Result<(), String> {
+    let client = nostr_client::NOSTR_CLIENT
+        .peek()
+        .as_ref()
+        .ok_or("Client not initialized")?
+        .clone();
+    if !*nostr_client::HAS_SIGNER.peek() {
+        return Err("No signer attached".to_string());
+    }
+    let signer_type = crate::stores::signer::get_signer()
+        .ok_or("Failed to get signer: no signer available")?;
+    let sender_pk = crate::stores::nostr_client::get_cached_pubkey()
+        .map_err(|e| format!("Failed to get sender pubkey: {}", e))?;
+
+    if let Some(convo) = CONVERSATIONS.resolve().peek_entry(&conversation_id)
+        && let Some(list) = convo.reactions.get(&target_msg_id)
+        && let Some(rx) = list.iter().find(|r| r.rumor_id == reaction_rumor_id)
+        && rx.sender != sender_pk
+    {
+        return Err("You can only remove your own reactions".to_string());
+    }
+
+    let recipient_pks = parse_conversation_recipients(&conversation_id)?;
+    let rumor = build_nip17_deletion_rumor(
+        sender_pk,
+        &recipient_pks,
+        &[reaction_rumor_id],
+        Some(Kind::Reaction),
+        None,
+    );
+    let signer_arc = signer_type.as_nostr_signer();
+    let partial_warning = deliver_private_control_rumor(
+        &client,
+        &signer_arc,
+        sender_pk,
+        &recipient_pks,
+        rumor,
+        "unreact",
+    )
+    .await?;
+
+    let participants: Vec<String> = recipient_pks.iter().map(|p| p.to_hex()).collect();
+    apply_dm_deletion_tombstones(
+        Some(conversation_id),
+        participants,
+        sender_pk,
+        &[reaction_rumor_id],
+    );
+
+    if let Some(warn) = partial_warning {
+        return Err(warn);
+    }
+    Ok(())
+}
+
+/// Delete one of the signed-in user's own NIP-17 DM messages by sending a
+/// gift-wrapped private NIP-09 (`kind:5`) deletion rumor wrapped identically to
+/// every peer's `10050` inbox relays and our own `10050` inbox relays.
+pub async fn delete_dm_message(
+    conversation_key: String,
+    target_rumor_id: EventId,
+) -> Result<(), String> {
+    let client = nostr_client::NOSTR_CLIENT
+        .peek()
+        .as_ref()
+        .ok_or("Client not initialized")?
+        .clone();
+    if !*nostr_client::HAS_SIGNER.peek() {
+        return Err("No signer attached".to_string());
+    }
+    let signer_type = crate::stores::signer::get_signer()
+        .ok_or("Failed to get signer: no signer available")?;
+    let sender_pk = crate::stores::nostr_client::get_cached_pubkey()
+        .map_err(|e| format!("Failed to get sender pubkey: {}", e))?;
+
+    let mut target_kind = Some(Kind::PrivateDirectMessage);
+    if let Some(convo) = CONVERSATIONS.resolve().peek_entry(&conversation_key)
+        && let Some(msg) = convo.messages.iter().find(|m| m.id() == target_rumor_id)
+    {
+        if msg.sender() != sender_pk {
+            return Err("You can only delete your own messages".to_string());
+        }
+        match msg {
+            ConversationMessage::Nip04 { .. } => {
+                return Err(
+                    "Legacy NIP-04 messages do not support NIP-17 private deletion".to_string(),
+                );
+            }
+            ConversationMessage::Nip17 { rumor, .. } => {
+                target_kind = Some(rumor.kind);
+            }
+        }
+    }
+
+    let recipient_pks = parse_conversation_recipients(&conversation_key)?;
+    let rumor = build_nip17_deletion_rumor(
+        sender_pk,
+        &recipient_pks,
+        &[target_rumor_id],
+        target_kind,
+        None,
+    );
+    let signer_arc = signer_type.as_nostr_signer();
+    let partial_warning = deliver_private_control_rumor(
+        &client,
+        &signer_arc,
+        sender_pk,
+        &recipient_pks,
+        rumor,
+        "message deletion",
+    )
+    .await?;
+
+    let participants: Vec<String> = recipient_pks.iter().map(|p| p.to_hex()).collect();
+    apply_dm_deletion_tombstones(
+        Some(conversation_key),
+        participants,
+        sender_pk,
+        &[target_rumor_id],
+    );
+
+    if let Some(warn) = partial_warning {
+        return Err(warn);
+    }
     Ok(())
 }
 
@@ -812,43 +1205,111 @@ pub async fn fetch_and_decrypt_nip17_media(
     .await
 }
 
+/// Build ordered, deduplicated public HTTPS candidate URLs (primary +
+/// validated `fallback` mirrors) for fetching a NIP-17 kind-15 ciphertext blob.
+pub(crate) fn nip17_media_candidate_urls(
+    attachment: &nostrblue_protocol::nip17_media::Nip17FileAttachment,
+) -> Vec<String> {
+    let mut urls = Vec::new();
+    let primary = attachment.url.trim();
+    if nostrblue_protocol::validation::is_public_media_url(primary) {
+        urls.push(primary.to_string());
+    }
+    for fb in &attachment.fallback {
+        let trimmed = fb.trim();
+        if nostrblue_protocol::validation::is_public_media_url(trimmed)
+            && !urls.iter().any(|u| u == trimmed)
+        {
+            urls.push(trimmed.to_string());
+        }
+    }
+    urls
+}
+
 async fn fetch_and_decrypt_nip17_media_bounded(
     attachment: &nostrblue_protocol::nip17_media::Nip17FileAttachment,
     max_ciphertext_bytes: usize,
 ) -> Result<String, String> {
     use base64::engine::general_purpose::STANDARD as BASE64_STD;
     use base64::Engine;
-    if !nostrblue_protocol::validation::is_public_media_url(&attachment.url) {
+    let candidate_urls = nip17_media_candidate_urls(attachment);
+    if candidate_urls.is_empty() {
         return Err("Encrypted attachment URL is not a valid public HTTPS URL".to_string());
     }
-    let resp = crate::platform::http::http_client()
-        .map_err(|e| format!("HTTP client error: {e}"))?
-        .get(&attachment.url)
-        .send()
+    let http = crate::platform::http::http_client()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let mut last_err = "Failed to download encrypted media".to_string();
+
+    for (idx, url) in candidate_urls.iter().enumerate() {
+        let resp = match http.get(url).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("Failed to download encrypted media: {e}");
+                if idx + 1 < candidate_urls.len() {
+                    log::debug!(
+                        "NIP-17 encrypted media download failed on {url}, trying fallback mirror: {e}"
+                    );
+                }
+                continue;
+            }
+        };
+        if !resp.status().is_success() {
+            last_err = format!("Attachment server returned HTTP {}", resp.status());
+            if idx + 1 < candidate_urls.len() {
+                log::debug!(
+                    "NIP-17 encrypted media returned HTTP {} on {url}, trying fallback mirror",
+                    resp.status()
+                );
+            }
+            continue;
+        }
+        let ciphertext = match crate::platform::http::read_response_bytes_bounded(
+            resp,
+            max_ciphertext_bytes,
+        )
         .await
-        .map_err(|e| format!("Failed to download encrypted media: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Attachment server returned HTTP {}", resp.status()));
+        {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
+        match nostrblue_protocol::nip17_media::decrypt_nip17_file(&ciphertext, attachment) {
+            Ok(plaintext) => {
+                let safe_mime =
+                    crate::stores::social::marmot_store::sanitize_encrypted_media_mime(
+                        &attachment.file_type,
+                    );
+                if let Some(blob_url) =
+                    crate::platform::download::create_object_url(&plaintext, safe_mime)
+                {
+                    return Ok(blob_url);
+                }
+                return Ok(format!(
+                    "data:{};base64,{}",
+                    safe_mime,
+                    BASE64_STD.encode(&plaintext)
+                ));
+            }
+            Err(e) => {
+                last_err = e;
+                if idx + 1 < candidate_urls.len() {
+                    log::debug!(
+                        "NIP-17 encrypted media decrypt/hash failed on {url}, trying fallback mirror: {last_err}"
+                    );
+                }
+            }
+        }
     }
-    let ciphertext =
-        crate::platform::http::read_response_bytes_bounded(resp, max_ciphertext_bytes).await?;
-    let plaintext = nostrblue_protocol::nip17_media::decrypt_nip17_file(&ciphertext, attachment)?;
-    let safe_mime =
-        crate::stores::social::marmot_store::sanitize_encrypted_media_mime(&attachment.file_type);
-    if let Some(blob_url) = crate::platform::download::create_object_url(&plaintext, safe_mime) {
-        return Ok(blob_url);
-    }
-    Ok(format!(
-        "data:{};base64,{}",
-        safe_mime,
-        BASE64_STD.encode(&plaintext)
-    ))
+
+    Err(last_err)
 }
 
 /// Return hex pubkeys of recipients in `conversation_key` who have not
 /// published NIP-17 kind-`10050` DM inbox relays.
 pub async fn check_recipients_missing_inbox_relays(conversation_key: &str) -> Vec<String> {
-    let Some(client) = nostr_client::NOSTR_CLIENT.read().as_ref().cloned() else {
+    let Some(client) = nostr_client::NOSTR_CLIENT.peek().as_ref().cloned() else {
         return Vec::new();
     };
     let sender_hex = nostr_client::get_cached_pubkey()
@@ -866,7 +1327,10 @@ pub async fn check_recipients_missing_inbox_relays(conversation_key: &str) -> Ve
         if tokens.len() > 1 && sender_hex.as_deref() == Some(hex.as_str()) {
             continue;
         }
-        if recipient_inbox_relays(&client, *pk).await.is_empty() {
+        if matches!(
+            lookup_recipient_inbox_relays(&client, *pk).await,
+            InboxRelayLookup::NotConfigured
+        ) {
             missing.push(hex);
         }
     }
@@ -882,23 +1346,31 @@ pub async fn send_dm_with_temporary_keys(
 ) -> Result<PublishResult, String> {
     use nostr::key::Keys;
 
-    let client = nostr_client::NOSTR_CLIENT
-        .read()
-        .as_ref()
-        .ok_or("Client not initialized")?
-        .clone();
+    let client_opt = nostr_client::NOSTR_CLIENT.peek().clone();
     let recipient_pk = PublicKey::parse(&recipient_pubkey)
         .map_err(|e| format!("Invalid recipient pubkey: {}", e))?;
 
-    nostr_client::ensure_relays_ready(&client).await;
-    let receiver_urls = relay_urls(&recipient_inbox_relays(&client, recipient_pk).await);
-    if receiver_urls.is_empty() {
-        return Err(
-            "Recipient has no inbox relays configured (NIP-17 kind 10050). \
-                   They may not be able to receive private messages."
-                .to_string(),
-        );
-    }
+    let receiver_urls = match fetch_recipient_inbox_relays_unauthenticated(
+        client_opt.as_deref(),
+        recipient_pk,
+    )
+    .await
+    {
+        InboxRelayLookup::Found(urls) if !urls.is_empty() => relay_urls(&urls),
+        InboxRelayLookup::DiscoveryUnavailable(reason) => {
+            return Err(format!(
+                "Could not reach discovery relays to look up recipient's NIP-17 inbox relays ({reason}). \
+                 Check your connection and try again."
+            ));
+        }
+        InboxRelayLookup::Found(_) | InboxRelayLookup::NotConfigured => {
+            return Err(
+                "Recipient has no inbox relays configured (NIP-17 kind 10050). \
+                 They may not be able to receive private messages."
+                    .to_string(),
+            );
+        }
+    };
 
     let temp_keys = Keys::generate();
     let sender_pk = temp_keys.public_key();
@@ -999,6 +1471,110 @@ mod tests {
             .find(|t| t.kind() == "content-warning")
             .expect("bare content-warning tag must be set");
         assert_eq!(bare_cw.as_slice(), &["content-warning"]);
+    }
+
+    #[test]
+    fn build_nip17_deletion_rumor_emits_kind5_e_k_and_p_tags_without_client_tag() {
+        let sender = Keys::generate();
+        let peer_a = Keys::generate();
+        let peer_b = Keys::generate();
+        let target_id = EventId::from_byte_array([0x55; 32]);
+
+        let rumor = build_nip17_deletion_rumor(
+            sender.public_key(),
+            &[peer_a.public_key(), peer_b.public_key()],
+            &[target_id],
+            Some(Kind::PrivateDirectMessage),
+            None,
+        );
+        assert_eq!(rumor.kind, Kind::EventDeletion);
+        assert!(rumor.id.is_some());
+        assert!(rumor.tags.iter().all(|t| t.kind() != "client"));
+        let p_tags: Vec<&str> = rumor
+            .tags
+            .iter()
+            .filter(|t| t.kind() == "p")
+            .filter_map(|t| t.content())
+            .collect();
+        assert_eq!(p_tags.len(), 2);
+        let e_tag = rumor
+            .tags
+            .iter()
+            .find(|t| t.kind() == "e")
+            .and_then(|t| t.content());
+        assert_eq!(e_tag, Some(target_id.to_hex().as_str()));
+        let k_tag = rumor
+            .tags
+            .iter()
+            .find(|t| t.kind() == "k")
+            .and_then(|t| t.content());
+        assert_eq!(k_tag, Some("14"));
+    }
+
+    #[test]
+    fn build_nip17_reaction_rumor_preserves_valid_nip30_emoji_tag_and_rejects_unsafe_url() {
+        let sender = Keys::generate();
+        let peer = Keys::generate();
+        let target_id = EventId::from_byte_array([0x66; 32]);
+
+        let rumor = build_nip17_reaction_rumor(
+            sender.public_key(),
+            &[peer.public_key()],
+            target_id,
+            ":nostr:",
+            Some(("nostr", "https://cdn.example.com/nostr.webp")),
+        );
+        assert_eq!(rumor.kind, Kind::Reaction);
+        assert_eq!(rumor.content, ":nostr:");
+        assert!(rumor.id.is_some());
+        let emoji_tag = rumor
+            .tags
+            .iter()
+            .find(|t| t.kind() == "emoji")
+            .expect("valid NIP-30 emoji tag must be attached");
+        assert_eq!(
+            emoji_tag.as_slice(),
+            &["emoji", "nostr", "https://cdn.example.com/nostr.webp"]
+        );
+        assert_eq!(
+            extract_nip30_reaction_emoji_url(&rumor.content, &rumor.tags).as_deref(),
+            Some("https://cdn.example.com/nostr.webp")
+        );
+
+        let unsafe_rumor = build_nip17_reaction_rumor(
+            sender.public_key(),
+            &[peer.public_key()],
+            target_id,
+            ":bad:",
+            Some(("bad", "http://127.0.0.1/evil.png")),
+        );
+        assert!(
+            unsafe_rumor.tags.iter().all(|t| t.kind() != "emoji"),
+            "non-HTTPS or loopback custom emoji URLs must be rejected"
+        );
+    }
+
+    #[test]
+    fn nip17_media_candidate_urls_includes_validated_fallbacks_and_filters_unsafe() {
+        let att = nostrblue_protocol::nip17_media::Nip17FileAttachment {
+            url: "https://primary.example/blob".to_string(),
+            fallback: vec![
+                "https://primary.example/blob".to_string(),
+                "http://insecure.example/blob".to_string(),
+                "https://127.0.0.1/blob".to_string(),
+                "https://mirror1.example/blob".to_string(),
+                "https://mirror2.example/blob".to_string(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            nip17_media_candidate_urls(&att),
+            vec![
+                "https://primary.example/blob".to_string(),
+                "https://mirror1.example/blob".to_string(),
+                "https://mirror2.example/blob".to_string(),
+            ]
+        );
     }
 }
 

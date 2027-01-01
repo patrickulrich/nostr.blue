@@ -1816,7 +1816,13 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
         // Use `nLockTime = 0` (`nSequence = 0xffffffff`) so failover to a 1-block-lagging Fulcrum
         // server or minor reorg can never trigger `64: non-final` rejections.
         let signed = build_and_sign_p2pkh_tx_with_scheme(&signing_inputs, &outputs, 0, sig_scheme)?;
-        validate_fee_ceiling(sel.fee_sats, signed.size_bytes)?;
+        if signed.size_bytes > sel.estimated_bytes {
+            return Err(BchError::InvalidTx(format!(
+                "signed transaction ({} bytes) exceeded conservative estimate ({} bytes)",
+                signed.size_bytes, sel.estimated_bytes
+            )));
+        }
+        validate_fee_ceiling(sel.fee_sats, sel.estimated_bytes.max(signed.size_bytes))?;
         let min_relay_fee = (signed.size_bytes as u64).saturating_mul(DEFAULT_MIN_FEE_PER_BYTE);
         if sel.fee_sats < min_relay_fee {
             return Err(BchError::InvalidTx(format!(
@@ -2015,6 +2021,19 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                     "Spendable BCH on this key is below the dust floor after fees, and immature coinbase UTXOs still require {MAINNET_COINBASE_MATURITY} confirmations"
                 )));
             }
+            if spec.sweep_remainder.remaining_clean_utxos > 0 {
+                return Err(BchError::InvalidTx(format!(
+                    "Selected {} sweep batch is uneconomical after fees while {} additional clean UTXO(s) remain unvisited",
+                    spec.context_label,
+                    spec.sweep_remainder.remaining_clean_utxos
+                )));
+            }
+            if spec.rate > DEFAULT_MIN_FEE_PER_BYTE {
+                return Err(BchError::InvalidTx(format!(
+                    "Spendable BCH on this {} is uneconomical after fees at {} sat/byte; retry at {DEFAULT_MIN_FEE_PER_BYTE} sat/byte before treating as empty",
+                    spec.context_label, spec.rate
+                )));
+            }
             return Err(BchError::DustOutput {
                 amount: sweep_amount,
                 dust_floor: dest_dust_floor,
@@ -2030,7 +2049,13 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
             0,
             spec.sig_scheme,
         )?;
-        validate_fee_ceiling(fee, signed.size_bytes)?;
+        if signed.size_bytes > est_bytes {
+            return Err(BchError::InvalidTx(format!(
+                "signed sweep transaction ({} bytes) exceeded conservative estimate ({} bytes)",
+                signed.size_bytes, est_bytes
+            )));
+        }
+        validate_fee_ceiling(fee, est_bytes.max(signed.size_bytes))?;
         let min_relay_fee = (signed.size_bytes as u64).saturating_mul(DEFAULT_MIN_FEE_PER_BYTE);
         if fee < min_relay_fee {
             return Err(BchError::InvalidTx(format!(
@@ -2179,35 +2204,53 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
             .clamp(DEFAULT_MIN_FEE_PER_BYTE, MAX_SAFE_FEE_PER_BYTE);
         let per_input_fee =
             (sig_scheme.p2pkh_input_bytes(!decoded_wif.compressed) as u64).saturating_mul(rate);
+        let min_per_input_fee = (sig_scheme.p2pkh_input_bytes(!decoded_wif.compressed) as u64)
+            .saturating_mul(DEFAULT_MIN_FEE_PER_BYTE);
 
         let batches = client
             .batch_list_unspent(std::slice::from_ref(&decoded_wif.scripthash))
             .await?;
-        let rows = batches.into_iter().next().unwrap_or_default();
+        let mut rows = batches.into_iter().next().unwrap_or_default();
         if rows.is_empty() {
             return Err(BchError::InsufficientFunds {
                 available: 0,
                 required: BCH_DUST_FLOOR_SATS,
             });
         }
+        // Prioritize largest UTXOs first so 100 small UTXOs ahead of a large UTXO #101+
+        // can never trigger a false DustOutput or starve recoverable BCH.
+        rows.sort_by(|a, b| {
+            b.value_sats
+                .cmp(&a.value_sats)
+                .then_with(|| a.txid.cmp(&b.txid))
+                .then_with(|| a.vout.cmp(&b.vout))
+        });
 
         // Batch-fetch raw transactions for candidate economical non-token UTXOs (chunks of 25),
-        // and on Fulcrum < 1.5 also for small UTXOs so CashTokens outputs are never misclassified
-        // as uneconomical/empty at higher fee rates.
+        // any confirmed UTXO below coinbase maturity (< 100 confs, even on Fulcrum >= 1.5),
+        // and on Fulcrum < 1.5 all non-token UTXOs so CashTokens outputs are never misclassified.
         let mut txids_to_fetch: Vec<String> = Vec::new();
         let mut seen_txids: HashSet<String> = HashSet::new();
         let mut candidate_count = 0usize;
+        let mut any_potentially_immature_coinbase = false;
         for row in &rows {
             if row.has_token_data {
                 continue;
             }
             let economical = row.value_sats > per_input_fee;
+            let potentially_immature_coinbase =
+                row.height > 0 && !is_coinbase_mature(row.height, safe_tip);
+            if potentially_immature_coinbase {
+                any_potentially_immature_coinbase = true;
+            }
             if economical && candidate_count < MAX_CONSOLIDATION_INPUTS {
                 if seen_txids.insert(row.txid.clone()) {
                     txids_to_fetch.push(row.txid.clone());
                 }
                 candidate_count += 1;
-            } else if !supports_v15_tokens && seen_txids.insert(row.txid.clone()) {
+            } else if (!supports_v15_tokens || potentially_immature_coinbase)
+                && seen_txids.insert(row.txid.clone())
+            {
                 txids_to_fetch.push(row.txid.clone());
             }
         }
@@ -2224,6 +2267,11 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                         "Aborted WIF sweep: could not verify CashTokens status on Fulcrum < 1.5 ({e})"
                     )));
                 }
+                Err(e) if any_potentially_immature_coinbase => {
+                    return Err(BchError::InvalidTx(format!(
+                        "Aborted WIF sweep: could not verify coinbase maturity status ({e})"
+                    )));
+                }
                 Err(_) => {}
             }
         }
@@ -2234,13 +2282,18 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
         let mut skipped_tokens = 0usize;
         let mut skipped_immature_coinbase = 0usize;
         let mut skipped_uneconomical = 0usize;
+        let mut max_uneconomical_sats = 0u64;
+        let mut any_economical_at_min_rate = false;
 
         for row in rows {
             let mut has_tokens = row.has_token_data;
             let mut is_immature_coinbase = false;
             let economical = row.value_sats > per_input_fee;
+            let potentially_immature_coinbase =
+                row.height > 0 && !is_coinbase_mature(row.height, safe_tip);
             let need_raw_check = !has_tokens
                 && (!supports_v15_tokens
+                    || potentially_immature_coinbase
                     || (economical && signing_inputs.len() < MAX_CONSOLIDATION_INPUTS));
             if need_raw_check {
                 if !prefetched_raw.contains_key(&row.txid) {
@@ -2264,6 +2317,12 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                             row.txid
                         )));
                     }
+                    Some(Err(e)) if potentially_immature_coinbase => {
+                        return Err(BchError::InvalidTx(format!(
+                            "Aborted WIF sweep: could not verify coinbase maturity status of {} ({e})",
+                            row.txid
+                        )));
+                    }
                     _ => {}
                 }
             }
@@ -2277,6 +2336,15 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
             }
             if !economical {
                 skipped_uneconomical += 1;
+                max_uneconomical_sats = max_uneconomical_sats.max(row.value_sats);
+                if row.value_sats > min_per_input_fee {
+                    any_economical_at_min_rate = true;
+                    if rate > DEFAULT_MIN_FEE_PER_BYTE {
+                        // Spendable at 1 sat/byte even if skipped at an elevated fee rate:
+                        // count as remaining clean UTXO so callers never tombstone the backup!
+                        total_clean_utxos += 1;
+                    }
+                }
                 continue;
             }
             total_clean_utxos += 1;
@@ -2312,6 +2380,22 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                 return Err(BchError::InvalidTx(format!(
                     "All UTXOs on this WIF are immature coinbase outputs (require {MAINNET_COINBASE_MATURITY} confirmations)"
                 )));
+            }
+            if skipped_uneconomical > 0 {
+                if rate > DEFAULT_MIN_FEE_PER_BYTE {
+                    return Err(BchError::InvalidTx(format!(
+                        "WIF sweep uneconomical at current fee rate ({rate} sat/byte; {skipped_uneconomical} UTXO(s) skipped{}): retry at {DEFAULT_MIN_FEE_PER_BYTE} sat/byte before treating key as empty",
+                        if any_economical_at_min_rate {
+                            ", including UTXO(s) spendable at 1 sat/byte"
+                        } else {
+                            ""
+                        }
+                    )));
+                }
+                return Err(BchError::DustOutput {
+                    amount: max_uneconomical_sats,
+                    dust_floor: BCH_DUST_FLOOR_SATS,
+                });
             }
             return Err(BchError::InsufficientFunds {
                 available: 0,
@@ -2381,14 +2465,10 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
             .unwrap_or(self.state.fee_rate_sat_per_byte)
             .clamp(DEFAULT_MIN_FEE_PER_BYTE, MAX_SAFE_FEE_PER_BYTE);
         let per_input_fee = (sig_scheme.p2pkh_input_bytes(false) as u64).saturating_mul(rate);
+        let min_per_input_fee =
+            (sig_scheme.p2pkh_input_bytes(false) as u64).saturating_mul(DEFAULT_MIN_FEE_PER_BYTE);
 
-        let mut signing_inputs = Vec::new();
-        let mut total_sats = 0u64;
-        let mut total_clean_utxos = 0usize;
-        let mut skipped_tokens = 0usize;
-        let mut skipped_immature_coinbase = 0usize;
-        let mut skipped_uneconomical = 0usize;
-
+        let mut discovered: Vec<(DerivedBchAddress, crate::fulcrum::FulcrumUtxoRow)> = Vec::new();
         for chain in [BchChain::External, BchChain::Change] {
             let mut cursor: u32 = 0;
             loop {
@@ -2398,132 +2478,170 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                 let unspents = client.batch_list_unspent(&shs).await?;
                 let mut used_in_window = false;
 
-                // Batch-fetch candidate raw transactions for this 20-address window (chunks of 25)
-                // instead of issuing sequential per-UTXO `get_raw_transaction` RPCs.
-                let remaining_cap = MAX_CONSOLIDATION_INPUTS.saturating_sub(signing_inputs.len());
-                let mut window_txids: Vec<String> = Vec::new();
-                let mut window_seen: HashSet<String> = HashSet::new();
-                let mut window_candidates = 0usize;
-                if remaining_cap > 0 || !supports_v15_tokens {
-                    for urows in &unspents {
-                        for row in urows {
-                            if row.has_token_data {
-                                continue;
-                            }
-                            let economical = row.value_sats > per_input_fee;
-                            if economical && window_candidates < remaining_cap {
-                                if window_seen.insert(row.txid.clone()) {
-                                    window_txids.push(row.txid.clone());
-                                }
-                                window_candidates += 1;
-                            } else if !supports_v15_tokens && window_seen.insert(row.txid.clone()) {
-                                window_txids.push(row.txid.clone());
-                            }
-                        }
-                    }
-                }
-                let mut prefetched_raw: HashMap<String, BchResult<ParsedRawTx>> = HashMap::new();
-                if !window_txids.is_empty() {
-                    match client.batch_get_raw_transactions(&window_txids).await {
-                        Ok(results) => {
-                            for (txid, res) in window_txids.into_iter().zip(results) {
-                                prefetched_raw.insert(txid, res);
-                            }
-                        }
-                        Err(e) if !supports_v15_tokens => {
-                            return Err(BchError::CashTokensProtected(format!(
-                                "Aborted mnemonic sweep: could not verify CashTokens status on Fulcrum < 1.5 ({e})"
-                            )));
-                        }
-                        Err(_) => {}
-                    }
-                }
-
-                for ((addr, hist), urows) in addrs
-                    .iter()
-                    .zip(hists.iter())
-                    .zip(unspents)
-                {
+                for ((addr, hist), urows) in addrs.into_iter().zip(hists.iter()).zip(unspents) {
                     if !hist.is_empty() || !urows.is_empty() {
                         used_in_window = true;
                     }
                     for row in urows {
-                        let mut has_tokens = row.has_token_data;
-                        let mut is_immature_coinbase = false;
-                        let economical = row.value_sats > per_input_fee;
-                        let need_raw_check = !has_tokens
-                            && (!supports_v15_tokens
-                                || (economical && signing_inputs.len() < MAX_CONSOLIDATION_INPUTS));
-                        if need_raw_check {
-                            if !prefetched_raw.contains_key(&row.txid) {
-                                let fetched = client.get_raw_transaction(&row.txid).await;
-                                prefetched_raw.insert(row.txid.clone(), fetched);
-                            }
-                            match prefetched_raw.get(&row.txid) {
-                                Some(Ok(parsed)) => {
-                                    if let Some(out) =
-                                        parsed.outputs.iter().find(|o| o.vout == row.vout)
-                                        && out.has_cashtokens
-                                    {
-                                        has_tokens = true;
-                                    }
-                                    if is_coinbase_tx(parsed)
-                                        && !is_coinbase_mature(row.height, safe_tip)
-                                    {
-                                        is_immature_coinbase = true;
-                                    }
-                                }
-                                Some(Err(e)) if !supports_v15_tokens => {
-                                    return Err(BchError::CashTokensProtected(format!(
-                                        "Aborted mnemonic sweep: could not verify CashTokens status of {} on Fulcrum < 1.5 ({e})",
-                                        row.txid
-                                    )));
-                                }
-                                _ => {}
-                            }
-                        }
-                        if has_tokens {
-                            skipped_tokens += 1;
-                            continue;
-                        }
-                        if is_immature_coinbase {
-                            skipped_immature_coinbase += 1;
-                            continue;
-                        }
-                        if !economical {
-                            skipped_uneconomical += 1;
-                            continue;
-                        }
-                        total_clean_utxos += 1;
-                        if signing_inputs.len() >= MAX_CONSOLIDATION_INPUTS {
-                            continue;
-                        }
-                        let (sk, pk_bytes) =
-                            ext_deriver.derive_signing_key(addr.chain, addr.index)?;
-                        total_sats = total_sats
-                            .checked_add(row.value_sats)
-                            .ok_or_else(|| {
-                                BchError::InvalidTx("sweep UTXO value sum overflow".into())
-                            })?;
-                        signing_inputs.push(SigningInputSpec {
-                            prev_txid: row.txid,
-                            prev_vout: row.vout,
-                            value_sats: row.value_sats,
-                            prev_script_pubkey: hex::decode(&addr.script_pubkey_hex)
-                                .expect("valid script hex"),
-                            secret_key: Zeroizing::new(*sk),
-                            pubkey_bytes: pk_bytes,
-                        });
+                        discovered.push((addr.clone(), row));
                     }
                 }
                 cursor += HD_GAP_LIMIT;
-                if !used_in_window
-                    || cursor >= 400
-                    || total_clean_utxos > MAX_CONSOLIDATION_INPUTS
-                {
+                if !used_in_window || cursor >= 400 {
                     break;
                 }
             }
+        }
+        if discovered.is_empty() {
+            return Err(BchError::InsufficientFunds {
+                available: 0,
+                required: BCH_DUST_FLOOR_SATS,
+            });
+        }
+
+        // Prioritize largest spendable UTXOs first across both External and Change chains so
+        // 100 small UTXOs can never starve larger UTXOs past `MAX_CONSOLIDATION_INPUTS`.
+        discovered.sort_by(|(addr_a, a), (addr_b, b)| {
+            b.value_sats
+                .cmp(&a.value_sats)
+                .then_with(|| addr_a.chain.cmp(&addr_b.chain))
+                .then_with(|| addr_a.index.cmp(&addr_b.index))
+                .then_with(|| a.txid.cmp(&b.txid))
+                .then_with(|| a.vout.cmp(&b.vout))
+        });
+
+        let mut txids_to_fetch: Vec<String> = Vec::new();
+        let mut seen_txids: HashSet<String> = HashSet::new();
+        let mut candidate_count = 0usize;
+        let mut any_potentially_immature_coinbase = false;
+        for (_, row) in &discovered {
+            if row.has_token_data {
+                continue;
+            }
+            let economical = row.value_sats > per_input_fee;
+            let potentially_immature_coinbase =
+                row.height > 0 && !is_coinbase_mature(row.height, safe_tip);
+            if potentially_immature_coinbase {
+                any_potentially_immature_coinbase = true;
+            }
+            if economical && candidate_count < MAX_CONSOLIDATION_INPUTS {
+                if seen_txids.insert(row.txid.clone()) {
+                    txids_to_fetch.push(row.txid.clone());
+                }
+                candidate_count += 1;
+            } else if (!supports_v15_tokens || potentially_immature_coinbase)
+                && seen_txids.insert(row.txid.clone())
+            {
+                txids_to_fetch.push(row.txid.clone());
+            }
+        }
+        let mut prefetched_raw: HashMap<String, BchResult<ParsedRawTx>> = HashMap::new();
+        if !txids_to_fetch.is_empty() {
+            match client.batch_get_raw_transactions(&txids_to_fetch).await {
+                Ok(results) => {
+                    for (txid, res) in txids_to_fetch.into_iter().zip(results) {
+                        prefetched_raw.insert(txid, res);
+                    }
+                }
+                Err(e) if !supports_v15_tokens => {
+                    return Err(BchError::CashTokensProtected(format!(
+                        "Aborted mnemonic sweep: could not verify CashTokens status on Fulcrum < 1.5 ({e})"
+                    )));
+                }
+                Err(e) if any_potentially_immature_coinbase => {
+                    return Err(BchError::InvalidTx(format!(
+                        "Aborted mnemonic sweep: could not verify coinbase maturity status ({e})"
+                    )));
+                }
+                Err(_) => {}
+            }
+        }
+
+        let mut signing_inputs = Vec::new();
+        let mut total_sats = 0u64;
+        let mut total_clean_utxos = 0usize;
+        let mut skipped_tokens = 0usize;
+        let mut skipped_immature_coinbase = 0usize;
+        let mut skipped_uneconomical = 0usize;
+        let mut max_uneconomical_sats = 0u64;
+        let mut any_economical_at_min_rate = false;
+
+        for (addr, row) in discovered {
+            let mut has_tokens = row.has_token_data;
+            let mut is_immature_coinbase = false;
+            let economical = row.value_sats > per_input_fee;
+            let potentially_immature_coinbase =
+                row.height > 0 && !is_coinbase_mature(row.height, safe_tip);
+            let need_raw_check = !has_tokens
+                && (!supports_v15_tokens
+                    || potentially_immature_coinbase
+                    || (economical && signing_inputs.len() < MAX_CONSOLIDATION_INPUTS));
+            if need_raw_check {
+                if !prefetched_raw.contains_key(&row.txid) {
+                    let fetched = client.get_raw_transaction(&row.txid).await;
+                    prefetched_raw.insert(row.txid.clone(), fetched);
+                }
+                match prefetched_raw.get(&row.txid) {
+                    Some(Ok(parsed)) => {
+                        if let Some(out) = parsed.outputs.iter().find(|o| o.vout == row.vout)
+                            && out.has_cashtokens
+                        {
+                            has_tokens = true;
+                        }
+                        if is_coinbase_tx(parsed) && !is_coinbase_mature(row.height, safe_tip) {
+                            is_immature_coinbase = true;
+                        }
+                    }
+                    Some(Err(e)) if !supports_v15_tokens => {
+                        return Err(BchError::CashTokensProtected(format!(
+                            "Aborted mnemonic sweep: could not verify CashTokens status of {} on Fulcrum < 1.5 ({e})",
+                            row.txid
+                        )));
+                    }
+                    Some(Err(e)) if potentially_immature_coinbase => {
+                        return Err(BchError::InvalidTx(format!(
+                            "Aborted mnemonic sweep: could not verify coinbase maturity status of {} ({e})",
+                            row.txid
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+            if has_tokens {
+                skipped_tokens += 1;
+                continue;
+            }
+            if is_immature_coinbase {
+                skipped_immature_coinbase += 1;
+                continue;
+            }
+            if !economical {
+                skipped_uneconomical += 1;
+                max_uneconomical_sats = max_uneconomical_sats.max(row.value_sats);
+                if row.value_sats > min_per_input_fee {
+                    any_economical_at_min_rate = true;
+                    if rate > DEFAULT_MIN_FEE_PER_BYTE {
+                        total_clean_utxos += 1;
+                    }
+                }
+                continue;
+            }
+            total_clean_utxos += 1;
+            if signing_inputs.len() >= MAX_CONSOLIDATION_INPUTS {
+                continue;
+            }
+            let (sk, pk_bytes) = ext_deriver.derive_signing_key(addr.chain, addr.index)?;
+            total_sats = total_sats
+                .checked_add(row.value_sats)
+                .ok_or_else(|| BchError::InvalidTx("sweep UTXO value sum overflow".into()))?;
+            signing_inputs.push(SigningInputSpec {
+                prev_txid: row.txid,
+                prev_vout: row.vout,
+                value_sats: row.value_sats,
+                prev_script_pubkey: hex::decode(&addr.script_pubkey_hex).expect("valid script hex"),
+                secret_key: Zeroizing::new(*sk),
+                pubkey_bytes: pk_bytes,
+            });
         }
         let sweep_remainder = BchSweepRemainder {
             remaining_clean_utxos: total_clean_utxos.saturating_sub(signing_inputs.len()),
@@ -2542,6 +2660,22 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                 return Err(BchError::InvalidTx(format!(
                     "All UTXOs on the source phrase are immature coinbase outputs (require {MAINNET_COINBASE_MATURITY} confirmations)"
                 )));
+            }
+            if skipped_uneconomical > 0 {
+                if rate > DEFAULT_MIN_FEE_PER_BYTE {
+                    return Err(BchError::InvalidTx(format!(
+                        "Mnemonic sweep uneconomical at current fee rate ({rate} sat/byte; {skipped_uneconomical} UTXO(s) skipped{}): retry at {DEFAULT_MIN_FEE_PER_BYTE} sat/byte before treating phrase as empty",
+                        if any_economical_at_min_rate {
+                            ", including UTXO(s) spendable at 1 sat/byte"
+                        } else {
+                            ""
+                        }
+                    )));
+                }
+                return Err(BchError::DustOutput {
+                    amount: max_uneconomical_sats,
+                    dust_floor: BCH_DUST_FLOOR_SATS,
+                });
             }
             return Err(BchError::InsufficientFunds {
                 available: 0,
@@ -2724,6 +2858,7 @@ where
 
     // Find outputs paying any of `expected_addresses` (excluding CashTokens 0xef outputs).
     let mut best_vout: Option<u32> = None;
+    let mut matched_outputs: Vec<(u32, u64)> = Vec::new();
     let mut paid_sats: u64 = 0;
     let mut matched_scripthash: Option<String> = None;
     let mut op_return_data: Option<Vec<u8>> = None;
@@ -2750,6 +2885,7 @@ where
                 best_vout = Some(out.vout);
                 matched_scripthash = Some(sh.clone());
             }
+            matched_outputs.push((out.vout, out.value_sats));
             paid_sats = paid_sats.saturating_add(out.value_sats);
         }
     }
@@ -2969,6 +3105,7 @@ where
     Ok(BchPaymentVerification {
         txid: norm_txid,
         matched_vout,
+        matched_outputs,
         paid_sats,
         confirmations,
         confirmed,
@@ -5078,7 +5215,8 @@ mod tests {
             vec![json!({ "tx_hash": sent.txid, "height": 0 })],
         );
 
-        // expected_vout = None aggregates both recv1 outputs (2_000 + 5_000 = 7_000) under vout 0.
+        // expected_vout = None aggregates both recv1 outputs (2_000 + 5_000 = 7_000) under vout 0
+        // and exposes every contributing `(vout, value_sats)` pair in `matched_outputs`.
         let agg = verify_payment_to_address_with_vout(
             &mock,
             BchNetwork::Chipnet,
@@ -5092,6 +5230,7 @@ mod tests {
         .unwrap();
         assert_eq!(agg.matched_vout, 0);
         assert_eq!(agg.paid_sats, 7_000);
+        assert_eq!(agg.matched_outputs, vec![(0, 2_000), (1, 5_000)]);
 
         // expected_vout = Some(0) strictly checks only vout 0 (2_000 sats).
         let v0 = verify_payment_to_address_with_vout(
@@ -5107,6 +5246,7 @@ mod tests {
         .unwrap();
         assert_eq!(v0.matched_vout, 0);
         assert_eq!(v0.paid_sats, 2_000);
+        assert_eq!(v0.matched_outputs, vec![(0, 2_000)]);
 
         // expected_vout = Some(1) strictly checks only vout 1 (5_000 sats).
         let v1 = verify_payment_to_address_with_vout(
@@ -5122,6 +5262,7 @@ mod tests {
         .unwrap();
         assert_eq!(v1.matched_vout, 1);
         assert_eq!(v1.paid_sats, 5_000);
+        assert_eq!(v1.matched_outputs, vec![(1, 5_000)]);
 
         // expected_vout = Some(2) pays recv2, NOT recv1 -> must fail closed!
         let wrong_vout = verify_payment_to_address_with_vout(
@@ -5198,5 +5339,298 @@ mod tests {
             mock.synced_dsproof_txids.lock().unwrap().last().cloned(),
             Some(Vec::new())
         );
+    }
+
+    #[tokio::test]
+    async fn sweep_prioritizes_largest_utxos_and_guards_tombstone_at_elevated_fee_and_coinbase() {
+        let storage = Arc::new(MemStorage(Mutex::new(HashMap::new())));
+        let clock = Arc::new(FixedClock(1_750_000_000));
+        let mut engine = BchWalletEngine::load_or_create(
+            TEST_MNEMONIC,
+            BchNetwork::Chipnet,
+            "bch_sweep_p0_09_test",
+            storage,
+            clock,
+        )
+        .await
+        .unwrap();
+
+        let wif_sk = bitcoin::secp256k1::SecretKey::from_slice(&[0x77u8; 32]).unwrap();
+        let wif = bitcoin::PrivateKey::new(wif_sk, bitcoin::Network::Testnet).to_wif();
+        let decoded_wif = decode_wif(&wif, BchNetwork::Chipnet).unwrap();
+
+        // 1. 100 small economical UTXOs (150 sats each -> net < dust) followed by UTXO #101 holding
+        //    10,000,000 sats: descending sort MUST prioritize #101 and sweep cleanly!
+        let mock_big_last = MockFulcrum::new();
+        let mut rows = Vec::new();
+        for i in 1..=100u32 {
+            rows.push(json!({
+                "tx_hash": format!("{i:064x}"),
+                "tx_pos": 0,
+                "value": 150,
+                "height": 879_900
+            }));
+        }
+        rows.push(json!({
+            "tx_hash": format!("{:064x}", 999u32),
+            "tx_pos": 0,
+            "value": 10_000_000,
+            "height": 879_900
+        }));
+        mock_big_last
+            .unspents
+            .lock()
+            .unwrap()
+            .insert(decoded_wif.scripthash.clone(), rows);
+        let swept = engine.sweep_wif(&mock_big_last, &wif, Some(1)).await.unwrap();
+        assert!(swept.amount_sats > 9_900_000);
+        assert_eq!(
+            swept.sweep_remainder.as_ref().map(|r| r.remaining_clean_utxos),
+            Some(1)
+        );
+
+        // 2. 101 tiny economical UTXOs (150 sats each -> selected 100 net < dust, while #101 remains):
+        //    execute_sweep_tx MUST fail closed with InvalidTx (NEVER DustOutput!).
+        let mock_101_tiny = MockFulcrum::new();
+        let tiny_rows: Vec<Value> = (1..=101u32)
+            .map(|i| {
+                json!({
+                    "tx_hash": format!("{i:064x}"),
+                    "tx_pos": 0,
+                    "value": 150,
+                    "height": 879_900
+                })
+            })
+            .collect();
+        mock_101_tiny
+            .unspents
+            .lock()
+            .unwrap()
+            .insert(decoded_wif.scripthash.clone(), tiny_rows);
+        let err_101 = engine.sweep_wif(&mock_101_tiny, &wif, Some(1)).await;
+        assert!(
+            matches!(err_101, Err(BchError::InvalidTx(_))),
+            "remaining_clean_utxos > 0 must block DustOutput, got: {err_101:?}"
+        );
+
+        // 3. 50 x 5,000-sat UTXOs at elevated 50 sat/B (`state.fee_rate_sat_per_byte == 50`):
+        //    MUST fail closed with InvalidTx (NEVER InsufficientFunds { available: 0 } or DustOutput!).
+        engine.state.fee_rate_sat_per_byte = MAX_SAFE_FEE_PER_BYTE;
+        let mock_high_fee = MockFulcrum::new();
+        let med_rows: Vec<Value> = (1..=50u32)
+            .map(|i| {
+                json!({
+                    "tx_hash": format!("{i:064x}"),
+                    "tx_pos": 0,
+                    "value": 5_000,
+                    "height": 879_900
+                })
+            })
+            .collect();
+        mock_high_fee
+            .unspents
+            .lock()
+            .unwrap()
+            .insert(decoded_wif.scripthash.clone(), med_rows);
+        let high_fee_err = engine.sweep_wif(&mock_high_fee, &wif, None).await;
+        assert!(
+            matches!(high_fee_err, Err(BchError::InvalidTx(_))),
+            "elevated fee rate skipping spendable UTXOs must fail closed with InvalidTx, got: {high_fee_err:?}"
+        );
+        engine.state.fee_rate_sat_per_byte = DEFAULT_MIN_FEE_PER_BYTE;
+
+        // 4. Only 100-sat sub-fee UTXOs at 1 sat/B MUST return DustOutput (not InsufficientFunds { available: 0 }).
+        let mock_sub_fee = MockFulcrum::new();
+        mock_sub_fee.unspents.lock().unwrap().insert(
+            decoded_wif.scripthash.clone(),
+            vec![json!({
+                "tx_hash": "b1".repeat(32),
+                "tx_pos": 0,
+                "value": 100,
+                "height": 879_900
+            })],
+        );
+        let sub_fee_err = engine.sweep_wif(&mock_sub_fee, &wif, Some(1)).await;
+        assert!(
+            matches!(
+                sub_fee_err,
+                Err(BchError::DustOutput {
+                    amount: 100,
+                    dust_floor: BCH_DUST_FLOOR_SATS
+                })
+            ),
+            "sub-fee UTXOs at 1 sat/B must return DustOutput, got: {sub_fee_err:?}"
+        );
+
+        // 5. Fulcrum >= 1.5 fail-closed coinbase check: confirmed UTXO with < 100 confirmations
+        //    whose raw tx lookup fails MUST abort with InvalidTx rather than sweeping or tombstoning.
+        let mock_unverified_cb = MockFulcrum::new();
+        mock_unverified_cb.unspents.lock().unwrap().insert(
+            decoded_wif.scripthash.clone(),
+            vec![json!({
+                "tx_hash": "c9".repeat(32),
+                "tx_pos": 0,
+                "value": 50_000,
+                "height": 879_950
+            })],
+        );
+        let cb_err = engine.sweep_wif(&mock_unverified_cb, &wif, Some(1)).await;
+        assert!(
+            matches!(cb_err, Err(BchError::InvalidTx(ref m)) if m.contains("coinbase maturity")),
+            "Fulcrum >= 1.5 must fail closed when raw tx unavailable for <100-conf UTXO, got: {cb_err:?}"
+        );
+
+        // 6. External mnemonic sweep sorts descending across External + Change chains.
+        let ext_phrase = "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title";
+        let ext_seed = mnemonic_to_seed(ext_phrase).unwrap();
+        let ext_deriver = BchAccountDeriver::from_seed(
+            &ext_seed,
+            BchNetwork::Chipnet,
+            BchDerivationScheme::StandardBip44Coin145,
+        )
+        .unwrap();
+        let ext0 = ext_deriver.derive_address(BchChain::External, 0).unwrap();
+        let chg0 = ext_deriver.derive_address(BchChain::Change, 0).unwrap();
+        let mock_ext = MockFulcrum::new();
+        let small_ext_rows: Vec<Value> = (1..=100u32)
+            .map(|i| {
+                json!({
+                    "tx_hash": format!("{i:064x}"),
+                    "tx_pos": 0,
+                    "value": 150,
+                    "height": 879_900
+                })
+            })
+            .collect();
+        mock_ext
+            .unspents
+            .lock()
+            .unwrap()
+            .insert(ext0.scripthash.clone(), small_ext_rows);
+        mock_ext.unspents.lock().unwrap().insert(
+            chg0.scripthash.clone(),
+            vec![json!({
+                "tx_hash": "f7".repeat(32),
+                "tx_pos": 0,
+                "value": 5_000_000,
+                "height": 879_900
+            })],
+        );
+        let ext_swept = engine
+            .sweep_external_mnemonic(&mock_ext, ext_phrase, BchDerivationScheme::StandardBip44Coin145, Some(1))
+            .await
+            .unwrap();
+        assert!(ext_swept.amount_sats > 4_900_000);
+        assert_eq!(
+            ext_swept.sweep_remainder.as_ref().map(|r| r.remaining_clean_utxos),
+            Some(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn ecdsa_sends_and_sweeps_succeed_at_max_safe_fee_rate_50_sat_per_byte() {
+        let storage = Arc::new(MemStorage(Mutex::new(HashMap::new())));
+        let clock = Arc::new(FixedClock(1_750_000_000));
+        let mut engine = BchWalletEngine::load_or_create(
+            TEST_MNEMONIC,
+            BchNetwork::Chipnet,
+            "bch_max_fee_rate_50_test",
+            storage,
+            clock,
+        )
+        .await
+        .unwrap();
+
+        let recv0 = engine.current_receive_address().unwrap();
+        let mock = MockFulcrum::new();
+        mock.unspents.lock().unwrap().insert(
+            recv0.scripthash.clone(),
+            vec![json!({
+                "tx_hash": "a5".repeat(32),
+                "tx_pos": 0,
+                "value": 500_000,
+                "height": 879_900
+            })],
+        );
+        engine.sync(&mock).await.unwrap();
+
+        // 1. Standard ECDSA send with change at MAX_SAFE_FEE_PER_BYTE (50 sat/B).
+        let sent = engine
+            .send(&mock, &recv0.cashaddr, 50_000, None, None, Some(MAX_SAFE_FEE_PER_BYTE))
+            .await
+            .expect("ECDSA send at 50 sat/B must not trigger FeeCeilingExceeded");
+        assert!(sent.size_bytes <= 226);
+
+        // 2. ECDSA send with absorbed sub-dust change at 49 sat/B.
+        let absorbed_mock = MockFulcrum::new();
+        let storage2 = Arc::new(MemStorage(Mutex::new(HashMap::new())));
+        let mut engine2 = BchWalletEngine::load_or_create(
+            TEST_MNEMONIC,
+            BchNetwork::Chipnet,
+            "bch_max_fee_absorbed_test",
+            storage2,
+            Arc::new(FixedClock(1_750_000_000)),
+        )
+        .await
+        .unwrap();
+        // 1-in 1-out estimate = 192 B -> at 49 sat/B min fee = 9_408, ceiling at 50 sat/B = 9_600.
+        // Funding 29_550 - 20_000 target = 9_550 absorbed fee (<= 9_600 ceiling, < 546 change if 2-out).
+        absorbed_mock.unspents.lock().unwrap().insert(
+            recv0.scripthash.clone(),
+            vec![json!({
+                "tx_hash": "a6".repeat(32),
+                "tx_pos": 0,
+                "value": 29_550,
+                "height": 879_900
+            })],
+        );
+        engine2.sync(&absorbed_mock).await.unwrap();
+        let absorbed = engine2
+            .send(&absorbed_mock, &recv0.cashaddr, 20_000, None, None, Some(49))
+            .await
+            .expect("ECDSA send with absorbed sub-dust change at 49 sat/B must pass fee ceiling");
+        assert_eq!(absorbed.change_sats, 0);
+        assert_eq!(absorbed.fee_sats, 9_550);
+
+        // 3. Compressed and uncompressed WIF sweeps at MAX_SAFE_FEE_PER_BYTE (50 sat/B) across 20 keys.
+        for i in 1..=20u8 {
+            let sk = bitcoin::secp256k1::SecretKey::from_slice(&[i; 32]).unwrap();
+            let comp_wif = bitcoin::PrivateKey::new(sk, bitcoin::Network::Testnet).to_wif();
+            let dec_comp = decode_wif(&comp_wif, BchNetwork::Chipnet).unwrap();
+            let sw_mock = MockFulcrum::new();
+            sw_mock.unspents.lock().unwrap().insert(
+                dec_comp.scripthash.clone(),
+                vec![json!({
+                    "tx_hash": format!("{i:064x}"),
+                    "tx_pos": 0,
+                    "value": 100_000,
+                    "height": 879_900
+                })],
+            );
+            let res_comp = engine
+                .sweep_wif(&sw_mock, &comp_wif, Some(MAX_SAFE_FEE_PER_BYTE))
+                .await
+                .expect("compressed ECDSA WIF sweep at 50 sat/B must pass fee ceiling");
+            assert!(res_comp.size_bytes <= 192);
+
+            let uncomp_wif =
+                bitcoin::PrivateKey::new_uncompressed(sk, bitcoin::Network::Testnet).to_wif();
+            let dec_uncomp = decode_wif(&uncomp_wif, BchNetwork::Chipnet).unwrap();
+            let sw_uncomp = MockFulcrum::new();
+            sw_uncomp.unspents.lock().unwrap().insert(
+                dec_uncomp.scripthash.clone(),
+                vec![json!({
+                    "tx_hash": format!("{:064x}", 100u32 + u32::from(i)),
+                    "tx_pos": 0,
+                    "value": 100_000,
+                    "height": 879_900
+                })],
+            );
+            let res_uncomp = engine
+                .sweep_wif(&sw_uncomp, &uncomp_wif, Some(MAX_SAFE_FEE_PER_BYTE))
+                .await
+                .expect("uncompressed ECDSA WIF sweep at 50 sat/B must pass fee ceiling");
+            assert!(res_uncomp.size_bytes <= 224);
+        }
     }
 }

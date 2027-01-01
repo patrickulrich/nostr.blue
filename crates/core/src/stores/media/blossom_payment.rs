@@ -7,7 +7,7 @@
 //! modal once the user pays), then transparently retries with the proof.
 //! This keeps every existing upload/download call site unchanged.
 
-use std::collections::HashMap;
+use std::collections::{HashSet, VecDeque};
 
 use dioxus::prelude::*;
 use nostr_blossom::client::{BlossomPaymentProof, BlossomPaymentRequest};
@@ -132,43 +132,116 @@ pub fn proof_key(
     }
 }
 
-/// The active payment challenge, rendered by the app-shell modal. The
-/// pending upload/download task set this and waits on the proof map.
+/// The active payment challenge (head of [`PROMPT_QUEUE`]), rendered by the
+/// app-shell modal. Pending upload/download/mirror/list tasks enqueue prompts
+/// in FIFO order and await their per-request `oneshot` channel.
 pub static BLOSSOM_PAYMENT_PROMPT: GlobalSignal<Option<PaymentPrompt>> = Signal::global(|| None);
-/// Proofs submitted after successful payment, keyed by (server, sha256).
-static BLOSSOM_PAYMENT_PROOFS: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<String, BlossomPaymentProof>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
-/// Active `wait_for_proof` waiters per `(server, sha256)` key so `submit_proof`
-/// can immediately reclaim a bearer Cashu proof if the waiter already timed out
-/// or unmounted.
-static ACTIVE_WAITERS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, usize>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
-/// Guards against a malicious server looping pay→402→prompt: at most one
-/// prompt per (server, blob) per app session (a per-session prompt ledger).
-static ANSWERED_PROMPTS: GlobalSignal<std::collections::HashSet<String>> =
-    Signal::global(std::collections::HashSet::new);
 
-struct WaiterGuard(String);
+struct PendingPromptEntry {
+    key: String,
+    prompt: PaymentPrompt,
+    waiters: Vec<tokio::sync::oneshot::Sender<Option<BlossomPaymentProof>>>,
+    /// Stashed receiver created at `prompt_for_payment` time and claimed by
+    /// `wait_for_proof` so existing two-step callers receive a dedicated
+    /// per-request `oneshot` channel without race windows.
+    pending_rx: Option<tokio::sync::oneshot::Receiver<Option<BlossomPaymentProof>>>,
+}
 
-impl WaiterGuard {
-    fn enter(key: String) -> Self {
-        let mut map = ACTIVE_WAITERS.lock().unwrap_or_else(|e| e.into_inner());
-        *map.entry(key.clone()).or_insert(0) += 1;
-        Self(key)
+#[derive(Default)]
+struct PromptQueueState {
+    active: Option<PendingPromptEntry>,
+    queued: VecDeque<PendingPromptEntry>,
+    /// Settled non-refundable proofs (e.g. Lightning preimages) keyed by
+    /// `(canonical_origin, sha256)` across all operations so a single blob
+    /// transfer on the same server can NEVER prompt a second time across
+    /// `Media` / `Mirror` / `Upload` tiers (`P1-09`).
+    settled_non_refundable_blobs: HashSet<(String, String)>,
+}
+
+impl PromptQueueState {
+    fn head_prompt(&self) -> Option<PaymentPrompt> {
+        self.active.as_ref().map(|e| e.prompt.clone())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn is_empty(&self) -> bool {
+        self.active.is_none()
+            && self.queued.is_empty()
+            && self.settled_non_refundable_blobs.is_empty()
     }
 }
 
-impl Drop for WaiterGuard {
-    fn drop(&mut self) {
-        let mut map = ACTIVE_WAITERS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(count) = map.get_mut(&self.0) {
-            if *count <= 1 {
-                map.remove(&self.0);
-            } else {
-                *count -= 1;
-            }
-        }
+static PROMPT_QUEUE: std::sync::LazyLock<std::sync::Mutex<PromptQueueState>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(PromptQueueState::default()));
+
+/// Guards against a malicious server looping pay→402→prompt: at most one
+/// prompt per `(server, sha256, operation, cursor)` per app session.
+static ANSWERED_PROMPTS: GlobalSignal<HashSet<String>> = Signal::global(HashSet::new);
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+static TEST_CASHU_RECLAIMED_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn test_cashu_reclaimed_count() -> usize {
+    TEST_CASHU_RECLAIMED_COUNT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn reset_test_cashu_reclaimed_count() {
+    TEST_CASHU_RECLAIMED_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn blob_scope_key(server: &str, sha256: &str) -> (String, String) {
+    (
+        server.trim().trim_end_matches('/').to_ascii_lowercase(),
+        sha256.trim().to_ascii_lowercase(),
+    )
+}
+
+fn sync_prompt_signal(head: Option<PaymentPrompt>) {
+    if dioxus::core::Runtime::try_current().is_some() {
+        *BLOSSOM_PAYMENT_PROMPT.write() = head;
+    }
+}
+
+/// Returns `true` ONLY for bearer Cashu proofs that can be safely reclaimed if
+/// the server rejects or fails the paid request; returns `false` for settled
+/// non-refundable payments such as Lightning preimages (`P1-09`).
+pub fn is_refundable_proof(proof: &BlossomPaymentProof) -> bool {
+    proof.method.eq_ignore_ascii_case("cashu") && proof.proof.starts_with("cashuB")
+}
+
+/// Whether a non-refundable proof (e.g. Lightning) was already settled for this
+/// `(server, sha256)` blob and has not yet completed a 2xx transfer.
+pub fn has_settled_non_refundable_payment(server: &str, sha256: &str) -> bool {
+    let key = blob_scope_key(server, sha256);
+    PROMPT_QUEUE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .settled_non_refundable_blobs
+        .contains(&key)
+}
+
+/// Currently active (head) payment prompt in the FIFO coordinator (runtime-free).
+pub fn active_prompt_snapshot() -> Option<PaymentPrompt> {
+    PROMPT_QUEUE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .head_prompt()
+}
+
+fn spawn_cashu_reclaim(proof: BlossomPaymentProof) {
+    if !is_refundable_proof(&proof) {
+        return;
+    }
+    if dioxus::core::Runtime::try_current().is_some() {
+        crate::platform::spawn::spawn_forever_catch_unwind("blossom_cashu_reclaim", async move {
+            reclaim_unspent_cashu_proof(&proof).await;
+        });
+    } else {
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        TEST_CASHU_RECLAIMED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -177,32 +250,78 @@ impl Drop for WaiterGuard {
 /// the token (`TokenAlreadySpent` is ignored harmlessly).
 #[cfg(feature = "cashu")]
 pub async fn reclaim_unspent_cashu_proof(proof: &BlossomPaymentProof) {
-    if !proof.method.eq_ignore_ascii_case("cashu") || !proof.proof.starts_with("cashuB") {
+    if !is_refundable_proof(proof) {
         return;
     }
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    TEST_CASHU_RECLAIMED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     crate::lifecycle::reclaim_cashu_proof(proof.clone()).await;
 }
 
 /// No-op stub when the `cashu` feature is disabled (e.g. `playstore` builds).
 #[cfg(not(feature = "cashu"))]
-pub async fn reclaim_unspent_cashu_proof(_proof: &BlossomPaymentProof) {}
+pub async fn reclaim_unspent_cashu_proof(proof: &BlossomPaymentProof) {
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    if is_refundable_proof(proof) {
+        TEST_CASHU_RECLAIMED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    let _ = proof;
+}
 
-/// Publish a payment prompt (unless this challenge was already answered and
-/// the server is asking again — that is a pay-loop, surface as failure).
+/// Enqueue a payment prompt into the FIFO queue (unless this challenge was
+/// already answered or a non-refundable Lightning payment already settled for
+/// `(server, sha256)` — refusing pay-loops and cross-tier double-pay).
+///
+/// Concurrent 402 challenges from multiple servers are queued in FIFO order
+/// without overwriting the currently displayed [`BLOSSOM_PAYMENT_PROMPT`].
 pub fn prompt_for_payment(prompt: PaymentPrompt) -> bool {
     let key = prompt.key();
-    if ANSWERED_PROMPTS.read().contains(&key) {
+    if dioxus::core::Runtime::try_current().is_some() && ANSWERED_PROMPTS.peek().contains(&key) {
         log::warn!("Blossom server {key} re-requesting payment after proof; refusing");
         return false;
     }
-    *BLOSSOM_PAYMENT_PROMPT.write() = Some(prompt);
+    let bkey = blob_scope_key(&prompt.server, &prompt.sha256);
+    let new_head = {
+        let mut state = PROMPT_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if state.settled_non_refundable_blobs.contains(&bkey) {
+            log::warn!(
+                "Refusing second payment prompt for {}|{} after settled non-refundable payment",
+                prompt.server,
+                prompt.sha256
+            );
+            return false;
+        }
+        // Coalesce duplicate enqueues of the exact same prompt key without duplicating queue slots.
+        if state.active.as_ref().is_some_and(|e| e.key == key)
+            || state.queued.iter().any(|e| e.key == key)
+        {
+            return true;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let entry = PendingPromptEntry {
+            key,
+            prompt: prompt.clone(),
+            waiters: vec![tx],
+            pending_rx: Some(rx),
+        };
+        if state.active.is_none() {
+            state.active = Some(entry);
+            Some(state.head_prompt())
+        } else {
+            state.queued.push_back(entry);
+            None
+        }
+    };
+    if let Some(head) = new_head {
+        sync_prompt_signal(head);
+    }
     true
 }
 
-/// Called by the payment modal after a successful payment. Wakes the
-/// pending task, which retries with the proof attached. If the waiter already
-/// timed out or unmounted, immediately spawns Cashu reclaim so bearer ecash
-/// is never stranded.
+/// Called by the payment modal after a successful payment. Resolves ONLY the
+/// matching prompt's `oneshot` waiter and promotes the next FIFO-queued prompt
+/// to [`BLOSSOM_PAYMENT_PROMPT`]. If the waiter already exited/timed out,
+/// immediately reclaims any bearer Cashu proof so ecash is never stranded.
 pub fn submit_proof(
     server: &str,
     sha256: &str,
@@ -211,31 +330,68 @@ pub fn submit_proof(
     proof: BlossomPaymentProof,
 ) {
     let key = proof_key(server, sha256, operation, cursor);
-    *BLOSSOM_PAYMENT_PROMPT.write() = None;
-    let has_waiter = ACTIVE_WAITERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-        .copied()
-        .unwrap_or(0)
-        > 0;
-    if !has_waiter {
-        log::warn!("Blossom payment proof submitted after waiter exited ({key}); attempting Cashu reclaim");
-        crate::platform::spawn::spawn_forever_catch_unwind("blossom_cashu_reclaim", async move {
-            reclaim_unspent_cashu_proof(&proof).await;
-        });
-        return;
+    let bkey = blob_scope_key(server, sha256);
+    let non_refundable = !is_refundable_proof(&proof);
+
+    let (removed_entry, next_head) = {
+        let mut state = PROMPT_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if non_refundable {
+            state.settled_non_refundable_blobs.insert(bkey);
+        }
+        if state.active.as_ref().is_some_and(|e| e.key == key) {
+            let entry = state.active.take();
+            state.active = state.queued.pop_front();
+            (entry, Some(state.head_prompt()))
+        } else if let Some(pos) = state.queued.iter().position(|e| e.key == key) {
+            (state.queued.remove(pos), None)
+        } else {
+            (None, None)
+        }
+    };
+
+    if let Some(head) = next_head {
+        sync_prompt_signal(head);
     }
-    ANSWERED_PROMPTS.write().insert(key.clone());
-    BLOSSOM_PAYMENT_PROOFS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, proof);
+
+    let Some(entry) = removed_entry else {
+        log::warn!(
+            "Blossom payment proof submitted after waiter exited ({key}); attempting Cashu reclaim"
+        );
+        spawn_cashu_reclaim(proof);
+        return;
+    };
+
+    // Deliver the single-use proof to the first live waiter. If every waiter
+    // already closed (dropped/timed out), reclaim bearer Cashu immediately.
+    let mut undelivered = Some(proof);
+    let mut delivered = false;
+    for tx in entry.waiters {
+        if let Some(p) = undelivered.take() {
+            match tx.send(Some(p)) {
+                Ok(()) => delivered = true,
+                Err(Some(returned)) => undelivered = Some(returned),
+                Err(None) => {}
+            }
+        } else {
+            let _ = tx.send(None);
+        }
+    }
+
+    if delivered {
+        if dioxus::core::Runtime::try_current().is_some() {
+            ANSWERED_PROMPTS.write().insert(key);
+        }
+    } else if let Some(stranded) = undelivered {
+        log::warn!(
+            "Blossom payment waiter closed before receiving proof ({key}); attempting Cashu reclaim"
+        );
+        spawn_cashu_reclaim(stranded);
+    }
 }
 
-/// Clear a completed paid operation from `ANSWERED_PROMPTS` once the server
-/// accepts the proof with a 2xx response so subsequent legitimate operations
-/// on the same `(server, sha256, operation)` are not permanently blocked.
+/// Clear a completed paid operation from `ANSWERED_PROMPTS` and the
+/// non-refundable settlement guard once the server accepts the proof with a
+/// 2xx response so subsequent legitimate operations on the same blob work.
 pub fn clear_answered_prompt(
     server: &str,
     sha256: &str,
@@ -243,25 +399,58 @@ pub fn clear_answered_prompt(
     cursor: Option<&str>,
 ) {
     let key = proof_key(server, sha256, operation, cursor);
+    let bkey = blob_scope_key(server, sha256);
+    PROMPT_QUEUE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .settled_non_refundable_blobs
+        .remove(&bkey);
     if dioxus::core::Runtime::try_current().is_some() {
         ANSWERED_PROMPTS.write().remove(&key);
     }
 }
 
-/// Dismiss the modal without paying.
+/// Dismiss ONLY the currently displayed head prompt without paying, and
+/// promote the next queued prompt (if any) instead of cancelling competing
+/// requests.
 pub fn dismiss_prompt() {
-    *BLOSSOM_PAYMENT_PROMPT.write() = None;
+    let (dismissed, next_head) = {
+        let mut state = PROMPT_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let dismissed = state.active.take();
+        state.active = state.queued.pop_front();
+        (dismissed, state.head_prompt())
+    };
+    if let Some(entry) = dismissed {
+        for tx in entry.waiters {
+            let _ = tx.send(None);
+        }
+    }
+    sync_prompt_signal(next_head);
 }
 
-/// Clear all in-memory Blossom BUD-07 payment prompts, proofs, and session
-/// answer records on logout so bearer payment proofs never leak across accounts.
+/// Clear all in-memory Blossom BUD-07 payment prompts, queued waiters,
+/// settled-payment guards, and session answer records on logout so bearer
+/// payment proofs never leak across accounts.
 pub fn reset() {
-    *BLOSSOM_PAYMENT_PROMPT.write() = None;
-    BLOSSOM_PAYMENT_PROOFS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
-    ANSWERED_PROMPTS.write().clear();
+    let drained_waiters: Vec<tokio::sync::oneshot::Sender<Option<BlossomPaymentProof>>> = {
+        let mut state = PROMPT_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waiters = Vec::new();
+        if let Some(entry) = state.active.take() {
+            waiters.extend(entry.waiters);
+        }
+        for entry in state.queued.drain(..) {
+            waiters.extend(entry.waiters);
+        }
+        state.settled_non_refundable_blobs.clear();
+        waiters
+    };
+    for tx in drained_waiters {
+        let _ = tx.send(None);
+    }
+    sync_prompt_signal(None);
+    if dioxus::core::Runtime::try_current().is_some() {
+        ANSWERED_PROMPTS.write().clear();
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -269,24 +458,20 @@ pub mod account_reset_test_hooks {
     use super::*;
 
     pub fn seed() {
-        *BLOSSOM_PAYMENT_PROMPT.write() = Some(PaymentPrompt {
+        let prompt = PaymentPrompt {
             server: "https://blossom.example".to_string(),
             sha256: "aa".repeat(32),
             requests: Vec::new(),
             reason: None,
             operation: PaymentOperation::Upload,
             cursor: None,
-        });
-        BLOSSOM_PAYMENT_PROOFS
+        };
+        let _ = prompt_for_payment(prompt);
+        PROMPT_QUEUE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(
-            "https://blossom.example|seed".to_string(),
-            BlossomPaymentProof {
-                method: "lightning".to_string(),
-                proof: "00".repeat(32),
-            },
-        );
+            .settled_non_refundable_blobs
+            .insert(blob_scope_key("https://blossom.example", &"aa".repeat(32)));
         ANSWERED_PROMPTS
             .write()
             .insert("https://blossom.example|seed".to_string());
@@ -294,7 +479,7 @@ pub mod account_reset_test_hooks {
 
     pub fn is_cleared() -> bool {
         BLOSSOM_PAYMENT_PROMPT.peek().is_none()
-            && BLOSSOM_PAYMENT_PROOFS
+            && PROMPT_QUEUE
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .is_empty()
@@ -302,46 +487,129 @@ pub mod account_reset_test_hooks {
     }
 }
 
-/// Wait (poll) for a proof to appear, up to [`PAYMENT_WAIT_SECS`]. Used by
-/// upload/download tasks that have surfaced a prompt; returns the proof or
-/// None on timeout/dismissal.
+fn take_or_attach_waiter(
+    key: &str,
+) -> Option<tokio::sync::oneshot::Receiver<Option<BlossomPaymentProof>>> {
+    let mut state = PROMPT_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = if state.active.as_ref().is_some_and(|e| e.key == key) {
+        state.active.as_mut()
+    } else {
+        state.queued.iter_mut().find(|e| e.key == key)
+    }?;
+    if let Some(rx) = entry.pending_rx.take() {
+        return Some(rx);
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    entry.waiters.push(tx);
+    Some(rx)
+}
+
+fn prune_entry_without_waiters(
+    state: &mut PromptQueueState,
+    key: &str,
+) -> Option<Option<PaymentPrompt>> {
+    if let Some(active) = state.active.as_mut()
+        && active.key == key
+    {
+        active.waiters.retain(|tx| !tx.is_closed());
+        if active.waiters.is_empty() && active.pending_rx.is_none() {
+            state.active = state.queued.pop_front();
+            return Some(state.head_prompt());
+        }
+        return None;
+    }
+    for entry in &mut state.queued {
+        if entry.key == key {
+            entry.waiters.retain(|tx| !tx.is_closed());
+        }
+    }
+    state
+        .queued
+        .retain(|e| !e.waiters.is_empty() || e.pending_rx.is_some());
+    None
+}
+
+struct PromptWaiterCleanup {
+    key: String,
+    rx: Option<tokio::sync::oneshot::Receiver<Option<BlossomPaymentProof>>>,
+    completed: bool,
+}
+
+impl Drop for PromptWaiterCleanup {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        // Reclaim any bearer Cashu proof that raced right as this waiter was
+        // dropped, cancelled, or timed out.
+        if let Some(mut rx) = self.rx.take()
+            && let Ok(Some(late_proof)) = rx.try_recv()
+        {
+            spawn_cashu_reclaim(late_proof);
+        }
+        let next_head = {
+            let mut state = PROMPT_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            prune_entry_without_waiters(&mut state, &self.key)
+        };
+        if let Some(head) = next_head {
+            sync_prompt_signal(head);
+        }
+    }
+}
+
+/// Wait on the prompt's per-request `oneshot` channel up to [`PAYMENT_WAIT_SECS`].
+/// Returns the proof on payment, or `None` on dismissal, reset, or timeout.
+/// Automatically reclaims bearer Cashu proofs and promotes the next queued
+/// prompt if this future is dropped or times out.
 pub async fn wait_for_proof(
     server: &str,
     sha256: &str,
     operation: PaymentOperation,
     cursor: Option<&str>,
 ) -> Option<BlossomPaymentProof> {
+    wait_for_proof_with_timeout(
+        server,
+        sha256,
+        operation,
+        cursor,
+        std::time::Duration::from_secs(PAYMENT_WAIT_SECS),
+    )
+    .await
+}
+
+async fn wait_for_proof_with_timeout(
+    server: &str,
+    sha256: &str,
+    operation: PaymentOperation,
+    cursor: Option<&str>,
+    timeout: std::time::Duration,
+) -> Option<BlossomPaymentProof> {
     let key = proof_key(server, sha256, operation, cursor);
-    let _waiter_guard = WaiterGuard::enter(key.clone());
-    let deadline = crate::platform::timestamp::now_secs() + PAYMENT_WAIT_SECS;
-    loop {
-        if let Some(proof) = BLOSSOM_PAYMENT_PROOFS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&key)
-        {
-            return Some(proof);
+    let rx = take_or_attach_waiter(&key)?;
+    let mut cleanup = PromptWaiterCleanup {
+        key,
+        rx: Some(rx),
+        completed: false,
+    };
+    {
+        use futures::FutureExt;
+        let rx_ref = cleanup.rx.as_mut().expect("oneshot receiver present");
+        let wait = rx_ref.fuse();
+        let timer = crate::platform::timer::sleep(timeout).fuse();
+        futures::pin_mut!(wait, timer);
+        futures::select! {
+            res = wait => match res {
+                Ok(proof_opt) => {
+                    cleanup.completed = true;
+                    proof_opt
+                }
+                Err(_) => {
+                    cleanup.completed = true;
+                    None
+                }
+            },
+            _ = timer => None,
         }
-        if crate::platform::timestamp::now_secs() >= deadline
-            || BLOSSOM_PAYMENT_PROMPT.read().is_none()
-        {
-            // Check one last time if a proof arrived right as the prompt closed;
-            // if so, spawn reclaim so a late Cashu payment isn't silently lost.
-            if let Some(late_proof) = BLOSSOM_PAYMENT_PROOFS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&key)
-            {
-                crate::platform::spawn::spawn_forever_catch_unwind(
-                    "blossom_late_cashu_reclaim",
-                    async move {
-                        reclaim_unspent_cashu_proof(&late_proof).await;
-                    },
-                );
-            }
-            return None;
-        }
-        crate::platform::timer::sleep_ms(400).await;
     }
 }
 
@@ -410,101 +678,11 @@ pub struct CashuDetails {
     pub nut10: Option<nostrblue_protocol::nips::cashu_req::CashuNut10SecretRequest>,
 }
 
-#[cfg(feature = "cashu")]
-fn is_valid_nut10_p2pk_pubkey(hex_str: &str) -> bool {
-    use std::str::FromStr;
-
-    match hex_str.len() {
-        64 => {
-            hex_str.bytes().all(|b| b.is_ascii_hexdigit())
-                && bitcoin::secp256k1::XOnlyPublicKey::from_str(hex_str).is_ok()
-        }
-        66 => {
-            (hex_str.starts_with("02") || hex_str.starts_with("03"))
-                && hex_str.bytes().all(|b| b.is_ascii_hexdigit())
-                && bitcoin::secp256k1::PublicKey::from_str(hex_str).is_ok()
-        }
-        _ => false,
-    }
-}
-
-#[cfg(feature = "cashu")]
-fn validate_nut10_condition(
-    cond: &nostrblue_protocol::nips::cashu_req::CashuNut10SecretRequest,
-) -> Result<(), String> {
-    if !cond.kind.eq_ignore_ascii_case("P2PK") {
-        return Err(format!(
-            "Unsupported NUT-10 locking condition '{}' in Cashu payment request",
-            cond.kind
-        ));
-    }
-    if !is_valid_nut10_p2pk_pubkey(&cond.data) {
-        return Err(
-            "Invalid NUT-10 P2PK public key in Cashu payment request".to_string(),
-        );
-    }
-    if let Some(ref tags) = cond.tags {
-        for tag in tags {
-            let Some(key) = tag.first().map(String::as_str) else {
-                return Err(
-                    "Malformed empty tag in NUT-10 P2PK locking condition".to_string(),
-                );
-            };
-            match key {
-                "pubkeys" | "refund" => {
-                    if tag.len() < 2
-                        || !tag[1..].iter().all(|pk| is_valid_nut10_p2pk_pubkey(pk))
-                    {
-                        return Err(format!(
-                            "Invalid NUT-10 P2PK '{key}' tag in Cashu payment request"
-                        ));
-                    }
-                }
-                "locktime" => {
-                    if tag.len() != 2
-                        || tag[1].parse::<u64>().ok().is_none_or(|ts| ts == 0)
-                    {
-                        return Err(
-                            "Invalid NUT-10 P2PK 'locktime' tag in Cashu payment request"
-                                .to_string(),
-                        );
-                    }
-                }
-                "n_sigs" | "n_sigs_refund" => {
-                    if tag.len() != 2
-                        || tag[1].parse::<u64>().ok().is_none_or(|n| n == 0)
-                    {
-                        return Err(format!(
-                            "Invalid NUT-10 P2PK '{key}' tag in Cashu payment request"
-                        ));
-                    }
-                }
-                "sigflag" => {
-                    if tag.len() != 2
-                        || !matches!(tag[1].as_str(), "SIG_INPUTS" | "SIG_ALL")
-                    {
-                        return Err(
-                            "Invalid NUT-10 P2PK 'sigflag' tag in Cashu payment request"
-                                .to_string(),
-                        );
-                    }
-                }
-                other => {
-                    return Err(format!(
-                        "Unsupported NUT-10 P2PK tag '{other}' in Cashu payment request"
-                    ));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Decode a NUT-24 cashu payment request (`creqA…` CBOR+base64 or NUT-26
 /// `creqb1…` bech32m TLV — both formats are NUT-24 MUSTs) via our pure-Rust
 /// `nostrblue_protocol::nips::cashu_req` decoder.
-/// Only sat-denominated requests with an amount and a mint list are
-/// payable by this client.
+/// Only sat-denominated requests with an explicit unit, positive amount, and a
+/// mint list are payable by this client.
 #[cfg(feature = "cashu")]
 pub fn decode_cashu_request(request: &str) -> Result<CashuDetails, String> {
     use nostrblue_protocol::nips::cashu_req::CashuPaymentRequest;
@@ -513,10 +691,22 @@ pub fn decode_cashu_request(request: &str) -> Result<CashuDetails, String> {
     let normalized = strip_optional_header_quotes(request);
     let parsed = CashuPaymentRequest::from_str(normalized)
         .map_err(|e| format!("Invalid cashu payment request: {e}"))?;
-    let unit = parsed
+    let explicit_unit = parsed
         .unit
-        .unwrap_or_else(|| "sat".to_string())
-        .to_ascii_lowercase();
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_ascii_lowercase);
+    let unit = match explicit_unit {
+        Some(u) => u,
+        None if parsed.amount.is_some() || !parsed.supported_methods.is_empty() => {
+            return Err(
+                "Invalid cashu payment request: currency unit ('u') is required when amount or supported methods are set"
+                    .to_string(),
+            );
+        }
+        None => "sat".to_string(),
+    };
     if unit != "sat" {
         return Err(format!("Cashu payments in '{unit}' are not supported"));
     }
@@ -535,7 +725,7 @@ pub fn decode_cashu_request(request: &str) -> Result<CashuDetails, String> {
         return Err("Cashu request lists no mints".to_string());
     }
     if let Some(ref cond) = parsed.nut10 {
-        validate_nut10_condition(cond)?;
+        nostrblue_protocol::cashu_types::nut10_request_to_spending_conditions(cond)?;
     }
     Ok(CashuDetails {
         amount,
@@ -565,6 +755,10 @@ pub async fn pay_with_cashu(details: &CashuDetails) -> Result<BlossomPaymentProo
     )
     .await
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) static PAYMENT_QUEUE_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 mod tests {
@@ -724,10 +918,74 @@ mod tests {
         // Zero locktime.
         let zero_locktime = make_req(CashuNut10SecretRequest {
             kind: "P2PK".to_string(),
-            data: pk,
+            data: pk.clone(),
             tags: Some(vec![vec!["locktime".to_string(), "0".to_string()]]),
         });
         assert!(decode_cashu_request(&zero_locktime).is_err());
+
+        // Delegated `nut10_request_to_spending_conditions` catches semantic NUT-11 errors:
+        // 1. `refund` tag without `locktime`
+        let refund_no_locktime = make_req(CashuNut10SecretRequest {
+            kind: "P2PK".to_string(),
+            data: pk.clone(),
+            tags: Some(vec![vec!["refund".to_string(), pk.clone()]]),
+        });
+        assert!(decode_cashu_request(&refund_no_locktime).is_err());
+
+        // 2. Duplicate standard tag (`n_sigs`)
+        let dup_nsigs = make_req(CashuNut10SecretRequest {
+            kind: "P2PK".to_string(),
+            data: pk.clone(),
+            tags: Some(vec![
+                vec!["n_sigs".to_string(), "1".to_string()],
+                vec!["n_sigs".to_string(), "1".to_string()],
+            ]),
+        });
+        assert!(decode_cashu_request(&dup_nsigs).is_err());
+
+        // 3. `n_sigs` exceeding unique spend keys
+        let impossible_nsigs = make_req(CashuNut10SecretRequest {
+            kind: "P2PK".to_string(),
+            data: pk,
+            tags: Some(vec![vec!["n_sigs".to_string(), "2".to_string()]]),
+        });
+        assert!(decode_cashu_request(&impossible_nsigs).is_err());
+    }
+
+    #[cfg(feature = "cashu")]
+    #[test]
+    fn rejects_cashu_request_missing_unit_when_amount_or_sm_set() {
+        use nostrblue_protocol::nips::cashu_req::{CashuPaymentRequest, CashuSupportedMethod};
+
+        let missing_unit_with_amount = CashuPaymentRequest {
+            amount: Some(50),
+            unit: None,
+            mints: vec!["https://mint.example".to_string()],
+            ..Default::default()
+        }
+        .to_creqa_string();
+        let err = decode_cashu_request(&missing_unit_with_amount).unwrap_err();
+        assert!(
+            err.contains("currency unit ('u') is required"),
+            "unexpected error: {err}"
+        );
+
+        let missing_unit_with_sm = CashuPaymentRequest {
+            amount: None,
+            unit: None,
+            mints: vec!["https://mint.example".to_string()],
+            supported_methods: vec![CashuSupportedMethod {
+                method: "bolt11".to_string(),
+                fee: Some(1),
+            }],
+            ..Default::default()
+        }
+        .to_creqa_string();
+        let err_sm = decode_cashu_request(&missing_unit_with_sm).unwrap_err();
+        assert!(
+            err_sm.contains("currency unit ('u') is required"),
+            "unexpected error: {err_sm}"
+        );
     }
 
     #[test]
@@ -802,5 +1060,180 @@ mod tests {
             Some("deadbeef"),
         );
         assert_ne!(list_p1, list_p2);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn fifo_queue_serializes_concurrent_402_prompts_without_cancelling_peer() {
+        let _lock = PAYMENT_QUEUE_TEST_LOCK.lock().await;
+        reset();
+        reset_test_cashu_reclaimed_count();
+
+        let prompt_a = PaymentPrompt {
+            server: "https://server-a.example".to_string(),
+            sha256: "aa".repeat(32),
+            requests: Vec::new(),
+            reason: Some("server A fee".to_string()),
+            operation: PaymentOperation::Upload,
+            cursor: None,
+        };
+        let prompt_b = PaymentPrompt {
+            server: "https://server-b.example".to_string(),
+            sha256: "bb".repeat(32),
+            requests: Vec::new(),
+            reason: Some("server B fee".to_string()),
+            operation: PaymentOperation::Upload,
+            cursor: None,
+        };
+
+        assert!(prompt_for_payment(prompt_a.clone()));
+        assert!(prompt_for_payment(prompt_b.clone()));
+
+        // Server A must remain displayed at the head (Server B queued behind it).
+        assert_eq!(
+            active_prompt_snapshot().as_ref().map(|p| p.server.as_str()),
+            Some("https://server-a.example")
+        );
+
+        let waiter_a = tokio::spawn(async move {
+            wait_for_proof(
+                "https://server-a.example",
+                &"aa".repeat(32),
+                PaymentOperation::Upload,
+                None,
+            )
+            .await
+        });
+        let waiter_b = tokio::spawn(async move {
+            wait_for_proof(
+                "https://server-b.example",
+                &"bb".repeat(32),
+                PaymentOperation::Upload,
+                None,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+
+        // Dismiss Server A -> Server A resolves None, Server B promotes to head!
+        dismiss_prompt();
+        assert_eq!(waiter_a.await.unwrap(), None);
+        assert_eq!(
+            active_prompt_snapshot().as_ref().map(|p| p.server.as_str()),
+            Some("https://server-b.example"),
+            "dismissing Server A must promote Server B instead of cancelling it"
+        );
+
+        // Submit proof for Server B -> Server B receives its proof and queue drains.
+        let proof_b = BlossomPaymentProof {
+            method: "cashu".to_string(),
+            proof: "cashuBtesttoken".to_string(),
+        };
+        submit_proof(
+            "https://server-b.example",
+            &"bb".repeat(32),
+            PaymentOperation::Upload,
+            None,
+            proof_b.clone(),
+        );
+        assert_eq!(waiter_b.await.unwrap(), Some(proof_b));
+        assert!(active_prompt_snapshot().is_none());
+
+        reset();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn dropped_waiter_reclaims_cashu_and_promotes_next_prompt() {
+        let _lock = PAYMENT_QUEUE_TEST_LOCK.lock().await;
+        reset();
+        reset_test_cashu_reclaimed_count();
+
+        let prompt_a = PaymentPrompt {
+            server: "https://drop-a.example".to_string(),
+            sha256: "cc".repeat(32),
+            requests: Vec::new(),
+            reason: None,
+            operation: PaymentOperation::Upload,
+            cursor: None,
+        };
+        let prompt_b = PaymentPrompt {
+            server: "https://drop-b.example".to_string(),
+            sha256: "dd".repeat(32),
+            requests: Vec::new(),
+            reason: None,
+            operation: PaymentOperation::Upload,
+            cursor: None,
+        };
+        assert!(prompt_for_payment(prompt_a));
+        assert!(prompt_for_payment(prompt_b));
+
+        // Waiter A times out quickly -> must advance queue head to Server B.
+        let timed_out = wait_for_proof_with_timeout(
+            "https://drop-a.example",
+            &"cc".repeat(32),
+            PaymentOperation::Upload,
+            None,
+            std::time::Duration::from_millis(20),
+        )
+        .await;
+        assert!(timed_out.is_none());
+        assert_eq!(
+            active_prompt_snapshot().as_ref().map(|p| p.server.as_str()),
+            Some("https://drop-b.example"),
+            "timed-out head waiter must promote next queued prompt"
+        );
+
+        // Late Cashu proof submitted for exited waiter A must be reclaimed immediately.
+        submit_proof(
+            "https://drop-a.example",
+            &"cc".repeat(32),
+            PaymentOperation::Upload,
+            None,
+            BlossomPaymentProof {
+                method: "cashu".to_string(),
+                proof: "cashuBstranded".to_string(),
+            },
+        );
+        assert_eq!(test_cashu_reclaimed_count(), 1);
+
+        // Settled Lightning payment blocks cross-tier re-prompt for same (server, sha256).
+        let waiter_b = tokio::spawn(async move {
+            wait_for_proof(
+                "https://drop-b.example",
+                &"dd".repeat(32),
+                PaymentOperation::Upload,
+                None,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        submit_proof(
+            "https://drop-b.example",
+            &"dd".repeat(32),
+            PaymentOperation::Upload,
+            None,
+            BlossomPaymentProof {
+                method: "lightning".to_string(),
+                proof: "11".repeat(32),
+            },
+        );
+        assert!(waiter_b.await.unwrap().is_some());
+        assert!(has_settled_non_refundable_payment(
+            "https://drop-b.example",
+            &"dd".repeat(32)
+        ));
+        // Trying to prompt again for the same (server, sha256) under a different
+        // PaymentOperation (e.g. Media -> Upload) MUST be refused.
+        assert!(!prompt_for_payment(PaymentPrompt {
+            server: "https://drop-b.example".to_string(),
+            sha256: "dd".repeat(32),
+            requests: Vec::new(),
+            reason: None,
+            operation: PaymentOperation::Media,
+            cursor: None,
+        }));
+
+        reset();
     }
 }

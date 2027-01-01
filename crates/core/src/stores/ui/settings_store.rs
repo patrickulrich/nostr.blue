@@ -281,6 +281,10 @@ fn default_wallet_hub_default_view() -> String {
     "portfolio".to_string()
 }
 
+pub fn default_zap_preset_amounts() -> Vec<u64> {
+    vec![21, 100, 500, 1_000, 5_000]
+}
+
 fn default_enabled_payment_rails() -> Vec<String> {
     use nostrblue_protocol::wallet_keys::rail_ids;
     vec![
@@ -289,6 +293,33 @@ fn default_enabled_payment_rails() -> Vec<String> {
         rail_ids::EXTERNAL_QR.to_string(),
         rail_ids::NIP_A3_PAYTO.to_string(),
     ]
+}
+
+/// Active on-chain Bitcoin L1 wallet mode inside `/wallet?asset=btc&wallet=onchain`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnchainBtcWalletMode {
+    /// Default: BIP-84 Native SegWit v0 (`bc1q…`) derived from the 24-word Funding Key.
+    #[default]
+    FundingKey,
+    /// Switchable: NIP-BC BIP-341 Taproot (`bc1p…`) derived from the Nostr identity pubkey.
+    NipBc,
+}
+
+impl OnchainBtcWalletMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FundingKey => "funding_key",
+            Self::NipBc => "nip_bc",
+        }
+    }
+
+    pub fn from_value(val: &str) -> Self {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "nip_bc" | "nipbc" | "taproot" => Self::NipBc,
+            _ => Self::FundingKey,
+        }
+    }
 }
 
 /// Multi-rail user payment configuration synced encrypted in `UserPrefsBlob` (kind 30078).
@@ -331,6 +362,27 @@ pub struct PaymentPreferences {
     /// Hide zero-balance wallets in `/wallet` Portfolio Overview.
     #[serde(default)]
     pub wallet_hub_hide_empty: bool,
+    /// Customizable quick-zap & modal preset satoshi amounts.
+    #[serde(default = "default_zap_preset_amounts")]
+    pub zap_preset_amounts: Vec<u64>,
+    /// Default zap visibility mode (`public`, `anonymous`, `private`, or `non_zap`).
+    #[serde(default)]
+    pub default_zap_visibility: crate::utils::nips::dip03::ZapVisibility,
+    /// Enable 1-tap quick-zap using the first configured preset amount.
+    #[serde(default)]
+    pub quick_zap_enabled: bool,
+    /// Default on-chain Bitcoin wallet mode (`funding_key` SegWit default vs `nip_bc` Taproot).
+    #[serde(default)]
+    pub onchain_btc_wallet_mode: OnchainBtcWalletMode,
+    /// Optional custom Esplora REST API base URL (supports `.onion` over SOCKS5h).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub esplora_endpoint: Option<String>,
+    /// Opt-in Esplora verification of NIP-BC `kind:8333` on-chain zaps in feeds/notifications.
+    #[serde(default)]
+    pub enable_onchain_zap_verification: bool,
+    /// Explicit user opt-in accepting self-custodial Bitcoin L1 wallet terms (gates Esplora polling).
+    #[serde(default)]
+    pub accept_btc_onchain_terms: bool,
 }
 
 impl Default for PaymentPreferences {
@@ -346,6 +398,13 @@ impl Default for PaymentPreferences {
             hide_wallet_balances: false,
             wallet_hub_default_view: default_wallet_hub_default_view(),
             wallet_hub_hide_empty: false,
+            zap_preset_amounts: default_zap_preset_amounts(),
+            default_zap_visibility: crate::utils::nips::dip03::ZapVisibility::Public,
+            quick_zap_enabled: false,
+            onchain_btc_wallet_mode: OnchainBtcWalletMode::FundingKey,
+            esplora_endpoint: None,
+            enable_onchain_zap_verification: false,
+            accept_btc_onchain_terms: false,
         }
     }
 }
@@ -357,11 +416,13 @@ impl PaymentPreferences {
         match rail_id {
             rail_ids::CASHU_DIRECT | rail_ids::CASHU_LIGHTNING => cfg!(feature = "cashu"),
             rail_ids::SPARK => cfg!(feature = "spark"),
+            rail_ids::BTC_ONCHAIN_FUNDING | rail_ids::BTC_ONCHAIN_NIPBC => cfg!(feature = "btc"),
             rail_ids::CLINK_DEBIT => cfg!(any(
                 feature = "cashu",
                 feature = "scruple",
                 feature = "bch",
-                feature = "spark"
+                feature = "spark",
+                feature = "btc"
             )),
             rail_ids::SCRUPLE_ECASH | rail_ids::SCRUPLE_ONCHAIN => cfg!(feature = "scruple"),
             rail_ids::BCH_ONCHAIN => cfg!(feature = "bch"),
@@ -882,6 +943,12 @@ pub struct AppSettings {
     /// Display warning banners on posts/profiles reported by direct follows (NIP-56).
     #[serde(default = "default_true")]
     pub warn_follow_reports: bool,
+    /// Collapse notes reported by at least `N` distinct follows behind a tap-to-reveal shield (`0` = banner only).
+    #[serde(default)]
+    pub follow_report_collapse_threshold: u8,
+    /// Hide untrusted replies posted faster than `N` seconds after the parent event (`0` = disabled).
+    #[serde(default)]
+    pub hide_replies_faster_than_secs: u16,
     /// Notification feed display, OS alert categories, quiet hours, and lock-screen privacy.
     #[serde(default)]
     pub notifications: NotificationPreferences,
@@ -916,6 +983,19 @@ pub struct AppSettings {
     /// encrypted DM/MLS blobs).
     #[serde(default = "default_blossom_auto_mirror")]
     pub blossom_auto_mirror: bool,
+    /// Explicitly user-consented hosts allowed for reactive BUD-11 `401` `t=get` read-auth
+    /// (lowercase hostnames without port; configured Blossom servers are allowed automatically).
+    #[serde(default)]
+    pub blossom_read_auth_hosts: Vec<String>,
+    /// Push notification protocol configuration (NIP-XX, HTTP Push Relay, MIP-05 Marmot v2).
+    #[serde(default)]
+    pub push: PushPreferences,
+    /// WebRTC audio/video calling preferences (NIP-AC). Opt-in by default.
+    #[serde(default)]
+    pub calls: CallPreferences,
+    /// User-saved search queries synced encrypted in `UserPrefsBlob`.
+    #[serde(default)]
+    pub saved_searches: Vec<SavedSearchPref>,
     /// Unified `/faith` section settings (enabled state, tradition selections,
     /// and scripture reader preferences).
     #[serde(default)]
@@ -944,6 +1024,102 @@ pub struct AppSettings {
     pub payments: PaymentPreferences,
     #[serde(default)]
     pub version: u32,
+}
+
+/// Encrypted push notification settings (NIP-XX, HTTP Push Relay, and MIP-05 Marmot v2).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PushPreferences {
+    /// Enable push notification registration on supported platforms.
+    pub enabled: bool,
+    /// Optional HTTP Push Relay base URL (`https://...`) for signed kind-22242 registration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_push_relay_url: Option<String>,
+    /// Optional NIP-XX push server pubkey (64-char hex) for kind-3079/3080/3083 control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nip_xx_server_pubkey: Option<String>,
+    /// Optional NIP-XX push relay URL (`wss://...`) for kind-3079 control events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nip_xx_relay_url: Option<String>,
+    /// Optional MIP-05 `marmot-push-v2` push server pubkey (64-char hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marmot_push_server_pubkey: Option<String>,
+    /// Optional MIP-05 `marmot-push-v2` X-Wing / KEM public key (hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marmot_push_server_kem_pk: Option<String>,
+    /// Optional MIP-05 `marmot-push-v2` server key ID (hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marmot_push_server_key_id: Option<String>,
+    /// Optional MIP-05 `marmot-push-v2` relay hint (`wss://...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marmot_push_relay_hint: Option<String>,
+}
+
+/// Caller allowlist policy for incoming NIP-AC WebRTC calls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallAllowlist {
+    /// Only accounts the user follows can ring.
+    #[default]
+    FollowingOnly,
+    /// Follows and accounts with an existing known DM conversation can ring.
+    KnownContacts,
+    /// Any valid Nostr pubkey (not muted/blocked) can ring.
+    Everyone,
+}
+
+impl CallAllowlist {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FollowingOnly => "following_only",
+            Self::KnownContacts => "known_contacts",
+            Self::Everyone => "everyone",
+        }
+    }
+
+    pub fn from_value(value: &str) -> Self {
+        match value {
+            "known_contacts" => Self::KnownContacts,
+            "everyone" => Self::Everyone,
+            _ => Self::FollowingOnly,
+        }
+    }
+}
+
+/// Custom STUN/TURN ICE server configuration for WebRTC NIP-AC calls.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CallIceServer {
+    pub urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+}
+
+/// Encrypted WebRTC calling preferences (NIP-AC).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CallPreferences {
+    /// Opt-in gate for incoming NIP-AC signaling subscription (`kind:21059`).
+    pub calls_enabled: bool,
+    /// Who is allowed to ring this device.
+    pub allowlist: CallAllowlist,
+    /// Force `iceTransportPolicy: "relay"` (TURN-only) to prevent P2P IP leaks.
+    pub force_relay_only: bool,
+    /// Optional user-configured STUN/TURN servers (normalized `stun:`/`turn:`/`turns:` URLs).
+    pub custom_ice_servers: Vec<CallIceServer>,
+}
+
+/// Encrypted saved search query persisted in `UserPrefsBlob`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedSearchPref {
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub created_at: u64,
 }
 
 /// Preferred `/calendar` view mode (remembers last chosen view).
@@ -1130,6 +1306,8 @@ impl Default for AppSettings {
             sensitive_content_policy: None,
             anti_spam_enabled: true,
             warn_follow_reports: true,
+            follow_report_collapse_threshold: 0,
+            hide_replies_faster_than_secs: 0,
             notifications: NotificationPreferences::default(),
             link_preview_policy: LinkPreviewPolicy::FollowsOnly,
             proxy_url: None,
@@ -1139,6 +1317,10 @@ impl Default for AppSettings {
             enable_brainstorm_wot: default_enable_brainstorm_wot(),
             wot_min_score: default_wot_min_score(),
             blossom_auto_mirror: default_blossom_auto_mirror(),
+            blossom_read_auth_hosts: Vec::new(),
+            push: PushPreferences::default(),
+            calls: CallPreferences::default(),
+            saved_searches: Vec::new(),
             faith: FaithSettings::default(),
             maps: Default::default(),
             calendar: CalendarSettings::default(),
@@ -1316,6 +1498,16 @@ pub fn apply_settings_granular(next: &AppSettings) {
     if cur.warn_follow_reports != next.warn_follow_reports {
         store.warn_follow_reports().set(next.warn_follow_reports);
     }
+    if cur.follow_report_collapse_threshold != next.follow_report_collapse_threshold {
+        store
+            .follow_report_collapse_threshold()
+            .set(next.follow_report_collapse_threshold);
+    }
+    if cur.hide_replies_faster_than_secs != next.hide_replies_faster_than_secs {
+        store
+            .hide_replies_faster_than_secs()
+            .set(next.hide_replies_faster_than_secs);
+    }
     if cur.notifications != next.notifications {
         store.notifications().set(next.notifications.clone());
     }
@@ -1350,6 +1542,20 @@ pub fn apply_settings_granular(next: &AppSettings) {
     }
     if cur.blossom_auto_mirror != next.blossom_auto_mirror {
         store.blossom_auto_mirror().set(next.blossom_auto_mirror);
+    }
+    if cur.blossom_read_auth_hosts != next.blossom_read_auth_hosts {
+        store
+            .blossom_read_auth_hosts()
+            .set(next.blossom_read_auth_hosts.clone());
+    }
+    if cur.push != next.push {
+        store.push().set(next.push.clone());
+    }
+    if cur.calls != next.calls {
+        store.calls().set(next.calls.clone());
+    }
+    if cur.saved_searches != next.saved_searches {
+        store.saved_searches().set(next.saved_searches.clone());
     }
     if cur.maps != next.maps {
         store.maps().set(next.maps.clone());
@@ -2001,6 +2207,73 @@ pub async fn update_anti_spam_enabled(enabled: bool) {
 pub async fn update_warn_follow_reports(enabled: bool) {
     update_and_publish("the follow-report warning setting", |settings| {
         settings.warn_follow_reports = enabled;
+    })
+    .await;
+}
+
+/// Update follow-authored NIP-56 report auto-collapse threshold (`0` = banner only).
+pub async fn update_follow_report_collapse_threshold(threshold: u8) {
+    update_and_publish("the follow-report auto-collapse threshold", |settings| {
+        settings.follow_report_collapse_threshold = threshold.min(20);
+    })
+    .await;
+}
+
+/// Update BUD-11 `401` read-auth explicitly consented host list.
+pub async fn update_blossom_read_auth_hosts(hosts: Vec<String>) {
+    let mut normalized: Vec<String> = hosts
+        .into_iter()
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty() && !h.contains('/') && !h.contains(':'))
+        .collect();
+    normalized.sort_unstable();
+    normalized.dedup();
+    update_and_publish("Blossom read-auth host permissions", |settings| {
+        settings.blossom_read_auth_hosts = normalized;
+    })
+    .await;
+}
+
+/// Update encrypted push notification preferences.
+pub async fn update_push_preferences(change: impl FnOnce(&mut PushPreferences)) {
+    update_and_publish("push notification settings", |settings| {
+        change(&mut settings.push);
+    })
+    .await;
+}
+
+/// Update encrypted WebRTC calling preferences (NIP-AC).
+pub async fn update_call_preferences(change: impl FnOnce(&mut CallPreferences)) {
+    update_and_publish("call settings", |settings| {
+        change(&mut settings.calls);
+        settings.calls.custom_ice_servers.retain(|srv| {
+            srv.urls.iter().any(|u| {
+                let lower = u.trim().to_ascii_lowercase();
+                lower.starts_with("stun:")
+                    || lower.starts_with("stuns:")
+                    || lower.starts_with("turn:")
+                    || lower.starts_with("turns:")
+            })
+        });
+        settings.calls.custom_ice_servers.truncate(12);
+    })
+    .await;
+}
+
+/// Update saved search queries (bounded to 32 unique queries).
+pub async fn update_saved_searches(mut saved: Vec<SavedSearchPref>) {
+    saved.retain(|s| !s.query.trim().is_empty());
+    saved.truncate(32);
+    update_and_publish("saved searches", |settings| {
+        settings.saved_searches = saved;
+    })
+    .await;
+}
+
+/// Update optional bot fast-reply filter threshold in seconds (`0` = disabled).
+pub async fn update_hide_replies_faster_than_secs(secs: u16) {
+    update_and_publish("the fast-reply bot filter", |settings| {
+        settings.hide_replies_faster_than_secs = secs.min(300);
     })
     .await;
 }

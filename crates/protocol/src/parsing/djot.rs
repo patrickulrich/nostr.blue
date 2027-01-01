@@ -181,6 +181,21 @@ pub fn render_djot_document(source: &str, opts: &DjotRenderOptions<'_>) -> Rende
     let mut i = 0usize;
 
     while i < raw_events.len() {
+        if skipped_image_depth > 0 {
+            match &raw_events[i] {
+                Event::Start(Container::Image(..), _) => {
+                    image_depth += 1;
+                    skipped_image_depth += 1;
+                }
+                Event::End(Container::Image(..)) => {
+                    image_depth = image_depth.saturating_sub(1);
+                    skipped_image_depth -= 1;
+                }
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
         match &raw_events[i] {
             // Strip jotdown's auto-generated outer `<section id="...">` wrapper so the
             // heading element itself owns the deduplicated `id="user-content-<slug>"`
@@ -308,14 +323,48 @@ pub fn render_djot_document(source: &str, opts: &DjotRenderOptions<'_>) -> Rende
                 continue;
             }
 
-            // Inline verbatim / math: pass through without prose macro/entity rewriting.
-            Event::Start(Container::Verbatim, _) | Event::Start(Container::Math { .. }, _) => {
+            // Inline verbatim: pass through without prose macro/entity rewriting.
+            Event::Start(Container::Verbatim, _) => {
                 code_depth += 1;
                 out.push(raw_events[i].clone());
             }
-            Event::End(Container::Verbatim) | Event::End(Container::Math { .. }) => {
+            Event::End(Container::Verbatim) => {
                 code_depth = code_depth.saturating_sub(1);
                 out.push(raw_events[i].clone());
+            }
+
+            // Djot native math (`$`...`` / `$$`...``): render directly to presentation MathML
+            // (sanitized strictly by `ammonia` as the final step).
+            Event::Start(Container::Math { display }, _) => {
+                let is_display = *display;
+                let mut end_idx = i + 1;
+                let mut tex = String::new();
+                while end_idx < raw_events.len() {
+                    match &raw_events[end_idx] {
+                        Event::End(Container::Math { .. }) => break,
+                        Event::Str(t) => tex.push_str(t),
+                        Event::Softbreak | Event::Hardbreak => tex.push('\n'),
+                        Event::NonBreakingSpace => tex.push(' '),
+                        _ => {}
+                    }
+                    end_idx += 1;
+                }
+                let math_html =
+                    crate::parsing::latex::render_latex_to_mathml_html(&tex, is_display);
+                let container = if is_display {
+                    Container::RawBlock {
+                        format: Cow::Borrowed("html"),
+                    }
+                } else {
+                    Container::RawInline {
+                        format: Cow::Borrowed("html"),
+                    }
+                };
+                out.push(Event::Start(container.clone(), Attributes::new()));
+                out.push(Event::Str(Cow::from(math_html)));
+                out.push(Event::End(container));
+                i = (end_idx + 1).min(raw_events.len());
+                continue;
             }
 
             // NIP-54 Djot unresolved reference link -> wikilink!
@@ -392,24 +441,32 @@ pub fn render_djot_document(source: &str, opts: &DjotRenderOptions<'_>) -> Rende
                 out.push(raw_events[i].clone());
             }
 
-            // Images: validate http(s) scheme before recording in `images` or emitting `<img>`.
+            // Images: honor `allow_images` and validate http(s) scheme before
+            // recording in `images` or emitting `<img>` (suppressing child alt events too).
             Event::Start(Container::Image(src, link_type), attrs) => {
                 image_depth += 1;
+                if !opts.allow_images || !is_valid_http_url(src.as_ref()) {
+                    skipped_image_depth += 1;
+                    i += 1;
+                    continue;
+                }
                 let mut end_idx = i + 1;
+                let mut nested_img = 0usize;
                 let mut alt_text = String::new();
                 while end_idx < raw_events.len() {
                     match &raw_events[end_idx] {
-                        Event::End(Container::Image(..)) => break,
+                        Event::Start(Container::Image(..), _) => nested_img += 1,
+                        Event::End(Container::Image(..)) => {
+                            if nested_img == 0 {
+                                break;
+                            }
+                            nested_img -= 1;
+                        }
                         Event::Str(t) => alt_text.push_str(t),
                         Event::Softbreak | Event::Hardbreak => alt_text.push(' '),
                         _ => {}
                     }
                     end_idx += 1;
-                }
-                if !is_valid_http_url(src.as_ref()) {
-                    skipped_image_depth += 1;
-                    i += 1;
-                    continue;
                 }
                 let img_idx = images.len();
                 let title = attrs
@@ -547,8 +604,9 @@ fn transform_prose_text(
     let has_legacy_wiki =
         opts.enable_wikilinks && (text.contains("[[") || text.contains("link:wikilink:"));
     let has_nostr = DJOT_NOSTR_INLINE_RE.is_match(text);
+    let has_math = text.contains('$') && !crate::parsing::latex::extract_math_spans(text).is_empty();
 
-    if !has_cit && !has_book && !has_legacy_wiki && !has_nostr {
+    if !has_cit && !has_book && !has_legacy_wiki && !has_nostr && !has_math {
         return apply_highlights_to_plain_text(text, highlights);
     }
 
@@ -607,6 +665,37 @@ fn transform_prose_text(
                 next.push((true, seg));
             } else if let Cow::Borrowed(plain) = seg {
                 split_inline_nostr_segments(plain, inline_uris, &mut next);
+            }
+        }
+        segments = next;
+    }
+
+    if has_math {
+        let mut next = Vec::with_capacity(segments.len() + 4);
+        for (is_html, seg) in segments {
+            if is_html {
+                next.push((true, seg));
+            } else {
+                let mut cursor = 0usize;
+                let spans = crate::parsing::latex::extract_math_spans(&seg);
+                if spans.is_empty() {
+                    next.push((false, seg));
+                } else {
+                    for span in spans {
+                        if span.start > cursor {
+                            next.push((false, Cow::Owned(seg[cursor..span.start].to_string())));
+                        }
+                        let rendered = crate::parsing::latex::render_latex_to_mathml_html(
+                            &span.tex,
+                            span.display,
+                        );
+                        next.push((true, Cow::Owned(rendered)));
+                        cursor = span.end;
+                    }
+                    if cursor < seg.len() {
+                        next.push((false, Cow::Owned(seg[cursor..].to_string())));
+                    }
+                }
             }
         }
         segments = next;
@@ -756,5 +845,45 @@ mod tests {
         assert_eq!(doc.images.len(), 1);
         assert_eq!(doc.images[0].src, "https://example.com/ok.png");
         assert!(!doc.html.contains("javascript:"), "{}", doc.html);
+    }
+
+    #[test]
+    fn test_djot_rejected_image_drops_child_events_and_honors_allow_images_false() {
+        let evil_src = "Before ![*evil* [link](https://phish.example)](javascript:alert(1)) After.";
+        let doc = render_djot_document(evil_src, &DjotRenderOptions::default());
+        assert!(doc.images.is_empty(), "rejected image must not populate images");
+        assert!(doc.inline_uris.is_empty());
+        assert!(!doc.html.contains("evil"), "alt text leaked: {}", doc.html);
+        assert!(
+            !doc.html.contains("phish.example"),
+            "nested link leaked: {}",
+            doc.html
+        );
+        assert!(doc.html.contains("Before") && doc.html.contains("After."));
+
+        let disallowed_doc = render_djot_document(
+            "Hello ![ok](https://example.com/ok.png) world",
+            &DjotRenderOptions {
+                allow_images: false,
+                ..Default::default()
+            },
+        );
+        assert!(
+            disallowed_doc.images.is_empty(),
+            "allow_images=false must leave RenderedArticle.images empty"
+        );
+        assert!(!disallowed_doc.html.contains("<img"), "{}", disallowed_doc.html);
+        assert!(!disallowed_doc.html.contains("ok"), "{}", disallowed_doc.html);
+        assert!(disallowed_doc.html.contains("Hello") && disallowed_doc.html.contains("world"));
+    }
+
+    #[test]
+    fn test_djot_renders_math_containers_and_latex_dollars_safely() {
+        let src = "Price is $10 and $20. Inline $`a^2 + b^2 = c^2` and standard $\\frac{1}{2}$.";
+        let doc = render_djot_document(src, &DjotRenderOptions::default());
+        assert!(doc.html.contains("Price is $10 and $20"), "{}", doc.html);
+        assert!(doc.html.contains("<math display=\"inline\">"), "{}", doc.html);
+        assert!(doc.html.contains("<msup>"), "{}", doc.html);
+        assert!(doc.html.contains("<mfrac>"), "{}", doc.html);
     }
 }

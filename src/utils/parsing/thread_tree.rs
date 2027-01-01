@@ -710,17 +710,13 @@ mod tests {
     fn build_thread_tree_handles_multiple_direct_replies() {
         let keys = Keys::generate();
         let r = mk_reply(&keys, EventId::from_byte_array([0u8; 32]), EventId::from_byte_array([0u8; 32]), "R").id;
-        let a = mk_reply(&keys, r, r, "A").id;
-        let b = mk_reply(&keys, r, r, "B").id;
+        let a_ev = mk_reply(&keys, r, r, "A");
+        let b_ev = mk_reply(&keys, r, r, "B");
+        let a = a_ev.id;
+        let b = b_ev.id;
 
         invalidate_thread_tree_cache(&r);
-        let tree = build_thread_tree(
-            vec![
-                mk_reply(&keys, r, r, "A"),
-                mk_reply(&keys, r, r, "B"),
-            ],
-            &r,
-        );
+        let tree = build_thread_tree(vec![a_ev, b_ev], &r);
         assert_eq!(tree.len(), 2, "Expected two direct replies");
         let ids: Vec<EventId> = tree.iter().map(|n| n.event.id).collect();
         assert!(ids.contains(&a), "Tree should contain A");

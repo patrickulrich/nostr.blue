@@ -44,7 +44,7 @@ struct UnifiedActivityItem {
     l1_txid: Option<String>,
     counterparty_pubkey: Option<String>,
     can_bump_rbf: bool,
-    spv_verified: bool,
+    l1_confirmed: bool,
 }
 
 #[component]
@@ -118,7 +118,7 @@ pub fn ScrupleActivityTab() -> Element {
                 .filter(|_| matches!(tx.kind, EcashTxKind::MintDeposit | EcashTxKind::MeltWithdraw)),
             counterparty_pubkey: tx.counterparty_pubkey.clone(),
             can_bump_rbf: false,
-            spv_verified: false,
+            l1_confirmed: false,
         });
     }
 
@@ -153,7 +153,7 @@ pub fn ScrupleActivityTab() -> Element {
             l1_txid: Some(tx.txid.clone()),
             counterparty_pubkey: None,
             can_bump_rbf,
-            spv_verified: tx.confirmed && tx.height.is_some(),
+            l1_confirmed: tx.confirmed && tx.height.is_some(),
         });
     }
 
@@ -185,7 +185,7 @@ pub fn ScrupleActivityTab() -> Element {
             l1_txid: Some(ptx.txid.clone()),
             counterparty_pubkey: None,
             can_bump_rbf: true,
-            spv_verified: false,
+            l1_confirmed: false,
         });
     }
 
@@ -330,9 +330,9 @@ pub fn ScrupleActivityTab() -> Element {
                                                 span { class: "px-1.5 py-0.2 rounded bg-muted text-muted-foreground text-[10px] font-medium shrink-0",
                                                     "{item.layer_badge}"
                                                 }
-                                                if item.spv_verified {
+                                                if item.l1_confirmed {
                                                     span { class: "px-1.5 py-0.2 rounded bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 text-[10px] font-semibold shrink-0",
-                                                        "SPV Merkle Verified"
+                                                        "Confirmed"
                                                     }
                                                 }
                                             }
@@ -405,10 +405,10 @@ pub fn ScrupleActivityTab() -> Element {
                                 span { "Exact amount" }
                                 span { class: "font-mono text-foreground", "{format_grains_exact(item.amount_grains)}" }
                             }
-                            if item.spv_verified {
+                            if item.l1_confirmed {
                                 div { class: "flex items-center justify-between text-emerald-700 dark:text-emerald-300",
-                                    span { "On-Chain Verification" }
-                                    span { class: "font-semibold", "✓ SPV Merkle Verified" }
+                                    span { "On-Chain Status" }
+                                    span { class: "font-semibold", "Confirmed" }
                                 }
                             }
                             if item.fee_grains > 0 {

@@ -29,9 +29,11 @@ enum SitesTab {
 #[component]
 pub fn SitesHome() -> Element {
     let navigator = navigator();
-    let auth = auth_store::AUTH_STATE.read();
-    let is_authenticated = auth.is_authenticated;
-    let user_pubkey = auth.pubkey.clone();
+    let (is_authenticated, user_pubkey) = {
+        let auth = auth_store::AUTH_STATE.read();
+        (auth.is_authenticated, auth.pubkey.clone())
+    };
+    let session_gen_snapshot = auth_store::session_generation();
     let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
 
     let mut active_tab = use_signal(|| SitesTab::Explore);
@@ -40,8 +42,9 @@ pub fn SitesHome() -> Element {
     let mut quick_error = use_signal(|| None::<String>);
     let mut my_sites = use_signal(Vec::<NsiteManifest>::new);
     let mut my_sites_loading = use_signal(|| false);
+    let mut loaded_my_sites_pubkey = use_signal(|| None::<String>);
     let reload_trigger = use_stale_guard();
-    let guard = use_stale_guard();
+    let my_sites_guard = use_stale_guard();
 
     // Load discovered sites on mount / refresh.
     let reload_stamp = reload_trigger.track();
@@ -51,23 +54,45 @@ pub fn SitesHome() -> Element {
             if !ready {
                 return;
             }
-            let stamp = guard.bump();
             spawn(async move {
                 let _ = discover_sites(60).await;
-                if guard.is_stale(stamp) {
+            });
+        },
+    ));
+
+    // Reactively load or clear `my_sites` whenever auth account, session generation,
+    // client readiness, or manual refresh changes so logout / account switch never
+    // retains stale sites from a prior account.
+    use_effect(use_reactive(
+        (&client_initialized, &reload_stamp, &user_pubkey, &session_gen_snapshot),
+        move |(ready, _tick, active_pk, _session_snapshot)| {
+            let stamp = my_sites_guard.bump();
+            let session_gen = auth_store::session_generation();
+            let Some(pk) = active_pk else {
+                my_sites.set(Vec::new());
+                my_sites_loading.set(false);
+                loaded_my_sites_pubkey.set(None);
+                return;
+            };
+            if loaded_my_sites_pubkey.peek().as_deref() != Some(pk.as_str()) {
+                my_sites.set(Vec::new());
+                loaded_my_sites_pubkey.set(None);
+            }
+            if !ready {
+                my_sites_loading.set(false);
+                return;
+            }
+            my_sites_loading.set(true);
+            spawn(async move {
+                let result = fetch_author_sites(&pk).await;
+                if my_sites_guard.is_stale(stamp) || !auth_store::session_current(session_gen) {
                     return;
                 }
-                if let Some(pk) = auth_store::get_pubkey() {
-                    my_sites_loading.set(true);
-                    if let Ok(list) = fetch_author_sites(&pk).await
-                        && !guard.is_stale(stamp)
-                    {
-                        my_sites.set(list);
-                    }
-                    if !guard.is_stale(stamp) {
-                        my_sites_loading.set(false);
-                    }
+                if let Ok(list) = result {
+                    my_sites.set(list);
+                    loaded_my_sites_pubkey.set(Some(pk));
                 }
+                my_sites_loading.set(false);
             });
         },
     ));

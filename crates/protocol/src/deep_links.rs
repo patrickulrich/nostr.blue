@@ -318,6 +318,16 @@ pub fn parse_nostr_uri(raw: &str) -> Result<NostrDeepLink, DeepLinkError> {
         return Err(DeepLinkError::ControlCharacters);
     }
 
+    // Block bare or scheme-prefixed private keys immediately before checking
+    // the URI scheme so `/open?uri=nsec1...` never falls through to a generic
+    // scheme error that echoes the raw URI on-screen.
+    let bare_check = without_any_nostr_scheme(candidate)
+        .trim_start_matches('/')
+        .to_ascii_lowercase();
+    if bare_check.starts_with("nsec1") || bare_check.starts_with("ncryptsec1") {
+        return Err(DeepLinkError::PrivateKeyRejected);
+    }
+
     let Some(after_scheme) = strip_nostr_scheme(candidate) else {
         return Err(DeepLinkError::UnsupportedScheme);
     };
@@ -374,6 +384,24 @@ pub fn parse_nostr_uri(raw: &str) -> Result<NostrDeepLink, DeepLinkError> {
     }
 
     parse_nip19_entity(&lower, invite)
+}
+
+/// Returns `true` if `raw` contains Nostr private key material (`nsec1` or
+/// NIP-49 `ncryptsec1`, case-insensitively, including single percent-encoded
+/// inputs). Safe against false positives on valid public bech32 entities
+/// because `1` is not in the bech32 data alphabet.
+pub fn contains_private_key_material(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let decoded = if trimmed.contains('%') {
+        urlencoding::decode(trimmed).unwrap_or(std::borrow::Cow::Borrowed(trimmed))
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    };
+    let lower = decoded.to_ascii_lowercase();
+    lower.contains("nsec1") || lower.contains("ncryptsec1")
 }
 
 fn parse_nip19_entity(lower: &str, invite: Option<String>) -> Result<NostrDeepLink, DeepLinkError> {
@@ -824,6 +852,28 @@ mod tests {
             parse_nostr_uri("nostr:ncryptsec1qqqqqqqqqqqqqqqqqqqqqq"),
             Err(DeepLinkError::PrivateKeyRejected)
         );
+        // Bare private keys without a `nostr:` scheme must also return PrivateKeyRejected
+        // rather than UnsupportedScheme so `/open?uri=nsec1...` never echoes them.
+        assert_eq!(
+            parse_nostr_uri(&nsec),
+            Err(DeepLinkError::PrivateKeyRejected)
+        );
+        assert_eq!(
+            parse_nostr_uri(&nsec.to_ascii_uppercase()),
+            Err(DeepLinkError::PrivateKeyRejected)
+        );
+        assert_eq!(
+            parse_nostr_uri("ncryptsec1qqqqqqqqqqqqqqqqqqqqqq"),
+            Err(DeepLinkError::PrivateKeyRejected)
+        );
+        assert!(contains_private_key_material(&nsec));
+        assert!(contains_private_key_material("ncryptsec1qqqqqqqqqqqqqqqqqqqqqq"));
+        assert!(contains_private_key_material(&format!(
+            "https://example.test/{nsec}"
+        )));
+        assert!(!contains_private_key_material(
+            &keys.public_key().to_bech32().unwrap()
+        ));
         assert_eq!(
             parse_nostr_uri("javascript:alert(1)"),
             Err(DeepLinkError::UnsupportedScheme)

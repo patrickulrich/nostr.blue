@@ -42,10 +42,12 @@ fn build_move_tags(
     head_event_id: &EventId,
     opponent: Option<&PublicKey>,
 ) -> Vec<Tag> {
-    let mut tags = vec![Tag::custom("e", vec![start_event_id.to_hex()])];
-    if head_event_id != start_event_id {
-        tags.push(Tag::custom("e", vec![head_event_id.to_hex()]));
-    }
+    // Per Jester v0, every move event emits two `e` tags: `[start_id, head_id]`.
+    // On ply 1 (`head_event_id == start_event_id`), this emits `[start_id, start_id]`.
+    let mut tags = vec![
+        Tag::custom("e", vec![start_event_id.to_hex()]),
+        Tag::custom("e", vec![head_event_id.to_hex()]),
+    ];
     if let Some(opp) = opponent {
         tags.push(Tag::public_key(*opp));
     }
@@ -85,9 +87,10 @@ pub async fn publish_challenge(
 
 /// Publish a Jester v0 chess move (`content.kind = 1`).
 ///
-/// Emits `[start_id]` for ply 1 (`head_event_id == start_event_id`) and
-/// `[start_id, prev_move_id]` for subsequent plies, with optional opponent `p`
-/// tag so White can play ply 1 on an open challenge before Black joins.
+/// Always emits two `e` tags `[start_id, head_id]` (`[start_id, start_id]` for
+/// ply 1 when `head_event_id == start_event_id`, and `[start_id, prev_move_id]`
+/// for subsequent plies), with optional opponent `p` tag so White can play ply 1
+/// on an open challenge before Black joins.
 pub async fn publish_move(
     start_event_id: &EventId,
     head_event_id: &EventId,
@@ -212,14 +215,14 @@ mod tests {
         let ply1_hex = ply1_id.to_hex();
         let opp = Keys::generate().public_key();
 
-        // Ply 1 open challenge: 1 e-tag `[start_id]`, no p-tag.
+        // Ply 1 open challenge: 2 e-tags `[start_id, start_id]`, no p-tag.
         let ply1_open = build_move_tags(&start_id, &start_id, None);
         let ply1_e: Vec<&str> = ply1_open
             .iter()
             .filter(|t| t.kind() == "e")
             .filter_map(|t| t.content())
             .collect();
-        assert_eq!(ply1_e, vec![start_hex.as_str()]);
+        assert_eq!(ply1_e, vec![start_hex.as_str(), start_hex.as_str()]);
         assert!(!ply1_open.iter().any(|t| t.kind() == "p"));
 
         // Ply 2: 2 e-tags `[start_id, ply1_id]` + opponent p-tag.

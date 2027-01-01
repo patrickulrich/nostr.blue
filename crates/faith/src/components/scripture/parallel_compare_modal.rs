@@ -61,7 +61,7 @@ pub fn ParallelCompareModal(
                     if stale.is_stale(stamp) {
                         return;
                     }
-                    if let Ok(resp) = bible_store::load_chapter(&tid, &b, ch).await {
+                    if let Ok(resp) = bible_store::load_chapter_plain_text(&tid, &b, ch).await {
                         let mut extracted = Vec::new();
                         for &vnum in &vs {
                             if let Some(ChapterContent::Verse { content, .. }) =

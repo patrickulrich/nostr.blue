@@ -390,11 +390,66 @@ fn push_prose_fragment<'a>(
     out: &mut Vec<Event<'a>>,
     highlights: &[&ArticleHighlightSpan],
 ) {
+    if fragment.contains('$') {
+        let segments = crate::parsing::latex::split_text_and_math(fragment);
+        if segments
+            .iter()
+            .any(|seg| matches!(seg, crate::parsing::latex::MathSegment::Math { .. }))
+        {
+            for seg in segments {
+                match seg {
+                    crate::parsing::latex::MathSegment::Text(text) if !text.is_empty() => {
+                        if let Some(marked) = apply_highlights_to_plain_text(&text, highlights) {
+                            out.push(Event::Html(marked.into()));
+                        } else {
+                            out.push(Event::Text(text.into()));
+                        }
+                    }
+                    crate::parsing::latex::MathSegment::Text(_) => {}
+                    crate::parsing::latex::MathSegment::Math { tex, display } => {
+                        out.push(Event::Html(
+                            crate::parsing::latex::render_latex_to_mathml_html(&tex, display)
+                                .into(),
+                        ));
+                    }
+                }
+            }
+            return;
+        }
+    }
     if let Some(marked) = apply_highlights_to_plain_text(fragment, highlights) {
         out.push(Event::Html(marked.into()));
     } else {
         out.push(Event::Text(fragment.to_string().into()));
     }
+}
+
+/// Inspect a top-level paragraph (`events[p_start..=p_end]`) to see if it holds ONLY
+/// a standalone multi-line `$$...$$` display math block.
+fn standalone_paragraph_display_math(slice: &[Event<'_>]) -> Option<String> {
+    if slice.len() < 3 {
+        return None;
+    }
+    let mut combined = String::new();
+    for ev in &slice[1..slice.len() - 1] {
+        match ev {
+            Event::Text(t) => combined.push_str(t),
+            Event::SoftBreak | Event::HardBreak => combined.push('\n'),
+            _ => return None,
+        }
+    }
+    let trimmed = combined.trim();
+    if trimmed.len() >= 5 && trimmed.starts_with("$$") && trimmed.ends_with("$$") {
+        let spans = crate::parsing::latex::extract_math_spans(trimmed);
+        if spans.len() == 1
+            && spans[0].display
+            && spans[0].start == 0
+            && spans[0].end == trimmed.len()
+        {
+            return Some(spans[0].tex.clone());
+        }
+    }
+    None
 }
 
 /// Inspect a top-level paragraph (`events[p_start..=p_end]`) to see if it holds ONLY
@@ -661,6 +716,13 @@ pub fn render_article_document(
                         i = end_idx + 1;
                         continue;
                     }
+                    if let Some(tex) = standalone_paragraph_display_math(slice) {
+                        out.push(Event::Html(
+                            crate::parsing::latex::render_latex_to_mathml_html(&tex, true).into(),
+                        ));
+                        i = end_idx + 1;
+                        continue;
+                    }
                     if opts.allow_images
                         && let Some((src, alt, title)) = standalone_paragraph_image(slice)
                         && is_valid_http_dest(&src)
@@ -905,6 +967,33 @@ pub fn render_markdown_no_images(markdown: &str) -> String {
     sanitize_html_no_images(&mermaid)
 }
 
+fn push_text_or_math<'a>(chunk: &str, out: &mut Vec<pulldown_cmark::Event<'a>>) {
+    if chunk.contains('$') {
+        let segments = crate::parsing::latex::split_text_and_math(chunk);
+        if segments
+            .iter()
+            .any(|s| matches!(s, crate::parsing::latex::MathSegment::Math { .. }))
+        {
+            for seg in segments {
+                match seg {
+                    crate::parsing::latex::MathSegment::Text(t) if !t.is_empty() => {
+                        out.push(pulldown_cmark::Event::Text(t.into()));
+                    }
+                    crate::parsing::latex::MathSegment::Text(_) => {}
+                    crate::parsing::latex::MathSegment::Math { tex, display } => {
+                        out.push(pulldown_cmark::Event::Html(
+                            crate::parsing::latex::render_latex_to_mathml_html(&tex, display)
+                                .into(),
+                        ));
+                    }
+                }
+            }
+            return;
+        }
+    }
+    out.push(pulldown_cmark::Event::Text(chunk.to_string().into()));
+}
+
 /// Turn bare http(s) URLs in text nodes into link events. Text inside a
 /// link or image is left alone; code is a separate event kind and never
 /// matched.
@@ -940,7 +1029,7 @@ fn autolink_events<'a>(
                     let (_, after) = after.split_at(found.end() - found.start());
                     let url = &rest[found.start()..found.end()];
                     if !before.is_empty() {
-                        out.push(pulldown_cmark::Event::Text(before.to_string().into()));
+                        push_text_or_math(before, &mut out);
                     }
                     out.push(pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link {
                         link_type: pulldown_cmark::LinkType::Autolink,
@@ -953,7 +1042,7 @@ fn autolink_events<'a>(
                     rest = after;
                 }
                 if !rest.is_empty() {
-                    out.push(pulldown_cmark::Event::Text(rest.to_string().into()));
+                    push_text_or_math(rest, &mut out);
                 }
             }
             other => out.push(other),
@@ -1150,6 +1239,8 @@ pub(crate) fn sanitize_html_with_options_and_image_base(
         "tr", "th", "td", "div", "span", "sup", "sub", "figure", "figcaption", "mark", "section",
         "cite", "dl", "dt", "dd", "caption",
     ]);
+    // Strict presentation MathML Core allowlist (zero `annotation-xml`, `maction`, or `style`/`href`).
+    tags.extend(crate::parsing::latex::MathMlTag::ALL_NAMES.iter().copied());
     let mut tag_attributes = HashMap::from([
         (
             "a",
@@ -1198,6 +1289,49 @@ pub(crate) fn sanitize_html_with_options_and_image_base(
         ("h4", HashSet::from(["id"])),
         ("h5", HashSet::from(["id"])),
         ("h6", HashSet::from(["id"])),
+        // Presentation MathML safe attributes (NO `style`, `href`, `xlink:href`, or `on*`).
+        ("math", HashSet::from(["display"])),
+        ("mi", HashSet::from(["mathvariant", "scriptlevel", "displaystyle"])),
+        (
+            "mo",
+            HashSet::from([
+                "stretchy",
+                "symmetric",
+                "largeop",
+                "movablelimits",
+                "fence",
+                "separator",
+                "lspace",
+                "rspace",
+                "minsize",
+                "maxsize",
+                "scriptlevel",
+                "displaystyle",
+            ]),
+        ),
+        ("mfrac", HashSet::from(["linethickness", "scriptlevel", "displaystyle"])),
+        ("mspace", HashSet::from(["width", "height", "depth"])),
+        ("mpadded", HashSet::from(["width", "height", "depth", "lspace", "voffset"])),
+        ("mover", HashSet::from(["accent", "scriptlevel", "displaystyle"])),
+        ("munder", HashSet::from(["accentunder", "scriptlevel", "displaystyle"])),
+        ("munderover", HashSet::from(["accent", "accentunder", "scriptlevel", "displaystyle"])),
+        ("mtable", HashSet::from(["columnalign", "rowalign", "scriptlevel", "displaystyle"])),
+        ("mtr", HashSet::from(["columnalign", "rowalign"])),
+        ("mtd", HashSet::from(["columnalign", "rowalign", "columnspan", "rowspan"])),
+        ("mrow", HashSet::from(["scriptlevel", "displaystyle"])),
+        ("mn", HashSet::from(["scriptlevel", "displaystyle"])),
+        ("mtext", HashSet::from(["scriptlevel", "displaystyle"])),
+        ("msqrt", HashSet::from(["scriptlevel", "displaystyle"])),
+        ("mroot", HashSet::from(["scriptlevel", "displaystyle"])),
+        ("msup", HashSet::from(["scriptlevel", "displaystyle"])),
+        ("msub", HashSet::from(["scriptlevel", "displaystyle"])),
+        ("msubsup", HashSet::from(["scriptlevel", "displaystyle"])),
+        ("mstyle", HashSet::from(["scriptlevel", "displaystyle"])),
+        ("merror", HashSet::from(["scriptlevel", "displaystyle"])),
+        ("mphantom", HashSet::from(["scriptlevel", "displaystyle"])),
+        ("ms", HashSet::from(["scriptlevel", "displaystyle"])),
+        ("semantics", HashSet::from(["encoding"])),
+        ("annotation", HashSet::from(["encoding"])),
     ]);
     if allow_images {
         tags.insert("img");
@@ -1234,6 +1368,7 @@ pub(crate) fn sanitize_html_with_options_and_image_base(
                 "article-table-wrap",
                 "article-code-block",
                 "nostr-embed-marker",
+                "nb-math-block",
             ],
         )
         .add_allowed_classes(
@@ -1281,8 +1416,15 @@ pub(crate) fn sanitize_html_with_options_and_image_base(
                 "task-checkbox",
                 "task-checked",
                 "task-unchecked",
+                "nb-math-inline",
             ],
         )
+        .add_allowed_classes("mtable", crate::parsing::latex::MathMlAttr::ALLOWED_CLASSES.iter().copied())
+        .add_allowed_classes("mtr", crate::parsing::latex::MathMlAttr::ALLOWED_CLASSES.iter().copied())
+        .add_allowed_classes("mtd", crate::parsing::latex::MathMlAttr::ALLOWED_CLASSES.iter().copied())
+        .add_allowed_classes("mrow", crate::parsing::latex::MathMlAttr::ALLOWED_CLASSES.iter().copied())
+        .add_allowed_classes("mo", crate::parsing::latex::MathMlAttr::ALLOWED_CLASSES.iter().copied())
+        .add_allowed_classes("mi", crate::parsing::latex::MathMlAttr::ALLOWED_CLASSES.iter().copied())
         .add_allowed_classes(
             "sup",
             [
@@ -1848,5 +1990,26 @@ Key quote about sovereign publishing lives here."#;
         let safe = sanitize_html(r#"<a href="https://example.com/ok">ok</a> <a href="/wiki/nsite">wiki</a>"#);
         assert!(safe.contains(r#"href="https://example.com/ok""#), "{safe}");
         assert!(safe.contains(r#"href="/wiki/nsite""#), "{safe}");
+    }
+
+    #[test]
+    fn markdown_renders_latex_mathml_and_strips_unsafe_math_attributes() {
+        let md = "Costs $10 and $20, while $E = mc^2$ and:\n\n$$\n\\frac{a}{b}\n$$";
+        let doc = render_article_document(md, &ArticleRenderOptions::default());
+        assert!(doc.html.contains("Costs $10 and $20"), "currency corrupted: {}", doc.html);
+        assert!(doc.html.contains("<math display=\"inline\">"), "inline math missing: {}", doc.html);
+        assert!(doc.html.contains("<math display=\"block\">"), "block math missing: {}", doc.html);
+        assert!(doc.html.contains("<mfrac>"), "fraction missing: {}", doc.html);
+
+        let evil_math = r#"<math display="inline" href="javascript:alert(1)" xlink:href="javascript:alert(2)" style="color:red" onclick="alert(3)"><mi mathvariant="normal" onclick="alert(4)">x</mi><annotation-xml encoding="text/html"><script>alert(5)</script></annotation-xml></math>"#;
+        let cleaned = sanitize_html(evil_math);
+        let lc = cleaned.to_ascii_lowercase();
+        assert!(lc.contains("<math display=\"inline\">"), "got: {cleaned}");
+        assert!(!lc.contains("href="), "href leaked: {cleaned}");
+        assert!(!lc.contains("xlink:href"), "xlink:href leaked: {cleaned}");
+        assert!(!lc.contains("style="), "style leaked: {cleaned}");
+        assert!(!lc.contains("onclick"), "onclick leaked: {cleaned}");
+        assert!(!lc.contains("<script"), "script leaked: {cleaned}");
+        assert!(!lc.contains("annotation-xml"), "annotation-xml leaked: {cleaned}");
     }
 }

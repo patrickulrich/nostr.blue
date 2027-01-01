@@ -91,6 +91,7 @@ pub fn CashuWalletWorkspace(
     let mut show_setup_wizard = use_signal(|| false);
     let mut show_send_modal = use_signal(|| false);
     let mut show_receive_modal = use_signal(|| false);
+    let mut receive_prefill_token = use_signal(|| Option::<String>::None);
     let mut show_onchain_modal = use_signal(|| false);
     let mut show_lightning_deposit_modal = use_signal(|| false);
     let mut show_lightning_withdraw_modal = use_signal(|| false);
@@ -111,9 +112,6 @@ pub fn CashuWalletWorkspace(
     let mut refreshing = use_signal(|| false);
     let mut init_started = use_signal(|| false);
     let mut last_init_session = use_signal(|| Option::<u64>::None);
-    let mut claim_banner_token = use_signal(|| Option::<String>::None);
-    let mut claim_status = use_signal(|| Option::<String>::None);
-    let mut claiming = use_signal(|| false);
 
     // Handle incoming prefill actions from `/wallet` Universal QR.
     use_effect(move || {
@@ -126,8 +124,8 @@ pub fn CashuWalletWorkspace(
         if let Some(action) = ext.take() {
             match action {
                 CashuPrefillAction::ClaimToken(tok) => {
-                    claim_banner_token.set(Some(tok));
-                    active_tab.set(CashuWalletTab::Transfer);
+                    receive_prefill_token.set(Some(tok));
+                    show_receive_modal.set(true);
                 }
                 CashuPrefillAction::PayRequest(req) => {
                     pay_request_prefill.set(Some(req));
@@ -511,67 +509,6 @@ pub fn CashuWalletWorkspace(
 
                 LegacyWalletUpgradeBanner {}
 
-                // Pending QR-scanned token claim banner
-                if let Some(ref tok) = *claim_banner_token.read() {
-                    {
-                        let tok_clone = tok.clone();
-                        rsx! {
-                            div { class: "rounded-xl border border-blue-500/35 bg-blue-500/10 p-3.5 flex flex-wrap items-center justify-between gap-3",
-                                div { class: "min-w-0 space-y-0.5",
-                                    p { class: "text-xs font-semibold text-foreground", "Cashu Token Ready to Claim" }
-                                    p { class: "text-[11px] font-mono text-muted-foreground truncate",
-                                        "{crate::components::wallet_shared::truncate_middle(&tok_clone, 18, 12)}"
-                                    }
-                                    if let Some(ref msg) = *claim_status.read() {
-                                        p { class: "text-xs text-primary font-medium", "{msg}" }
-                                    }
-                                }
-                                div { class: "flex items-center gap-2",
-                                    button {
-                                        r#type: "button",
-                                        disabled: *claiming.read(),
-                                        class: "px-3 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 transition cursor-pointer disabled:opacity-50",
-                                        onclick: move |_| {
-                                            let t = tok_clone.clone();
-                                            claiming.set(true);
-                                            claim_status.set(None);
-                                            spawn(async move {
-                                                let opts = cashu::ReceiveTokensOptions {
-                                                    preimages: vec![],
-                                                    require_dleq: false,
-                                                };
-                                                match cashu::receive_tokens_with_details(t, opts).await {
-                                                    Ok(summary) => {
-                                                        claim_status.set(Some(format!(
-                                                            "Claimed {}!",
-                                                            format_cashu_amount(
-                                                                summary.amount,
-                                                                &summary.unit,
-                                                            )
-                                                        )));
-                                                        claim_banner_token.set(None);
-                                                    }
-                                                    Err(e) => {
-                                                        claim_status.set(Some(format!("Claim failed: {e}")));
-                                                    }
-                                                }
-                                                claiming.set(false);
-                                            });
-                                        },
-                                        if *claiming.read() { "Claiming…" } else { "Claim Now" }
-                                    }
-                                    button {
-                                        r#type: "button",
-                                        class: "px-2.5 py-1.5 rounded-lg border border-border text-xs text-muted-foreground hover:text-foreground cursor-pointer",
-                                        onclick: move |_| claim_banner_token.set(None),
-                                        "Dismiss"
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
                 // Clean 4-tab underline bar
                 nav {
                     class: "flex items-center gap-1 overflow-x-auto border-b border-border/70",
@@ -902,7 +839,13 @@ pub fn CashuWalletWorkspace(
                 CashuSendModal { on_close: move |_| show_send_modal.set(false) }
             }
             if *show_receive_modal.read() {
-                CashuReceiveModal { on_close: move |_| show_receive_modal.set(false) }
+                CashuReceiveModal {
+                    initial_token: receive_prefill_token(),
+                    on_close: move |_| {
+                        show_receive_modal.set(false);
+                        receive_prefill_token.set(None);
+                    },
+                }
             }
             if *show_lightning_deposit_modal.read() {
                 CashuReceiveLightningModal { on_close: move |_| show_lightning_deposit_modal.set(false) }

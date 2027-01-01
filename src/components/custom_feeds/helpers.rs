@@ -10,7 +10,7 @@ use nostr::types::url::RelayUrl;
 
 /// Curated emoji icon palette for custom feeds.
 pub const CUSTOM_FEED_ICONS: &[&str] = &[
-    "✨", "🔥", "⚡", "🌍", "📸", "🎬", "📰", "🎙️", "💻", "🎨", "🎵", "📚", "🏆", "🧭", "📌",
+    "✨", "🔥", "⚡", "🤖", "🌍", "📸", "🎬", "📰", "🎙️", "💻", "🎨", "🎵", "📚", "🏆", "🧭", "📌",
 ];
 
 /// Generate a URL-safe, collision-free feed ID from `name`.
@@ -185,6 +185,56 @@ pub fn source_badge_label(src: &FeedSource) -> String {
         FeedSource::Geohash { prefixes } => {
             format!("Area: {}", prefixes.join(", "))
         }
+        FeedSource::Dvm {
+            pubkey,
+            d_tag,
+            name,
+            ..
+        } => {
+            if let Some(label) = name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                format!("DVM: {label}")
+            } else if let Some(d) = d_tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                format!("DVM: {d}")
+            } else {
+                format!("DVM: {}", crate::utils::truncate_pubkey(pubkey))
+            }
+        }
+    }
+}
+
+/// Build a pinned-ready [`FeedDefinition`] backed by a single NIP-90 `kind:5300` DVM source.
+pub fn build_dvm_feed_definition(
+    pubkey_hex: String,
+    d_tag: Option<String>,
+    name: String,
+    relays: Vec<String>,
+    existing_ids: &[String],
+    now_secs: u64,
+) -> FeedDefinition {
+    let clean_name = if name.trim().is_empty() {
+        format!("DVM {}", crate::utils::truncate_pubkey(&pubkey_hex))
+    } else {
+        name.trim().to_string()
+    };
+    let id = slugify_feed_id(&clean_name, existing_ids, now_secs);
+    FeedDefinition {
+        id,
+        name: clean_name.clone(),
+        icon: "🤖".to_string(),
+        sources: vec![FeedSource::Dvm {
+            pubkey: pubkey_hex,
+            d_tag,
+            name: Some(clean_name),
+            relays,
+        }],
+        content_types: HomeContentTypes {
+            photos: true,
+            articles: true,
+            ..HomeContentTypes::default()
+        },
+        include_replies: true,
+        pinned_to_home: true,
+        ..Default::default()
     }
 }
 
@@ -328,6 +378,23 @@ pub fn starter_template(kind: &str) -> FeedDefinition {
                 tags: vec!["bitcoin".to_string(), "nostr".to_string()],
             }],
             content_types: HomeContentTypes::default(),
+            ..Default::default()
+        },
+        "dvm" => FeedDefinition {
+            name: "Trending DVM".to_string(),
+            icon: "🤖".to_string(),
+            sources: vec![FeedSource::Dvm {
+                pubkey: crate::stores::dvm_store::DEFAULT_CONTENT_DVM.to_string(),
+                d_tag: None,
+                name: Some("Default Feed DVM".to_string()),
+                relays: Vec::new(),
+            }],
+            content_types: HomeContentTypes {
+                photos: true,
+                articles: true,
+                ..HomeContentTypes::default()
+            },
+            include_replies: true,
             ..Default::default()
         },
         _ => FeedDefinition::default(),

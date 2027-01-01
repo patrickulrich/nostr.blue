@@ -18,6 +18,9 @@ pub enum RoutstrErrorKind {
     InsufficientBalance,
     MintUnreachable,
     TokenAlreadySpent,
+    KeyExpired,
+    OngoingRequests,
+    ConcurrentChange,
     Unauthorized,
     Other,
 }
@@ -147,20 +150,40 @@ pub fn classify_routstr_error(status: StatusCode, value: &Value) -> (RoutstrErro
         .and_then(|d| {
             d.as_str()
                 .map(str::to_string)
-                .or_else(|| d.get("error").and_then(|e| e.get("message")).and_then(Value::as_str).map(str::to_string))
+                .or_else(|| {
+                    d.get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
                 .or_else(|| d.get("message").and_then(Value::as_str).map(str::to_string))
+        })
+        .or_else(|| {
+            value.get("error").and_then(|e| {
+                e.as_str()
+                    .map(str::to_string)
+                    .or_else(|| e.get("message").and_then(Value::as_str).map(str::to_string))
+                    .or_else(|| e.get("code").and_then(Value::as_str).map(str::to_string))
+            })
+        })
+        .unwrap_or_default();
+    let error_code = value
+        .get("detail")
+        .and_then(|d| {
+            d.get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_str)
+                .or_else(|| d.get("code").and_then(Value::as_str))
         })
         .or_else(|| {
             value
                 .get("error")
-                .and_then(|e| {
-                    e.as_str()
-                        .map(str::to_string)
-                        .or_else(|| e.get("code").and_then(Value::as_str).map(str::to_string))
-                        .or_else(|| e.get("message").and_then(Value::as_str).map(str::to_string))
-                })
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_str)
         })
-        .unwrap_or_default();
+        .or_else(|| value.get("code").and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     let lower = detail_raw.to_ascii_lowercase();
 
     if status == StatusCode::PAYMENT_REQUIRED
@@ -174,7 +197,10 @@ pub fn classify_routstr_error(status: StatusCode, value: &Value) -> (RoutstrErro
                 .to_string(),
         );
     }
-    if lower.contains("already spent") || lower.contains("token spent") || lower.contains("double spend") {
+    if lower.contains("already spent")
+        || lower.contains("token spent")
+        || lower.contains("double spend")
+    {
         return (
             RoutstrErrorKind::TokenAlreadySpent,
             "This Cashu token has already been spent.".to_string(),
@@ -188,6 +214,32 @@ pub fn classify_routstr_error(status: StatusCode, value: &Value) -> (RoutstrErro
         return (
             RoutstrErrorKind::MintUnreachable,
             "Routstr could not reach the Cashu mint (503). Retry in a moment or try another mint."
+                .to_string(),
+        );
+    }
+    if error_code == "key_expired"
+        || (status == StatusCode::FORBIDDEN
+            && (lower.contains("key_expired") || lower.contains("expired")))
+    {
+        return (
+            RoutstrErrorKind::KeyExpired,
+            "This Routstr API key has expired (403). Drain any remaining balance via Refund or create a new key in AI Settings."
+                .to_string(),
+        );
+    }
+    if status == StatusCode::BAD_REQUEST
+        && (lower.contains("ongoing request") || lower.contains("in-flight"))
+    {
+        return (
+            RoutstrErrorKind::OngoingRequests,
+            "Cannot complete this action while other Routstr requests are still in flight (400). Wait for active requests to finish and retry."
+                .to_string(),
+        );
+    }
+    if status == StatusCode::CONFLICT || lower.contains("changed concurrently") {
+        return (
+            RoutstrErrorKind::ConcurrentChange,
+            "Routstr balance changed concurrently (409). Refresh your balance and retry."
                 .to_string(),
         );
     }
@@ -325,6 +377,38 @@ fn push_node_endpoint(raw: &str, clearnet: &mut Vec<String>, onion: &mut Vec<Str
     }
 }
 
+/// Validate that a credential passed to a read-only Routstr endpoint
+/// (`/v1/balance/info`, `/v1/balance/history`) is an existing `sk-` API key.
+///
+/// Upstream `validate_bearer_key` immediately redeems `cashuA`/`cashuB` tokens
+/// presented in `Authorization: Bearer ...` on `/v1/balance/info` (and
+/// `/v1/balance/history`), so non-`sk-` inputs must be rejected before issuing
+/// any read-only HTTP request.
+pub fn validate_routstr_read_api_key(api_key: &str) -> Result<&str, String> {
+    let trimmed = api_key.trim();
+    if trimmed.is_empty() {
+        return Err("Routstr API key is required.".to_string());
+    }
+    if trimmed
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("cashu"))
+    {
+        return Err(
+            "Refusing to send a Cashu token to read-only Routstr balance endpoint (would redeem it). Create an sk- API key from the token first."
+                .to_string(),
+        );
+    }
+    if !trimmed.starts_with("sk-") || trimmed.len() <= 3 {
+        return Err("Routstr balance lookup requires an `sk-` API key.".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(
+            "Routstr API key contains invalid whitespace or control characters.".to_string(),
+        );
+    }
+    Ok(trimmed)
+}
+
 pub async fn get_balance(api_key: &str) -> Result<RoutstrBalance, String> {
     get_balance_with_base(None, api_key).await
 }
@@ -333,6 +417,7 @@ pub async fn get_balance_with_base(
     base_url: Option<&str>,
     api_key: &str,
 ) -> Result<RoutstrBalance, String> {
+    let api_key = validate_routstr_read_api_key(api_key)?;
     let root = normalize_routstr_root(base_url);
     validate_routstr_base_url(&root)?;
     let url = format!("{root}/v1/balance/info");
@@ -350,6 +435,7 @@ pub async fn get_balance_history(
     base_url: Option<&str>,
     api_key: &str,
 ) -> Result<Vec<RoutstrHistoryEntry>, String> {
+    let api_key = validate_routstr_read_api_key(api_key)?;
     let root = normalize_routstr_root(base_url);
     validate_routstr_base_url(&root)?;
     let url = format!("{root}/v1/balance/history");
@@ -540,28 +626,67 @@ pub async fn topup_with_cashu_with_base(
     })
 }
 
+/// Build the `(url, headers)` for redeeming a Cashu token into a Routstr `sk-`
+/// API key via `GET /v1/balance/info` with `Authorization: Bearer <cashu>`.
+///
+/// Avoids `GET /v1/balance/create?initial_balance_token=...`, which leaks
+/// bearer eCash tokens into URL query strings, HTTP proxy logs, and server
+/// access logs.
+fn build_cashu_key_creation_request(
+    base_url: Option<&str>,
+    cashu_token: &str,
+) -> Result<(String, Vec<(String, String)>), String> {
+    let token = cashu_token.trim();
+    if token.is_empty() {
+        return Err("Cashu token is required.".to_string());
+    }
+    if !token.starts_with("cashu") {
+        return Err(
+            "Expected a Cashu bearer token (starts with `cashuA` or `cashuB`).".to_string(),
+        );
+    }
+    if token.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(
+            "Cashu token contains invalid whitespace or control characters.".to_string(),
+        );
+    }
+    let root = normalize_routstr_root(base_url);
+    validate_routstr_base_url(&root)?;
+    let url = format!("{root}/v1/balance/info");
+    let headers = vec![("Authorization".to_string(), format!("Bearer {token}"))];
+    Ok((url, headers))
+}
+
 pub async fn create_key_from_cashu_with_base(
     base_url: Option<&str>,
     cashu_token: &str,
 ) -> Result<String, String> {
-    let root = normalize_routstr_root(base_url);
-    validate_routstr_base_url(&root)?;
-    let base = format!("{root}/v1/balance/create");
-    let mut url = Url::parse(&base).map_err(|e| format!("Invalid Routstr URL: {e}"))?;
-    // NOTE: The Cashu token travels as a GET query parameter because the Routstr
-    // `/balance/create` endpoint is GET-only upstream.
-    url.query_pairs_mut()
-        .append_pair("initial_balance_token", cashu_token);
-    let url = url.to_string();
-    let value = send_request(Method::GET, &url, None, None).await?;
-    string_field(&value, &["api_key"])
-        .ok_or_else(|| "Routstr balance/create response missing api_key (<redacted response>)".to_string())
+    let (url, headers) = build_cashu_key_creation_request(base_url, cashu_token)?;
+    let value = send_request(Method::GET, &url, Some(headers), None).await?;
+    let api_key = string_field(&value, &["api_key"]).ok_or_else(|| {
+        "Routstr balance/info response missing api_key (<redacted response>)".to_string()
+    })?;
+    if !api_key.starts_with("sk-") || api_key.len() <= 3 {
+        return Err(
+            "Routstr balance/info response returned an invalid api_key (<redacted response>)"
+                .to_string(),
+        );
+    }
+    Ok(api_key)
 }
 
+/// Drain remaining balance from a Routstr API key via `POST /v1/balance/refund`.
+///
+/// Routstr API keys have no server-side revocation endpoint; if a key may be
+/// compromised, callers should drain its remaining balance via this endpoint
+/// before discarding or replacing the key.
 pub async fn refund(api_key: &str) -> Result<RoutstrRefundResult, String> {
     refund_with_base(None, api_key).await
 }
 
+/// Drain remaining balance from a Routstr API key on a custom node root via
+/// `POST /v1/balance/refund` (Routstr keys have no server-side revocation, so
+/// drain any balance before discarding a compromised key).
 pub async fn refund_with_base(
     base_url: Option<&str>,
     api_key: &str,
@@ -808,5 +933,130 @@ mod tests {
         assert!(build_recover_lightning_key_body("").is_err());
         assert!(build_recover_lightning_key_body("   ").is_err());
         assert!(build_recover_lightning_key_body(&"ab".repeat(32)).is_err());
+    }
+
+    fn poll_ready<F: std::future::Future>(fut: F) -> F::Output {
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut fut = std::pin::pin!(fut);
+        match fut.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(out) => out,
+            std::task::Poll::Pending => panic!("expected future to resolve immediately"),
+        }
+    }
+
+    #[test]
+    fn get_balance_with_base_rejects_cashu_and_non_sk_inputs_before_network() {
+        for rejected in [
+            "",
+            "   ",
+            "sk-",
+            "cashuAeyJ0b2tlbiI6W119",
+            "cashuBo2F0gaJhaUg",
+            "CASHUAeyJ0b2tlbiI6W119",
+            "not-a-key",
+            "sk-valid\r\nX-Injected: 1",
+        ] {
+            let err = poll_ready(get_balance_with_base(
+                Some("https://api.routstr.com"),
+                rejected,
+            ))
+            .expect_err("non-sk input must be rejected before issuing HTTP");
+            assert!(
+                !err.is_empty(),
+                "error message for `{rejected}` should be non-empty"
+            );
+            let hist_err = poll_ready(get_balance_history(
+                Some("https://api.routstr.com"),
+                rejected,
+            ))
+            .expect_err("get_balance_history must also reject non-sk inputs");
+            assert!(!hist_err.is_empty());
+        }
+        assert_eq!(
+            validate_routstr_read_api_key("  sk-abc123def  ").unwrap(),
+            "sk-abc123def"
+        );
+    }
+
+    #[test]
+    fn create_key_from_cashu_uses_bearer_header_on_balance_info_without_query_token() {
+        let cashu_v3 = "cashuAeyJ0b2tlbiI6W119";
+        let (url, headers) =
+            build_cashu_key_creation_request(Some("https://node.example.com/v1/"), cashu_v3)
+                .expect("valid Cashu token request");
+        assert_eq!(url, "https://node.example.com/v1/balance/info");
+        let parsed = Url::parse(&url).unwrap();
+        assert!(
+            parsed.query().is_none(),
+            "bearer Cashu token must never be placed in URL query string: {url}"
+        );
+        assert!(
+            !url.contains(cashu_v3),
+            "URL must not contain Cashu token: {url}"
+        );
+        assert_eq!(
+            headers,
+            vec![(
+                "Authorization".to_string(),
+                format!("Bearer {cashu_v3}")
+            )]
+        );
+
+        let cashu_v4 = "cashuBo2F0gaJhaUg";
+        let (url_v4, headers_v4) =
+            build_cashu_key_creation_request(None, cashu_v4).expect("valid Cashu v4 token");
+        assert_eq!(url_v4, "https://api.routstr.com/v1/balance/info");
+        assert_eq!(
+            headers_v4,
+            vec![("Authorization".to_string(), format!("Bearer {cashu_v4}"))]
+        );
+
+        assert!(build_cashu_key_creation_request(None, "sk-not-cashu").is_err());
+        assert!(build_cashu_key_creation_request(None, "").is_err());
+        assert!(build_cashu_key_creation_request(None, "cashuAfoo\r\nbar").is_err());
+    }
+
+    #[test]
+    fn classifies_key_expired_ongoing_requests_and_concurrent_change() {
+        let (kind, msg) = classify_routstr_error(
+            StatusCode::FORBIDDEN,
+            &json!({
+                "detail": {
+                    "error": {
+                        "message": "API key has expired (validity date reached).",
+                        "type": "invalid_request_error",
+                        "code": "key_expired"
+                    }
+                }
+            }),
+        );
+        assert_eq!(kind, RoutstrErrorKind::KeyExpired);
+        assert!(msg.contains("403") && msg.to_ascii_lowercase().contains("expired"));
+
+        let (kind, msg) = classify_routstr_error(
+            StatusCode::BAD_REQUEST,
+            &json!({
+                "detail": "Cannot refund key. There are ongoing requests for this api key."
+            }),
+        );
+        assert_eq!(kind, RoutstrErrorKind::OngoingRequests);
+        assert!(msg.contains("400") && msg.to_ascii_lowercase().contains("in flight"));
+
+        let (kind, msg) = classify_routstr_error(
+            StatusCode::CONFLICT,
+            &json!({
+                "detail": "Balance changed concurrently. Please retry the refund."
+            }),
+        );
+        assert_eq!(kind, RoutstrErrorKind::ConcurrentChange);
+        assert!(msg.contains("409") && msg.to_ascii_lowercase().contains("concurrently"));
+
+        // Non-expired 403 remains Unauthorized.
+        let (kind, _) = classify_routstr_error(
+            StatusCode::FORBIDDEN,
+            &json!({"detail": "Unauthorized. You are not the parent of this key."}),
+        );
+        assert_eq!(kind, RoutstrErrorKind::Unauthorized);
     }
 }

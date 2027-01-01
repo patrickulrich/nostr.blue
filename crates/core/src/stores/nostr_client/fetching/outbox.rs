@@ -87,6 +87,7 @@ pub(crate) async fn fetch_events_aggregated_outbox_with_client(
                     )
                     .await;
                     ephemeral.cleanup().await;
+                    let targeted_ok = targeted_res.is_ok();
                     let mut merged: std::collections::HashMap<EventId, nostr::event::Event> =
                         std::collections::HashMap::new();
                     if let Ok(events) = targeted_res {
@@ -100,24 +101,33 @@ pub(crate) async fn fetch_events_aggregated_outbox_with_client(
                             }
                         }
                     }
+                    let mut uncovered_ok = true;
                     if !uncovered.is_empty() {
                         let mut fallback_filter = filter.clone();
                         fallback_filter.authors = Some(uncovered.into_iter().collect());
-                        if let Ok(extra) = Box::pin(fetch_events_from_connected_relays_with_client(
+                        match Box::pin(fetch_events_from_connected_relays_with_client(
                             client,
                             fallback_filter,
                             timeout.min(Duration::from_secs(5)),
                         ))
                         .await
                         {
-                            for e in extra {
-                                if authors.contains(&e.pubkey) {
-                                    merged.insert(e.id, e);
+                            Ok(extra) => {
+                                for e in extra {
+                                    if authors.contains(&e.pubkey) {
+                                        merged.insert(e.id, e);
+                                    }
                                 }
+                            }
+                            Err(_) => {
+                                uncovered_ok = false;
                             }
                         }
                     }
-                    if !merged.is_empty() {
+                    // When both targeted outbox and uncovered passes completed cleanly,
+                    // return directly (including `Ok(Vec::new())` on genuinely empty results)
+                    // instead of falling through to a redundant second multi-author outbox plan.
+                    if !merged.is_empty() || (targeted_ok && uncovered_ok) {
                         return Ok(merged.into_values().collect());
                     }
                 } else {

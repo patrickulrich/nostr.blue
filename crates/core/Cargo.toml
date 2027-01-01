@@ -30,6 +30,7 @@ test-support = []
 cashu = ["nostr/nip60", "nostrblue-protocol/cashu"]
 scruple = []
 bch = []
+btc = []
 spark = []
 full = [
     "marketplace",

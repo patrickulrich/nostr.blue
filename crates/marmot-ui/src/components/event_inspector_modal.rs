@@ -4,7 +4,8 @@
 //! - Reaction Details sheet/modal (`kind 7`)
 
 use dioxus::prelude::*;
-use nostrblue_core::stores::profiles;
+use nostrblue_core::hooks::use_mute_block_cache;
+use nostrblue_core::stores::{auth_store, profiles};
 use nostrblue_icons::{CheckIcon, CopyIcon};
 use nostrblue_platform::clipboard::copy_to_clipboard;
 use nostrblue_protocol::format::truncate_pubkey;
@@ -14,6 +15,7 @@ use nostrblue_shared_ui::components::{Modal, ModalSize, UserAvatar};
 use super::media_attachment::MarmotMediaAttachmentView;
 use super::message_index::{
     EditEntry, ReactionEntry, format_event_inspector_json, format_message_datetime,
+    withholds_peer_remote_fetches,
 };
 
 #[component]
@@ -118,6 +120,9 @@ pub fn ReactionDetailsModal(
     on_close: EventHandler<()>,
 ) -> Element {
     let open = use_signal(|| true);
+    let (_, blocked_users_sig, _) = use_mute_block_cache();
+    let is_auth = auth_store::AUTH_STATE.read().is_authenticated;
+    let blocked_users = blocked_users_sig.read().clone();
     rsx! {
         Modal {
             open,
@@ -132,12 +137,22 @@ pub fn ReactionDetailsModal(
                 } else {
                     for rxn in reactions {
                         {
+                            let rxn_withhold = withholds_peer_remote_fetches(
+                                withhold_remote,
+                                &rxn.sender_pubkey_hex,
+                                blocked_users.as_deref(),
+                                is_auth,
+                            );
                             let profile = profiles::get_cached_profile_tracked(&rxn.sender_pubkey_hex);
                             let name = profile
                                 .as_ref()
                                 .map(|p| p.get_display_name())
                                 .unwrap_or_else(|| truncate_pubkey(&rxn.sender_pubkey_hex));
-                            let pic = profile.as_ref().and_then(|p| p.picture.clone());
+                            let pic = if rxn_withhold {
+                                None
+                            } else {
+                                profile.as_ref().and_then(|p| p.picture.clone())
+                            };
                             let display_emoji = if rxn.emoji == "+" {
                                 "👍".to_string()
                             } else {
@@ -152,7 +167,7 @@ pub fn ReactionDetailsModal(
                                             picture: pic,
                                             name: name.clone(),
                                             class: "w-7 h-7 rounded-full shrink-0".to_string(),
-                                            author_pubkey: Some(rxn.sender_pubkey_hex.clone()),
+                                            author_pubkey: (!rxn_withhold).then(|| rxn.sender_pubkey_hex.clone()),
                                         }
                                         span { class: "text-sm font-medium text-foreground truncate", "{name}" }
                                     }
@@ -161,7 +176,7 @@ pub fn ReactionDetailsModal(
                                             group_id: group_id.clone(),
                                             attachment: imeta,
                                             compact_emoji: true,
-                                            withhold_remote,
+                                            withhold_remote: rxn_withhold,
                                         }
                                     } else {
                                         span { class: "text-base shrink-0", "{display_emoji}" }

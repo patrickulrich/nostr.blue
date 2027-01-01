@@ -33,3 +33,46 @@ pub fn read_note_draft(pubkey: &str, context: &str) -> Option<NoteDraft> {
 pub fn clear_note_draft(pubkey: &str, context: &str) {
     DRAFTS.clear(&[pubkey, context]);
 }
+
+/// Persisted Composer Power Tools metadata paired with a local note draft
+/// (kept separate from [`NoteDraft`] so existing `NoteDraft` struct literals remain
+/// backward-compatible across all composers).
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct NotePowerToolsDraft {
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub geohash: String,
+    #[serde(default)]
+    pub geohash_precision: usize,
+    #[serde(default)]
+    pub expiration_preset: String,
+    #[serde(default)]
+    pub expiration_custom_hours: String,
+    #[serde(default)]
+    pub pow_difficulty: u8,
+    #[serde(default)]
+    pub cloud_draft_id: Option<String>,
+    pub saved_at: u64,
+}
+
+impl Draft for NotePowerToolsDraft {
+    fn saved_at(&self) -> u64 {
+        self.saved_at
+    }
+}
+
+static POWER_TOOLS_DRAFTS: LocalDraftStore<NotePowerToolsDraft> =
+    LocalDraftStore::new("note_power_tools_draft");
+
+pub fn save_note_power_tools(pubkey: &str, context: &str, draft: &NotePowerToolsDraft) {
+    POWER_TOOLS_DRAFTS.save(&[pubkey, context], draft);
+}
+
+pub fn read_note_power_tools(pubkey: &str, context: &str) -> Option<NotePowerToolsDraft> {
+    POWER_TOOLS_DRAFTS.read(&[pubkey, context])
+}
+
+pub fn clear_note_power_tools(pubkey: &str, context: &str) {
+    POWER_TOOLS_DRAFTS.clear(&[pubkey, context]);
+}

@@ -81,8 +81,8 @@ fn event_e_tags(event: &Event) -> Vec<&str> {
 }
 
 /// Verify Jester v0 `e`-tag parent linkage for a move event:
-/// - Ply 1 (`prev_move_hex == None`): exactly `[start_id]`
-/// - Ply > 1 (`prev_move_hex == Some(prev)`): exactly `[start_id, prev_move_id]`
+/// - Ply 1 (`prev_move_hex == None`): canonical `[start_id, start_id]` or legacy `[start_id]`
+/// - Ply > 1 (`prev_move_hex == Some(prev)`): `[start_id, prev_move_id]`
 fn has_valid_move_parent_tags(
     event: &Event,
     start_hex: &str,
@@ -90,7 +90,12 @@ fn has_valid_move_parent_tags(
 ) -> bool {
     let e_tags = event_e_tags(event);
     match prev_move_hex {
-        None => e_tags.len() == 1 && e_tags[0].eq_ignore_ascii_case(start_hex),
+        None => {
+            (e_tags.len() == 1 && e_tags[0].eq_ignore_ascii_case(start_hex))
+                || (e_tags.len() == 2
+                    && e_tags[0].eq_ignore_ascii_case(start_hex)
+                    && e_tags[1].eq_ignore_ascii_case(start_hex))
+        }
         Some(prev_hex) => {
             e_tags.len() == 2
                 && e_tags[0].eq_ignore_ascii_case(start_hex)
@@ -237,6 +242,18 @@ fn resolve_players(
     let start_hex = start_event.id.to_hex();
     let start_ts = start_event.created_at.as_secs();
     let is_open_public = is_public_open_challenge(start_event);
+    let ptag_opponent = get_ptag_opponent(start_event);
+
+    let is_allowed_opponent = |pk: &PublicKey| -> bool {
+        if *pk == challenger_pubkey {
+            return false;
+        }
+        if let Some(bound) = ptag_opponent {
+            *pk == bound
+        } else {
+            is_open_public || has_private_start_ref_for(start_event, pk)
+        }
+    };
 
     // Per Jester v0, the Start creator is White unless a legacy `player_color: "black"`
     // event was created. Even for legacy `"black"` Start events, if the creator played
@@ -249,7 +266,7 @@ fn resolve_players(
         Color::White
     } else if let Some((c_ev, _, _)) = challenger_ply1.as_ref() {
         let non_challenger_ply1 =
-            find_earliest_ply1_move(events, &start_hex, start_ts, |pk| *pk != challenger_pubkey);
+            find_earliest_ply1_move(events, &start_hex, start_ts, is_allowed_opponent);
         match non_challenger_ply1 {
             Some((o_ev, _, _))
                 if (o_ev.created_at, o_ev.id) < (c_ev.created_at, c_ev.id) =>
@@ -263,7 +280,7 @@ fn resolve_players(
     };
 
     // 1. Explicit `p` tag on start event strictly binds the opponent.
-    let opponent_pubkey = if let Some(ptag_opp) = get_ptag_opponent(start_event) {
+    let opponent_pubkey = if let Some(ptag_opp) = ptag_opponent {
         Some(ptag_opp)
     } else if !is_open_public
         && let Some(viewer) = viewer_pubkey
@@ -276,12 +293,12 @@ fn resolve_players(
     } else {
         // 3. Open challenge (or private challenge without `p`-tag reconstructed by challenger
         // or spectator after the invitee plays): bind opponent to the earliest legal
-        // first-opponent move signed by someone other than the challenger.
+        // first-opponent move signed by an authorized opponent.
         let expected_first_opp_ply = if challenger_color == Color::White { 2 } else { 1 };
 
         let mut opp_candidates: Vec<&Event> = events
             .iter()
-            .filter(|e| e.pubkey != challenger_pubkey)
+            .filter(|e| is_allowed_opponent(&e.pubkey))
             .filter(|e| {
                 let Some(c) = JesterContent::parse(&e.content) else {
                     return false;
@@ -334,7 +351,7 @@ fn resolve_players(
 /// Every ply `n` MUST:
 /// - be signed by `white_pubkey` (odd `n`) or `black_pubkey` (even `n`),
 /// - have monotonically non-decreasing `created_at` (`ev.created_at >= prev.created_at`),
-/// - link via Jester v0 `e`-tags (`[start_id]` for ply 1, `[start_id, prev_move_id]` for ply > 1),
+/// - link via Jester v0 `e`-tags (`[start_id, start_id]` or legacy `[start_id]` for ply 1, `[start_id, prev_move_id]` for ply > 1),
 /// - extend the verified `n - 1` prefix,
 /// - carry a `content.move` matching the final SAN/UCI move appended to `content.history`,
 /// - pass full SAN legality verification from the starting board.
@@ -1021,6 +1038,199 @@ mod tests {
         )
         .unwrap();
         assert_eq!(for_stranger.viewer_role, ViewerRole::Spectator);
+
+        // Stranger posts an earlier legal ply-1 move; invitee posts a later legal ply-1 move.
+        // From challenger, invitee, and spectator perspectives, stranger MUST be ignored.
+        let stranger_m1 = sign_jester(
+            &stranger,
+            &JesterContent::new_move("", "e4", &[]),
+            vec![Tag::event(private_start.id), Tag::event(private_start.id)],
+            1_010,
+        );
+        let invitee_m1 = sign_jester(
+            &invitee,
+            &JesterContent::new_move("", "d4", &[]),
+            vec![Tag::event(private_start.id), Tag::event(private_start.id)],
+            1_020,
+        );
+        let events = vec![private_start.clone(), stranger_m1.clone(), invitee_m1.clone()];
+        for viewer in [
+            Some(challenger.public_key()),
+            Some(invitee.public_key()),
+            Some(stranger.public_key()),
+            None,
+        ] {
+            let state =
+                reconstruct_for_game(&events, Some(&private_start.id), viewer.as_ref()).unwrap();
+            assert_eq!(state.white_pubkey, Some(invitee.public_key()));
+            assert_eq!(state.black_pubkey, Some(challenger.public_key()));
+            assert_eq!(state.move_history, vec!["d4"]);
+            assert_eq!(state.head_event_id, invitee_m1.id);
+        }
+
+        // Even if challenger plays ply 1 after stranger's forged ply 1, stranger cannot flip
+        // challenger_color on a private legacy-black challenge.
+        let challenger_m1 = sign_jester(
+            &challenger,
+            &JesterContent::new_move("", "c4", &[]),
+            vec![Tag::event(private_start.id), Tag::event(private_start.id)],
+            1_015,
+        );
+        let state_after_challenger_p1 = reconstruct_for_game(
+            &[private_start.clone(), stranger_m1, challenger_m1.clone()],
+            Some(&private_start.id),
+            Some(&challenger.public_key()),
+        )
+        .unwrap();
+        assert_eq!(
+            state_after_challenger_p1.white_pubkey,
+            Some(challenger.public_key())
+        );
+        assert_eq!(state_after_challenger_p1.black_pubkey, None);
+        assert_eq!(state_after_challenger_p1.move_history, vec!["c4"]);
+    }
+
+    #[test]
+    fn private_white_challenge_without_ptag_blocks_third_party_hijack() {
+        let challenger = Keys::generate();
+        let invitee = Keys::generate();
+        let stranger = Keys::generate();
+        let spectator = Keys::generate();
+
+        let private_start = sign_jester(
+            &challenger,
+            &JesterContent::new_start(Color::White),
+            private_challenge_tags(&invitee.public_key(), false),
+            1_000,
+        );
+        let m1 = sign_jester(
+            &challenger,
+            &JesterContent::new_move("", "e4", &[]),
+            vec![Tag::event(private_start.id), Tag::event(private_start.id)],
+            1_010,
+        );
+        // Attacker posts an earlier legal ply-2 move trying to hijack the unbound opponent seat.
+        let stranger_m2 = sign_jester(
+            &stranger,
+            &JesterContent::new_move("", "e5", &["e4".into()]),
+            vec![Tag::event(private_start.id), Tag::event(m1.id)],
+            1_015,
+        );
+
+        // Before invitee replies, stranger's ply-2 move must be ignored for every viewer.
+        let pre_invitee = vec![private_start.clone(), m1.clone(), stranger_m2.clone()];
+        for (viewer, expected_black) in [
+            (Some(challenger.public_key()), None),
+            (Some(invitee.public_key()), Some(invitee.public_key())),
+            (Some(spectator.public_key()), None),
+            (None, None),
+        ] {
+            let state =
+                reconstruct_for_game(&pre_invitee, Some(&private_start.id), viewer.as_ref())
+                    .unwrap();
+            assert_eq!(state.white_pubkey, Some(challenger.public_key()));
+            assert_eq!(state.black_pubkey, expected_black);
+            assert_eq!(state.move_history, vec!["e4"]);
+            assert_eq!(state.head_event_id, m1.id);
+        }
+
+        // Invitee replies later with c5: all viewers bind strictly to invitee and replay ["e4", "c5"].
+        let invitee_m2 = sign_jester(
+            &invitee,
+            &JesterContent::new_move("", "c5", &["e4".into()]),
+            vec![Tag::event(private_start.id), Tag::event(m1.id)],
+            1_020,
+        );
+        let full = vec![private_start.clone(), m1, stranger_m2, invitee_m2.clone()];
+        for viewer in [
+            Some(challenger.public_key()),
+            Some(invitee.public_key()),
+            Some(spectator.public_key()),
+            None,
+        ] {
+            let state =
+                reconstruct_for_game(&full, Some(&private_start.id), viewer.as_ref()).unwrap();
+            assert_eq!(state.white_pubkey, Some(challenger.public_key()));
+            assert_eq!(state.black_pubkey, Some(invitee.public_key()));
+            assert_eq!(state.move_history, vec!["e4", "c5"]);
+            assert_eq!(state.head_event_id, invitee_m2.id);
+        }
+    }
+
+    #[test]
+    fn ply1_accepts_both_dual_and_legacy_single_start_etags() {
+        let white = Keys::generate();
+        let black = Keys::generate();
+        let unrelated = EventId::from_byte_array([7u8; 32]);
+
+        let start = sign_jester(
+            &white,
+            &JesterContent::new_start(Color::White),
+            private_challenge_tags(&black.public_key(), true),
+            1_000,
+        );
+
+        // Spurious unrelated second e-tag and triple e-tag must still be rejected on ply 1.
+        let bad_unrelated = sign_jester(
+            &white,
+            &JesterContent::new_move("", "d4", &[]),
+            vec![Tag::event(start.id), Tag::event(unrelated)],
+            1_005,
+        );
+        let bad_triple = sign_jester(
+            &white,
+            &JesterContent::new_move("", "c4", &[]),
+            vec![
+                Tag::event(start.id),
+                Tag::event(start.id),
+                Tag::event(start.id),
+            ],
+            1_006,
+        );
+
+        // Canonical Jester v0 ply 1: `[start.id, start.id]`.
+        let dual_m1 = sign_jester(
+            &white,
+            &JesterContent::new_move("", "e4", &[]),
+            vec![Tag::event(start.id), Tag::event(start.id)],
+            1_010,
+        );
+        let m2_from_dual = sign_jester(
+            &black,
+            &JesterContent::new_move("", "e5", &["e4".into()]),
+            vec![Tag::event(start.id), Tag::event(dual_m1.id)],
+            1_020,
+        );
+        let dual_state = reconstruct_for_game(
+            &[
+                start.clone(),
+                bad_unrelated.clone(),
+                bad_triple.clone(),
+                dual_m1.clone(),
+                m2_from_dual.clone(),
+            ],
+            Some(&start.id),
+            Some(&white.public_key()),
+        )
+        .unwrap();
+        assert_eq!(dual_state.move_history, vec!["e4", "e5"]);
+        assert_eq!(dual_state.head_event_id, m2_from_dual.id);
+
+        // Legacy single-tag ply 1: `[start.id]`.
+        let legacy_m1 = sign_jester(
+            &white,
+            &JesterContent::new_move("", "Nf3", &[]),
+            vec![Tag::event(start.id)],
+            1_010,
+        );
+        let legacy_state = reconstruct_for_game(
+            &[start.clone(), bad_unrelated, bad_triple, legacy_m1.clone()],
+            Some(&start.id),
+            Some(&white.public_key()),
+        )
+        .unwrap();
+        assert_eq!(legacy_state.move_history, vec!["Nf3"]);
+        assert_eq!(legacy_state.head_event_id, legacy_m1.id);
     }
 
     #[test]
@@ -1212,11 +1422,12 @@ mod tests {
         bad_mv_content.mv = Some("d4".to_string());
         let bad_mv = sign_jester(&white, &bad_mv_content, vec![Tag::event(start.id)], 1_050);
 
-        // Ply 1 with extra spurious second e-tag must be rejected.
+        // Ply 1 with extra spurious unrelated second e-tag must be rejected.
+        let spurious_id = EventId::from_byte_array([9u8; 32]);
         let bad_etag_ply1 = sign_jester(
             &white,
             &JesterContent::new_move("", "e4", &[]),
-            vec![Tag::event(start.id), Tag::event(start.id)],
+            vec![Tag::event(start.id), Tag::event(spurious_id)],
             1_060,
         );
 

@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use crate::stores::mostro::creation_ledger::CreationLedgerEntry;
 use crate::stores::mostro::node_config::MostroNodeConfig;
 use crate::stores::mostro::notification_store::MostroNotification;
-use crate::stores::mostro::trade_store::Trade;
+use crate::stores::mostro::trade_store::{
+    StatusTransitionOptions, Trade, TradeRole, TradeStatus,
+};
 use crate::stores::ui::p2p_settings::MostroSettings;
 use crate::stores::user_prefs::apply::BlobSource;
 use crate::stores::user_prefs::encrypt;
@@ -78,6 +80,20 @@ pub struct MostroPrefsBlob {
     #[serde(default)]
     pub identity_epoch: u32,
 
+    /// Monotonic Lamport sequence bumped on every user-initiated identity epoch
+    /// switch (including returning from Epoch #1+ back to Epoch #0) so peers
+    /// order epoch transitions by `(identity_epoch_seq, identity_epoch)` without
+    /// rejecting Epoch #0 returns or letting lagging Epoch #1 blobs force-revert.
+    #[serde(default)]
+    pub identity_epoch_seq: u64,
+
+    /// Highest allocated BIP-32 trade index for `self.identity_epoch` (strictly
+    /// scoped per epoch — NEVER merged across epochs) so multi-device clients
+    /// (including Full Privacy Mode where `mostrod` does not record
+    /// `users.last_trade_index`) never collide or reuse HD trade keypairs.
+    #[serde(default)]
+    pub last_trade_index: u32,
+
     /// Explicit cross-device tombstone set when the user clears their configured
     /// Mostro daemon so another device doesn't resurrect the cleared daemon.
     #[serde(default)]
@@ -99,6 +115,8 @@ impl Default for MostroPrefsBlob {
             creation_ledger: Vec::new(),
             notifications: Vec::new(),
             identity_epoch: 0,
+            identity_epoch_seq: 0,
+            last_trade_index: 0,
             node_config_cleared: false,
         }
     }
@@ -143,118 +161,60 @@ impl MostroPrefsBlob {
         spillover
     }
 
+    /// Compute the highest valid BIP-32 trade index (`<= MAX_TRADE_INDEX`)
+    /// observed across a blob's `last_trade_index`, trades (`trade_index`,
+    /// `next_trade_index`, `pending_rotation_index`), and `creation_ledger`.
+    pub fn compute_trade_index_high_water(
+        blob_last_trade_index: u32,
+        trades: &[Trade],
+        ledger: &[CreationLedgerEntry],
+    ) -> u32 {
+        let max_valid = crate::stores::mostro::keys::MAX_TRADE_INDEX;
+        let clamp_valid = |idx: u32| (idx <= max_valid).then_some(idx);
+
+        let from_blob = clamp_valid(blob_last_trade_index).unwrap_or(0);
+        let from_trades = trades
+            .iter()
+            .flat_map(|t| {
+                [
+                    t.trade_index,
+                    t.next_trade_index,
+                    t.pending_rotation_index,
+                ]
+            })
+            .flatten()
+            .filter_map(clamp_valid)
+            .max()
+            .unwrap_or(0);
+        let from_ledger = ledger
+            .iter()
+            .filter_map(|e| e.trade_index)
+            .filter_map(clamp_valid)
+            .max()
+            .unwrap_or(0);
+
+        from_blob.max(from_trades).max(from_ledger)
+    }
+
     /// Merge `remote` into `local` for trades: union by `order_id`,
-    /// enforcing status monotonicity (`trade_store::apply_status`) so an older
-    /// or lagging relay blob can never regress a newer local trade status.
+    /// enforcing status monotonicity, multi-device `PaymentFailed → Settled`
+    /// and Cashu Track B/D `Settled → Dispute` recovery transitions, and a
+    /// compile-time exhaustive 68-field `Trade` merge so no field can be
+    /// silently dropped or desynchronized on multi-device sync.
     pub fn merge_trades(local: &[Trade], remote: &[Trade]) -> Vec<Trade> {
         use std::collections::HashMap;
         let mut by_order: HashMap<String, Trade> = HashMap::new();
         for t in local {
             by_order
                 .entry(t.order_id.clone())
+                .and_modify(|existing| *existing = merge_trade_pair(existing, t))
                 .or_insert_with(|| t.clone());
         }
         for t in remote {
-            let key = t.order_id.clone();
-            match by_order.get(&key) {
-                Some(existing) => {
-                    if t.updated_at >= existing.updated_at {
-                        let transition_allowed = crate::stores::mostro::trade_store::is_status_transition_allowed_for_trade(
-                            existing.role,
-                            &existing.kind,
-                            &existing.status,
-                            &t.status,
-                        );
-                        let mut merged = t.clone();
-                        if !transition_allowed {
-                            merged.status = existing.status;
-                            if merged.terminal_at.is_none() {
-                                merged.terminal_at = existing.terminal_at;
-                            }
-                        } else if merged.status.is_terminal() && merged.terminal_at.is_none() {
-                            merged.terminal_at = existing.terminal_at;
-                        }
-                        merged.updated_at = existing.updated_at.max(t.updated_at);
-                        if merged.my_trade_pubkey.is_none() && existing.my_trade_pubkey.is_some() {
-                            merged.my_trade_pubkey = existing.my_trade_pubkey.clone();
-                        }
-                        if merged.cashu_escrow_token.is_none()
-                            && existing.cashu_escrow_token.is_some()
-                        {
-                            merged.cashu_escrow_token = existing.cashu_escrow_token.clone();
-                        }
-                        if merged.cashu_fee_token.is_none() && existing.cashu_fee_token.is_some() {
-                            merged.cashu_fee_token = existing.cashu_fee_token.clone();
-                        }
-                        if merged.cashu_mint_url.is_none() && existing.cashu_mint_url.is_some() {
-                            merged.cashu_mint_url = existing.cashu_mint_url.clone();
-                        }
-                        if merged.cashu_pm_signatures.is_empty()
-                            && !existing.cashu_pm_signatures.is_empty()
-                        {
-                            merged.cashu_pm_signatures = existing.cashu_pm_signatures.clone();
-                        }
-                        if merged.payout_proof.is_none() && existing.payout_proof.is_some() {
-                            merged.payout_proof = existing.payout_proof.clone();
-                        }
-                        if merged.daemon_pubkey.is_empty() && !existing.daemon_pubkey.is_empty() {
-                            merged.daemon_pubkey = existing.daemon_pubkey.clone();
-                        }
-                        if merged.daemon_relays.is_empty() && !existing.daemon_relays.is_empty() {
-                            merged.daemon_relays = existing.daemon_relays.clone();
-                        }
-                        if merged.scruple_receive_address.is_none()
-                            && existing.scruple_receive_address.is_some()
-                        {
-                            merged.scruple_receive_address =
-                                existing.scruple_receive_address.clone();
-                        }
-                        if merged.scruple_txid.is_none() && existing.scruple_txid.is_some() {
-                            merged.scruple_txid = existing.scruple_txid.clone();
-                        }
-                        if merged.my_rating.is_none() && existing.my_rating.is_some() {
-                            merged.my_rating = existing.my_rating;
-                        }
-                        if merged.fixed_price_sats.is_none() && existing.fixed_price_sats.is_some()
-                        {
-                            merged.fixed_price_sats = existing.fixed_price_sats;
-                        }
-                        if merged.daemon_fee_rate.is_none() && existing.daemon_fee_rate.is_some() {
-                            merged.daemon_fee_rate = existing.daemon_fee_rate;
-                        }
-                        merged.bond_payout_completed |= existing.bond_payout_completed;
-                        by_order.insert(key, merged);
-                    } else {
-                        // Even when local is newer, pull forward any non-empty
-                        // remote fund-safety fields or completed-bond markers.
-                        let mut kept = existing.clone();
-                        if kept.cashu_escrow_token.is_none() && t.cashu_escrow_token.is_some() {
-                            kept.cashu_escrow_token = t.cashu_escrow_token.clone();
-                        }
-                        if kept.cashu_pm_signatures.is_empty() && !t.cashu_pm_signatures.is_empty()
-                        {
-                            kept.cashu_pm_signatures = t.cashu_pm_signatures.clone();
-                        }
-                        if kept.payout_proof.is_none() && t.payout_proof.is_some() {
-                            kept.payout_proof = t.payout_proof.clone();
-                        }
-                        if kept.daemon_relays.is_empty() && !t.daemon_relays.is_empty() {
-                            kept.daemon_relays = t.daemon_relays.clone();
-                        }
-                        if kept.fixed_price_sats.is_none() && t.fixed_price_sats.is_some() {
-                            kept.fixed_price_sats = t.fixed_price_sats;
-                        }
-                        if kept.daemon_fee_rate.is_none() && t.daemon_fee_rate.is_some() {
-                            kept.daemon_fee_rate = t.daemon_fee_rate;
-                        }
-                        kept.bond_payout_completed |= t.bond_payout_completed;
-                        by_order.insert(key, kept);
-                    }
-                }
-                None => {
-                    by_order.insert(key, t.clone());
-                }
-            }
+            by_order
+                .entry(t.order_id.clone())
+                .and_modify(|existing| *existing = merge_trade_pair(existing, t))
+                .or_insert_with(|| t.clone());
         }
         let mut merged: Vec<Trade> = by_order.into_values().collect();
         merged.sort_compact_by_key(|b| std::cmp::Reverse(b.updated_at));
@@ -293,40 +253,671 @@ impl MostroPrefsBlob {
     }
 
     /// Pure epoch-aware reconciliation of trades and creation ledger between
-    /// local state (`local_epoch`) and a remote blob (`remote_epoch`).
+    /// local state (`local_epoch`, `local_seq`) and a remote blob
+    /// (`remote_epoch`, `remote_seq`), ordered by `(identity_epoch_seq, identity_epoch)`.
     ///
-    /// - `remote_epoch < local_epoch`: rejects the stale-epoch blob.
-    /// - `remote_epoch > local_epoch`: discards ALL prior-epoch local trades &
-    ///   ledger so prior-epoch history can never resurrect into the newer epoch.
-    /// - `remote_epoch == local_epoch`: merges local and remote normally.
+    /// - `EpochOrder::Stale`: rejects the stale-epoch blob completely.
+    /// - `EpochOrder::SwitchEpoch`: discards ALL prior-epoch local trades &
+    ///   ledger so prior-epoch history can never resurrect into the new epoch
+    ///   (including returning from Epoch #1+ back to Epoch #0).
+    /// - `EpochOrder::SameEpoch`: merges local and remote normally.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn reconcile_for_epoch(
         local_epoch: u32,
+        local_seq: u64,
         local_trades: &[Trade],
         local_ledger: &[CreationLedgerEntry],
         remote_epoch: u32,
+        remote_seq: u64,
         remote_trades: &[Trade],
         remote_ledger: &[CreationLedgerEntry],
     ) -> EpochBlobMerge {
-        if remote_epoch < local_epoch {
-            return EpochBlobMerge::RejectedStale;
+        use crate::stores::mostro::keys::{compare_epoch_version, EpochOrder};
+
+        match compare_epoch_version(local_epoch, local_seq, remote_epoch, remote_seq) {
+            EpochOrder::Stale => EpochBlobMerge::RejectedStale,
+            EpochOrder::SwitchEpoch { .. } => {
+                let mut trades = remote_trades.to_vec();
+                trades.sort_compact_by_key(|b| std::cmp::Reverse(b.updated_at));
+                let ledger = Self::merge_creation_ledger(&[], remote_ledger);
+                EpochBlobMerge::ReplacedForNewerEpoch { trades, ledger }
+            }
+            EpochOrder::SameEpoch { .. } => {
+                let trades = if remote_trades.is_empty() {
+                    local_trades.to_vec()
+                } else {
+                    Self::merge_trades(local_trades, remote_trades)
+                };
+                let ledger = if remote_ledger.is_empty() {
+                    local_ledger.to_vec()
+                } else {
+                    Self::merge_creation_ledger(local_ledger, remote_ledger)
+                };
+                EpochBlobMerge::MergedSameEpoch { trades, ledger }
+            }
         }
-        if remote_epoch > local_epoch {
-            let mut trades = remote_trades.to_vec();
-            trades.sort_compact_by_key(|b| std::cmp::Reverse(b.updated_at));
-            let ledger = Self::merge_creation_ledger(&[], remote_ledger);
-            return EpochBlobMerge::ReplacedForNewerEpoch { trades, ledger };
+    }
+}
+
+fn non_empty_or(newer: String, older: String) -> String {
+    if !newer.trim().is_empty() {
+        newer
+    } else if !older.trim().is_empty() {
+        older
+    } else {
+        newer
+    }
+}
+
+fn non_empty_opt_or(newer: Option<String>, older: Option<String>) -> Option<String> {
+    newer
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| older.filter(|s| !s.trim().is_empty()))
+}
+
+fn non_zero_fiat_or(newer: String, older: String) -> String {
+    let valid = |s: &str| {
+        let t = s.trim();
+        !t.is_empty() && t != "0"
+    };
+    if valid(&newer) {
+        newer
+    } else if valid(&older) {
+        older
+    } else {
+        non_empty_or(newer, older)
+    }
+}
+
+fn positive_i64_or(newer: Option<i64>, older: Option<i64>) -> Option<i64> {
+    newer
+        .filter(|&v| v > 0)
+        .or_else(|| older.filter(|&v| v > 0))
+        .or(newer)
+        .or(older)
+}
+
+fn earliest_positive_opt(newer: Option<i64>, older: Option<i64>) -> Option<i64> {
+    match (newer.filter(|&v| v > 0), older.filter(|&v| v > 0)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => newer.or(older),
+    }
+}
+
+/// Atomically merge `(trade_index, my_trade_pubkey)`: higher non-zero
+/// `trade_index` wins along with its own pubkey so a rotated index can never
+/// pair with a stale pubkey (or vice versa).
+fn merge_trade_key_pair(
+    newer: (Option<u32>, Option<String>),
+    older: (Option<u32>, Option<String>),
+) -> (Option<u32>, Option<String>) {
+    let (newer_idx, newer_pk) = newer;
+    let (older_idx, older_pk) = older;
+    let newer_pk = newer_pk.filter(|s| !s.trim().is_empty());
+    let older_pk = older_pk.filter(|s| !s.trim().is_empty());
+    let n_nz = newer_idx.filter(|&i| i > 0);
+    let o_nz = older_idx.filter(|&i| i > 0);
+
+    match (n_nz, o_nz) {
+        (Some(ni), Some(oi)) => {
+            if ni > oi {
+                (Some(ni), newer_pk)
+            } else if oi > ni {
+                (Some(oi), older_pk)
+            } else {
+                (Some(ni), newer_pk.or(older_pk))
+            }
         }
-        let trades = if remote_trades.is_empty() {
-            local_trades.to_vec()
+        (Some(ni), None) => (Some(ni), newer_pk),
+        (None, Some(oi)) => (Some(oi), older_pk),
+        (None, None) => (newer_idx.or(older_idx), newer_pk.or(older_pk)),
+    }
+}
+
+/// Atomically merge `(pending_rotation_pubkey, pending_rotation_index)`.
+///
+/// Cleared once the trade leaves `PRETRADE_STATUSES` (`Pending | WaitingTakerBond`)
+/// or once the winning `(trade_index, my_trade_pubkey)` has already reached or
+/// surpassed the pending rotation target.
+fn merge_pending_rotation_pair(
+    final_status: TradeStatus,
+    merged_trade_index: Option<u32>,
+    merged_my_trade_pubkey: Option<&str>,
+    newer: (Option<String>, Option<u32>),
+    older: (Option<String>, Option<u32>),
+) -> (Option<String>, Option<u32>) {
+    if !matches!(
+        final_status,
+        TradeStatus::Pending | TradeStatus::WaitingTakerBond
+    ) {
+        return (None, None);
+    }
+    let valid_pair = |(pk, idx): (Option<String>, Option<u32>)| -> Option<(String, u32)> {
+        let pk = pk.filter(|s| !s.trim().is_empty())?;
+        let idx = idx.filter(|&i| i > 0)?;
+        if merged_trade_index.is_some_and(|cur| idx <= cur) {
+            return None;
+        }
+        if merged_my_trade_pubkey.is_some_and(|cur| cur.eq_ignore_ascii_case(&pk)) {
+            return None;
+        }
+        Some((pk, idx))
+    };
+    match (valid_pair(newer), valid_pair(older)) {
+        (Some((npk, nidx)), Some((opk, oidx))) => {
+            if oidx > nidx {
+                (Some(opk), Some(oidx))
+            } else {
+                (Some(npk), Some(nidx))
+            }
+        }
+        (Some((pk, idx)), None) | (None, Some((pk, idx))) => (Some(pk), Some(idx)),
+        (None, None) => (None, None),
+    }
+}
+
+/// Atomically merge `(next_trade_pubkey, next_trade_index)` for range-order
+/// child allocation so pubkey and index never come from mismatched sides.
+fn merge_next_trade_pair(
+    newer: (Option<String>, Option<u32>),
+    older: (Option<String>, Option<u32>),
+) -> (Option<String>, Option<u32>) {
+    let valid_pair = |(pk, idx): &(Option<String>, Option<u32>)| -> Option<(String, u32)> {
+        let pk = pk.as_ref().filter(|s| !s.trim().is_empty())?.clone();
+        let idx = (*idx).filter(|&i| i > 0)?;
+        Some((pk, idx))
+    };
+    match (valid_pair(&newer), valid_pair(&older)) {
+        (Some((pk, idx)), _) | (None, Some((pk, idx))) => (Some(pk), Some(idx)),
+        (None, None) => (non_empty_opt_or(newer.0, older.0), newer.1.or(older.1)),
+    }
+}
+
+/// Union and deduplicate Cashu daemon co-signatures (`Action::CashuPmSignature`),
+/// matching both exact strings and semantic `(secret, signature)` JSON payloads.
+fn merge_cashu_pm_signatures(newer: Vec<String>, older: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(older.len() + newer.len());
+    for sig in older.into_iter().chain(newer) {
+        if sig.trim().is_empty() {
+            continue;
+        }
+        let parsed = serde_json::from_str::<mostro_core::prelude::CashuProofSignature>(&sig).ok();
+        let dup = out.iter().any(|existing| {
+            existing == &sig
+                || parsed.as_ref().is_some_and(|p| {
+                    serde_json::from_str::<mostro_core::prelude::CashuProofSignature>(existing)
+                        .ok()
+                        .is_some_and(|e| e.secret == p.secret && e.signature == p.signature)
+                })
+        });
+        if !dup {
+            out.push(sig);
+        }
+    }
+    out
+}
+
+/// Compile-time exhaustive 68-field merge of two snapshots of the same `Trade`.
+///
+/// Both `newer` and `older` are destructured WITHOUT a `..` wildcard, so adding
+/// any future field to [`Trade`] fails compilation until an explicit merge rule
+/// is written here.
+fn merge_trade_pair(local: &Trade, remote: &Trade) -> Trade {
+    let (newer, older) = if remote.updated_at >= local.updated_at {
+        (remote.clone(), local.clone())
+    } else {
+        (local.clone(), remote.clone())
+    };
+
+    let Trade {
+        order_id: newer_order_id,
+        d_tag: newer_d_tag,
+        maker_pubkey: newer_maker_pubkey,
+        my_trade_pubkey: newer_my_trade_pubkey,
+        counterparty_pubkey: newer_counterparty_pubkey,
+        solver_pubkey: newer_solver_pubkey,
+        last_request_id: newer_last_request_id,
+        role: newer_role,
+        kind: newer_kind,
+        fiat_amount: newer_fiat_amount,
+        fiat_code: newer_fiat_code,
+        sats_amount: newer_sats_amount,
+        buyer_net_sats: newer_buyer_net_sats,
+        seller_total_sats: newer_seller_total_sats,
+        premium: newer_premium,
+        payment_methods: newer_payment_methods,
+        status: newer_status,
+        created_at: newer_created_at,
+        updated_at: newer_updated_at,
+        trade_index: newer_trade_index,
+        pending_hold_invoice: newer_pending_hold_invoice,
+        my_payout_invoice: newer_my_payout_invoice,
+        needs_bond_invoice: newer_needs_bond_invoice,
+        needs_bond_payout: newer_needs_bond_payout,
+        bond_payout_amount_sats: newer_bond_payout_amount_sats,
+        bond_payout_accepted: newer_bond_payout_accepted,
+        bond_payout_completed: newer_bond_payout_completed,
+        terminal_at: newer_terminal_at,
+        counterparty_reputation: newer_counterparty_reputation,
+        payer_declaration_hash: newer_payer_declaration_hash,
+        payer_declared_by_me: newer_payer_declared_by_me,
+        payer_history: newer_payer_history,
+        cashu_escrow_locked: newer_cashu_escrow_locked,
+        cashu_escrow_token: newer_cashu_escrow_token,
+        cashu_fee_token: newer_cashu_fee_token,
+        note: newer_note,
+        min_fiat: newer_min_fiat,
+        max_fiat: newer_max_fiat,
+        dispute_id: newer_dispute_id,
+        payment_failed_attempts: newer_payment_failed_attempts,
+        payment_failed_retries_interval: newer_payment_failed_retries_interval,
+        payment_failed_reason: newer_payment_failed_reason,
+        payout_proof: newer_payout_proof,
+        privacy_mode: newer_privacy_mode,
+        rated: newer_rated,
+        my_rating: newer_my_rating,
+        fiat_was_sent: newer_fiat_was_sent,
+        is_bond_invoice: newer_is_bond_invoice,
+        bond_slashed_at: newer_bond_slashed_at,
+        bond_payout_deadline: newer_bond_payout_deadline,
+        cancel_initiator: newer_cancel_initiator,
+        parent_order_id: newer_parent_order_id,
+        child_order_id: newer_child_order_id,
+        next_trade_pubkey: newer_next_trade_pubkey,
+        next_trade_index: newer_next_trade_index,
+        daemon_pubkey: newer_daemon_pubkey,
+        daemon_relays: newer_daemon_relays,
+        expires_at: newer_expires_at,
+        pending_rotation_pubkey: newer_pending_rotation_pubkey,
+        pending_rotation_index: newer_pending_rotation_index,
+        cashu_mint_url: newer_cashu_mint_url,
+        cashu_pm_signatures: newer_cashu_pm_signatures,
+        scruple_receive_address: newer_scruple_receive_address,
+        scruple_txid: newer_scruple_txid,
+        fixed_price_sats: newer_fixed_price_sats,
+        daemon_fee_rate: newer_daemon_fee_rate,
+        pending_payout_invoice: newer_pending_payout_invoice,
+        add_invoice_drift_warning: newer_add_invoice_drift_warning,
+    } = newer;
+
+    let Trade {
+        order_id: older_order_id,
+        d_tag: older_d_tag,
+        maker_pubkey: older_maker_pubkey,
+        my_trade_pubkey: older_my_trade_pubkey,
+        counterparty_pubkey: older_counterparty_pubkey,
+        solver_pubkey: older_solver_pubkey,
+        last_request_id: older_last_request_id,
+        role: older_role,
+        kind: older_kind,
+        fiat_amount: older_fiat_amount,
+        fiat_code: older_fiat_code,
+        sats_amount: older_sats_amount,
+        buyer_net_sats: older_buyer_net_sats,
+        seller_total_sats: older_seller_total_sats,
+        premium: older_premium,
+        payment_methods: older_payment_methods,
+        status: older_status,
+        created_at: older_created_at,
+        updated_at: older_updated_at,
+        trade_index: older_trade_index,
+        pending_hold_invoice: older_pending_hold_invoice,
+        my_payout_invoice: older_my_payout_invoice,
+        needs_bond_invoice: older_needs_bond_invoice,
+        needs_bond_payout: older_needs_bond_payout,
+        bond_payout_amount_sats: older_bond_payout_amount_sats,
+        bond_payout_accepted: older_bond_payout_accepted,
+        bond_payout_completed: older_bond_payout_completed,
+        terminal_at: older_terminal_at,
+        counterparty_reputation: older_counterparty_reputation,
+        payer_declaration_hash: older_payer_declaration_hash,
+        payer_declared_by_me: older_payer_declared_by_me,
+        payer_history: older_payer_history,
+        cashu_escrow_locked: older_cashu_escrow_locked,
+        cashu_escrow_token: older_cashu_escrow_token,
+        cashu_fee_token: older_cashu_fee_token,
+        note: older_note,
+        min_fiat: older_min_fiat,
+        max_fiat: older_max_fiat,
+        dispute_id: older_dispute_id,
+        payment_failed_attempts: older_payment_failed_attempts,
+        payment_failed_retries_interval: older_payment_failed_retries_interval,
+        payment_failed_reason: older_payment_failed_reason,
+        payout_proof: older_payout_proof,
+        privacy_mode: older_privacy_mode,
+        rated: older_rated,
+        my_rating: older_my_rating,
+        fiat_was_sent: older_fiat_was_sent,
+        is_bond_invoice: older_is_bond_invoice,
+        bond_slashed_at: older_bond_slashed_at,
+        bond_payout_deadline: older_bond_payout_deadline,
+        cancel_initiator: older_cancel_initiator,
+        parent_order_id: older_parent_order_id,
+        child_order_id: older_child_order_id,
+        next_trade_pubkey: older_next_trade_pubkey,
+        next_trade_index: older_next_trade_index,
+        daemon_pubkey: older_daemon_pubkey,
+        daemon_relays: older_daemon_relays,
+        expires_at: older_expires_at,
+        pending_rotation_pubkey: older_pending_rotation_pubkey,
+        pending_rotation_index: older_pending_rotation_index,
+        cashu_mint_url: older_cashu_mint_url,
+        cashu_pm_signatures: older_cashu_pm_signatures,
+        scruple_receive_address: older_scruple_receive_address,
+        scruple_txid: older_scruple_txid,
+        fixed_price_sats: older_fixed_price_sats,
+        daemon_fee_rate: older_daemon_fee_rate,
+        pending_payout_invoice: older_pending_payout_invoice,
+        add_invoice_drift_warning: older_add_invoice_drift_warning,
+    } = older;
+
+    let role = if newer_kind.trim().is_empty() && !older_kind.trim().is_empty() {
+        older_role
+    } else {
+        newer_role
+    };
+    let kind = non_empty_or(newer_kind, older_kind);
+
+    let cashu_mint_url = non_empty_opt_or(newer_cashu_mint_url, older_cashu_mint_url);
+    let is_cashu_escrow = cashu_mint_url.is_some();
+
+    let newer_payment_failed_cleared = newer_payment_failed_attempts.is_none()
+        && newer_payment_failed_retries_interval.is_none()
+        && newer_payment_failed_reason
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty());
+    let allow_invoice_updated_recovery = older_status == TradeStatus::PaymentFailed
+        && newer_status == TradeStatus::Settled
+        && newer_payment_failed_cleared
+        && (newer_updated_at > older_updated_at
+            || (newer_my_payout_invoice.is_some()
+                && newer_my_payout_invoice.as_deref() != older_my_payout_invoice.as_deref()));
+
+    let transition_allowed =
+        crate::stores::mostro::trade_store::is_status_transition_allowed_for_trade_with_flags(
+            role,
+            &kind,
+            &older_status,
+            &newer_status,
+            StatusTransitionOptions {
+                allow_payment_failed_recovery: false,
+                allow_invoice_updated_recovery,
+                is_cashu_escrow,
+            },
+        );
+    let status = if transition_allowed {
+        newer_status
+    } else {
+        older_status
+    };
+
+    // Maker-republished `Pending` transition (taker timed out or maker bond
+    // settled): clear stale transient taker/hold/payer fields while preserving
+    // maker identity, order terms, bond-payout claims, and fund-safety fields.
+    let republished_pending = role == TradeRole::Maker
+        && status == TradeStatus::Pending
+        && newer_status == TradeStatus::Pending
+        && matches!(
+            older_status,
+            TradeStatus::WaitingBond
+                | TradeStatus::WaitingMakerBond
+                | TradeStatus::WaitingTakerBond
+                | TradeStatus::WaitingBuyerInvoice
+                | TradeStatus::WaitingSellerToPay
+        );
+
+    let (trade_index, my_trade_pubkey) = merge_trade_key_pair(
+        (newer_trade_index, newer_my_trade_pubkey),
+        (older_trade_index, older_my_trade_pubkey),
+    );
+    let maker_pubkey = if role == TradeRole::Maker {
+        if let Some(ref pk) = my_trade_pubkey {
+            pk.clone()
         } else {
-            Self::merge_trades(local_trades, remote_trades)
-        };
-        let ledger = if remote_ledger.is_empty() {
-            local_ledger.to_vec()
+            non_empty_or(newer_maker_pubkey, older_maker_pubkey)
+        }
+    } else {
+        non_empty_or(newer_maker_pubkey, older_maker_pubkey)
+    };
+
+    let (pending_rotation_pubkey, pending_rotation_index) = merge_pending_rotation_pair(
+        status,
+        trade_index,
+        my_trade_pubkey.as_deref(),
+        (newer_pending_rotation_pubkey, newer_pending_rotation_index),
+        (older_pending_rotation_pubkey, older_pending_rotation_index),
+    );
+    let (next_trade_pubkey, next_trade_index) = merge_next_trade_pair(
+        (newer_next_trade_pubkey, newer_next_trade_index),
+        (older_next_trade_pubkey, older_next_trade_index),
+    );
+
+    let bond_payout_completed = newer_bond_payout_completed || older_bond_payout_completed;
+    let needs_bond_payout =
+        !bond_payout_completed && (newer_needs_bond_payout || older_needs_bond_payout);
+    // NEVER `|=` `bond_payout_accepted`: a newer snapshot with `false` represents
+    // Phase 4.5 LND retry-exhaustion re-arming (`Action::AddBondInvoice`), which
+    // must override a prior `true`. On equal timestamps where `newer` is a sparse
+    // snapshot with no bond-claim state at all, preserve `older`'s accepted state.
+    let bond_payout_accepted = if bond_payout_completed {
+        true
+    } else if newer_updated_at == older_updated_at
+        && !newer_needs_bond_payout
+        && older_needs_bond_payout
+    {
+        older_bond_payout_accepted
+    } else {
+        newer_bond_payout_accepted
+    };
+
+    let needs_bond_invoice = if republished_pending || bond_payout_completed {
+        false
+    } else {
+        newer_needs_bond_invoice || older_needs_bond_invoice
+    };
+
+    let terminal_at = if status.is_terminal() {
+        earliest_positive_opt(newer_terminal_at, older_terminal_at)
+    } else {
+        None
+    };
+
+    let cashu_escrow_locked =
+        if newer_cashu_escrow_locked == Some(true) || older_cashu_escrow_locked == Some(true) {
+            Some(true)
         } else {
-            Self::merge_creation_ledger(local_ledger, remote_ledger)
+            newer_cashu_escrow_locked.or(older_cashu_escrow_locked)
         };
-        EpochBlobMerge::MergedSameEpoch { trades, ledger }
+    let cashu_escrow_token = non_empty_opt_or(newer_cashu_escrow_token, older_cashu_escrow_token);
+    let cashu_fee_token = non_empty_opt_or(newer_cashu_fee_token, older_cashu_fee_token);
+    let cashu_pm_signatures =
+        merge_cashu_pm_signatures(newer_cashu_pm_signatures, older_cashu_pm_signatures);
+    let payout_proof = newer_payout_proof.or(older_payout_proof);
+    let scruple_receive_address =
+        non_empty_opt_or(newer_scruple_receive_address, older_scruple_receive_address);
+    let scruple_txid = non_empty_opt_or(newer_scruple_txid, older_scruple_txid);
+
+    let (payment_failed_attempts, payment_failed_retries_interval, payment_failed_reason) =
+        if status == TradeStatus::PaymentFailed {
+            (
+                newer_payment_failed_attempts.or(older_payment_failed_attempts),
+                newer_payment_failed_retries_interval.or(older_payment_failed_retries_interval),
+                non_empty_opt_or(newer_payment_failed_reason, older_payment_failed_reason),
+            )
+        } else {
+            (None, None, None)
+        };
+
+    let my_rating = newer_my_rating.or(older_my_rating);
+    let rated = newer_rated || older_rated || my_rating.is_some();
+
+    let privacy_mode = if newer_trade_index.is_some_and(|i| i > 0) && older_trade_index.is_none() {
+        newer_privacy_mode
+    } else if older_trade_index.is_some_and(|i| i > 0) && newer_trade_index.is_none() {
+        older_privacy_mode
+    } else {
+        newer_privacy_mode || older_privacy_mode
+    };
+
+    let pending_payout_invoice = if republished_pending
+        || status == TradeStatus::Success
+        || (allow_invoice_updated_recovery && newer_pending_payout_invoice.is_none())
+    {
+        None
+    } else {
+        non_empty_opt_or(newer_pending_payout_invoice, older_pending_payout_invoice)
+    };
+
+    let cancel_initiator = if republished_pending
+        || matches!(
+            status,
+            TradeStatus::FiatSent | TradeStatus::Settled | TradeStatus::Success
+        ) {
+        None
+    } else {
+        newer_cancel_initiator.or(older_cancel_initiator)
+    };
+
+    Trade {
+        order_id: non_empty_or(newer_order_id, older_order_id),
+        d_tag: non_empty_or(newer_d_tag, older_d_tag),
+        maker_pubkey,
+        my_trade_pubkey,
+        counterparty_pubkey: if republished_pending {
+            None
+        } else {
+            non_empty_opt_or(newer_counterparty_pubkey, older_counterparty_pubkey)
+        },
+        solver_pubkey: non_empty_opt_or(newer_solver_pubkey, older_solver_pubkey),
+        last_request_id: newer_last_request_id.or(older_last_request_id),
+        role,
+        kind,
+        fiat_amount: non_zero_fiat_or(newer_fiat_amount, older_fiat_amount),
+        fiat_code: non_empty_or(newer_fiat_code, older_fiat_code),
+        sats_amount: positive_i64_or(newer_sats_amount, older_sats_amount),
+        buyer_net_sats: if republished_pending {
+            None
+        } else {
+            positive_i64_or(newer_buyer_net_sats, older_buyer_net_sats)
+        },
+        seller_total_sats: if republished_pending {
+            None
+        } else {
+            positive_i64_or(newer_seller_total_sats, older_seller_total_sats)
+        },
+        premium: if newer_premium != 0.0 {
+            newer_premium
+        } else {
+            older_premium
+        },
+        payment_methods: if !newer_payment_methods.is_empty() {
+            newer_payment_methods
+        } else {
+            older_payment_methods
+        },
+        status,
+        created_at: if newer_created_at > 0 && older_created_at > 0 {
+            newer_created_at.min(older_created_at)
+        } else {
+            newer_created_at.max(older_created_at)
+        },
+        updated_at: newer_updated_at.max(older_updated_at),
+        trade_index,
+        pending_hold_invoice: if republished_pending {
+            None
+        } else {
+            non_empty_opt_or(newer_pending_hold_invoice, older_pending_hold_invoice)
+        },
+        my_payout_invoice: if republished_pending {
+            None
+        } else {
+            non_empty_opt_or(newer_my_payout_invoice, older_my_payout_invoice)
+        },
+        needs_bond_invoice,
+        needs_bond_payout,
+        bond_payout_amount_sats: positive_i64_or(
+            newer_bond_payout_amount_sats,
+            older_bond_payout_amount_sats,
+        ),
+        bond_payout_accepted,
+        bond_payout_completed,
+        terminal_at,
+        counterparty_reputation: if republished_pending {
+            None
+        } else {
+            newer_counterparty_reputation.or(older_counterparty_reputation)
+        },
+        payer_declaration_hash: if republished_pending {
+            None
+        } else {
+            non_empty_opt_or(newer_payer_declaration_hash, older_payer_declaration_hash)
+        },
+        payer_declared_by_me: if republished_pending {
+            false
+        } else {
+            newer_payer_declared_by_me || older_payer_declared_by_me
+        },
+        payer_history: if republished_pending {
+            None
+        } else {
+            newer_payer_history.or(older_payer_history)
+        },
+        cashu_escrow_locked,
+        cashu_escrow_token,
+        cashu_fee_token,
+        note: non_empty_opt_or(newer_note, older_note),
+        min_fiat: newer_min_fiat.or(older_min_fiat),
+        max_fiat: newer_max_fiat.or(older_max_fiat),
+        dispute_id: non_empty_opt_or(newer_dispute_id, older_dispute_id),
+        payment_failed_attempts,
+        payment_failed_retries_interval,
+        payment_failed_reason,
+        payout_proof,
+        privacy_mode,
+        rated,
+        my_rating,
+        fiat_was_sent: if republished_pending {
+            false
+        } else {
+            newer_fiat_was_sent || older_fiat_was_sent
+        },
+        is_bond_invoice: if republished_pending {
+            None
+        } else {
+            newer_is_bond_invoice.or(older_is_bond_invoice)
+        },
+        bond_slashed_at: newer_bond_slashed_at.or(older_bond_slashed_at),
+        bond_payout_deadline: newer_bond_payout_deadline.or(older_bond_payout_deadline),
+        cancel_initiator,
+        parent_order_id: non_empty_opt_or(newer_parent_order_id, older_parent_order_id),
+        child_order_id: non_empty_opt_or(newer_child_order_id, older_child_order_id),
+        next_trade_pubkey,
+        next_trade_index,
+        daemon_pubkey: non_empty_or(newer_daemon_pubkey, older_daemon_pubkey),
+        daemon_relays: if !newer_daemon_relays.is_empty() {
+            newer_daemon_relays
+        } else {
+            older_daemon_relays
+        },
+        expires_at: positive_i64_or(newer_expires_at, older_expires_at),
+        pending_rotation_pubkey,
+        pending_rotation_index,
+        cashu_mint_url,
+        cashu_pm_signatures,
+        scruple_receive_address,
+        scruple_txid,
+        fixed_price_sats: positive_i64_or(newer_fixed_price_sats, older_fixed_price_sats),
+        daemon_fee_rate: newer_daemon_fee_rate.or(older_daemon_fee_rate),
+        pending_payout_invoice,
+        add_invoice_drift_warning: if republished_pending {
+            None
+        } else {
+            non_empty_opt_or(
+                newer_add_invoice_drift_warning,
+                older_add_invoice_drift_warning,
+            )
+        },
     }
 }
 
@@ -353,20 +944,28 @@ impl PrefsBlob for MostroPrefsBlob {
     /// Snapshot the current Mostro-related GlobalSignals into a
     /// [`MostroPrefsBlob`].
     fn snapshot() -> Self {
-        let settings = crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.read().clone();
+        let settings = crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.peek().clone();
         let node_config =
-            crate::stores::mostro::node_config::MOSTRO_NODE_CONFIG.read().clone();
+            crate::stores::mostro::node_config::MOSTRO_NODE_CONFIG.peek().clone();
         // Clone the whole store and let `bound_trades` sort + cap: taking the
         // first [`MAX_RECENT_TRADES`] entries in storage order (as before) can
         // drop the newest trades when the store is not sorted.
-        let recent_trades = crate::stores::mostro::trade_store::TRADES.read().clone();
+        let recent_trades = crate::stores::mostro::trade_store::TRADES.peek().clone();
         let creation_ledger = crate::stores::mostro::creation_ledger::CREATION_LEDGER
-            .read()
+            .peek()
             .clone();
         let notifications = crate::stores::mostro::notification_store::NOTIFICATIONS
             .peek()
             .clone();
         let identity_epoch = crate::stores::mostro::keys::current_identity_epoch();
+        let identity_epoch_seq = crate::stores::mostro::keys::current_identity_epoch_seq();
+        // Compute `last_trade_index` BEFORE `bound_trades()` so high-index
+        // spilled trades still advance peers' key allocation floor on this epoch.
+        let last_trade_index = Self::compute_trade_index_high_water(
+            crate::stores::mostro::keys::current_last_allocated_trade_index(),
+            &recent_trades,
+            &creation_ledger,
+        );
         let node_config_cleared = node_config.is_none()
             && crate::stores::mostro::node_config::is_node_config_cleared();
 
@@ -379,6 +978,8 @@ impl PrefsBlob for MostroPrefsBlob {
             creation_ledger,
             notifications,
             identity_epoch,
+            identity_epoch_seq,
+            last_trade_index,
             node_config_cleared,
         };
         // Active, range-chain, and unpaid-bond trades are always retained;
@@ -389,19 +990,66 @@ impl PrefsBlob for MostroPrefsBlob {
 
     /// Apply the Mostro blob to existing per-store GlobalSignals.
     fn apply(&self, source: BlobSource) {
-        use crate::stores::mostro::keys::EpochSyncOutcome;
+        use crate::stores::mostro::keys::{compare_epoch_version, EpochOrder, EpochSyncOutcome};
+
+        // Guard plaintext `BlobSource::Cache` bootstrap: `sanitized_for_local_cache`
+        // intentionally strips trades/ledger/notifications/last_trade_index, and a
+        // stale cache entry from before an Epoch #0 return MUST NEVER switch epochs,
+        // mutate `identity_epoch_seq`/`trade_index`, or wipe the encrypted local trade
+        // cache. Only bootstrap UI settings & daemon selection when the cached epoch
+        // matches local and is not stale.
+        if source == BlobSource::Cache {
+            let local_epoch = crate::stores::mostro::keys::current_identity_epoch();
+            let local_seq = crate::stores::mostro::keys::current_identity_epoch_seq();
+            if !matches!(
+                compare_epoch_version(
+                    local_epoch,
+                    local_seq,
+                    self.identity_epoch,
+                    self.identity_epoch_seq,
+                ),
+                EpochOrder::SameEpoch { .. }
+            ) {
+                log::debug!(
+                    "apply (mostro): ignored non-matching cached blob (cache epoch={} seq={}, local epoch={} seq={})",
+                    self.identity_epoch,
+                    self.identity_epoch_seq,
+                    local_epoch,
+                    local_seq,
+                );
+                return;
+            }
+            crate::stores::ui::p2p_settings::apply_from_blob(self.settings.clone());
+            if let Some(ref cfg) = self.node_config {
+                crate::stores::mostro::node_config::apply_from_blob(cfg.clone());
+            } else if self.node_config_cleared {
+                crate::stores::mostro::node_config::apply_cleared_from_blob();
+            }
+            return;
+        }
+
+        // Capture local `(epoch, seq)` BEFORE `apply_epoch_from_blob` mutates them
+        // so `reconcile_for_epoch` sees the exact transition direction.
+        let local_epoch_before = crate::stores::mostro::keys::current_identity_epoch();
+        let local_seq_before = crate::stores::mostro::keys::current_identity_epoch_seq();
 
         // Sync BIP-32 identity epoch before applying session caches.
-        // Reject older-epoch blobs completely; when advancing to a newer epoch,
+        // Reject stale `(seq, epoch)` blobs completely; when switching branches
+        // (including returning to Epoch #0 with a higher `identity_epoch_seq`),
         // `apply_epoch_from_blob` wipes prior-epoch caches first so prior-epoch
         // trades/ledger/notifications can never resurrect into the new epoch.
-        let epoch_outcome = crate::stores::mostro::keys::apply_epoch_from_blob(self.identity_epoch);
+        let epoch_outcome = crate::stores::mostro::keys::apply_epoch_from_blob(
+            self.identity_epoch,
+            self.identity_epoch_seq,
+        );
         if matches!(epoch_outcome, EpochSyncOutcome::RejectedStale { .. }) {
             log::debug!(
-                "apply (mostro): ignored stale-epoch blob from {:?} (remote epoch={}, local epoch={})",
+                "apply (mostro): ignored stale-epoch blob from {:?} (remote epoch={} seq={}, local epoch={} seq={})",
                 source,
                 self.identity_epoch,
-                crate::stores::mostro::keys::current_identity_epoch(),
+                self.identity_epoch_seq,
+                local_epoch_before,
+                local_seq_before,
             );
             return;
         }
@@ -416,31 +1064,25 @@ impl PrefsBlob for MostroPrefsBlob {
             crate::stores::mostro::node_config::apply_cleared_from_blob();
         }
 
-        // Never merge remote trades/ledger/notifications across mismatched epochs
-        // if switching to the newer epoch failed (e.g. keys locked/uninitialized).
+        // Never merge remote trades/ledger/notifications or sync `last_trade_index`
+        // across mismatched epochs if switching epochs failed (e.g. keys locked).
         if matches!(epoch_outcome, EpochSyncOutcome::Failed { .. }) {
             log::warn!(
-                "apply (mostro): skipping session-data merge from {:?} after epoch sync failure (remote epoch={})",
+                "apply (mostro): skipping session-data merge from {:?} after epoch sync failure (remote epoch={} seq={})",
                 source,
                 self.identity_epoch,
+                self.identity_epoch_seq,
             );
             return;
         }
 
-        let (local_epoch, remote_epoch) = match epoch_outcome {
-            EpochSyncOutcome::Advanced { from, to } => (from, to),
-            EpochSyncOutcome::Same => (self.identity_epoch, self.identity_epoch),
-            EpochSyncOutcome::RejectedStale { .. } | EpochSyncOutcome::Failed { .. } => {
-                unreachable!()
-            }
-        };
-
-        let local_trades = if matches!(epoch_outcome, EpochSyncOutcome::Advanced { .. }) {
+        let switched_epoch = matches!(epoch_outcome, EpochSyncOutcome::Advanced { .. });
+        let local_trades = if switched_epoch {
             Vec::new()
         } else {
             crate::stores::mostro::trade_store::TRADES.peek().clone()
         };
-        let local_ledger = if matches!(epoch_outcome, EpochSyncOutcome::Advanced { .. }) {
+        let local_ledger = if switched_epoch {
             Vec::new()
         } else {
             crate::stores::mostro::creation_ledger::CREATION_LEDGER
@@ -448,27 +1090,54 @@ impl PrefsBlob for MostroPrefsBlob {
                 .clone()
         };
 
-        match MostroPrefsBlob::reconcile_for_epoch(
-            local_epoch,
+        let high_water = match MostroPrefsBlob::reconcile_for_epoch(
+            local_epoch_before,
+            local_seq_before,
             &local_trades,
             &local_ledger,
-            remote_epoch,
+            self.identity_epoch,
+            self.identity_epoch_seq,
             &self.recent_trades,
             &self.creation_ledger,
         ) {
             EpochBlobMerge::RejectedStale => return,
             EpochBlobMerge::ReplacedForNewerEpoch { trades, ledger } => {
+                // Strictly scoped to `self.identity_epoch` (zero prior-epoch trades/ledger).
+                let hw = Self::compute_trade_index_high_water(
+                    self.last_trade_index,
+                    &trades,
+                    &ledger,
+                );
                 crate::stores::mostro::trade_store::replace_all_trades(trades);
                 *crate::stores::mostro::creation_ledger::CREATION_LEDGER.write() = ledger;
+                hw
             }
             EpochBlobMerge::MergedSameEpoch { trades, ledger } => {
+                let hw = Self::compute_trade_index_high_water(
+                    self.last_trade_index,
+                    &trades,
+                    &ledger,
+                );
                 if !self.recent_trades.is_empty() {
                     crate::stores::mostro::trade_store::replace_all_trades(trades);
                 }
                 if !self.creation_ledger.is_empty() {
                     *crate::stores::mostro::creation_ledger::CREATION_LEDGER.write() = ledger;
                 }
+                hw
             }
+        };
+
+        // Advance the active epoch's monotonic trade_index past every index
+        // observed in `blob.last_trade_index`, merged trades (`trade_index`,
+        // `next_trade_index`, `pending_rotation_index`), and `creation_ledger`.
+        if high_water > 0
+            && let Err(e) = crate::stores::mostro::keys::sync_trade_index_locked(high_water)
+        {
+            log::warn!(
+                "apply (mostro): failed to sync trade_index high-water {high_water} for epoch {}: {e}",
+                self.identity_epoch
+            );
         }
 
         // Notifications — on `Advanced`, prior-epoch notifications were wiped by
@@ -478,9 +1147,12 @@ impl PrefsBlob for MostroPrefsBlob {
         }
 
         log::debug!(
-            "apply (mostro): applied from {:?} (epoch_outcome={:?}, {} trades, node_config={}, ledger={})",
+            "apply (mostro): applied from {:?} (epoch_outcome={:?}, epoch={} seq={}, high_water={}, {} trades, node_config={}, ledger={})",
             source,
             epoch_outcome,
+            self.identity_epoch,
+            self.identity_epoch_seq,
+            high_water,
             self.recent_trades.len(),
             self.node_config.is_some(),
             self.creation_ledger.len()
@@ -511,6 +1183,8 @@ impl PrefsBlob for MostroPrefsBlob {
             creation_ledger: Vec::new(),
             notifications: Vec::new(),
             identity_epoch: self.identity_epoch,
+            identity_epoch_seq: self.identity_epoch_seq,
+            last_trade_index: 0,
             node_config_cleared: self.node_config_cleared,
         }
     }
@@ -645,13 +1319,15 @@ mod tests {
         let new_trade = make_trade("epoch1-trade", 200);
         let new_ledger = make_ledger("epoch1-trade", 2, 200);
 
-        // Newer remote epoch (1 > 0) with empty remote trades/ledger must NOT
+        // Newer remote epoch (1 > 0, legacy seq=0) with empty remote trades/ledger must NOT
         // resurrect local epoch-0 trades or ledger entries.
         let adv_empty = MostroPrefsBlob::reconcile_for_epoch(
+            0,
             0,
             std::slice::from_ref(&old_trade),
             std::slice::from_ref(&old_ledger),
             1,
+            0,
             &[],
             &[],
         );
@@ -663,12 +1339,14 @@ mod tests {
             }
         );
 
-        // Newer remote epoch (1 > 0) with epoch-1 data replaces local epoch-0 data completely.
+        // Newer remote epoch (1 > 0, legacy seq=0) with epoch-1 data replaces local epoch-0 data completely.
         let adv_non_empty = MostroPrefsBlob::reconcile_for_epoch(
+            0,
             0,
             std::slice::from_ref(&old_trade),
             std::slice::from_ref(&old_ledger),
             1,
+            0,
             std::slice::from_ref(&new_trade),
             std::slice::from_ref(&new_ledger),
         );
@@ -680,23 +1358,27 @@ mod tests {
             }
         );
 
-        // Older remote epoch (0 < 1) must be rejected completely.
+        // Older remote epoch (0 < 1, legacy seq=0) must be rejected completely.
         let stale = MostroPrefsBlob::reconcile_for_epoch(
             1,
+            0,
             std::slice::from_ref(&new_trade),
             std::slice::from_ref(&new_ledger),
+            0,
             0,
             std::slice::from_ref(&old_trade),
             std::slice::from_ref(&old_ledger),
         );
         assert_eq!(stale, EpochBlobMerge::RejectedStale);
 
-        // Same epoch (1 == 1) merges both trades and ledger as before.
+        // Same epoch (1 == 1, seq=0) merges both trades and ledger as before.
         let same = MostroPrefsBlob::reconcile_for_epoch(
             1,
+            0,
             std::slice::from_ref(&old_trade),
             std::slice::from_ref(&old_ledger),
             1,
+            0,
             std::slice::from_ref(&new_trade),
             std::slice::from_ref(&new_ledger),
         );
@@ -738,5 +1420,874 @@ mod tests {
         let merged = MostroPrefsBlob::merge_trades(&[local], &[remote]);
         assert_eq!(merged[0].fixed_price_sats, Some(100_000));
         assert_eq!(merged[0].daemon_fee_rate, Some(0.006));
+    }
+
+    fn make_test_keys(epoch: u32, epoch_seq: u64, trade_index: u32) -> crate::stores::mostro::keys::MostroKeys {
+        use nostrblue_protocol::wallet_keys;
+        let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let storage_keys = wallet_keys::derive_nostr_hd_key(
+            words,
+            None,
+            crate::stores::mostro::keys::MOSTRO_ACCOUNT,
+            0,
+            0,
+        )
+        .unwrap();
+        let identity_keys = wallet_keys::derive_nostr_hd_key(
+            words,
+            None,
+            crate::stores::mostro::keys::MOSTRO_ACCOUNT,
+            epoch,
+            0,
+        )
+        .unwrap();
+        let trade_branch = wallet_keys::NostrHdBranchKey::from_mnemonic(
+            words,
+            None,
+            crate::stores::mostro::keys::MOSTRO_ACCOUNT,
+            epoch,
+        )
+        .unwrap();
+        crate::stores::mostro::keys::MostroKeys {
+            mnemonic: crate::utils::zeroize_string::ZeroizeString(words.to_string()),
+            trade_index,
+            identity_keys,
+            storage_keys,
+            identity_epoch: epoch,
+            identity_epoch_seq: epoch_seq,
+            owner_pubkey_hex: None,
+            privacy_mode: false,
+            trade_branch,
+        }
+    }
+
+    fn make_base_trade(order_id: &str, role: TradeRole, status: TradeStatus, updated_at: i64) -> Trade {
+        let mut t = Trade::new_pending(
+            order_id.to_string(),
+            order_id.to_string(),
+            "11".repeat(32),
+            role,
+            "sell".to_string(),
+            "100".to_string(),
+            "USD".to_string(),
+            Some(100_000),
+            1.5,
+            vec!["Wise".to_string()],
+            Some(1),
+        );
+        t.status = status;
+        t.created_at = 1_700_000_000;
+        t.updated_at = updated_at;
+        t
+    }
+
+    #[test]
+    fn epoch_zero_return_reconcile_and_cache_source_guard_prevent_wipe_and_cross_epoch_leak() {
+        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
+
+        let ep0_trade = make_base_trade("ep0-trade", TradeRole::Maker, TradeStatus::Pending, 100);
+        let ep1_trade = make_base_trade("ep1-trade", TradeRole::Maker, TradeStatus::Pending, 200);
+        let ep0_ledger = CreationLedgerEntry {
+            order_id: "ep0-trade".to_string(),
+            role: TradeRole::Maker,
+            kind: "sell".to_string(),
+            trade_index: Some(4),
+            privacy_mode: false,
+            my_trade_pubkey: None,
+            daemon_pubkey: "daemon".to_string(),
+            created_at: 100,
+            confirmed: true,
+        };
+        let ep1_ledger = CreationLedgerEntry {
+            order_id: "ep1-trade".to_string(),
+            role: TradeRole::Maker,
+            kind: "sell".to_string(),
+            trade_index: Some(9),
+            privacy_mode: false,
+            my_trade_pubkey: None,
+            daemon_pubkey: "daemon".to_string(),
+            created_at: 200,
+            confirmed: true,
+        };
+
+        // 1. Device B at (epoch=1, seq=1) receives Device A's return to Epoch #0 (epoch=0, seq=2):
+        //    must cleanly switch back to Epoch #0 and replace Epoch #1 trades/ledger.
+        assert_eq!(
+            MostroPrefsBlob::reconcile_for_epoch(
+                1,
+                1,
+                std::slice::from_ref(&ep1_trade),
+                std::slice::from_ref(&ep1_ledger),
+                0,
+                2,
+                std::slice::from_ref(&ep0_trade),
+                std::slice::from_ref(&ep0_ledger),
+            ),
+            EpochBlobMerge::ReplacedForNewerEpoch {
+                trades: vec![ep0_trade.clone()],
+                ledger: vec![ep0_ledger.clone()],
+            }
+        );
+
+        // 2. Device A at (epoch=0, seq=2) rejects lagging Epoch #1 (seq=1) and legacy (seq=0).
+        assert_eq!(
+            MostroPrefsBlob::reconcile_for_epoch(
+                0,
+                2,
+                std::slice::from_ref(&ep0_trade),
+                std::slice::from_ref(&ep0_ledger),
+                1,
+                1,
+                std::slice::from_ref(&ep1_trade),
+                std::slice::from_ref(&ep1_ledger),
+            ),
+            EpochBlobMerge::RejectedStale
+        );
+        assert_eq!(
+            MostroPrefsBlob::reconcile_for_epoch(
+                0,
+                2,
+                std::slice::from_ref(&ep0_trade),
+                std::slice::from_ref(&ep0_ledger),
+                1,
+                0,
+                std::slice::from_ref(&ep1_trade),
+                std::slice::from_ref(&ep1_ledger),
+            ),
+            EpochBlobMerge::RejectedStale
+        );
+
+        // 3. Fresh device at (epoch=0, seq=0) receiving (epoch=0, seq=2) merges Epoch #0 cleanly.
+        let ep0_other = make_base_trade("ep0-other", TradeRole::Taker, TradeStatus::Active, 250);
+        match MostroPrefsBlob::reconcile_for_epoch(
+            0,
+            0,
+            std::slice::from_ref(&ep0_trade),
+            std::slice::from_ref(&ep0_ledger),
+            0,
+            2,
+            std::slice::from_ref(&ep0_other),
+            &[],
+        ) {
+            EpochBlobMerge::MergedSameEpoch { trades, .. } => {
+                assert_eq!(trades.len(), 2);
+            }
+            other => panic!("expected MergedSameEpoch, got {other:?}"),
+        }
+
+        // 4. `MostroPrefsBlob::apply` guard on `BlobSource::Cache` and stale `Relay` replay:
+        //    Device A returned to Epoch #0 (seq=2, trade_index=4) with an Epoch #0 trade.
+        *crate::stores::mostro::keys::MOSTRO_KEYS.write() =
+            crate::stores::mostro::keys::MostroKeyState::Ready(make_test_keys(0, 2, 4));
+        crate::stores::mostro::trade_store::replace_all_trades(vec![ep0_trade.clone()]);
+
+        // Stale Epoch #1 cache blob (seq=1) with high last_trade_index=99 must NOT wipe
+        // local Epoch #0 trades or contaminate Epoch #0's trade_index.
+        let stale_ep1_blob = MostroPrefsBlob {
+            identity_epoch: 1,
+            identity_epoch_seq: 1,
+            last_trade_index: 99,
+            recent_trades: vec![ep1_trade.clone()],
+            ..Default::default()
+        };
+        stale_ep1_blob.apply(BlobSource::Cache);
+        assert_eq!(crate::stores::mostro::keys::current_identity_epoch(), 0);
+        assert_eq!(crate::stores::mostro::keys::current_identity_epoch_seq(), 2);
+        assert_eq!(crate::stores::mostro::keys::try_get().unwrap().trade_index, 4);
+        assert_eq!(crate::stores::mostro::trade_store::TRADES.peek().len(), 1);
+        assert_eq!(
+            crate::stores::mostro::trade_store::TRADES.peek()[0].order_id,
+            "ep0-trade"
+        );
+
+        // Even a higher-seq Epoch #1 sanitized plaintext cache blob MUST NOT switch epochs,
+        // wipe local trades, or leak Epoch #1's last_trade_index during `BlobSource::Cache`.
+        let newer_ep1_cache = MostroPrefsBlob {
+            identity_epoch: 1,
+            identity_epoch_seq: 5,
+            last_trade_index: 77,
+            recent_trades: vec![],
+            ..Default::default()
+        };
+        newer_ep1_cache.apply(BlobSource::Cache);
+        assert_eq!(crate::stores::mostro::keys::current_identity_epoch(), 0);
+        assert_eq!(crate::stores::mostro::keys::current_identity_epoch_seq(), 2);
+        assert_eq!(crate::stores::mostro::keys::try_get().unwrap().trade_index, 4);
+        assert_eq!(crate::stores::mostro::trade_store::TRADES.peek().len(), 1);
+
+        // Lagging Epoch #1 relay blob (seq=1) is rejected without reverting or contaminating index.
+        stale_ep1_blob.apply(BlobSource::Relay);
+        assert_eq!(crate::stores::mostro::keys::current_identity_epoch(), 0);
+        assert_eq!(crate::stores::mostro::keys::current_identity_epoch_seq(), 2);
+        assert_eq!(crate::stores::mostro::keys::try_get().unwrap().trade_index, 4);
+        assert_eq!(crate::stores::mostro::trade_store::TRADES.peek().len(), 1);
+
+        // Same-epoch `BlobSource::Cache` (epoch=0, seq=2) does NOT touch trade_index or wipe TRADES.
+        let same_ep0_cache = MostroPrefsBlob {
+            identity_epoch: 0,
+            identity_epoch_seq: 2,
+            last_trade_index: 50,
+            recent_trades: vec![],
+            ..Default::default()
+        };
+        same_ep0_cache.apply(BlobSource::Cache);
+        assert_eq!(crate::stores::mostro::keys::try_get().unwrap().trade_index, 4);
+        assert_eq!(crate::stores::mostro::trade_store::TRADES.peek().len(), 1);
+
+        crate::stores::mostro::trade_store::clear_memory();
+        crate::stores::mostro::keys::clear_memory();
+    }
+
+    #[test]
+    fn last_trade_index_syncs_across_blob_trades_rotation_next_trade_and_ledger() {
+        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
+
+        // 1. Pure high-water checks across all 5 sources + out-of-range rejection.
+        let mut t1 = make_base_trade("t1", TradeRole::Maker, TradeStatus::Pending, 100);
+        t1.trade_index = Some(15);
+        t1.next_trade_index = Some(19);
+        t1.pending_rotation_index = Some(23);
+        let ledger_entry = CreationLedgerEntry {
+            order_id: "t2".to_string(),
+            role: TradeRole::Taker,
+            kind: "buy".to_string(),
+            trade_index: Some(27),
+            privacy_mode: true,
+            my_trade_pubkey: None,
+            daemon_pubkey: "daemon".to_string(),
+            created_at: 100,
+            confirmed: true,
+        };
+        assert_eq!(MostroPrefsBlob::compute_trade_index_high_water(12, &[], &[]), 12);
+        assert_eq!(
+            MostroPrefsBlob::compute_trade_index_high_water(12, &[make_base_trade("a", TradeRole::Maker, TradeStatus::Pending, 10)], &[]),
+            12
+        );
+        assert_eq!(
+            MostroPrefsBlob::compute_trade_index_high_water(12, std::slice::from_ref(&t1), &[]),
+            23
+        );
+        assert_eq!(
+            MostroPrefsBlob::compute_trade_index_high_water(12, std::slice::from_ref(&t1), std::slice::from_ref(&ledger_entry)),
+            27
+        );
+        // Out-of-range (> MAX_TRADE_INDEX) values must be ignored safely.
+        assert_eq!(
+            MostroPrefsBlob::compute_trade_index_high_water(
+                crate::stores::mostro::keys::MAX_TRADE_INDEX + 1,
+                std::slice::from_ref(&t1),
+                &[],
+            ),
+            23
+        );
+
+        // 2. Serde round-trip + sanitized_for_local_cache preserves epoch_seq and zeroes last_trade_index.
+        let blob = MostroPrefsBlob {
+            identity_epoch: 2,
+            identity_epoch_seq: 4,
+            last_trade_index: 17,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&blob).unwrap();
+        let decoded: MostroPrefsBlob = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.identity_epoch_seq, 4);
+        assert_eq!(decoded.last_trade_index, 17);
+        let sanitized = decoded.sanitized_for_local_cache();
+        assert_eq!(sanitized.identity_epoch, 2);
+        assert_eq!(sanitized.identity_epoch_seq, 4);
+        assert_eq!(sanitized.last_trade_index, 0);
+
+        // 3. End-to-end Device B (fresh at trade_index=1) syncing Device A's blob:
+        //    must advance past blob.last_trade_index, trades' trade_index/next_trade_index/
+        //    pending_rotation_index, and creation_ledger.
+        *crate::stores::mostro::keys::MOSTRO_KEYS.write() =
+            crate::stores::mostro::keys::MostroKeyState::Ready(make_test_keys(0, 0, 1));
+        crate::stores::mostro::trade_store::clear_memory();
+        crate::stores::mostro::creation_ledger::reset();
+
+        let mut rot_trade = make_base_trade("rot", TradeRole::Maker, TradeStatus::Pending, 100);
+        rot_trade.trade_index = Some(3);
+        rot_trade.pending_rotation_pubkey = Some("aa".repeat(32));
+        rot_trade.pending_rotation_index = Some(7);
+
+        let mut range_trade = make_base_trade("range", TradeRole::Maker, TradeStatus::Active, 120);
+        range_trade.trade_index = Some(4);
+        range_trade.next_trade_pubkey = Some("bb".repeat(32));
+        range_trade.next_trade_index = Some(9);
+
+        let ledger_11 = CreationLedgerEntry {
+            order_id: "privacy-order".to_string(),
+            role: TradeRole::Taker,
+            kind: "sell".to_string(),
+            trade_index: Some(11),
+            privacy_mode: true,
+            my_trade_pubkey: None,
+            daemon_pubkey: "daemon".to_string(),
+            created_at: 130,
+            confirmed: true,
+        };
+
+        let remote_blob = MostroPrefsBlob {
+            identity_epoch: 0,
+            identity_epoch_seq: 0,
+            last_trade_index: 5,
+            recent_trades: vec![rot_trade, range_trade],
+            creation_ledger: vec![ledger_11],
+            ..Default::default()
+        };
+        remote_blob.apply(BlobSource::Relay);
+        assert_eq!(
+            crate::stores::mostro::keys::try_get().unwrap().trade_index,
+            12,
+            "Device B must advance trade_index to max(5, 3, 7, 4, 9, 11) + 1 = 12"
+        );
+
+        // 4. Empty trades/ledger blob carrying only `last_trade_index: 14` (e.g. Full Privacy
+        //    Mode after history aged out) must STILL advance Device B to 15.
+        let lti_only_blob = MostroPrefsBlob {
+            identity_epoch: 0,
+            identity_epoch_seq: 0,
+            last_trade_index: 14,
+            ..Default::default()
+        };
+        lti_only_blob.apply(BlobSource::Relay);
+        assert_eq!(
+            crate::stores::mostro::keys::try_get().unwrap().trade_index,
+            15
+        );
+
+        crate::stores::mostro::creation_ledger::reset();
+        crate::stores::mostro::trade_store::clear_memory();
+        crate::stores::mostro::keys::clear_memory();
+    }
+
+    #[test]
+    fn merge_trades_exhaustive_preserves_all_fields_across_sparse_sync_orders() {
+        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
+
+        use crate::stores::mostro::trade_store::{
+            CancelInitiator, CounterpartyReputation, PayoutProofRecord,
+        };
+
+        // Construct a rich Trade with dispute, bond-claim, counterparty chat,
+        // payout-pinning, range-chain, payer-verification, Cashu, and Scruple fields set.
+        let full = Trade {
+            order_id: "rich-order-1".to_string(),
+            d_tag: "d-rich-order-1".to_string(),
+            maker_pubkey: "aa".repeat(32),
+            my_trade_pubkey: Some("bb".repeat(32)),
+            counterparty_pubkey: Some("cc".repeat(32)),
+            solver_pubkey: Some("dd".repeat(32)),
+            last_request_id: Some(42),
+            role: TradeRole::Taker,
+            kind: "sell".to_string(),
+            fiat_amount: "250".to_string(),
+            fiat_code: "EUR".to_string(),
+            sats_amount: Some(300_000),
+            buyer_net_sats: Some(299_100),
+            seller_total_sats: Some(300_900),
+            premium: 2.5,
+            payment_methods: vec!["SEPA".to_string(), "Revolut".to_string()],
+            status: TradeStatus::Dispute,
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_500,
+            trade_index: Some(6),
+            pending_hold_invoice: Some("lnbc1hold".to_string()),
+            my_payout_invoice: Some("lnbc1payout".to_string()),
+            needs_bond_invoice: true,
+            needs_bond_payout: true,
+            bond_payout_amount_sats: Some(5_000),
+            bond_payout_accepted: true,
+            bond_payout_completed: false,
+            terminal_at: None,
+            counterparty_reputation: Some(CounterpartyReputation {
+                rating: 4.9,
+                reviews: 20,
+                days: 120,
+            }),
+            payer_declaration_hash: Some("ee".repeat(32)),
+            payer_declared_by_me: true,
+            payer_history: Some(mostro_core::payer::PaymentHistory {
+                payment_hash: "ee".repeat(32),
+                buyer_mode: mostro_core::payer::BuyerMode::Reputation,
+                successful_trades: 5,
+                distinct_counterparties: 4,
+                experienced_counterparties: 3,
+                first_success_at: Some(1_699_000_000),
+                last_success_at: Some(1_700_000_000),
+            }),
+            cashu_escrow_locked: Some(true),
+            cashu_escrow_token: Some("cashuBescrow".to_string()),
+            cashu_fee_token: Some("cashuBfee".to_string()),
+            note: Some("my private note".to_string()),
+            min_fiat: Some(50.0),
+            max_fiat: Some(500.0),
+            dispute_id: Some("dispute-uuid-1".to_string()),
+            payment_failed_attempts: None,
+            payment_failed_retries_interval: None,
+            payment_failed_reason: None,
+            payout_proof: Some(PayoutProofRecord {
+                payment_request: "lnbc1payout".to_string(),
+                preimage: "ff".repeat(32),
+                amount: 299_100,
+            }),
+            privacy_mode: true,
+            rated: true,
+            my_rating: Some(5),
+            fiat_was_sent: true,
+            is_bond_invoice: Some(false),
+            bond_slashed_at: Some(1_700_000_400),
+            bond_payout_deadline: Some(1_701_296_400),
+            cancel_initiator: Some(CancelInitiator::Peer),
+            parent_order_id: Some("parent-uuid".to_string()),
+            child_order_id: Some("child-uuid".to_string()),
+            next_trade_pubkey: Some("12".repeat(32)),
+            next_trade_index: Some(9),
+            daemon_pubkey: "34".repeat(32),
+            daemon_relays: vec!["wss://relay.mostro.network".to_string()],
+            expires_at: Some(1_700_086_400),
+            pending_rotation_pubkey: None,
+            pending_rotation_index: None,
+            cashu_mint_url: Some("https://mint.example.com".to_string()),
+            cashu_pm_signatures: vec!["sig-a".to_string()],
+            scruple_receive_address: Some("xsl1pexample".to_string()),
+            scruple_txid: Some("56".repeat(32)),
+            fixed_price_sats: Some(300_000),
+            daemon_fee_rate: Some(0.006),
+            pending_payout_invoice: Some("lnbc1pending".to_string()),
+            add_invoice_drift_warning: Some("drift 18%".to_string()),
+        };
+
+        let make_sparse = |ts: i64| Trade {
+            order_id: "rich-order-1".to_string(),
+            d_tag: String::new(),
+            maker_pubkey: String::new(),
+            my_trade_pubkey: None,
+            counterparty_pubkey: None,
+            solver_pubkey: None,
+            last_request_id: None,
+            role: TradeRole::Taker,
+            kind: String::new(),
+            fiat_amount: String::new(),
+            fiat_code: String::new(),
+            sats_amount: None,
+            buyer_net_sats: None,
+            seller_total_sats: None,
+            premium: 0.0,
+            payment_methods: vec![],
+            status: TradeStatus::Active,
+            created_at: 0,
+            updated_at: ts,
+            trade_index: None,
+            pending_hold_invoice: None,
+            my_payout_invoice: None,
+            needs_bond_invoice: false,
+            needs_bond_payout: false,
+            bond_payout_amount_sats: None,
+            bond_payout_accepted: false,
+            bond_payout_completed: false,
+            terminal_at: None,
+            counterparty_reputation: None,
+            payer_declaration_hash: None,
+            payer_declared_by_me: false,
+            payer_history: None,
+            cashu_escrow_locked: None,
+            cashu_escrow_token: None,
+            cashu_fee_token: None,
+            note: None,
+            min_fiat: None,
+            max_fiat: None,
+            dispute_id: None,
+            payment_failed_attempts: None,
+            payment_failed_retries_interval: None,
+            payment_failed_reason: None,
+            payout_proof: None,
+            privacy_mode: false,
+            rated: false,
+            my_rating: None,
+            fiat_was_sent: false,
+            is_bond_invoice: None,
+            bond_slashed_at: None,
+            bond_payout_deadline: None,
+            cancel_initiator: None,
+            parent_order_id: None,
+            child_order_id: None,
+            next_trade_pubkey: None,
+            next_trade_index: None,
+            daemon_pubkey: String::new(),
+            daemon_relays: vec![],
+            expires_at: None,
+            pending_rotation_pubkey: None,
+            pending_rotation_index: None,
+            cashu_mint_url: None,
+            cashu_pm_signatures: vec![],
+            scruple_receive_address: None,
+            scruple_txid: None,
+            fixed_price_sats: None,
+            daemon_fee_rate: None,
+            pending_payout_invoice: None,
+            add_invoice_drift_warning: None,
+        };
+
+        // Test equal, older, and newer sparse remote timestamps.
+        for (label, ts, expect_bond_accepted) in [
+            ("equal_ts", full.updated_at, true),
+            ("older_ts", full.updated_at - 50, true),
+            // Strictly newer snapshot with `bond_payout_accepted = false` obeys
+            // Phase 4.5 re-arm semantics while still preserving all other fields.
+            ("newer_ts", full.updated_at + 50, false),
+        ] {
+            let sparse = make_sparse(ts);
+            let merged = MostroPrefsBlob::merge_trades(
+                std::slice::from_ref(&full),
+                std::slice::from_ref(&sparse),
+            );
+            assert_eq!(merged.len(), 1, "{label}");
+            let m = &merged[0];
+            assert_eq!(m.d_tag, full.d_tag, "{label}");
+            assert_eq!(m.maker_pubkey, full.maker_pubkey, "{label}");
+            assert_eq!(m.my_trade_pubkey, full.my_trade_pubkey, "{label}");
+            assert_eq!(m.counterparty_pubkey, full.counterparty_pubkey, "{label}");
+            assert_eq!(m.solver_pubkey, full.solver_pubkey, "{label}");
+            assert_eq!(m.last_request_id, full.last_request_id, "{label}");
+            assert_eq!(m.kind, full.kind, "{label}");
+            assert_eq!(m.fiat_amount, full.fiat_amount, "{label}");
+            assert_eq!(m.fiat_code, full.fiat_code, "{label}");
+            assert_eq!(m.sats_amount, full.sats_amount, "{label}");
+            assert_eq!(m.buyer_net_sats, full.buyer_net_sats, "{label}");
+            assert_eq!(m.seller_total_sats, full.seller_total_sats, "{label}");
+            assert_eq!(m.premium, full.premium, "{label}");
+            assert_eq!(m.payment_methods, full.payment_methods, "{label}");
+            assert_eq!(m.status, TradeStatus::Dispute, "{label}: Dispute must not regress to Active");
+            assert_eq!(m.created_at, full.created_at, "{label}");
+            assert_eq!(m.trade_index, full.trade_index, "{label}");
+            assert_eq!(m.pending_hold_invoice, full.pending_hold_invoice, "{label}");
+            assert_eq!(m.my_payout_invoice, full.my_payout_invoice, "{label}");
+            assert_eq!(m.needs_bond_invoice, full.needs_bond_invoice, "{label}");
+            assert_eq!(m.needs_bond_payout, full.needs_bond_payout, "{label}");
+            assert_eq!(m.bond_payout_amount_sats, full.bond_payout_amount_sats, "{label}");
+            assert_eq!(m.bond_payout_accepted, expect_bond_accepted, "{label}");
+            assert_eq!(m.counterparty_reputation, full.counterparty_reputation, "{label}");
+            assert_eq!(m.payer_declaration_hash, full.payer_declaration_hash, "{label}");
+            assert_eq!(m.payer_declared_by_me, full.payer_declared_by_me, "{label}");
+            assert_eq!(m.payer_history, full.payer_history, "{label}");
+            assert_eq!(m.cashu_escrow_locked, Some(true), "{label}");
+            assert_eq!(m.cashu_escrow_token, full.cashu_escrow_token, "{label}");
+            assert_eq!(m.cashu_fee_token, full.cashu_fee_token, "{label}");
+            assert_eq!(m.note, full.note, "{label}");
+            assert_eq!(m.min_fiat, full.min_fiat, "{label}");
+            assert_eq!(m.max_fiat, full.max_fiat, "{label}");
+            assert_eq!(m.dispute_id, full.dispute_id, "{label}");
+            assert_eq!(m.payout_proof, full.payout_proof, "{label}");
+            assert_eq!(m.privacy_mode, full.privacy_mode, "{label}");
+            assert_eq!(m.rated, full.rated, "{label}");
+            assert_eq!(m.my_rating, full.my_rating, "{label}");
+            assert_eq!(m.fiat_was_sent, full.fiat_was_sent, "{label}");
+            assert_eq!(m.is_bond_invoice, full.is_bond_invoice, "{label}");
+            assert_eq!(m.bond_slashed_at, full.bond_slashed_at, "{label}");
+            assert_eq!(m.bond_payout_deadline, full.bond_payout_deadline, "{label}");
+            assert_eq!(m.cancel_initiator, full.cancel_initiator, "{label}");
+            assert_eq!(m.parent_order_id, full.parent_order_id, "{label}");
+            assert_eq!(m.child_order_id, full.child_order_id, "{label}");
+            assert_eq!(m.next_trade_pubkey, full.next_trade_pubkey, "{label}");
+            assert_eq!(m.next_trade_index, full.next_trade_index, "{label}");
+            assert_eq!(m.daemon_pubkey, full.daemon_pubkey, "{label}");
+            assert_eq!(m.daemon_relays, full.daemon_relays, "{label}");
+            assert_eq!(m.expires_at, full.expires_at, "{label}");
+            assert_eq!(m.cashu_mint_url, full.cashu_mint_url, "{label}");
+            assert_eq!(m.cashu_pm_signatures, full.cashu_pm_signatures, "{label}");
+            assert_eq!(m.scruple_receive_address, full.scruple_receive_address, "{label}");
+            assert_eq!(m.scruple_txid, full.scruple_txid, "{label}");
+            assert_eq!(m.fixed_price_sats, full.fixed_price_sats, "{label}");
+            assert_eq!(m.daemon_fee_rate, full.daemon_fee_rate, "{label}");
+            assert_eq!(m.pending_payout_invoice, full.pending_payout_invoice, "{label}");
+            assert_eq!(
+                m.add_invoice_drift_warning,
+                full.add_invoice_drift_warning,
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_trades_recovery_atomic_pairs_bond_rearm_sigs_solver_and_pending_republish() {
+        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
+
+        use crate::stores::mostro::trade_store::{
+            CancelInitiator, CounterpartyReputation, PayoutProofRecord,
+        };
+
+        // 1. Multi-device `PaymentFailed -> Settled` recovery (newer is Settled with cleared payment_failed_*).
+        let mut pf = make_base_trade("pf-1", TradeRole::Taker, TradeStatus::PaymentFailed, 100);
+        pf.payment_failed_attempts = Some(3);
+        pf.payment_failed_retries_interval = Some(60);
+        pf.payment_failed_reason = Some("no-route".to_string());
+        pf.pending_payout_invoice = Some("lnbc1replacement".to_string());
+
+        let mut recovered = pf.clone();
+        recovered.status = TradeStatus::Settled;
+        recovered.updated_at = 200;
+        recovered.my_payout_invoice = Some("lnbc1replacement".to_string());
+        recovered.pending_payout_invoice = None;
+        recovered.payment_failed_attempts = None;
+        recovered.payment_failed_retries_interval = None;
+        recovered.payment_failed_reason = None;
+
+        let merged_pf = MostroPrefsBlob::merge_trades(
+            std::slice::from_ref(&pf),
+            std::slice::from_ref(&recovered),
+        );
+        assert_eq!(merged_pf[0].status, TradeStatus::Settled);
+        assert!(merged_pf[0].payment_failed_attempts.is_none());
+        assert!(merged_pf[0].payment_failed_retries_interval.is_none());
+        assert!(merged_pf[0].payment_failed_reason.is_none());
+        assert!(merged_pf[0].pending_payout_invoice.is_none());
+        assert_eq!(
+            merged_pf[0].my_payout_invoice.as_deref(),
+            Some("lnbc1replacement")
+        );
+
+        // If `payment_failed_reason` was NOT cleared on the Settled snapshot, stay in PaymentFailed.
+        let mut uncleared = recovered.clone();
+        uncleared.payment_failed_reason = Some("no-route".to_string());
+        let merged_uncleared = MostroPrefsBlob::merge_trades(
+            std::slice::from_ref(&pf),
+            std::slice::from_ref(&uncleared),
+        );
+        assert_eq!(merged_uncleared[0].status, TradeStatus::PaymentFailed);
+
+        // 2. Cashu Track B/D `Settled -> Dispute` allowed when cashu_mint_url is set, blocked otherwise.
+        let mut cashu_settled = make_base_trade("cashu-d", TradeRole::Taker, TradeStatus::Settled, 100);
+        cashu_settled.cashu_mint_url = Some("https://mint.example.com".to_string());
+        let mut cashu_dispute = cashu_settled.clone();
+        cashu_dispute.status = TradeStatus::Dispute;
+        cashu_dispute.dispute_id = Some("disp-cashu".to_string());
+        cashu_dispute.updated_at = 200;
+        let merged_cashu_d = MostroPrefsBlob::merge_trades(&[cashu_settled], &[cashu_dispute]);
+        assert_eq!(merged_cashu_d[0].status, TradeStatus::Dispute);
+        assert_eq!(merged_cashu_d[0].dispute_id.as_deref(), Some("disp-cashu"));
+
+        let ln_settled = make_base_trade("ln-d", TradeRole::Taker, TradeStatus::Settled, 100);
+        let mut ln_dispute = ln_settled.clone();
+        ln_dispute.status = TradeStatus::Dispute;
+        ln_dispute.updated_at = 200;
+        let merged_ln_d = MostroPrefsBlob::merge_trades(&[ln_settled], &[ln_dispute]);
+        assert_eq!(merged_ln_d[0].status, TradeStatus::Settled);
+
+        // 3. Atomic `(trade_index, my_trade_pubkey)` + synced `maker_pubkey` for Maker:
+        //    higher non-zero trade_index wins even when older in updated_at.
+        let mut maker_rot = make_base_trade("rot-atom", TradeRole::Maker, TradeStatus::Pending, 100);
+        maker_rot.trade_index = Some(5);
+        maker_rot.my_trade_pubkey = Some("55".repeat(32));
+        maker_rot.maker_pubkey = "55".repeat(32);
+
+        let mut maker_stale = make_base_trade("rot-atom", TradeRole::Maker, TradeStatus::Pending, 200);
+        maker_stale.trade_index = Some(2);
+        maker_stale.my_trade_pubkey = Some("22".repeat(32));
+        maker_stale.maker_pubkey = "22".repeat(32);
+        maker_stale.pending_rotation_pubkey = Some("55".repeat(32));
+        maker_stale.pending_rotation_index = Some(5);
+
+        let merged_rot = MostroPrefsBlob::merge_trades(&[maker_rot], &[maker_stale]);
+        assert_eq!(merged_rot[0].trade_index, Some(5));
+        assert_eq!(
+            merged_rot[0].my_trade_pubkey.as_deref(),
+            Some("55".repeat(32).as_str())
+        );
+        assert_eq!(merged_rot[0].maker_pubkey, "55".repeat(32));
+        // Confirmed rotation (idx 5 >= pending 5) must clear stale pending_rotation_*.
+        assert!(merged_rot[0].pending_rotation_pubkey.is_none());
+        assert!(merged_rot[0].pending_rotation_index.is_none());
+
+        // 4. Atomic `(pending_rotation_pubkey, pending_rotation_index)` cleared past PRETRADE_STATUSES.
+        let mut pre_rot = make_base_trade("pre-rot", TradeRole::Maker, TradeStatus::Pending, 100);
+        pre_rot.trade_index = Some(2);
+        pre_rot.my_trade_pubkey = Some("22".repeat(32));
+        pre_rot.pending_rotation_pubkey = Some("66".repeat(32));
+        pre_rot.pending_rotation_index = Some(6);
+
+        let mut taken = pre_rot.clone();
+        taken.status = TradeStatus::WaitingBuyerInvoice;
+        taken.updated_at = 200;
+        let merged_taken = MostroPrefsBlob::merge_trades(&[pre_rot], &[taken]);
+        assert_eq!(merged_taken[0].status, TradeStatus::WaitingBuyerInvoice);
+        assert!(merged_taken[0].pending_rotation_pubkey.is_none());
+        assert!(merged_taken[0].pending_rotation_index.is_none());
+
+        // 5. Atomic `(next_trade_pubkey, next_trade_index)` stays paired without cross-side mixing.
+        let mut next_a = make_base_trade("range-next", TradeRole::Maker, TradeStatus::Active, 100);
+        next_a.next_trade_pubkey = Some("aa".repeat(32));
+        next_a.next_trade_index = Some(10);
+        let mut next_b = make_base_trade("range-next", TradeRole::Maker, TradeStatus::Active, 200);
+        next_b.next_trade_pubkey = Some("bb".repeat(32));
+        next_b.next_trade_index = Some(12);
+        let merged_next = MostroPrefsBlob::merge_trades(&[next_a], &[next_b]);
+        assert_eq!(
+            merged_next[0].next_trade_pubkey.as_deref(),
+            Some("bb".repeat(32).as_str())
+        );
+        assert_eq!(merged_next[0].next_trade_index, Some(12));
+
+        // 6. Bond payout Phase 4.5 re-arm: `false` from newer overrides `true` (NEVER `|=`),
+        //    while `bond_payout_completed` `|=` dominates when completed.
+        let mut bond_accepted = make_base_trade("bond-1", TradeRole::Taker, TradeStatus::CanceledByAdmin, 100);
+        bond_accepted.needs_bond_payout = true;
+        bond_accepted.bond_payout_accepted = true;
+        bond_accepted.bond_payout_completed = false;
+
+        let mut bond_rearmed = bond_accepted.clone();
+        bond_rearmed.bond_payout_accepted = false;
+        bond_rearmed.updated_at = 200;
+        let merged_rearm = MostroPrefsBlob::merge_trades(&[bond_accepted.clone()], &[bond_rearmed]);
+        assert!(merged_rearm[0].needs_bond_payout);
+        assert!(
+            !merged_rearm[0].bond_payout_accepted,
+            "Phase 4.5 re-arm (`false` from newer) must override `true`"
+        );
+        assert!(!merged_rearm[0].bond_payout_completed);
+
+        let mut bond_done = bond_accepted.clone();
+        bond_done.bond_payout_completed = true;
+        bond_done.needs_bond_payout = false;
+        bond_done.updated_at = 50; // even if older, completion dominates
+        let merged_done = MostroPrefsBlob::merge_trades(&[bond_accepted], &[bond_done]);
+        assert!(merged_done[0].bond_payout_completed);
+        assert!(!merged_done[0].needs_bond_payout);
+        assert!(merged_done[0].bond_payout_accepted);
+
+        // 7. `cashu_escrow_locked` `Some(true)` dominates & `cashu_pm_signatures` union + dedup.
+        let sig1 = serde_json::to_string(&mostro_core::prelude::CashuProofSignature::new(
+            "sec1".to_string(),
+            "sig1".to_string(),
+        ))
+        .unwrap();
+        let sig1_alt_ws = r#"{ "secret": "sec1", "signature": "sig1" }"#.to_string();
+        let sig2 = serde_json::to_string(&mostro_core::prelude::CashuProofSignature::new(
+            "sec2".to_string(),
+            "sig2".to_string(),
+        ))
+        .unwrap();
+
+        let mut c_a = make_base_trade("cashu-sigs", TradeRole::Taker, TradeStatus::Active, 100);
+        c_a.cashu_escrow_locked = Some(true);
+        c_a.cashu_pm_signatures = vec![sig1.clone()];
+
+        let mut c_b = make_base_trade("cashu-sigs", TradeRole::Taker, TradeStatus::Active, 200);
+        c_b.cashu_escrow_locked = Some(false);
+        c_b.cashu_pm_signatures = vec![sig1_alt_ws, sig2.clone()];
+
+        let merged_c = MostroPrefsBlob::merge_trades(&[c_a], &[c_b]);
+        assert_eq!(merged_c[0].cashu_escrow_locked, Some(true));
+        assert_eq!(merged_c[0].cashu_pm_signatures.len(), 2);
+        assert!(merged_c[0].cashu_pm_signatures.contains(&sig1));
+        assert!(merged_c[0].cashu_pm_signatures.contains(&sig2));
+
+        // 8. Mutable `solver_pubkey` = newer (allowing solver reassignment).
+        let mut s_old = make_base_trade("disp-reassign", TradeRole::Taker, TradeStatus::Dispute, 100);
+        s_old.dispute_id = Some("d-1".to_string());
+        s_old.solver_pubkey = Some("11".repeat(32));
+        let mut s_new = s_old.clone();
+        s_new.solver_pubkey = Some("99".repeat(32));
+        s_new.updated_at = 200;
+        let merged_solver = MostroPrefsBlob::merge_trades(&[s_old], &[s_new]);
+        assert_eq!(
+            merged_solver[0].solver_pubkey.as_deref(),
+            Some("99".repeat(32).as_str())
+        );
+
+        // 9. Maker-republished `Pending` clears stale transient taker/hold/payer fields
+        //    while preserving maker identity, fund-safety receipts, and bond-payout claims.
+        let mut waiting = make_base_trade(
+            "repub-1",
+            TradeRole::Maker,
+            TradeStatus::WaitingBuyerInvoice,
+            100,
+        );
+        waiting.trade_index = Some(4);
+        waiting.my_trade_pubkey = Some("44".repeat(32));
+        waiting.maker_pubkey = "44".repeat(32);
+        waiting.counterparty_pubkey = Some("cc".repeat(32));
+        waiting.counterparty_reputation = Some(CounterpartyReputation {
+            rating: 4.5,
+            reviews: 3,
+            days: 10,
+        });
+        waiting.pending_hold_invoice = Some("lnbc1stale".to_string());
+        waiting.my_payout_invoice = Some("lnbc1stalepayout".to_string());
+        waiting.pending_payout_invoice = Some("lnbc1stalepending".to_string());
+        waiting.add_invoice_drift_warning = Some("stale drift".to_string());
+        waiting.is_bond_invoice = Some(true);
+        waiting.needs_bond_invoice = true;
+        waiting.buyer_net_sats = Some(99_000);
+        waiting.seller_total_sats = Some(101_000);
+        waiting.payer_declaration_hash = Some("ab".repeat(32));
+        waiting.payer_declared_by_me = true;
+        waiting.payer_history = Some(mostro_core::payer::PaymentHistory {
+            payment_hash: "ab".repeat(32),
+            buyer_mode: mostro_core::payer::BuyerMode::Reputation,
+            successful_trades: 1,
+            distinct_counterparties: 1,
+            experienced_counterparties: 0,
+            first_success_at: None,
+            last_success_at: None,
+        });
+        waiting.fiat_was_sent = true;
+        waiting.cancel_initiator = Some(CancelInitiator::Daemon);
+        // Preserved fund-safety & maker bond-payout claim fields:
+        waiting.cashu_mint_url = Some("https://mint.example.com".to_string());
+        waiting.cashu_escrow_token = Some("cashuBkeep".to_string());
+        waiting.cashu_fee_token = Some("cashuBfeekeep".to_string());
+        waiting.payout_proof = Some(PayoutProofRecord {
+            payment_request: "lnbc1proof".to_string(),
+            preimage: "ef".repeat(32),
+            amount: 50_000,
+        });
+        waiting.scruple_receive_address = Some("xsl1pkeep".to_string());
+        waiting.scruple_txid = Some("78".repeat(32));
+        waiting.needs_bond_payout = true;
+        waiting.bond_payout_amount_sats = Some(2_000);
+        waiting.bond_payout_deadline = Some(1_800_000_000);
+
+        let mut republished = make_base_trade("repub-1", TradeRole::Maker, TradeStatus::Pending, 200);
+        republished.trade_index = Some(4);
+        republished.my_trade_pubkey = Some("44".repeat(32));
+        republished.maker_pubkey = "44".repeat(32);
+
+        let merged_repub = MostroPrefsBlob::merge_trades(&[waiting], &[republished]);
+        let r = &merged_repub[0];
+        assert_eq!(r.status, TradeStatus::Pending);
+        // Transient taker/hold/payer fields MUST be cleared:
+        assert!(r.counterparty_pubkey.is_none());
+        assert!(r.counterparty_reputation.is_none());
+        assert!(r.pending_hold_invoice.is_none());
+        assert!(r.my_payout_invoice.is_none());
+        assert!(r.pending_payout_invoice.is_none());
+        assert!(r.add_invoice_drift_warning.is_none());
+        assert!(r.is_bond_invoice.is_none());
+        assert!(!r.needs_bond_invoice);
+        assert!(r.buyer_net_sats.is_none());
+        assert!(r.seller_total_sats.is_none());
+        assert!(r.payer_declaration_hash.is_none());
+        assert!(!r.payer_declared_by_me);
+        assert!(r.payer_history.is_none());
+        assert!(!r.fiat_was_sent);
+        assert!(r.cancel_initiator.is_none());
+        // Maker identity, fund-safety receipts, and bond-payout claim MUST survive:
+        assert_eq!(r.trade_index, Some(4));
+        assert_eq!(r.my_trade_pubkey.as_deref(), Some("44".repeat(32).as_str()));
+        assert_eq!(r.maker_pubkey, "44".repeat(32));
+        assert_eq!(r.cashu_mint_url.as_deref(), Some("https://mint.example.com"));
+        assert_eq!(r.cashu_escrow_token.as_deref(), Some("cashuBkeep"));
+        assert_eq!(r.cashu_fee_token.as_deref(), Some("cashuBfeekeep"));
+        assert!(r.payout_proof.is_some());
+        assert_eq!(r.scruple_receive_address.as_deref(), Some("xsl1pkeep"));
+        assert_eq!(r.scruple_txid.as_deref(), Some("78".repeat(32).as_str()));
+        assert!(r.needs_bond_payout);
+        assert_eq!(r.bond_payout_amount_sats, Some(2_000));
+        assert_eq!(r.bond_payout_deadline, Some(1_800_000_000));
     }
 }

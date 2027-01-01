@@ -16,6 +16,7 @@ pub mod settings_messages;
 pub mod settings_muted;
 pub mod settings_notifications;
 pub mod settings_payments;
+mod settings_privacy;
 pub mod settings_relays;
 pub mod settings_safety;
 pub mod settings_sites;

@@ -1318,4 +1318,89 @@ mod tests {
         assert_eq!(signed_uncomp.size_bytes, expected_uncomp_bytes);
         assert_eq!(signed_uncomp.size_bytes, 217);
     }
+
+    #[test]
+    fn low_s_ecdsa_tx_sizes_never_exceed_148_compressed_or_180_uncompressed_estimates() {
+        use crate::coin_selection::{
+            estimate_tx_bytes_with_scheme, validate_fee_ceiling, MAX_SAFE_FEE_PER_BYTE,
+        };
+
+        let secp = secp_context();
+        let est_comp = estimate_tx_bytes_with_scheme(1, false, BchSigScheme::Ecdsa, &[25], false);
+        let est_uncomp = estimate_tx_bytes_with_scheme(1, true, BchSigScheme::Ecdsa, &[25], false);
+        assert_eq!(est_comp, 192);
+        assert_eq!(est_uncomp, 224);
+
+        for i in 1..=20u8 {
+            let sk_bytes = [i; 32];
+            let sk = SecretKey::from_slice(&sk_bytes).unwrap();
+            let pk = PublicKey::from_secret_key(secp, &sk);
+
+            // Compressed key
+            let comp_pk = pk.serialize().to_vec();
+            let comp_pkh = *hash160::Hash::hash(&comp_pk).as_byte_array();
+            let mut comp_spk = vec![0x76, 0xa9, 0x14];
+            comp_spk.extend_from_slice(&comp_pkh);
+            comp_spk.extend_from_slice(&[0x88, 0xac]);
+
+            let comp_fee = (est_comp as u64) * MAX_SAFE_FEE_PER_BYTE;
+            let signed_comp = build_and_sign_p2pkh_tx_with_scheme(
+                &[SigningInputSpec {
+                    prev_txid: format!("{i:064x}"),
+                    prev_vout: 0,
+                    value_sats: 100_000,
+                    prev_script_pubkey: comp_spk.clone(),
+                    secret_key: Zeroizing::new(sk_bytes),
+                    pubkey_bytes: comp_pk,
+                }],
+                &[TxOutputSpec {
+                    value_sats: 100_000 - comp_fee,
+                    script_pubkey: comp_spk.clone(),
+                }],
+                0,
+                BchSigScheme::Ecdsa,
+            )
+            .unwrap();
+            assert!(
+                signed_comp.size_bytes <= est_comp,
+                "compressed Low-S ECDSA tx ({}) exceeded estimate ({est_comp})",
+                signed_comp.size_bytes
+            );
+            assert!(validate_fee_ceiling(comp_fee, est_comp.max(signed_comp.size_bytes)).is_ok());
+
+            // Uncompressed key
+            let uncomp_pk = pk.serialize_uncompressed().to_vec();
+            let uncomp_pkh = *hash160::Hash::hash(&uncomp_pk).as_byte_array();
+            let mut uncomp_spk = vec![0x76, 0xa9, 0x14];
+            uncomp_spk.extend_from_slice(&uncomp_pkh);
+            uncomp_spk.extend_from_slice(&[0x88, 0xac]);
+
+            let uncomp_fee = (est_uncomp as u64) * MAX_SAFE_FEE_PER_BYTE;
+            let signed_uncomp = build_and_sign_p2pkh_tx_with_scheme(
+                &[SigningInputSpec {
+                    prev_txid: format!("{:064x}", 100u32 + u32::from(i)),
+                    prev_vout: 0,
+                    value_sats: 100_000,
+                    prev_script_pubkey: uncomp_spk.clone(),
+                    secret_key: Zeroizing::new(sk_bytes),
+                    pubkey_bytes: uncomp_pk,
+                }],
+                &[TxOutputSpec {
+                    value_sats: 100_000 - uncomp_fee,
+                    script_pubkey: comp_spk,
+                }],
+                0,
+                BchSigScheme::Ecdsa,
+            )
+            .unwrap();
+            assert!(
+                signed_uncomp.size_bytes <= est_uncomp,
+                "uncompressed Low-S ECDSA tx ({}) exceeded estimate ({est_uncomp})",
+                signed_uncomp.size_bytes
+            );
+            assert!(
+                validate_fee_ceiling(uncomp_fee, est_uncomp.max(signed_uncomp.size_bytes)).is_ok()
+            );
+        }
+    }
 }

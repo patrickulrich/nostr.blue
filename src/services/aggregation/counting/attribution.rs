@@ -1,7 +1,12 @@
 use super::super::*;
+use super::onchain_zap_verify::{onchain_zap_dedup_key, OnchainZapVerifier, VerifiedOnchainZap};
 use super::zap_verify::verified_zap_for_recipients;
 use nostr::nips::nip10::Nip10Tag;
 use nostr::prelude::{Event, EventId, Kind};
+use nostrblue_protocol::nips::nip_b1::{
+    verify_bolt12_zap_event, VerifiedBolt12Zap, KIND_BOLT12_ZAP,
+};
+use nostrblue_protocol::nips::nip_bc::{parse_onchain_zap_event, KIND_ONCHAIN_ZAP};
 use std::collections::{HashMap, HashSet};
 
 
@@ -583,6 +588,207 @@ pub(crate) fn verify_live_bch_tip(
     }
 }
 
+/// Accumulates fail-closed offline-verified NIP-B1 (`kind:9736`) BOLT12 zap events
+/// and deduplicates strictly by `payment_hash_hex`.
+#[derive(Default)]
+pub(super) struct Bolt12ZapAccumulator {
+    verified: Vec<(String, VerifiedBolt12Zap)>,
+}
+
+impl Bolt12ZapAccumulator {
+    pub(super) fn record(
+        &mut self,
+        event_key: &str,
+        event: &Event,
+        allowed_zap_recipients: &[nostr::key::PublicKey],
+    ) {
+        if allowed_zap_recipients.is_empty() {
+            return;
+        }
+        let Ok(verified) = verify_bolt12_zap_event(event) else {
+            return;
+        };
+        if verified.target_event_id.as_deref() != Some(event_key) {
+            return;
+        }
+        if !allowed_zap_recipients
+            .iter()
+            .any(|pk| pk.to_hex() == verified.recipient_pubkey)
+        {
+            return;
+        }
+        self.verified.push((event_key.to_string(), verified));
+    }
+
+    pub(super) fn finalize_into(
+        self,
+        counts_map: &mut HashMap<String, InteractionCounts>,
+        current_user_pk: Option<nostr::key::PublicKey>,
+    ) {
+        let current_user_hex = current_user_pk.map(|pk| pk.to_hex());
+        let mut seen_payment_hashes: HashSet<String> = HashSet::new();
+        for (event_key, zap) in self.verified {
+            let hash_key = zap.payment_hash_hex.to_ascii_lowercase();
+            let is_me = current_user_hex
+                .as_deref()
+                .is_some_and(|me| zap.payer_pubkey.as_deref() == Some(me));
+            if seen_payment_hashes.insert(hash_key) {
+                let sats = zap.amount_msats / 1_000;
+                let counts = counts_map.entry(event_key).or_default();
+                counts.zaps += 1;
+                counts.zap_amount_sats = counts.zap_amount_sats.saturating_add(sats);
+                counts.bolt12_zap_sats = counts.bolt12_zap_sats.saturating_add(sats);
+                if is_me {
+                    counts.user_zapped = Some(true);
+                }
+            } else if is_me {
+                counts_map.entry(event_key).or_default().user_zapped = Some(true);
+            }
+        }
+    }
+}
+
+/// Verify a single live-streamed NIP-B1 `kind:9736` BOLT12 zap fail-closed offline,
+/// binding strictly to `target_event_id` and `allowed_recipients` and deduplicating
+/// by `payment_hash_hex`. Returns `(amount_sats, payer_pubkey)` on first observation.
+pub(crate) fn verify_live_bolt12_zap(
+    event: &Event,
+    target_event_id: &str,
+    allowed_recipients: &[nostr::key::PublicKey],
+    seen_payment_hashes: &mut HashSet<String>,
+) -> Option<(u64, Option<String>)> {
+    if allowed_recipients.is_empty() {
+        return None;
+    }
+    let verified = verify_bolt12_zap_event(event).ok()?;
+    if verified.target_event_id.as_deref() != Some(target_event_id) {
+        return None;
+    }
+    if !allowed_recipients
+        .iter()
+        .any(|pk| pk.to_hex() == verified.recipient_pubkey)
+    {
+        return None;
+    }
+    if !seen_payment_hashes.insert(verified.payment_hash_hex.to_ascii_lowercase()) {
+        return None;
+    }
+    Some((verified.amount_msats / 1_000, verified.payer_pubkey))
+}
+
+/// Accumulates candidate NIP-BC (`kind:8333`) on-chain BTC zap events for fail-closed
+/// Esplora verification, strict `(txid, target_key)` deduplication, and exclusion of
+/// unconfirmed (`Pending`) transactions from confirmed totals.
+#[derive(Default)]
+pub(super) struct OnchainZapAccumulator {
+    candidates: Vec<(String, Event)>,
+}
+
+impl OnchainZapAccumulator {
+    pub(super) fn record(
+        &mut self,
+        event_key: &str,
+        event: &Event,
+        allowed_zap_recipients: &[nostr::key::PublicKey],
+    ) {
+        if allowed_zap_recipients.is_empty() {
+            return;
+        }
+        let Ok(parsed) = parse_onchain_zap_event(event) else {
+            return;
+        };
+        if parsed.target_event_id.as_deref() != Some(event_key) {
+            return;
+        }
+        if !allowed_zap_recipients
+            .iter()
+            .any(|pk| pk.to_hex() == parsed.recipient_pubkey)
+        {
+            return;
+        }
+        self.candidates.push((event_key.to_string(), event.clone()));
+    }
+
+    pub(super) fn finalize_into(
+        self,
+        counts_map: &mut HashMap<String, InteractionCounts>,
+        current_user_pk: Option<nostr::key::PublicKey>,
+        preverified: &HashMap<EventId, VerifiedOnchainZap>,
+    ) {
+        self.finalize_with_verifier(counts_map, current_user_pk, |ev| {
+            preverified
+                .get(&ev.id)
+                .cloned()
+                .or_else(|| OnchainZapVerifier::peek_verified(ev))
+        });
+    }
+
+    pub(super) fn finalize_with_verifier<V>(
+        self,
+        counts_map: &mut HashMap<String, InteractionCounts>,
+        current_user_pk: Option<nostr::key::PublicKey>,
+        lookup_verified: V,
+    ) where
+        V: Fn(&Event) -> Option<VerifiedOnchainZap>,
+    {
+        let current_user_hex = current_user_pk.map(|pk| pk.to_hex());
+        let mut seen_tx_targets: HashSet<(String, String)> = HashSet::new();
+        for (event_key, ev) in self.candidates {
+            let Some(verified) = lookup_verified(&ev) else {
+                continue;
+            };
+            // Strictly exclude unconfirmed (`Pending`) transactions from confirmed totals.
+            let Some(confirmed_sats) = verified.status.confirmed_sats() else {
+                continue;
+            };
+            let key = onchain_zap_dedup_key(&verified.txid, Some(&event_key));
+            let is_me = current_user_hex
+                .as_deref()
+                .is_some_and(|me| verified.sender_pubkey.eq_ignore_ascii_case(me));
+            if seen_tx_targets.insert(key) {
+                let counts = counts_map.entry(event_key).or_default();
+                counts.zaps += 1;
+                counts.zap_amount_sats = counts.zap_amount_sats.saturating_add(confirmed_sats);
+                counts.onchain_zap_sats = counts.onchain_zap_sats.saturating_add(confirmed_sats);
+                if is_me {
+                    counts.user_zapped = Some(true);
+                }
+            } else if is_me {
+                counts_map.entry(event_key).or_default().user_zapped = Some(true);
+            }
+        }
+    }
+}
+
+/// Bind and deduplicate an Esplora-verified live-streamed NIP-BC `kind:8333` zap.
+///
+/// Only [`OnchainZapStatus::Confirmed`] contributes to counts; `Pending` returns `None`.
+pub(crate) fn record_live_onchain_zap(
+    verified: &VerifiedOnchainZap,
+    target_event_id: &str,
+    allowed_recipients: &[nostr::key::PublicKey],
+    seen_tx_targets: &mut HashSet<(String, String)>,
+) -> Option<(u64, String)> {
+    if allowed_recipients.is_empty() {
+        return None;
+    }
+    if verified.target_event_id.as_deref() != Some(target_event_id) {
+        return None;
+    }
+    if !allowed_recipients
+        .iter()
+        .any(|pk| pk.to_hex() == verified.recipient_pubkey)
+    {
+        return None;
+    }
+    let confirmed_sats = verified.status.confirmed_sats()?;
+    let key = onchain_zap_dedup_key(&verified.txid, Some(target_event_id));
+    if !seen_tx_targets.insert(key) {
+        return None;
+    }
+    Some((confirmed_sats, verified.sender_pubkey.clone()))
+}
+
 /// Apply one interaction event's effect on a single attributed anchor's
 /// counts row. Shared by the batch backfill, the negentropy sync and the
 /// local-DB count paths so their semantics cannot drift.
@@ -598,6 +804,8 @@ pub(super) fn apply_count_for_reference(
     reactions_seen: &mut HashSet<(String, nostr::key::PublicKey)>,
     scruple_tips: &mut ScrupleTipAccumulator,
     bch_tips: &mut BchTipAccumulator,
+    bolt12_zaps: &mut Bolt12ZapAccumulator,
+    onchain_zaps: &mut OnchainZapAccumulator,
     event_key: &str,
     current_user_pk: Option<nostr::key::PublicKey>,
     allowed_zap_recipients: &[nostr::key::PublicKey],
@@ -682,6 +890,12 @@ pub(super) fn apply_count_for_reference(
                     counts.user_zapped = Some(true);
                 }
             }
+        }
+        Kind::Custom(k) if k == KIND_BOLT12_ZAP => {
+            bolt12_zaps.record(event_key, event, allowed_zap_recipients);
+        }
+        Kind::Custom(k) if k == KIND_ONCHAIN_ZAP => {
+            onchain_zaps.record(event_key, event, allowed_zap_recipients);
         }
         Kind::Custom(k) if k == nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP => {
             // Collect per `(event_key, recipient_pubkey)` for Appendix E commitment

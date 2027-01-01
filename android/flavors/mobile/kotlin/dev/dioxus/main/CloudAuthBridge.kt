@@ -3,50 +3,190 @@ package dev.dioxus.main
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.util.Base64
 import android.util.Log
 import androidx.activity.result.ActivityResult
+import com.nostr.blue.foss.R
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.net.InetAddress
-import java.net.ServerSocket
-import java.net.SocketTimeoutException
+import kotlinx.coroutines.withTimeoutOrNull
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.Locale
+import java.util.concurrent.CountDownLatch
 
 /**
  * FOSS zero-GMS Cloud Auth bridge (`mobile` APK flavor).
  *
- * Implements RFC 8252 OAuth 2.0 Authorization Code + PKCE via the user's
- * system browser and an ephemeral loopback listener (`127.0.0.1`), using
- * only standard Android APIs and OkHttp — zero Google Play Services SDKs.
+ * Implements RFC 8252 OAuth 2.0 Authorization Code + PKCE (S256) using a
+ * dedicated Google Android OAuth 2.0 Client ID (configured via
+ * `res/values/oauth.xml` / `ANDROID_GOOGLE_OAUTH_CLIENT_ID`), the user's
+ * system browser, and Google's reverse-DNS custom URI scheme redirect
+ * (`com.googleusercontent.apps.<client_prefix>:/oauth2redirect`) — zero
+ * Google Play Services SDKs and no client secret.
  */
 object CloudAuthBridge {
     private const val TAG = "nostr.blue.CloudAuthFoss"
     private const val OAUTH_AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth"
     private const val OAUTH_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
-    private const val LOOPBACK_TIMEOUT_MS = 120_000
+    private const val OAUTH_CLIENT_SUFFIX = ".apps.googleusercontent.com"
+    private const val OAUTH_SCHEME_PREFIX = "com.googleusercontent.apps."
+    private const val OAUTH_REDIRECT_PATH = "/oauth2redirect"
+    private const val OAUTH_TIMEOUT_MS = 180_000L
+    private const val RESUME_CANCEL_GRACE_MS = 750L
+
+    private val ANDROID_CLIENT_ID_REGEX =
+        Regex("^([0-9]+-[A-Za-z0-9_-]+)\\.apps\\.googleusercontent\\.com$")
+
+    private sealed class OAuthCallbackResult {
+        data class Redirect(val uri: Uri) : OAuthCallbackResult()
+        object Cancelled : OAuthCallbackResult()
+    }
+
+    private class PendingOAuthSession(
+        val redirectScheme: String,
+        val deferred: CompletableDeferred<OAuthCallbackResult>,
+    ) {
+        @Volatile
+        var leftActivityForBrowser: Boolean = false
+        var resumeCancelRunnable: Runnable? = null
+    }
 
     private val lock = Any()
-    @Volatile
-    private var activeServerSocket: ServerSocket? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pendingSession: PendingOAuthSession? = null
 
     fun onAuthIntentResult(@Suppress("UNUSED_PARAMETER") result: ActivityResult) {
-        // Unused in browser-PKCE flow; handled via loopback HTTP callback.
+        // Unused in browser-PKCE flow; handled via custom URI scheme redirect.
+    }
+
+    internal fun resolveAndroidClientId(context: Context, webClientId: String): String? {
+        val configured = try {
+            context.getString(R.string.google_android_oauth_client_id).trim()
+        } catch (_: Exception) {
+            ""
+        }
+        if (configured.isEmpty()) {
+            return null
+        }
+        if (configured.equals(webClientId.trim(), ignoreCase = true)) {
+            Log.e(TAG, "Refusing to use Google Web OAuth client ID in FOSS Android flow")
+            return null
+        }
+        if (configured.contains("YOUR_SUFFIX", ignoreCase = true)) {
+            return null
+        }
+        if (!ANDROID_CLIENT_ID_REGEX.matches(configured)) {
+            Log.e(TAG, "Invalid google_android_oauth_client_id format")
+            return null
+        }
+        return configured
+    }
+
+    internal fun redirectSchemeForClientId(androidClientId: String): String {
+        val prefix = androidClientId.removeSuffix(OAUTH_CLIENT_SUFFIX)
+        return "$OAUTH_SCHEME_PREFIX$prefix"
+    }
+
+    internal fun redirectUriForClientId(androidClientId: String): String =
+        "${redirectSchemeForClientId(androidClientId)}:$OAUTH_REDIRECT_PATH"
+
+    fun handleOAuthRedirectIntent(
+        intent: Intent?,
+        isLaunchFromHistory: Boolean = false,
+        hasSavedState: Boolean = false,
+    ): Boolean {
+        if (intent == null || intent.action != Intent.ACTION_VIEW) {
+            return false
+        }
+        val data = intent.data ?: return false
+        val scheme = data.scheme?.lowercase(Locale.ROOT).orEmpty()
+        if (!scheme.startsWith(OAUTH_SCHEME_PREFIX)) {
+            return false
+        }
+
+        // Consume immediately so configuration changes, Recents relaunches, or
+        // IncomingIntentBridge never replay or misroute the OAuth callback.
+        intent.data = null
+        intent.action = Intent.ACTION_MAIN
+
+        if (isLaunchFromHistory || hasSavedState) {
+            return true
+        }
+
+        val host = data.host.orEmpty()
+        val path = data.path.orEmpty()
+        val pathMatches = host.isEmpty() && (path == OAUTH_REDIRECT_PATH || path == "oauth2redirect")
+        if (!pathMatches) {
+            Log.w(TAG, "Ignoring OAuth redirect with unexpected host/path")
+            return true
+        }
+
+        val session = synchronized(lock) {
+            val current = pendingSession
+            if (current != null && current.redirectScheme.equals(scheme, ignoreCase = true)) {
+                current.resumeCancelRunnable?.let { mainHandler.removeCallbacks(it) }
+                current.resumeCancelRunnable = null
+                pendingSession = null
+                current
+            } else {
+                null
+            }
+        }
+        if (session != null) {
+            session.deferred.complete(OAuthCallbackResult.Redirect(data))
+        } else {
+            Log.w(TAG, "Received Google OAuth redirect with no active sign-in session")
+        }
+        return true
+    }
+
+    fun onActivityPaused() {
+        synchronized(lock) {
+            pendingSession?.leftActivityForBrowser = true
+        }
+    }
+
+    fun onActivityResumed() {
+        val cancelCheck = synchronized(lock) {
+            val current = pendingSession
+            if (current != null && current.leftActivityForBrowser && current.resumeCancelRunnable == null) {
+                val runnable = Runnable {
+                    val toCancel = synchronized(lock) {
+                        if (pendingSession === current) {
+                            pendingSession = null
+                            current.resumeCancelRunnable = null
+                            current
+                        } else {
+                            null
+                        }
+                    }
+                    toCancel?.deferred?.complete(OAuthCallbackResult.Cancelled)
+                }
+                current.resumeCancelRunnable = runnable
+                runnable
+            } else {
+                null
+            }
+        }
+        if (cancelCheck != null) {
+            mainHandler.postDelayed(cancelCheck, RESUME_CANCEL_GRACE_MS)
+        }
     }
 
     fun onDestroy() {
-        val sock = synchronized(lock) {
-            val s = activeServerSocket
-            activeServerSocket = null
-            s
+        val session = synchronized(lock) {
+            val current = pendingSession
+            pendingSession = null
+            current?.resumeCancelRunnable?.let { mainHandler.removeCallbacks(it) }
+            current?.resumeCancelRunnable = null
+            current
         }
-        try {
-            sock?.close()
-        } catch (_: Exception) {}
+        session?.deferred?.complete(OAuthCallbackResult.Cancelled)
     }
 
     private fun jsonError(msg: String?): String =
@@ -64,64 +204,48 @@ object CloudAuthBridge {
         return Base64.encodeToString(digest, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
     }
 
-    private fun writeLoopbackHtml(output: java.io.OutputStream, title: String, message: String) {
-        val html = "<!doctype html><html><head><meta charset=\"utf-8\">" +
-            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" +
-            "<title>$title</title></head>" +
-            "<body style=\"font-family:system-ui,sans-serif;padding:2rem;text-align:center\">" +
-            "<h2>$title</h2><p>$message</p></body></html>"
-        val bodyBytes = html.toByteArray(StandardCharsets.UTF_8)
-        val headers = "HTTP/1.1 200 OK\r\n" +
-            "Content-Type: text/html; charset=utf-8\r\n" +
-            "Content-Length: ${bodyBytes.size}\r\n" +
-            "Connection: close\r\n\r\n"
-        output.write(headers.toByteArray(StandardCharsets.US_ASCII))
-        output.write(bodyBytes)
-        output.flush()
-    }
-
     suspend fun signInWithGoogle(
         activity: MainActivity,
-        @Suppress("UNUSED_PARAMETER") context: Context,
+        context: Context,
         httpClient: okhttp3.OkHttpClient,
         webClientId: String,
         driveAppDataScope: String,
         tokenInfoUrl: String,
     ): String {
         return withContext(Dispatchers.IO) {
-            val server = try {
-                ServerSocket(0, 1, InetAddress.getLoopbackAddress()).apply {
-                    soTimeout = LOOPBACK_TIMEOUT_MS
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to bind loopback OAuth socket", e)
-                return@withContext jsonError("Failed to start browser OAuth listener: ${e.message}")
-            }
+            val androidClientId = resolveAndroidClientId(context, webClientId)
+                ?: return@withContext jsonError(
+                    "Google Drive sign-in is not configured in this FOSS build " +
+                        "(missing Android OAuth client ID). Use local encrypted key backup instead."
+                )
+
+            val redirectScheme = redirectSchemeForClientId(androidClientId)
+            val redirectUri = redirectUriForClientId(androidClientId)
+            val session = PendingOAuthSession(
+                redirectScheme = redirectScheme,
+                deferred = CompletableDeferred(),
+            )
 
             synchronized(lock) {
-                if (activeServerSocket != null) {
-                    try { server.close() } catch (_: Exception) {}
+                if (pendingSession != null) {
                     return@withContext jsonError("Google sign-in is already in progress")
                 }
-                activeServerSocket = server
+                pendingSession = session
             }
 
             try {
-                val port = server.localPort
-                val redirectUri = "http://127.0.0.1:$port/oauth2callback"
                 val codeVerifier = randomBase64Url(32)
                 val codeChallenge = sha256Base64Url(codeVerifier)
                 val state = randomBase64Url(24)
 
                 val authUri = Uri.parse(OAUTH_AUTH_ENDPOINT).buildUpon()
-                    .appendQueryParameter("client_id", webClientId)
+                    .appendQueryParameter("client_id", androidClientId)
                     .appendQueryParameter("redirect_uri", redirectUri)
                     .appendQueryParameter("response_type", "code")
                     .appendQueryParameter("scope", "openid email $driveAppDataScope")
                     .appendQueryParameter("code_challenge", codeChallenge)
                     .appendQueryParameter("code_challenge_method", "S256")
                     .appendQueryParameter("state", state)
-                    .appendQueryParameter("access_type", "online")
                     .appendQueryParameter("prompt", "select_account consent")
                     .build()
 
@@ -129,7 +253,7 @@ object CloudAuthBridge {
                     addCategory(Intent.CATEGORY_BROWSABLE)
                 }
                 var launchError: String? = null
-                val launched = java.util.concurrent.CountDownLatch(1)
+                val launched = CountDownLatch(1)
                 activity.runOnUiThread {
                     try {
                         activity.startActivity(browserIntent)
@@ -144,65 +268,16 @@ object CloudAuthBridge {
                     return@withContext jsonError(launchError)
                 }
 
-                // Wait for the browser redirect on loopback, skipping incidental
-                // browser requests (e.g. /favicon.ico) until deadline expires.
-                val deadlineMs = System.currentTimeMillis() + 180_000L
-                var callbackUri: Uri? = null
-                try {
-                    while (callbackUri == null) {
-                        val remaining = (deadlineMs - System.currentTimeMillis()).toInt()
-                        if (remaining <= 0) {
-                            return@withContext jsonError("Browser sign-in timed out")
-                        }
-                        server.soTimeout = remaining
-                        server.accept().use { client ->
-                            client.soTimeout = 10_000
-                            val rawStream = client.getInputStream()
-                            val lineBuf = StringBuilder(256)
-                            var ch = rawStream.read()
-                            while (ch != -1 && ch != '\n'.code && lineBuf.length < 4096) {
-                                if (ch != '\r'.code) {
-                                    lineBuf.append(ch.toChar())
-                                }
-                                ch = rawStream.read()
-                            }
-                            val requestLine = lineBuf.toString()
-                            val parts = requestLine.split(" ")
-                            val method = parts.getOrNull(0).orEmpty()
-                            val targetPath = parts.getOrNull(1) ?: "/"
-                            val parsedUri = Uri.parse("http://127.0.0.1:$port$targetPath")
-                            val isOAuthCallback = method == "GET" && (
-                                parsedUri.path == "/oauth2callback" ||
-                                    parsedUri.path == "/callback" ||
-                                    parsedUri.getQueryParameter("code") != null ||
-                                    parsedUri.getQueryParameter("error") != null ||
-                                    parsedUri.getQueryParameter("state") != null
-                                )
-                            if (!isOAuthCallback) {
-                                val resp404 = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                                client.getOutputStream().write(resp404.toByteArray(StandardCharsets.US_ASCII))
-                                client.getOutputStream().flush()
-                            } else {
-                                val hasError = !parsedUri.getQueryParameter("error").isNullOrBlank()
-                                writeLoopbackHtml(
-                                    client.getOutputStream(),
-                                    if (hasError) "Sign-in cancelled" else "Sign-in complete",
-                                    if (hasError) {
-                                        "You can close this tab and return to nostr.blue."
-                                    } else {
-                                        "Authentication received. Return to nostr.blue to finish."
-                                    }
-                                )
-                                callbackUri = parsedUri
-                            }
-                        }
-                    }
-                } catch (_: SocketTimeoutException) {
-                    return@withContext jsonError("Browser sign-in timed out")
+                val callbackResult = withTimeoutOrNull(OAUTH_TIMEOUT_MS) {
+                    session.deferred.await()
+                } ?: return@withContext jsonError("Browser sign-in timed out")
+
+                val resolvedCallback = when (callbackResult) {
+                    is OAuthCallbackResult.Cancelled ->
+                        return@withContext jsonError("Google sign-in was cancelled")
+                    is OAuthCallbackResult.Redirect -> callbackResult.uri
                 }
 
-                val resolvedCallback = callbackUri
-                    ?: return@withContext jsonError("Browser sign-in timed out")
                 val oauthError = resolvedCallback.getQueryParameter("error")
                 if (!oauthError.isNullOrBlank()) {
                     return@withContext jsonError("Google sign-in denied: $oauthError")
@@ -220,12 +295,12 @@ object CloudAuthBridge {
                     return@withContext jsonError("Google OAuth callback missing authorization code")
                 }
 
-                // Exchange authorization code + PKCE verifier via OkHttp.
+                // Exchange authorization code + S256 PKCE verifier via OkHttp (no client_secret).
                 val tokenReq = okhttp3.Request.Builder()
                     .url(OAUTH_TOKEN_ENDPOINT)
                     .post(
                         okhttp3.FormBody.Builder()
-                            .add("client_id", webClientId)
+                            .add("client_id", androidClientId)
                             .add("code", authCode)
                             .add("code_verifier", codeVerifier)
                             .add("grant_type", "authorization_code")
@@ -239,7 +314,7 @@ object CloudAuthBridge {
                     if (!resp.isSuccessful) {
                         return@withContext jsonError(
                             "Google OAuth token exchange failed (${resp.code}). " +
-                                "Ensure your OAuth client allows loopback PKCE redirects or use local key backup."
+                                "Ensure the Android OAuth client has custom URI scheme enabled."
                         )
                     }
                     val json = org.json.JSONObject(body)
@@ -251,7 +326,7 @@ object CloudAuthBridge {
                     id to access
                 }
 
-                // Verify ID token audience and subject via POST.
+                // Verify ID token signature, audience (`androidClientId`), and subject via POST.
                 val verifyReq = okhttp3.Request.Builder()
                     .url(tokenInfoUrl)
                     .post(okhttp3.FormBody.Builder().add("id_token", idToken).build())
@@ -262,7 +337,7 @@ object CloudAuthBridge {
                     }
                     val infoJson = org.json.JSONObject(verifyResp.body?.string().orEmpty())
                     val aud = infoJson.optString("aud", "")
-                    if (aud != webClientId) {
+                    if (aud != androidClientId) {
                         return@withContext jsonError("Google ID token audience mismatch")
                     }
                     val verifiedSub = infoJson.optString("sub", "")
@@ -281,11 +356,12 @@ object CloudAuthBridge {
                 jsonError(e.message)
             } finally {
                 synchronized(lock) {
-                    if (activeServerSocket === server) {
-                        activeServerSocket = null
+                    session.resumeCancelRunnable?.let { mainHandler.removeCallbacks(it) }
+                    session.resumeCancelRunnable = null
+                    if (pendingSession === session) {
+                        pendingSession = null
                     }
                 }
-                try { server.close() } catch (_: Exception) {}
             }
         }
     }

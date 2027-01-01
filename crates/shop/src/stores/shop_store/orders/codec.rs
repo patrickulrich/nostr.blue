@@ -1020,14 +1020,38 @@ pub(super) fn build_order_message_tags(msg: &OrderMessageContent) -> Vec<Tag> {
     tags
 }
 
+/// Dedicated `nostr.blue`-only extension tag carrying supplemental order metadata
+/// (`shipping_quote_json`, `shipping_cost_minor`, `shipping_currency`,
+/// `pickup_receipt_commitment`, `payment_hash`) without colliding with external
+/// decoders that enforce full v1 schema validation on `WIRE_TAG_COMMERCE_EXT`.
+const WIRE_TAG_NB_COMMERCE_EXT: &str = "nb_commerce";
+
+/// Returns `true` if a Kind-16 rumor carries any Open Markets v2 Event Market
+/// tags or embedded `evidence` (shared between `orders/codec.rs` and `orders/sync.rs`).
+pub(super) fn has_v2_event_order_tags(rumor: &nostr::event::UnsignedEvent) -> bool {
+    rumor.tags.iter().any(|t| {
+        let s = t.as_slice();
+        (s.first().map(String::as_str)
+            == Some(nostrblue_protocol::nip99_commerce::WIRE_TAG_OPENMARKETS)
+            && s.get(1).map(String::as_str) == Some("event-market-order"))
+            || matches!(
+                s.first().map(String::as_str),
+                Some("evidence" | "event_schedule" | "event_auth" | "event_assignment")
+            )
+            || (matches!(
+                s.first().map(String::as_str),
+                Some("event_market" | "event_occurrence")
+            ) && s.len() >= 3)
+    })
+}
+
 /// Build Kind-16 wire `(tags, human_readable_content)` per NIP-99 / market wire interop
-/// (`MKT-06`):
+/// (`MKT-06`, `P1-41`):
 /// - Keeps `rumor.content` strictly human-readable (buyer note, status message, or chat
 ///   body — empty when absent; NEVER dumps raw internal JSON into `rumor.content`).
-/// - Moves extended v1 metadata (e.g. `shipping_quote_json`, `shipping_cost_minor`,
-///   `shipping_currency`, `pickup_receipt_commitment`, `payment_hash`) into a bounded
-///   (`<= 32 KiB`) `[WIRE_TAG_COMMERCE_EXT, "1", subtype, json]` tag strictly for numeric
-///   Kind-16 types `1`..=`4` (never emitted on `type="message"`).
+/// - Emits `nostr.blue`-only supplemental metadata under a bounded (`<= 32 KiB`)
+///   `[WIRE_TAG_NB_COMMERCE_EXT, "1", subtype, json]` tag — NEVER emitting partial JSON
+///   under `WIRE_TAG_COMMERCE_EXT` so external strict v1 decoders never reject orders.
 pub(super) fn build_order_message_wire_parts(msg: &OrderMessageContent) -> (Vec<Tag>, String) {
     let mut tags = build_order_message_tags(msg);
     let human_content = match msg.get_type() {
@@ -1066,7 +1090,8 @@ pub(super) fn build_order_message_wire_parts(msg: &OrderMessageContent) -> (Vec<
         None => String::new(),
     };
 
-    // Emit bounded v1 commerce extension tag strictly for numeric Kind-16 types 1..=4.
+    // Emit bounded `nb_commerce` supplemental metadata strictly for numeric Kind-16 types 1..=4.
+    // Never emit partial JSON under `WIRE_TAG_COMMERCE_EXT`.
     let ext_subtype = match msg.get_type() {
         Some(OrderMessageType::OrderCreation) => Some("order"),
         Some(OrderMessageType::PaymentRequest) => Some("payment_request"),
@@ -1146,7 +1171,7 @@ pub(super) fn build_order_message_wire_parts(msg: &OrderMessageContent) -> (Vec<
             }
             if !serialized.is_empty() && serialized.len() <= MAX_COMMERCE_EXT_BYTES {
                 tags.push(Tag::custom(
-                    WIRE_TAG_COMMERCE_EXT,
+                    WIRE_TAG_NB_COMMERCE_EXT,
                     vec!["1".to_string(), subtype.to_string(), serialized],
                 ));
             }
@@ -1202,14 +1227,7 @@ pub(super) fn parse_order_message_from_rumor(
     // whenever v2 markers/tags or embedded evidence are present; reject malformed tags or
     // forged evidence signatures while preserving read compatibility with legacy v1 2-element
     // `["event_market", coord]` orders.
-    let has_v2_event_tags = rumor.tags.iter().any(|t| {
-        let s = t.as_slice();
-        (s.first().map(String::as_str)
-            == Some(nostrblue_protocol::nip99_commerce::WIRE_TAG_OPENMARKETS)
-            && s.get(1).map(String::as_str) == Some("event-market-order"))
-            || s.first().map(String::as_str) == Some("evidence")
-            || (s.first().map(String::as_str) == Some("event_market") && s.len() >= 3)
-    });
+    let has_v2_event_tags = has_v2_event_order_tags(rumor);
     let parsed_event_tags = if has_v2_event_tags {
         match parse_event_order_tags(rumor) {
             Ok(parsed) => parsed,
@@ -1375,6 +1393,56 @@ pub(super) fn parse_order_message_from_rumor(
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    // Parse bounded `nb_commerce` supplemental metadata emitted by nostr.blue (never colliding
+    // with strict external `WIRE_TAG_COMMERCE_EXT` v1 schema validation).
+    if let Some(nb_tag) = rumor
+        .tags
+        .iter()
+        .find(|t| t.as_slice().first().map(String::as_str) == Some(WIRE_TAG_NB_COMMERCE_EXT))
+    {
+        let s = nb_tag.as_slice();
+        if s.len() == 4
+            && s[1].trim() == "1"
+            && s[3].len() <= MAX_COMMERCE_EXT_BYTES
+            && let Ok(serde_json::Value::Object(nb_obj)) =
+                serde_json::from_str::<serde_json::Value>(&s[3])
+        {
+            for (k, v) in nb_obj {
+                match k.as_str() {
+                    "shipping_quote_json" => {
+                        if let Some(q_str) = v.as_str().filter(|q| !q.trim().is_empty()) {
+                            payload.insert("shipping_quote_json".into(), q_str.into());
+                        }
+                    }
+                    "shipping_cost_minor" => {
+                        if let Some(n) = v.as_u64() {
+                            payload.insert("shipping_cost_minor".into(), n.into());
+                        }
+                    }
+                    "shipping_currency" => {
+                        if let Some(cur) = v.as_str().map(str::trim).filter(|c| !c.is_empty()) {
+                            payload.insert("shipping_currency".into(), cur.into());
+                        }
+                    }
+                    "pickup_receipt_commitment" => {
+                        if let Some(comm) = v.as_str().map(str::trim).filter(|c| !c.is_empty()) {
+                            payload.insert(
+                                "pickup_receipt_commitment".into(),
+                                comm.to_ascii_lowercase().into(),
+                            );
+                        }
+                    }
+                    "payment_hash" => {
+                        if let Some(ph) = v.as_str().map(str::trim).filter(|p| !p.is_empty()) {
+                            payload.insert("payment_hash".into(), ph.to_ascii_lowercase().into());
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -2042,6 +2110,7 @@ pub(super) enum SellerPriceError {
 }
 
 /// Order context required for fail-closed authoritative seller total evaluation.
+#[derive(Clone, Copy)]
 pub(super) struct SellerTotalContext<'a> {
     pub items: &'a [OrderItem],
     pub shipping_option: Option<&'a str>,
@@ -2049,8 +2118,90 @@ pub(super) struct SellerTotalContext<'a> {
     pub shipping_quote_json: Option<&'a str>,
     pub fulfillment_mode: Option<&'a str>,
     pub event_market_coord: Option<&'a str>,
+    pub event_occurrence_coord: Option<&'a str>,
+    pub event_evidence_verified: bool,
+    pub order_created_at: u64,
     pub merchant_pubkey: &'a str,
     pub asset: crate::services::payments::asset::PaymentAsset,
+}
+
+/// Strictly verify whether an incoming seller order qualifies for zero-shipping
+/// Event Market pickup against a resolved [`EventMarketBundle`]:
+/// - Requires verified v2 Event Market order tags + signed evidence (`event_evidence_verified == true`),
+///   preventing legacy 2-element `["event_market", coord]` shipping-fee bypasses.
+/// - Requires `fulfillment_mode == "pickup"`, matching Open roster, matching active occurrence
+///   (`occ.end_secs > order_created_at`), authorized merchant, and an active `kind 30410`
+///   assignment permitting `EventFulfillmentMethod::Pickup` for EVERY physical product in the order.
+pub(super) fn is_verified_event_pickup_for_bundle(
+    ctx: &SellerTotalContext<'_>,
+    resolved_products: &[(OrderItem, Product)],
+    bundle: &super::super::events::EventMarketBundle,
+) -> bool {
+    use nostrblue_protocol::nip99_commerce::{
+        EventAssignmentState, EventFulfillmentMethod, EventMarketStatus,
+    };
+
+    if !ctx.event_evidence_verified {
+        return false;
+    }
+    if !ctx
+        .fulfillment_mode
+        .is_some_and(|m| m.eq_ignore_ascii_case("pickup"))
+    {
+        return false;
+    }
+    let Some(mkt_raw) = ctx.event_market_coord.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(occ_raw) = ctx
+        .event_occurrence_coord
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let norm_mkt = normalize_shop_coord(mkt_raw);
+    let norm_occ = normalize_shop_coord(occ_raw);
+    if normalize_shop_coord(&bundle.roster.coordinate) != norm_mkt {
+        return false;
+    }
+    if bundle.roster.status != EventMarketStatus::Open {
+        return false;
+    }
+    let occ_valid = bundle
+        .occurrences
+        .iter()
+        .any(|o| normalize_shop_coord(&o.coordinate) == norm_occ && o.end_secs > ctx.order_created_at);
+    if !occ_valid {
+        return false;
+    }
+    if !bundle
+        .authorized_merchants
+        .iter()
+        .any(|pk| pk.eq_ignore_ascii_case(ctx.merchant_pubkey))
+    {
+        return false;
+    }
+
+    let physical_products: Vec<&Product> = resolved_products
+        .iter()
+        .filter(|(_, p)| !p.format.is_digital())
+        .map(|(_, p)| p)
+        .collect();
+    if physical_products.is_empty() {
+        return false;
+    }
+    physical_products.iter().all(|product| {
+        let prod_coord = normalize_shop_coord(&product.coordinate);
+        bundle.assignments.iter().any(|a| {
+            a.state == EventAssignmentState::Active
+                && a.merchant_pubkey.eq_ignore_ascii_case(ctx.merchant_pubkey)
+                && normalize_shop_coord(&a.market_coordinate) == norm_mkt
+                && normalize_shop_coord(&a.occurrence_coordinate) == norm_occ
+                && normalize_shop_coord(&a.product_coordinate) == prod_coord
+                && a.fulfillment_methods.contains(&EventFulfillmentMethod::Pickup)
+        })
+    })
 }
 
 fn parse_destination_from_shipping_address(
@@ -2194,12 +2345,13 @@ fn is_native_crypto_currency(currency: &str) -> bool {
 }
 
 /// Pure, testable seller authoritative total evaluator operating on resolved catalog,
-/// shipping option, FX rates, and Event Market authorization state.
+/// shipping option, `30405:` -> `30406:` collection shipping inheritance map, FX rates,
+/// and Event Market authorization state.
 pub(super) fn evaluate_authoritative_seller_total(
     ctx: &SellerTotalContext<'_>,
     resolved_products: &[(OrderItem, Product)],
     resolved_shipping: Option<&ShippingOption>,
-    inherited_collection_shipping: &HashSet<String>,
+    collection_shipping_map: &HashMap<String, Vec<String>>,
     verified_event_pickup: bool,
     rates: &nostrblue_protocol::nip99_commerce::ShippingPricingRates,
 ) -> std::result::Result<SellerTotalBreakdown, SellerPriceError> {
@@ -2349,27 +2501,58 @@ pub(super) fn evaluate_authoritative_seller_total(
                 )));
             };
 
-            // Verify shipping coordinate authorization against ordered products, inherited
-            // Kind-30405 collections, or merchant's own weight-banded policy table.
-            // Third-party-authored `kind:30406` options referenced by the merchant's product
-            // or collection are explicitly valid per market-spec.
-            let referenced_by_product = resolved_products.iter().any(|(_, p)| {
-                p.shipping_options
-                    .iter()
-                    .any(|s| normalize_shop_coord(&canonicalize_shipping_coord(s)) == norm_ship)
-                    || p.shipping_option_refs.iter().any(|r| {
-                        normalize_shop_coord(&canonicalize_shipping_coord(&r.coordinate))
-                            == norm_ship
-                    })
-            });
-            let referenced_by_collection = inherited_collection_shipping.contains(&norm_ship);
+            // Verify shipping coordinate authorization across EVERY physical ordered item
+            // (using `.all()`, matching buyer checkout semantics):
+            // - Constrained physical items must reference `norm_ship` directly or via one of
+            //   their `30405:` `shipping_collection_refs()` entries in `collection_shipping_map`
+            //   (or use the merchant's own weight-banded policy table).
+            // - Unconstrained physical items (`shipping_options` and `shipping_option_refs` both
+            //   empty) may use the merchant's own flat options or weight-banded policy table.
             let is_merchant_policy_table = shipping.is_policy_table()
                 && shipping.pubkey.eq_ignore_ascii_case(ctx.merchant_pubkey)
                 && shipping.d_tag == SHIPPING_POLICY_DTAG;
+            let is_merchant_flat_option = !shipping.is_policy_table()
+                && shipping.pubkey.eq_ignore_ascii_case(ctx.merchant_pubkey);
+            let physical_products: Vec<&Product> = resolved_products
+                .iter()
+                .filter(|(_, p)| !p.format.is_digital())
+                .map(|(_, p)| p)
+                .collect();
+            let shipping_authorized = if physical_products.is_empty() {
+                is_merchant_policy_table || is_merchant_flat_option
+            } else {
+                physical_products.iter().all(|p| {
+                    if is_merchant_policy_table {
+                        return true;
+                    }
+                    let has_constraints =
+                        !p.shipping_options.is_empty() || !p.shipping_option_refs.is_empty();
+                    if !has_constraints {
+                        return is_merchant_flat_option;
+                    }
+                    let direct_ref = p.shipping_options.iter().any(|s| {
+                        normalize_shop_coord(&canonicalize_shipping_coord(s)) == norm_ship
+                    }) || p.shipping_option_refs.iter().any(|r| {
+                        normalize_shop_coord(&canonicalize_shipping_coord(&r.coordinate))
+                            == norm_ship
+                    });
+                    if direct_ref {
+                        return true;
+                    }
+                    p.shipping_collection_refs().into_iter().any(|col_ref| {
+                        let col_key = normalize_shop_coord(&col_ref.coordinate);
+                        collection_shipping_map.get(&col_key).is_some_and(|opts| {
+                            opts.iter().any(|opt| {
+                                normalize_shop_coord(&canonicalize_shipping_coord(opt)) == norm_ship
+                            })
+                        })
+                    })
+                })
+            };
 
-            if !referenced_by_product && !referenced_by_collection && !is_merchant_policy_table {
+            if !shipping_authorized {
                 return Err(SellerPriceError::Unresolved(format!(
-                    "shipping option '{ship_ref}' is not referenced by ordered products or collections"
+                    "shipping option '{ship_ref}' is not authorized for all physical items in order"
                 )));
             }
 
@@ -2541,18 +2724,26 @@ pub(super) fn evaluate_authoritative_seller_total(
                     })?;
                 }
 
-                // Add per-product `extra_cost` declared on matching `shipping_option` tags.
+                // Add per-product `extra_cost` declared on matching direct `30406:` or inherited
+                // `30405:` `shipping_option` tags — strictly skipping digital items and converting
+                // in `product.price.currency` (matching buyer checkout semantics).
                 for (item, product) in resolved_products {
-                    if let Some(opt_ref) = product.shipping_option_refs.iter().find(|r| {
-                        normalize_shop_coord(&canonicalize_shipping_coord(&r.coordinate))
-                            == norm_ship
-                    }) && let Some(extra) = opt_ref.extra_cost
+                    if product.format.is_digital() {
+                        continue;
+                    }
+                    let extra_opt = super::super::cart::resolve_item_shipping_extra_cost(
+                        product,
+                        &norm_ship,
+                        collection_shipping_map,
+                    )
+                    .map_err(SellerPriceError::Unresolved)?;
+                    if let Some(extra) = extra_opt
                         && extra > 0.0
                     {
-                        let extra_currency = if !shipping.currency.trim().is_empty() {
-                            shipping.currency.as_str()
-                        } else {
+                        let extra_currency = if !product.price.currency.trim().is_empty() {
                             product.price.currency.as_str()
+                        } else {
+                            shipping.currency.as_str()
                         };
                         let (unit_extra, fiat) =
                             convert_amount_to_asset(extra, extra_currency, ctx.asset, rates)
@@ -2622,7 +2813,12 @@ pub(super) fn compute_authoritative_seller_total(
     };
 
     let mut resolved_products = Vec::with_capacity(ctx.items.len());
-    let mut inherited_collection_shipping: HashSet<String> = HashSet::new();
+    let mut collection_shipping_map: HashMap<String, Vec<String>> = HashMap::new();
+    let cached_cols = if dioxus::core::Runtime::try_current().is_some() {
+        super::super::cart::cached_collection_shipping_map()
+    } else {
+        HashMap::new()
+    };
     for item in ctx.items {
         let item_coord = normalize_shop_coord(&item.product_coordinate);
         let Some(product) = my_products
@@ -2639,22 +2835,12 @@ pub(super) fn compute_authoritative_seller_total(
                 item.product_coordinate
             )));
         };
-        // Collect inherited Kind-30406 coordinates from cached Kind-30405 collections.
-        if dioxus::core::Runtime::try_current().is_some() && !product.collections.is_empty() {
-            let my_cols = MY_COLLECTIONS.peek().clone();
-            let all_cols = ALL_COLLECTIONS.peek().clone();
-            for col_coord in &product.collections {
-                let norm_col = normalize_shop_coord(col_coord);
-                if let Some(col) = my_cols
-                    .iter()
-                    .chain(all_cols.iter())
-                    .find(|c| normalize_shop_coord(&c.coordinate) == norm_col)
-                {
-                    for s in &col.shipping_options {
-                        inherited_collection_shipping
-                            .insert(normalize_shop_coord(&canonicalize_shipping_coord(s)));
-                    }
-                }
+        // Collect inherited Kind-30406 coordinates from cached Kind-30405 collections referenced
+        // via `product.shipping_collection_refs()` (NOT unrelated display `product.collections`).
+        for col_ref in product.shipping_collection_refs() {
+            let norm_col = normalize_shop_coord(&col_ref.coordinate);
+            if let Some(opts) = cached_cols.get(&norm_col) {
+                collection_shipping_map.insert(norm_col, opts.clone());
             }
         }
         resolved_products.push((item.clone(), product));
@@ -2669,29 +2855,23 @@ pub(super) fn compute_authoritative_seller_total(
             get_cached_shipping(&canon).or_else(|| get_cached_shipping(raw))
         });
 
-    let verified_event_pickup = ctx
-        .fulfillment_mode
-        .is_some_and(|m| m.eq_ignore_ascii_case("pickup"))
-        && ctx.event_market_coord.is_some_and(|mkt| {
-            let key = normalize_shop_coord(mkt);
-            dioxus::core::Runtime::try_current().is_some()
-                && EVENT_MARKETS_STORE
-                    .resolve()
-                    .peek_entry(&key)
-                    .is_some_and(|bundle| {
-                        bundle
-                            .authorized_merchants
-                            .iter()
-                            .any(|pk| pk.eq_ignore_ascii_case(ctx.merchant_pubkey))
-                    })
-        });
+    let verified_event_pickup = ctx.event_market_coord.is_some_and(|mkt| {
+        let key = normalize_shop_coord(mkt);
+        dioxus::core::Runtime::try_current().is_some()
+            && EVENT_MARKETS_STORE
+                .resolve()
+                .peek_entry(&key)
+                .is_some_and(|bundle| {
+                    is_verified_event_pickup_for_bundle(ctx, &resolved_products, &bundle)
+                })
+    });
 
     let rates = build_seller_shipping_rates();
     evaluate_authoritative_seller_total(
         ctx,
         &resolved_products,
         resolved_shipping.as_ref(),
-        &inherited_collection_shipping,
+        &collection_shipping_map,
         verified_event_pickup,
         &rates,
     )
@@ -2726,12 +2906,13 @@ pub(super) fn resolve_issued_order_bolt11(order: &ShopOrder) -> Option<String> {
     None
 }
 
-/// Verify an incoming NWC `LookupInvoiceResponse` for seller settlement of `expected_hash_hex`
-/// and `expected_msats`.
+/// Verify an incoming NWC `LookupInvoiceResponse` for seller settlement of `expected_hash_hex`,
+/// `expected_msats`, and a fresh settlement timestamp `settled_at >= min_settled_at`.
 pub(super) fn is_settled_incoming_nwc_lookup(
     resp: &nostr::nips::nip47::LookupInvoiceResponse,
     expected_hash_hex: &str,
     expected_msats: u64,
+    min_settled_at: u64,
 ) -> bool {
     use nostr::nips::nip47::{TransactionState, TransactionType};
     if let Some(tx_type) = resp.transaction_type
@@ -2745,15 +2926,20 @@ pub(super) fn is_settled_incoming_nwc_lookup(
     if resp.amount < expected_msats {
         return false;
     }
+    if !resp
+        .settled_at
+        .is_some_and(|t| t.as_secs() > 0 && t.as_secs() >= min_settled_at)
+    {
+        return false;
+    }
     match resp.state {
-        Some(TransactionState::Settled) => true,
+        Some(TransactionState::Settled) | None => true,
         Some(
             TransactionState::Pending
             | TransactionState::Failed
             | TransactionState::Expired
             | TransactionState::Accepted,
         ) => false,
-        None => resp.settled_at.is_some_and(|t| t.as_secs() > 0),
     }
 }
 
@@ -3277,7 +3463,12 @@ pub(super) async fn verify_incoming_seller_payment(
             .await
             {
                 Ok(resp)
-                    if is_settled_incoming_nwc_lookup(&resp, &invoice_hash_hex, expected_msats) =>
+                    if is_settled_incoming_nwc_lookup(
+                        &resp,
+                        &invoice_hash_hex,
+                        expected_msats,
+                        order.created_at.saturating_sub(300),
+                    ) =>
                 {
                     let fp = format!("ln:{invoice_hash_hex}");
                     if is_proof_consumed_by_other_scoped_order(&fp, order).await {
@@ -3332,7 +3523,10 @@ pub(super) fn proof_anti_replay_fingerprints(order: &ShopOrder, proof: &str) -> 
         .as_deref()
         .map(|m| m.trim().to_ascii_lowercase());
 
-    if trimmed == "manual_payment" || trimmed == "manual_scruple_payment" {
+    if trimmed == "manual_payment"
+        || trimmed == "manual_scruple_payment"
+        || trimmed == "manual_bch_payment"
+    {
         if !order.is_scruple()
             && !order.is_bch()
             && let Some(bolt11) = resolve_issued_order_bolt11(order)
@@ -3874,19 +4068,33 @@ mod merchant_check_tests {
             settled_at: Some(Timestamp::from(1_700_000_010)),
             metadata: None,
         };
-        assert!(is_settled_incoming_nwc_lookup(&base, &hash, 50_000));
+        let min_settled = 1_700_000_000u64.saturating_sub(300);
+        assert!(is_settled_incoming_nwc_lookup(&base, &hash, 50_000, min_settled));
         // Underpayment fails
-        assert!(!is_settled_incoming_nwc_lookup(&base, &hash, 50_001));
+        assert!(!is_settled_incoming_nwc_lookup(&base, &hash, 50_001, min_settled));
         // Wrong hash fails
-        assert!(!is_settled_incoming_nwc_lookup(&base, &"dd".repeat(32), 50_000));
+        assert!(!is_settled_incoming_nwc_lookup(
+            &base,
+            &"dd".repeat(32),
+            50_000,
+            min_settled
+        ));
         // Outgoing tx fails
         let mut outgoing = base.clone();
         outgoing.transaction_type = Some(TransactionType::Outgoing);
-        assert!(!is_settled_incoming_nwc_lookup(&outgoing, &hash, 50_000));
+        assert!(!is_settled_incoming_nwc_lookup(&outgoing, &hash, 50_000, min_settled));
+        // Stale settled_at older than min_settled_at window fails (P2-44)
+        let mut stale = base.clone();
+        stale.settled_at = Some(Timestamp::from(min_settled.saturating_sub(1)));
+        assert!(!is_settled_incoming_nwc_lookup(&stale, &hash, 50_000, min_settled));
+        // Missing settled_at fails even when state == Settled (P2-44)
+        let mut missing_ts = base.clone();
+        missing_ts.settled_at = None;
+        assert!(!is_settled_incoming_nwc_lookup(&missing_ts, &hash, 50_000, min_settled));
         // Pending tx fails
         let mut pending = base;
         pending.state = Some(TransactionState::Pending);
-        assert!(!is_settled_incoming_nwc_lookup(&pending, &hash, 50_000));
+        assert!(!is_settled_incoming_nwc_lookup(&pending, &hash, 50_000, min_settled));
     }
 
     #[test]
@@ -3965,6 +4173,9 @@ mod merchant_check_tests {
             shipping_quote_json: None,
             fulfillment_mode: None,
             event_market_coord: None,
+            event_occurrence_coord: None,
+            event_evidence_verified: false,
+            order_created_at: 1_700_000_000,
             merchant_pubkey: MERCHANT,
             asset: PaymentAsset::BtcSats,
         };
@@ -3973,7 +4184,7 @@ mod merchant_check_tests {
                 &ctx_no_ship,
                 &[(item.clone(), product.clone())],
                 None,
-                &HashSet::new(),
+                &HashMap::new(),
                 false,
                 &rates,
             ),
@@ -3985,7 +4196,7 @@ mod merchant_check_tests {
             &ctx_no_ship,
             &[(item.clone(), product.clone())],
             None,
-            &HashSet::new(),
+            &HashMap::new(),
             true,
             &rates,
         )
@@ -4044,6 +4255,9 @@ mod merchant_check_tests {
             shipping_quote_json: None,
             fulfillment_mode: Some("shipping"),
             event_market_coord: None,
+            event_occurrence_coord: None,
+            event_evidence_verified: false,
+            order_created_at: 1_700_000_000,
             merchant_pubkey: MERCHANT,
             asset: PaymentAsset::BtcSats,
         };
@@ -4051,7 +4265,7 @@ mod merchant_check_tests {
             &ctx_policy,
             &[(item.clone(), product.clone())],
             Some(&policy_opt),
-            &HashSet::new(),
+            &HashMap::new(),
             false,
             &rates,
         )
@@ -4085,6 +4299,9 @@ mod merchant_check_tests {
             shipping_quote_json: None,
             fulfillment_mode: Some("shipping"),
             event_market_coord: None,
+            event_occurrence_coord: None,
+            event_evidence_verified: false,
+            order_created_at: 1_700_000_000,
             merchant_pubkey: MERCHANT,
             asset: PaymentAsset::BtcSats,
         };
@@ -4092,7 +4309,7 @@ mod merchant_check_tests {
             &ctx_tp,
             &[(item.clone(), product)],
             Some(&tp_opt),
-            &HashSet::new(),
+            &HashMap::new(),
             false,
             &rates,
         )
@@ -4296,9 +4513,12 @@ mod merchant_check_tests {
         assert!(!wire_content.starts_with('{'));
         assert!(tags.iter().any(|t| t.as_slice() == ["email", "buyer@example.com"]));
         assert!(tags.iter().any(|t| t.as_slice() == ["phone", "+1-555-0100"]));
-        assert!(tags
+        assert!(!tags
             .iter()
             .any(|t| t.as_slice().first().map(String::as_str) == Some(WIRE_TAG_COMMERCE_EXT)));
+        assert!(tags
+            .iter()
+            .any(|t| t.as_slice().first().map(String::as_str) == Some(WIRE_TAG_NB_COMMERCE_EXT)));
 
         tags.push(Tag::public_key(merchant.public_key()));
         let rumor = nostr::event::UnsignedEvent::new(
@@ -4455,5 +4675,345 @@ mod merchant_check_tests {
         let cashu_fps = proof_anti_replay_fingerprints(&ln_order, "cashuBtesttoken");
         assert_eq!(cashu_fps.len(), 1);
         assert!(cashu_fps[0].starts_with("cashu:"));
+
+        // Manual BCH sentinel MUST NOT hash into a global shared fingerprint (`P2-44`).
+        assert!(proof_anti_replay_fingerprints(&bch_order, "manual_bch_payment").is_empty());
+        assert!(proof_anti_replay_fingerprints(&scruple_order, "manual_scruple_payment").is_empty());
+    }
+
+    #[test]
+    fn seller_flat_shipping_uses_product_currency_collection_inheritance_all_and_skips_digital() {
+        use crate::services::payments::asset::PaymentAsset;
+        use crate::utils::nip99::{
+            ProductFormat, ProductPrice, ProductType, ProductVisibility, ShippingService,
+        };
+        use nostrblue_protocol::nip99_commerce::{ProductShippingOptionRef, ShippingPricingRates};
+
+        let ship_coord = format!("30406:{MERCHANT}:us-flat");
+        let other_ship = format!("30406:{MERCHANT}:eu-flat");
+        let col_coord = format!("30405:{MERCHANT}:heavy-goods");
+        let rates = ShippingPricingRates {
+            btc_usd: Some(100_000.0), // $1.00 = 1,000 sats
+            bch_usd: Some(500.0),
+            fiat_usd_rates: std::collections::BTreeMap::from([("USD".into(), 1.0)]),
+        };
+        // Shipping base is in USD ($5 = 5,000 sats), while product price & extra_cost are in SATS!
+        let flat_usd_opt = ShippingOption {
+            d_tag: "us-flat".into(),
+            event_id: "aa".repeat(32),
+            pubkey: MERCHANT.into(),
+            naddr: "naddr1flat".into(),
+            coordinate: ship_coord.clone(),
+            created_at: 100,
+            title: "US Flat".into(),
+            base_price: 5.0,
+            currency: "USD".into(),
+            countries: vec!["US".into()],
+            service: ShippingService::Standard,
+            ..Default::default()
+        };
+        // Physical item priced in SATS inheriting `us-flat` via `30405:` collection with 750 SATS extra_cost.
+        let phys_col_prod = Product {
+            d_tag: "kettle".into(),
+            event_id: "bb".repeat(32),
+            pubkey: MERCHANT.into(),
+            coordinate: format!("30402:{MERCHANT}:kettle"),
+            title: "Kettle".into(),
+            price: ProductPrice::new(10_000.0, "SATS"),
+            product_type: ProductType::Simple,
+            format: ProductFormat::Physical,
+            visibility: ProductVisibility::OnSale,
+            shipping_option_refs: vec![ProductShippingOptionRef {
+                coordinate: col_coord.clone(),
+                d_tag: Some("heavy-goods".into()),
+                extra_cost: Some(750.0),
+                extra_cost_malformed: false,
+            }],
+            ..Default::default()
+        };
+        // Unconstrained physical item (no shipping_options) aligns with buyer checkout for merchant flat option.
+        let phys_unconstrained = Product {
+            d_tag: "coaster".into(),
+            event_id: "cc".repeat(32),
+            pubkey: MERCHANT.into(),
+            coordinate: format!("30402:{MERCHANT}:coaster"),
+            title: "Coaster".into(),
+            price: ProductPrice::new(2_000.0, "SATS"),
+            product_type: ProductType::Simple,
+            format: ProductFormat::Physical,
+            visibility: ProductVisibility::OnSale,
+            ..Default::default()
+        };
+        // Digital item carrying an accidental shipping ref MUST be skipped for extra_cost.
+        let digital_prod = Product {
+            d_tag: "manual".into(),
+            event_id: "dd".repeat(32),
+            pubkey: MERCHANT.into(),
+            coordinate: format!("30402:{MERCHANT}:manual"),
+            title: "PDF Manual".into(),
+            price: ProductPrice::new(1_000.0, "SATS"),
+            product_type: ProductType::Simple,
+            format: ProductFormat::Digital,
+            visibility: ProductVisibility::OnSale,
+            shipping_option_refs: vec![ProductShippingOptionRef {
+                coordinate: ship_coord.clone(),
+                d_tag: Some("us-flat".into()),
+                extra_cost: Some(9_999.0),
+                extra_cost_malformed: false,
+            }],
+            ..Default::default()
+        };
+        // Incompatible physical item restricted strictly to `eu-flat` MUST cause `.all()` to fail closed!
+        let phys_eu_only = Product {
+            d_tag: "eu-item".into(),
+            event_id: "ee".repeat(32),
+            pubkey: MERCHANT.into(),
+            coordinate: format!("30402:{MERCHANT}:eu-item"),
+            title: "EU Only".into(),
+            price: ProductPrice::new(3_000.0, "SATS"),
+            product_type: ProductType::Simple,
+            format: ProductFormat::Physical,
+            visibility: ProductVisibility::OnSale,
+            shipping_options: vec![other_ship.clone()],
+            shipping_option_refs: vec![ProductShippingOptionRef {
+                coordinate: other_ship,
+                d_tag: Some("eu-flat".into()),
+                extra_cost: None,
+                extra_cost_malformed: false,
+            }],
+            ..Default::default()
+        };
+
+        let mut col_map = HashMap::new();
+        col_map.insert(col_coord, vec![ship_coord.clone()]);
+
+        let items_ok = vec![
+            (
+                OrderItem {
+                    product_coordinate: phys_col_prod.coordinate.clone(),
+                    quantity: 2,
+                },
+                phys_col_prod.clone(),
+            ),
+            (
+                OrderItem {
+                    product_coordinate: phys_unconstrained.coordinate.clone(),
+                    quantity: 1,
+                },
+                phys_unconstrained,
+            ),
+            (
+                OrderItem {
+                    product_coordinate: digital_prod.coordinate.clone(),
+                    quantity: 1,
+                },
+                digital_prod,
+            ),
+        ];
+        let order_items: Vec<OrderItem> = items_ok.iter().map(|(i, _)| i.clone()).collect();
+        let ctx = SellerTotalContext {
+            items: &order_items,
+            shipping_option: Some(&ship_coord),
+            shipping_address: Some("Alice\n123 Main\nAustin, TX, 78701\nUS"),
+            shipping_quote_json: None,
+            fulfillment_mode: Some("shipping"),
+            event_market_coord: None,
+            event_occurrence_coord: None,
+            event_evidence_verified: false,
+            order_created_at: 1_700_000_000,
+            merchant_pubkey: MERCHANT,
+            asset: PaymentAsset::BtcSats,
+        };
+        let bd = evaluate_authoritative_seller_total(
+            &ctx,
+            &items_ok,
+            Some(&flat_usd_opt),
+            &col_map,
+            false,
+            &rates,
+        )
+        .expect("mixed collection-inherited + unconstrained + digital succeeds");
+        // Products: 2*10_000 + 2_000 + 1_000 = 23_000 sats (native)
+        // Base shipping: $5 USD = 5_000 sats (fiat)
+        // Extra cost: 2 * 750 SATS = 1_500 sats (native — NOT 750 USD = 750_000 sats, and digital 9_999 skipped!)
+        assert_eq!(bd.total_minor, 23_000 + 5_000 + 1_500);
+        assert_eq!(bd.native_minor, 24_500);
+        assert_eq!(bd.fiat_converted_minor, 5_000);
+
+        // Adding an EU-only physical item MUST fail closed (`.all()` rejects incompatible mixed bag).
+        let mut items_bad = items_ok;
+        items_bad.push((
+            OrderItem {
+                product_coordinate: phys_eu_only.coordinate.clone(),
+                quantity: 1,
+            },
+            phys_eu_only,
+        ));
+        let bad_order_items: Vec<OrderItem> = items_bad.iter().map(|(i, _)| i.clone()).collect();
+        let ctx_bad = SellerTotalContext {
+            items: &bad_order_items,
+            ..ctx
+        };
+        assert!(matches!(
+            evaluate_authoritative_seller_total(
+                &ctx_bad,
+                &items_bad,
+                Some(&flat_usd_opt),
+                &col_map,
+                false,
+                &rates,
+            ),
+            Err(SellerPriceError::Unresolved(_))
+        ));
+    }
+
+    #[test]
+    fn event_pickup_verification_rejects_legacy_unverified_and_requires_30410_pickup() {
+        use crate::services::payments::asset::PaymentAsset;
+        use crate::stores::shop_store::events::{EventMarketBundle, EventMarketOccurrence};
+        use crate::utils::nip99::{ProductFormat, ProductPrice, ProductType, ProductVisibility};
+        use nostr::event::FinalizeEvent;
+        use nostrblue_protocol::nip52::parse_calendar_event;
+        use nostrblue_protocol::nip99_commerce::{
+            EventAssignmentInventory, EventAssignmentState, EventFulfillmentMethod,
+            EventMarketAssignment, EventMarketRoster, EventMarketStatus,
+        };
+
+        let org_keys = Keys::generate();
+        let org_pk = org_keys.public_key().to_hex();
+        let mkt_coord = format!("30409:{org_pk}:fair");
+        let occ_coord = format!("31923:{org_pk}:fair-sat");
+        let occ_ev = nostr::prelude::EventBuilder::new(Kind::Custom(31923), "")
+            .tags([
+                Tag::identifier("fair-sat"),
+                Tag::custom("title", ["Fair Saturday"]),
+                Tag::custom("start", ["1700000000"]),
+                Tag::custom("end", ["1700086400"]),
+            ])
+            .finalize(&org_keys)
+            .unwrap();
+        let cal_ev = parse_calendar_event(&occ_ev).expect("valid calendar occurrence");
+        let prod_coord = format!("30402:{MERCHANT}:honey");
+        let product = Product {
+            d_tag: "honey".into(),
+            event_id: "11".repeat(32),
+            pubkey: MERCHANT.into(),
+            coordinate: prod_coord.clone(),
+            title: "Honey".into(),
+            price: ProductPrice::new(5_000.0, "SATS"),
+            product_type: ProductType::Simple,
+            format: ProductFormat::Physical,
+            visibility: ProductVisibility::OnSale,
+            ..Default::default()
+        };
+        let item = OrderItem {
+            product_coordinate: prod_coord.clone(),
+            quantity: 1,
+        };
+        let make_bundle = |methods: Vec<EventFulfillmentMethod>| EventMarketBundle {
+            roster: EventMarketRoster {
+                event_id: "22".repeat(32),
+                d_tag: "fair".into(),
+                coordinate: mkt_coord.clone(),
+                naddr: String::new(),
+                organizer_pubkey: org_pk.clone(),
+                schedule_coordinate: Some(occ_coord.clone()),
+                status: EventMarketStatus::Open,
+                title: "Fair".into(),
+                summary: None,
+                description: None,
+                banner: None,
+                location: None,
+                geohash: None,
+                pickup_instructions: None,
+                merchant_pubkeys: vec![MERCHANT.into()],
+                merchants: Vec::new(),
+                tags: Vec::new(),
+                protocol_version: 2,
+                prev_event_id: None,
+                organizer_fee: None,
+                organizer_fee_malformed: false,
+                created_at: 1_699_000_000,
+            },
+            calendar_series: None,
+            occurrences: vec![EventMarketOccurrence {
+                coordinate: occ_coord.clone(),
+                event: cal_ev.clone(),
+                start_secs: 1_700_000_000,
+                end_secs: 1_700_086_400,
+            }],
+            authorized_merchants: HashSet::from([MERCHANT.to_string()]),
+            authorizations: Vec::new(),
+            auth_transitions: Vec::new(),
+            auth_states: HashMap::new(),
+            auth_deletion_events: Vec::new(),
+            assignments: vec![EventMarketAssignment {
+                d_tag: "asg-1".into(),
+                event_id: "33".repeat(32),
+                coordinate: format!("30410:{MERCHANT}:asg-1"),
+                created_at: 1_699_500_000,
+                author_pubkey: MERCHANT.into(),
+                merchant_pubkey: MERCHANT.into(),
+                market_coordinate: mkt_coord.clone(),
+                occurrence_coordinate: occ_coord.clone(),
+                product_coordinate: prod_coord.clone(),
+                state: EventAssignmentState::Active,
+                inventory: EventAssignmentInventory::Tracked(5),
+                fulfillment_methods: methods,
+                stock_pool: None,
+                is_v2: true,
+            }],
+            organizer_has_dm_inbox: true,
+        };
+
+        let bundle_pickup = make_bundle(vec![EventFulfillmentMethod::Pickup]);
+        let bundle_shipping_only = make_bundle(vec![EventFulfillmentMethod::Shipping]);
+        let resolved = vec![(item.clone(), product)];
+
+        let base_ctx = SellerTotalContext {
+            items: std::slice::from_ref(&item),
+            shipping_option: None,
+            shipping_address: None,
+            shipping_quote_json: None,
+            fulfillment_mode: Some("pickup"),
+            event_market_coord: Some(&mkt_coord),
+            event_occurrence_coord: Some(&occ_coord),
+            event_evidence_verified: true,
+            order_created_at: 1_700_000_100,
+            merchant_pubkey: MERCHANT,
+            asset: PaymentAsset::BtcSats,
+        };
+        // Verified v2 pickup with matching 30410 Pickup assignment passes
+        assert!(is_verified_event_pickup_for_bundle(
+            &base_ctx,
+            &resolved,
+            &bundle_pickup
+        ));
+        // Legacy 2-element `event_market` (event_evidence_verified == false) MUST NOT bypass shipping!
+        let legacy_ctx = SellerTotalContext {
+            event_evidence_verified: false,
+            ..base_ctx
+        };
+        assert!(!is_verified_event_pickup_for_bundle(
+            &legacy_ctx,
+            &resolved,
+            &bundle_pickup
+        ));
+        // Shipping-only 30410 assignment MUST NOT qualify for zero-shipping pickup!
+        assert!(!is_verified_event_pickup_for_bundle(
+            &base_ctx,
+            &resolved,
+            &bundle_shipping_only
+        ));
+        // Ended occurrence MUST NOT qualify!
+        let ended_ctx = SellerTotalContext {
+            order_created_at: 1_700_086_400,
+            ..base_ctx
+        };
+        assert!(!is_verified_event_pickup_for_bundle(
+            &ended_ctx,
+            &resolved,
+            &bundle_pickup
+        ));
     }
 }

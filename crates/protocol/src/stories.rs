@@ -44,6 +44,8 @@ use regex::Regex;
 pub const STORY_LABEL: &str = "nostrblue.story";
 /// Shared community label used for cross-client story interop.
 pub const STORY_LABEL_SHARED: &str = "mialuna.story";
+/// Colon-delimited community story label variant (`["l", "mialuna:story"]`).
+pub const STORY_LABEL_SHARED_COLON: &str = "mialuna:story";
 /// Every `L` label value that marks a story. Fetch filters use both.
 pub const STORY_LABELS: [&str; 2] = [STORY_LABEL_SHARED, STORY_LABEL];
 
@@ -257,16 +259,22 @@ fn clamp_num(value: Option<&serde_json::Value>, fallback: f64, min: f64, max: f6
     }
 }
 
-/// Whether an event's tags mark it as a story (either label namespace, or
-/// the generic lowercase labeled value `["l","story",…]` used by other
-/// story-capable clients).
+/// Whether an event's tags mark it as a story (either label namespace,
+/// `["l","story",…]`, or the bare `["l","mialuna.story"]` / `["l","mialuna:story"]`
+/// community label variants).
 pub fn has_story_label(tags: &[Tag]) -> bool {
     tags.iter().any(|tag| {
         let kind = tag.kind();
         if kind == "L" {
-            matches!(tag.content(), Some(STORY_LABEL) | Some(STORY_LABEL_SHARED))
+            matches!(
+                tag.content(),
+                Some(STORY_LABEL) | Some(STORY_LABEL_SHARED) | Some(STORY_LABEL_SHARED_COLON)
+            )
         } else if kind == "l" {
-            tag.content() == Some("story")
+            matches!(
+                tag.content(),
+                Some("story") | Some(STORY_LABEL_SHARED) | Some(STORY_LABEL_SHARED_COLON)
+            )
         } else {
             false
         }
@@ -482,13 +490,22 @@ mod tests {
         for labels in [
             vec![Tag::custom("L", vec![STORY_LABEL])],
             vec![Tag::custom("L", vec![STORY_LABEL_SHARED])],
+            vec![Tag::custom("L", vec![STORY_LABEL_SHARED_COLON])],
             vec![Tag::custom("l", vec!["story", "some.other.client"])],
+            vec![Tag::custom("l", vec![STORY_LABEL_SHARED])],
+            vec![Tag::custom("l", vec![STORY_LABEL_SHARED_COLON])],
         ] {
-            let event = signed_event(KIND_PICTURE, labels);
+            let event = signed_event(KIND_PICTURE, labels.clone());
             assert!(is_story_event(&event));
+            let video_event = signed_event(KIND_SHORT_VIDEO, labels);
+            assert!(is_story_event(&video_event));
         }
         // Wrong kind or no label: not a story.
         assert!(!is_story_event(&signed_event(1, label_tags())));
+        assert!(!is_story_event(&signed_event(
+            1,
+            vec![Tag::custom("l", vec![STORY_LABEL_SHARED_COLON])],
+        )));
         assert!(!is_story_event(&signed_event(KIND_PICTURE, vec![])));
     }
 

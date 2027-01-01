@@ -175,6 +175,20 @@ fn counter_delta(
                 delta.zap_amount_sats += amount;
             }
         }
+        Kind::Custom(k) if k == nostrblue_protocol::nips::nip_b1::KIND_BOLT12_ZAP => {
+            delta.zaps += 1;
+            if let Some(amount) = zap_amount {
+                delta.zap_amount_sats = delta.zap_amount_sats.saturating_add(amount);
+                delta.bolt12_zap_sats = delta.bolt12_zap_sats.saturating_add(amount);
+            }
+        }
+        Kind::Custom(k) if k == nostrblue_protocol::nips::nip_bc::KIND_ONCHAIN_ZAP => {
+            delta.zaps += 1;
+            if let Some(amount) = zap_amount {
+                delta.zap_amount_sats = delta.zap_amount_sats.saturating_add(amount);
+                delta.onchain_zap_sats = delta.onchain_zap_sats.saturating_add(amount);
+            }
+        }
         Kind::Custom(k) if k == nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP => {
             delta.scruple_tips += 1;
             if let Some(grains) = zap_amount {
@@ -245,6 +259,12 @@ pub fn increment_cached_counts(
                     }
                 }
                 Kind::ZapReceipt => {
+                    cached.counts.user_zapped = Some(true);
+                }
+                Kind::Custom(k)
+                    if k == nostrblue_protocol::nips::nip_b1::KIND_BOLT12_ZAP
+                        || k == nostrblue_protocol::nips::nip_bc::KIND_ONCHAIN_ZAP =>
+                {
                     cached.counts.user_zapped = Some(true);
                 }
                 Kind::Custom(k) if k == nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP => {
@@ -413,6 +433,8 @@ async fn stream_interaction_counts_since_inner(
     ];
     if include_zaps {
         kinds.push(Kind::ZapReceipt);
+        kinds.push(Kind::Custom(nostrblue_protocol::nips::nip_b1::KIND_BOLT12_ZAP));
+        kinds.push(Kind::Custom(nostrblue_protocol::nips::nip_bc::KIND_ONCHAIN_ZAP));
         kinds.push(Kind::Custom(
             nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP,
         ));
@@ -554,6 +576,10 @@ async fn stream_interaction_counts_since_inner(
         // Stream-scoped BCH `(txid, vout)` outpoint set so dual-published `kind:9323` +
         // legacy `kind:9735` `#bch-tip` events never double-count live counters.
         let mut seen_bch_outpoints: HashSet<(String, u32)> = HashSet::new();
+        // Stream-scoped BOLT12 `payment_hash_hex` set so replayed `kind:9736` events never double-count.
+        let mut seen_bolt12_payment_hashes: HashSet<String> = HashSet::new();
+        // Stream-scoped NIP-BC `(txid, target_key)` set so duplicate `kind:8333` events never double-count.
+        let mut seen_onchain_zaps: HashSet<(String, String)> = HashSet::new();
         // E9: Bounded event-ID and per-author reaction dedup caches so
         // multi-relay replays and own-reaction live echoes never double-count.
         let mut seen_event_ids: lru::LruCache<EventId, ()> =
@@ -701,6 +727,105 @@ async fn stream_interaction_counts_since_inner(
                         .sender
                         .is_some_and(|sender| current_user_pk == Some(sender));
                     (sender_is_me, Some(zap.amount_sats()))
+                } else if event.kind == Kind::Custom(nostrblue_protocol::nips::nip_b1::KIND_BOLT12_ZAP) {
+                    if is_quote {
+                        continue;
+                    }
+                    let Some(target) = nostr::event::EventId::from_hex(&referenced_id).ok() else {
+                        continue;
+                    };
+                    let allowed = if let Some(cached) = anchor_recipients_cache.get(&referenced_id)
+                    {
+                        cached.as_slice()
+                    } else {
+                        let resolved = crate::stores::event_cache::get_note(&target)
+                            .map(|n| (*n.event).clone());
+                        let anchor_event = match resolved {
+                            Some(ev) => Some(ev),
+                            None => client.database().event_by_id(&target).await.ok().flatten(),
+                        };
+                        if let Some(ev) = anchor_event {
+                            let list = super::counting::allowed_zap_recipients(&ev);
+                            anchor_recipients_cache.insert(referenced_id.clone(), list);
+                            anchor_recipients_cache
+                                .get(&referenced_id)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[])
+                        } else {
+                            &[]
+                        }
+                    };
+                    let Some((sats, payer_pk)) = super::counting::verify_live_bolt12_zap(
+                        &event,
+                        &referenced_id,
+                        allowed,
+                        &mut seen_bolt12_payment_hashes,
+                    ) else {
+                        continue;
+                    };
+                    let sender_is_me = current_user_pk.is_some_and(|me| {
+                        payer_pk
+                            .as_deref()
+                            .is_some_and(|p| p.eq_ignore_ascii_case(&me.to_hex()))
+                    });
+                    (sender_is_me, Some(sats))
+                } else if event.kind == Kind::Custom(nostrblue_protocol::nips::nip_bc::KIND_ONCHAIN_ZAP) {
+                    if is_quote || !super::counting::is_onchain_zap_verification_enabled() {
+                        continue;
+                    }
+                    let Ok(parsed) = nostrblue_protocol::nips::nip_bc::parse_onchain_zap_event(&event)
+                    else {
+                        continue;
+                    };
+                    if parsed.target_event_id.as_deref() != Some(referenced_id.as_str()) {
+                        continue;
+                    }
+                    let Some(target) = nostr::event::EventId::from_hex(&referenced_id).ok() else {
+                        continue;
+                    };
+                    let allowed = if let Some(cached) = anchor_recipients_cache.get(&referenced_id)
+                    {
+                        cached.as_slice()
+                    } else {
+                        let resolved = crate::stores::event_cache::get_note(&target)
+                            .map(|n| (*n.event).clone());
+                        let anchor_event = match resolved {
+                            Some(ev) => Some(ev),
+                            None => client.database().event_by_id(&target).await.ok().flatten(),
+                        };
+                        if let Some(ev) = anchor_event {
+                            let list = super::counting::allowed_zap_recipients(&ev);
+                            anchor_recipients_cache.insert(referenced_id.clone(), list);
+                            anchor_recipients_cache
+                                .get(&referenced_id)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[])
+                        } else {
+                            &[]
+                        }
+                    };
+                    if !allowed
+                        .iter()
+                        .any(|pk| pk.to_hex() == parsed.recipient_pubkey)
+                    {
+                        continue;
+                    }
+                    let Ok(verified) =
+                        super::counting::OnchainZapVerifier::verify_event(&event).await
+                    else {
+                        continue;
+                    };
+                    let Some((confirmed_sats, sender_pk)) = super::counting::record_live_onchain_zap(
+                        &verified,
+                        &referenced_id,
+                        allowed,
+                        &mut seen_onchain_zaps,
+                    ) else {
+                        continue;
+                    };
+                    let sender_is_me = current_user_pk
+                        .is_some_and(|me| sender_pk.eq_ignore_ascii_case(&me.to_hex()));
+                    (sender_is_me, Some(confirmed_sats))
                 } else if event.kind
                     == Kind::Custom(nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP)
                 {
@@ -965,11 +1090,35 @@ mod tests {
         assert_eq!(counter_delta(Kind::Repost, None, false, None).reposts, 1);
         assert_eq!(counter_delta(Kind::GenericRepost, None, false, None).reposts, 1);
 
-        // Zaps: count + amount.
+        // Zaps: count + amount + rail breakdowns.
         let zap = counter_delta(Kind::ZapReceipt, None, false, Some(21));
         assert_eq!(zap.zaps, 1);
         assert_eq!(zap.zap_amount_sats, 21);
+        assert_eq!(zap.bolt12_zap_sats, 0);
+        assert_eq!(zap.onchain_zap_sats, 0);
         assert_eq!(counter_delta(Kind::ZapReceipt, None, false, None).zap_amount_sats, 0);
+
+        let b12 = counter_delta(
+            Kind::Custom(nostrblue_protocol::nips::nip_b1::KIND_BOLT12_ZAP),
+            None,
+            false,
+            Some(500),
+        );
+        assert_eq!(b12.zaps, 1);
+        assert_eq!(b12.zap_amount_sats, 500);
+        assert_eq!(b12.bolt12_zap_sats, 500);
+        assert_eq!(b12.onchain_zap_sats, 0);
+
+        let onchain = counter_delta(
+            Kind::Custom(nostrblue_protocol::nips::nip_bc::KIND_ONCHAIN_ZAP),
+            None,
+            false,
+            Some(21_000),
+        );
+        assert_eq!(onchain.zaps, 1);
+        assert_eq!(onchain.zap_amount_sats, 21_000);
+        assert_eq!(onchain.onchain_zap_sats, 21_000);
+        assert_eq!(onchain.bolt12_zap_sats, 0);
 
         // Everything else (e.g. kind-1010 edits): no counter effect.
         let edit = counter_delta(Kind::Custom(1010), None, false, None);

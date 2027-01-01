@@ -13,6 +13,11 @@ use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub use auth::{
+    build_read_auth_event_builder, encode_bud11_auth_header_url_safe,
+    is_host_allowed_for_read_auth, normalize_read_auth_host, sign_read_auth_header,
+    ReadAuthContext, READ_AUTH_TTL_SECS,
+};
 pub use inventory::{
     is_fully_mirrored, list_files, BlobPresenceState, ServerPresence, LAST_FETCH_TIME,
     MEDIA_ERROR, MEDIA_ITEMS, MEDIA_LOADING,
@@ -24,10 +29,11 @@ pub use local_cache::{
 pub use references::{find_blob_references, BlobReference, REFERENCED_BLOBS};
 pub use servers::{
     add_server, fetch_user_servers, get_primary_server, get_servers, move_server_down,
-    move_server_up, parse_server_tags, probe_server, publish_user_servers, remove_server,
-    set_as_preferred, set_servers, BlossomServersStoreStoreExt, ServerHealth, ServerHealthInfo,
-    BLOSSOM_SERVERS, BLOSSOM_SERVERS_REMOTE_FOUND, DEFAULT_SERVER, KIND_USER_BLOSSOM_SERVERS,
-    RECOMMENDED_DEFAULT_SERVERS, RECOMMENDED_SERVER_PRESETS, SERVERS_LOADED, SERVER_HEALTH,
+    move_server_up, parse_server_tags, peek_servers, probe_server, publish_user_servers,
+    remove_server, set_as_preferred, set_servers, BlossomServersStoreStoreExt, ServerHealth,
+    ServerHealthInfo, BLOSSOM_SERVERS, BLOSSOM_SERVERS_REMOTE_FOUND, DEFAULT_SERVER,
+    KIND_USER_BLOSSOM_SERVERS, RECOMMENDED_DEFAULT_SERVERS, RECOMMENDED_SERVER_PRESETS,
+    SERVERS_LOADED, SERVER_HEALTH,
 };
 pub use sync_queue::{
     cancel_sync_queue, clear_finished_sync_jobs, enqueue_mirror_blob, enqueue_mirror_expiring,

@@ -737,41 +737,170 @@ pub fn dismiss_welcome(wrap_event_id: &str) {
     });
 }
 
-/// Download an external `0xF2E1` ratchet-tree ciphertext blob from public
-/// Blossom locator URLs strictly WITHOUT BUD-11 `Authorization: Nostr` headers
-/// or HTTP 402 payment prompts.
-pub(super) async fn download_ratchet_tree_blob(
+fn normalized_origin_key(raw_url: &str) -> Option<(String, String, u16)> {
+    let parsed = url::Url::parse(raw_url.trim()).ok()?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    Some((scheme, host, port))
+}
+
+/// Return trusted Blossom servers for automatic `0xF2E1` ratchet-tree fetches:
+/// the user's configured Blossom servers (plus default fallback) and, when
+/// `mls_group_id_hex` names an existing accepted group (or `None` for accepted
+/// groups in sibling flows), that group's authenticated `blossom_endpoints`.
+pub(super) fn trusted_blossom_servers_for_group(mls_group_id_hex: Option<&str>) -> Vec<String> {
+    use crate::stores::blossom_store::BlossomServersStoreStoreExt;
+
+    let mut servers: Vec<String> = if dioxus::core::Runtime::try_current().is_some() {
+        crate::stores::blossom_store::BLOSSOM_SERVERS
+            .resolve()
+            .data()
+            .peek()
+            .clone()
+    } else {
+        Vec::new()
+    };
+    if servers.is_empty() {
+        servers.push(crate::stores::blossom_store::DEFAULT_SERVER.to_string());
+    }
+    if dioxus::core::Runtime::try_current().is_some() {
+        let groups = MARMOT_GROUPS.peek();
+        for g in groups.iter() {
+            if g.pending_confirmation || g.lifecycle == GroupLifecycle::Disbanded {
+                continue;
+            }
+            let matches = mls_group_id_hex
+                .is_none_or(|gid| g.mls_group_id_hex.eq_ignore_ascii_case(gid));
+            if matches {
+                for ep in &g.blossom_endpoints {
+                    if !ep.trim().is_empty() && !servers.iter().any(|s| s.eq_ignore_ascii_case(ep))
+                    {
+                        servers.push(ep.clone());
+                    }
+                }
+            }
+        }
+    }
+    servers
+}
+
+/// Partition public HTTPS `0xF2E1` ratchet-tree locator URLs into
+/// `(trusted_urls, untrusted_urls, untrusted_host_labels)`.
+pub(super) fn classify_ratchet_tree_urls(
     urls: &[String],
-    expected_sha256: Option<&str>,
-) -> Result<String, String> {
-    let mut downloaded = None;
-    let mut last_err = "Failed to download external ratchet tree blob".to_string();
-    for url in urls {
-        if !nostrblue_protocol::validation::is_public_media_url(url) {
-            last_err = format!("Refusing non-public external ratchet-tree URL: {url}");
+    trusted_servers: &[String],
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let trusted_origins: HashSet<(String, String, u16)> = trusted_servers
+        .iter()
+        .filter_map(|s| normalized_origin_key(s))
+        .collect();
+    let mut trusted_urls = Vec::new();
+    let mut untrusted_urls = Vec::new();
+    let mut untrusted_hosts = Vec::new();
+    for raw in urls {
+        let trimmed = raw.trim();
+        if !nostrblue_protocol::validation::is_public_media_url(trimmed) {
             continue;
         }
+        let Some(origin) = normalized_origin_key(trimmed) else {
+            continue;
+        };
+        if trusted_origins.contains(&origin) {
+            trusted_urls.push(trimmed.to_string());
+        } else {
+            untrusted_urls.push(trimmed.to_string());
+            let label = if origin.2 == 443 {
+                origin.1.clone()
+            } else {
+                format!("{}:{}", origin.1, origin.2)
+            };
+            if !untrusted_hosts.contains(&label) {
+                untrusted_hosts.push(label);
+            }
+        }
+    }
+    (trusted_urls, untrusted_urls, untrusted_hosts)
+}
+
+/// Download an external `0xF2E1` ratchet-tree ciphertext blob from public
+/// Blossom locator URLs strictly WITHOUT BUD-11 `Authorization: Nostr` headers
+/// or HTTP 402 payment prompts, always prioritizing trusted Blossom servers
+/// first and refusing untrusted hosts unless `allow_untrusted_hosts` is true (`P1-33`).
+pub(super) async fn download_ratchet_tree_blob_with_policy(
+    urls: &[String],
+    expected_sha256: Option<&str>,
+    trusted_servers: &[String],
+    allow_untrusted_hosts: bool,
+) -> Result<String, String> {
+    let (trusted_urls, untrusted_urls, untrusted_hosts) =
+        classify_ratchet_tree_urls(urls, trusted_servers);
+    if trusted_urls.is_empty() && untrusted_urls.is_empty() {
+        return Err("Refusing non-public or invalid external ratchet-tree URLs".to_string());
+    }
+    let mut last_err = "Failed to download external ratchet tree blob".to_string();
+    for url in &trusted_urls {
         match crate::stores::blossom_store::download_public_blob_unauthenticated(
             url,
             expected_sha256,
         )
         .await
         {
-            Ok(bytes) => {
-                downloaded = Some(bytes);
-                break;
-            }
+            Ok(bytes) => return Ok(BASE64_STD.encode(&bytes)),
             Err(e) => last_err = e,
         }
     }
-    let blob = downloaded.ok_or(last_err)?;
-    Ok(BASE64_STD.encode(&blob))
+    if !untrusted_urls.is_empty() {
+        if !allow_untrusted_hosts {
+            return Err(format!(
+                "External ratchet tree is hosted on untrusted server(s) ({}) — explicit user consent required before downloading",
+                untrusted_hosts.join(", ")
+            ));
+        }
+        for url in &untrusted_urls {
+            match crate::stores::blossom_store::download_public_blob_unauthenticated(
+                url,
+                expected_sha256,
+            )
+            .await
+            {
+                Ok(bytes) => return Ok(BASE64_STD.encode(&bytes)),
+                Err(e) => last_err = e,
+            }
+        }
+    }
+    Err(last_err)
 }
 
-/// Accept a pending Welcome (downloading an external `0xF2E1` ratchet-tree blob
-/// unauthenticated from Blossom first when required for either an initial join
-/// or a Rejoin Welcome).
-pub async fn accept_welcome(wrap_event_id: &str) -> Result<MarmotGroupSummary, String> {
+async fn check_inviter_blocked_fail_closed(inviter_hex: &str) -> Result<(), String> {
+    if inviter_hex.trim().is_empty() {
+        return Ok(());
+    }
+    let has_cache = dioxus::core::Runtime::try_current().is_some()
+        && nostr_client::MUTE_LIST_CACHE.peek().is_some();
+    let blocked = if has_cache {
+        is_pubkey_blocked_in_cache(inviter_hex, true)
+    } else {
+        nostr_client::is_user_blocked(inviter_hex.to_string())
+            .await
+            .unwrap_or(true)
+    };
+    if blocked {
+        return Err("Unblock the inviter before accepting this group invitation".to_string());
+    }
+    Ok(())
+}
+
+/// Accept a pending Welcome with explicit untrusted Blossom host consent control,
+/// enforcing host blocked-inviter checks before dialing any external Blossom URL
+/// or invoking MDK (`P1-33`).
+pub async fn accept_welcome_with_consent(
+    wrap_event_id: &str,
+    allow_untrusted_hosts: bool,
+) -> Result<MarmotGroupSummary, String> {
     let session_gen = auth_store::session_generation();
     ensure_initialized_async().await?;
     let pubkey_hex = active_pubkey_hex()?;
@@ -781,15 +910,39 @@ pub async fn accept_welcome(wrap_event_id: &str) -> Result<MarmotGroupSummary, S
         .find(|w| w.wrap_event_id == wrap_event_id)
         .cloned();
 
+    // Enforce host blocked-inviter check BEFORE any external ratchet-tree fetch
+    // or MLS join (`P1-33`).
+    if let Some(ref pw) = pending {
+        let inviter = pw
+            .info
+            .welcomer_pubkey_hex
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(pw.sender_pubkey_hex.as_str());
+        check_inviter_blocked_fail_closed(inviter).await?;
+    }
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
+
+    let trusted_servers = trusted_blossom_servers_for_group(
+        pending
+            .as_ref()
+            .filter(|pw| pw.is_rejoin)
+            .map(|pw| pw.info.mls_group_id_hex.as_str()),
+    );
+
     let mut ratchet_tree_blob_b64: Option<String> = None;
     if let Some(ref pw) = pending
         && pw.requires_ratchet_tree_fetch
         && !pw.info.ratchet_tree_urls.is_empty()
     {
         ratchet_tree_blob_b64 = Some(
-            download_ratchet_tree_blob(
+            download_ratchet_tree_blob_with_policy(
                 &pw.info.ratchet_tree_urls,
                 pw.info.ratchet_tree_sha256_hex.as_deref(),
+                &trusted_servers,
+                allow_untrusted_hosts,
             )
             .await?,
         );
@@ -817,6 +970,9 @@ pub async fn accept_welcome(wrap_event_id: &str) -> Result<MarmotGroupSummary, S
         if !auth_store::session_current(session_gen) {
             return Err("Account session changed".to_string());
         }
+        // Also enforce blocked-inviter check against the authenticated NIP-59
+        // sender of a stored rejoin Welcome.
+        check_inviter_blocked_fail_closed(&raw.unwrapped.sender.to_hex()).await?;
         let unwrapped = MarmotRejoinUnwrapped {
             gift_wrap_json,
             seal_json: raw.seal_json,
@@ -838,9 +994,11 @@ pub async fn accept_welcome(wrap_event_id: &str) -> Result<MarmotGroupSummary, S
             .await?
         {
             ratchet_tree_blob_b64 = Some(
-                download_ratchet_tree_blob(
+                download_ratchet_tree_blob_with_policy(
                     &ratchet_tree_urls,
                     ratchet_tree_sha256_hex.as_deref(),
+                    &trusted_servers,
+                    allow_untrusted_hosts,
                 )
                 .await?,
             );
@@ -877,6 +1035,12 @@ pub async fn accept_welcome(wrap_event_id: &str) -> Result<MarmotGroupSummary, S
     Ok(join_res.summary)
 }
 
+/// Accept a pending Welcome upon explicit user confirmation (prioritizing
+/// trusted Blossom servers first and allowing user-consented external hosts).
+pub async fn accept_welcome(wrap_event_id: &str) -> Result<MarmotGroupSummary, String> {
+    accept_welcome_with_consent(wrap_event_id, true).await
+}
+
 /// Accept a pending unsolicited MLS group invitation (`pending_confirmation == true`),
 /// refusing acceptance while its inviter is blocked, preserving explicit archive
 /// standing, and moving the group from Requests to Known chats.
@@ -892,15 +1056,7 @@ pub async fn accept_pending_group_invitation(
         .find(|g| g.mls_group_id_hex.eq_ignore_ascii_case(mls_group_id_hex))
         .and_then(|g| g.welcomer_pubkey_hex.clone());
     if let Some(welcomer) = welcomer_opt {
-        let has_cache = nostr_client::MUTE_LIST_CACHE.peek().is_some();
-        let blocked = if has_cache {
-            is_pubkey_blocked_in_cache(&welcomer, false)
-        } else {
-            nostr_client::is_user_blocked(welcomer).await.unwrap_or(false)
-        };
-        if blocked {
-            return Err("Unblock the inviter before accepting this group invitation".to_string());
-        }
+        check_inviter_blocked_fail_closed(&welcomer).await?;
     }
     let lock = group_commit_lock(mls_group_id_hex);
     let _guard = lock.lock().await;
@@ -926,6 +1082,14 @@ pub async fn accept_pending_group_invitation(
     commit_partition_ops(&pubkey_hex, &res.partition_ops).await?;
     refresh_group_signal(res.groups);
     apply_drained_effects(&pubkey_hex, res.effects, false, session_gen).await;
+    // Now that the user explicitly accepted this invitation, catch up on its
+    // relays (skipped while `pending_confirmation == true` under `P2-40`).
+    let accepted_gid = res.summary.mls_group_id_hex.clone();
+    platform_spawn::spawn_forever_catch_unwind("marmot_sync_after_accept", async move {
+        if auth_store::session_current(session_gen) {
+            let _ = sync_group_messages_subset(Some(&[accepted_gid]), false).await;
+        }
+    });
     Ok(res.summary)
 }
 
@@ -977,7 +1141,7 @@ pub async fn decline_pending_group_invitation(mls_group_id_hex: &str) -> Result<
         cur
     };
     if staged.commit_event.is_some() {
-        let _ = finish_staged_commit_flow(&pubkey_hex, &resolved_gid, staged, session_gen).await;
+        finish_staged_commit_delivery(&pubkey_hex, &resolved_gid, staged, session_gen).await?;
     } else {
         commit_partition_ops(&pubkey_hex, &staged.partition_ops).await?;
         apply_drained_effects(&pubkey_hex, staged.effects, false, session_gen).await;
@@ -1079,6 +1243,9 @@ pub(super) async fn ingest_unwrapped_inbox_gift_wrap_async(
     if !auth_store::session_current(session_gen) {
         return Ok(false);
     }
+    if res.outcome == "reinit_deferred" {
+        return Err("reinit_deferred: waiting for predecessor group to settle".to_string());
+    }
     commit_partition_ops(&pubkey_hex, &res.partition_ops).await?;
     if let Some(groups) = res.groups {
         refresh_group_signal(groups);
@@ -1137,6 +1304,34 @@ pub(super) async fn ingest_unwrapped_inbox_gift_wrap_async(
 }
 
 
+/// Compute the next persisted `marmot_inbox_watermark` value (`P1-30`):
+/// clamps both stored and newly verified wrap timestamps to
+/// `now_secs + MAX_SYNC_CURSOR_FUTURE_SKEW_SECS`, heals any pre-existing
+/// future-skewed stored watermark, and advances strictly from unwrapped wraps
+/// only when pagination and ingest succeeded.
+pub(super) fn compute_inbox_watermark_update(
+    raw_prev: u64,
+    verified_wrap_timestamps: &[u64],
+    now_secs: u64,
+    pagination_ok: bool,
+    any_ingest_failed: bool,
+) -> Option<u64> {
+    if !pagination_ok || any_ingest_failed {
+        return None;
+    }
+    let ceiling = now_secs.saturating_add(MAX_SYNC_CURSOR_FUTURE_SKEW_SECS);
+    let clamped_prev = raw_prev.min(ceiling);
+    let mut next = clamped_prev;
+    for &ts in verified_wrap_timestamps {
+        next = next.max(ts.min(ceiling));
+    }
+    if next > clamped_prev || raw_prev > ceiling {
+        Some(next)
+    } else {
+        None
+    }
+}
+
 pub(super) async fn sync_pending_welcomes() -> Result<usize, String> {
     let session_gen = auth_store::session_generation();
     let pubkey_hex = active_pubkey_hex()?;
@@ -1158,22 +1353,24 @@ pub(super) async fn sync_pending_welcomes() -> Result<usize, String> {
     }
 
     // Paginate backward across NIP-59 gift wraps (100/page, up to 10 pages)
-    // down to our durable inbox watermark minus a 48h NIP-59 timestamp-jitter
-    // margin so high-volume DM accounts never lose Welcomes behind 100 wraps.
+    // down to our durable inbox watermark (clamped to `now + skew` on read)
+    // minus a 48h NIP-59 timestamp-jitter margin (`P1-30`).
     const WELCOME_PAGE_LIMIT: usize = 100;
     const WELCOME_MAX_PAGES: usize = 10;
     const NIP59_JITTER_MARGIN_SECS: u64 = 2 * 24 * 60 * 60;
+    let sync_now = timestamp::now_secs();
+    let watermark_ceiling = sync_now.saturating_add(MAX_SYNC_CURSOR_FUTURE_SKEW_SECS);
     let watermark_key = format!("marmot_inbox_watermark_{}", pubkey_hex.to_ascii_lowercase());
-    let prev_watermark = secure_storage::get_secret(&watermark_key)
+    let raw_prev_watermark = secure_storage::get_secret(&watermark_key)
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
+    let prev_watermark = raw_prev_watermark.min(watermark_ceiling);
     let since_ts = (prev_watermark > 0)
         .then(|| Timestamp::from(prev_watermark.saturating_sub(NIP59_JITTER_MARGIN_SECS)));
 
     let mut wraps: Vec<Event> = Vec::new();
     let mut seen_wrap_ids: HashSet<nostr::event::EventId> = HashSet::new();
     let mut until_ts: Option<Timestamp> = None;
-    let mut max_wrap_ts: u64 = prev_watermark;
     let mut pagination_ok = true;
 
     for _page in 0..WELCOME_MAX_PAGES {
@@ -1229,8 +1426,6 @@ pub(super) async fn sync_pending_welcomes() -> Result<usize, String> {
         let mut min_ts: Option<Timestamp> = None;
         let mut new_in_page = 0usize;
         for ev in page_events {
-            let ts = ev.created_at.as_secs();
-            max_wrap_ts = max_wrap_ts.max(ts);
             min_ts = Some(match min_ts {
                 Some(cur) if cur < ev.created_at => cur,
                 _ => ev.created_at,
@@ -1255,9 +1450,6 @@ pub(super) async fn sync_pending_welcomes() -> Result<usize, String> {
         }
         until_ts = Some(next_until);
     }
-    if pagination_ok && max_wrap_ts > prev_watermark && auth_store::session_current(session_gen) {
-        let _ = secure_storage::set_secret(&watermark_key, &max_wrap_ts.to_string());
-    }
     if !auth_store::session_current(session_gen) {
         return Ok(0);
     }
@@ -1274,6 +1466,8 @@ pub(super) async fn sync_pending_welcomes() -> Result<usize, String> {
     }
 
     let mut added = 0usize;
+    let mut verified_wrap_timestamps: Vec<u64> = Vec::new();
+    let mut any_ingest_failed = false;
     let mut pending_pairing: Vec<(u64, u16, String, InFlightWelcomeGuard)> = Vec::new();
     for wrap in wraps {
         if !auth_store::session_current(session_gen) {
@@ -1308,6 +1502,7 @@ pub(super) async fn sync_pending_welcomes() -> Result<usize, String> {
         if !auth_store::session_current(session_gen) {
             return Ok(added);
         }
+        let wrap_ts = wrap.created_at.as_secs();
         let rumor_kind = raw.unwrapped.rumor.kind.as_u16();
         if matches!(
             rumor_kind,
@@ -1324,6 +1519,7 @@ pub(super) async fn sync_pending_welcomes() -> Result<usize, String> {
             .await
             {
                 Ok(changed) => {
+                    verified_wrap_timestamps.push(wrap_ts);
                     if auth_store::session_current(session_gen)
                         && let Ok(mut seen) = seen_events_lock().lock()
                     {
@@ -1334,6 +1530,7 @@ pub(super) async fn sync_pending_welcomes() -> Result<usize, String> {
                     }
                 }
                 Err(e) => {
+                    any_ingest_failed = true;
                     log::debug!("Pending Marmot Welcome ingest failed (will retry): {e}");
                 }
             }
@@ -1343,12 +1540,16 @@ pub(super) async fn sync_pending_welcomes() -> Result<usize, String> {
         {
             // Replay self-authored device-pairing SAS rumors (452..=456) instead of
             // dropping them during batch sync; sort chronologically before feeding MDK.
+            verified_wrap_timestamps.push(wrap_ts);
             pending_pairing.push((
                 raw.unwrapped.rumor.created_at.as_secs(),
                 rumor_kind,
                 raw.unwrapped.rumor.content,
                 guard,
             ));
+        } else {
+            // Valid NIP-59 wrap authenticated for our account (e.g. non-Marmot DM).
+            verified_wrap_timestamps.push(wrap_ts);
         }
     }
 
@@ -1368,6 +1569,7 @@ pub(super) async fn sync_pending_welcomes() -> Result<usize, String> {
                 added += 1;
             }
             Err(e) => {
+                any_ingest_failed = true;
                 log::debug!(
                     "Pending Marmot pairing message (kind {rumor_kind}) handling failed: {e}"
                 );
@@ -1376,6 +1578,69 @@ pub(super) async fn sync_pending_welcomes() -> Result<usize, String> {
         drop(guard);
     }
 
+    if let Some(next_watermark) = compute_inbox_watermark_update(
+        raw_prev_watermark,
+        &verified_wrap_timestamps,
+        timestamp::now_secs(),
+        pagination_ok,
+        any_ingest_failed,
+    ) && auth_store::session_current(session_gen)
+    {
+        let _ = secure_storage::set_secret(&watermark_key, &next_watermark.to_string());
+    }
+
     Ok(added)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inbox_watermark_clamps_heals_and_refuses_advance_on_failed_ingest() {
+        let now = 1_700_000_000u64;
+        let ceiling = now + MAX_SYNC_CURSOR_FUTURE_SKEW_SECS;
+
+        // Future-skewed stored watermark heals down to ceiling even with empty wraps.
+        assert_eq!(
+            compute_inbox_watermark_update(now + 100_000, &[], now, true, false),
+            Some(ceiling)
+        );
+        // Verified wrap with future-skewed timestamp is clamped to ceiling.
+        assert_eq!(
+            compute_inbox_watermark_update(now - 50, &[now + 50_000], now, true, false),
+            Some(ceiling)
+        );
+        // Normal advancement on verified wrap.
+        assert_eq!(
+            compute_inbox_watermark_update(now - 50, &[now - 10], now, true, false),
+            Some(now - 10)
+        );
+        // Must NOT advance if pagination or ingest failed.
+        assert_eq!(
+            compute_inbox_watermark_update(now - 50, &[now - 10], now, true, true),
+            None
+        );
+        assert_eq!(
+            compute_inbox_watermark_update(now - 50, &[now - 10], now, false, false),
+            None
+        );
+    }
+
+    #[test]
+    fn classify_ratchet_tree_urls_separates_trusted_and_untrusted_hosts() {
+        let trusted = vec!["https://blossom.primal.net".to_string()];
+        let urls = vec![
+            "https://blossom.primal.net/aaaa".to_string(),
+            "https://evil-tracker.example/aaaa".to_string(),
+            "http://insecure.example/aaaa".to_string(),
+            "https://127.0.0.1/aaaa".to_string(),
+        ];
+        let (ok_trusted, ok_untrusted, untrusted_hosts) =
+            classify_ratchet_tree_urls(&urls, &trusted);
+        assert_eq!(ok_trusted, vec!["https://blossom.primal.net/aaaa"]);
+        assert_eq!(ok_untrusted, vec!["https://evil-tracker.example/aaaa"]);
+        assert_eq!(untrusted_hosts, vec!["evil-tracker.example"]);
+    }
 }
 

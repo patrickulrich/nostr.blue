@@ -11,7 +11,7 @@ This directory holds the local offline snapshots of every protocol specification
 
 | Prefix | Family | Upstream Origin |
 |---|---|---|
-| `nip_<ID>.md` | Official Nostr NIPs (+ drafts `41`, `101e`) | `https://github.com/nostr-protocol/nips` (`master`) |
+| `nip_<ID>.md` | Official Nostr NIPs (+ drafts `41`, `101e`, `AC`, `B1`, `BC`, `OA`) | `https://github.com/nostr-protocol/nips` (`master`) |
 | `nbip_<ID>.md` | **NBIPs** (*Nostr Blue Improvement Possibilities*) | `https://github.com/patrickulrich/nostr.blue` (`assets/docs/nips/`) |
 | `community_<slug>.md` | External community specs (`SpecType::Community`) | Live `kind 30817` `naddr` events or upstream community repos |
 | `nut_<ID>.md` | Cashu NUTs (`11`/`12`/`14` synced from `legacy/`) | `https://github.com/cashubtc/nuts` (`main`) |

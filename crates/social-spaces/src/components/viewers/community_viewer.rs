@@ -45,7 +45,9 @@ use crate::stores::community_store::{
 use crate::stores::entity_store::EntityStoreExt;
 use crate::stores::nostr_client::{CLIENT_INITIALIZED, HAS_SIGNER};
 use crate::stores::profiles::{self, fetch_profiles_batch, get_profile_tracked};
-use crate::stores::relay::room_relays::{cleanup_room_relays, ensure_room_relays};
+use crate::stores::relay::room_relays::{
+    cleanup_room_relays, ensure_room_relays, release_view_relays, retain_view_relays,
+};
 use crate::stores::social::wot_store;
 use crate::utils::format::format_npub_short;
 use crate::utils::validation::is_valid_http_url;
@@ -107,6 +109,7 @@ pub fn CommunityViewer(naddr: String) -> Element {
     let feed_reset_guard = use_stale_guard();
     let list_generation = use_stale_guard();
     let mut added_relays = use_signal(Vec::<String>::new);
+    let mut active_naddr_for_relays = use_signal(String::new);
 
     // Viewport engagement observer for O(1) reactive counts across ALL pages
     let pending_counts: Signal<Vec<EventId>> = use_signal(Vec::new);
@@ -121,13 +124,27 @@ pub fn CommunityViewer(naddr: String) -> Element {
 
     // Clean up durable community relays on unmount (never scope-bound spawn in use_drop!)
     use_drop(move || {
-        let urls = added_relays.peek().clone();
-        if !urls.is_empty() {
-            crate::platform::spawn::spawn_forever_catch_unwind("community_relay_cleanup", async move {
-                if let Some(client) = crate::stores::nostr_client::get_client() {
-                    cleanup_room_relays(&client, &urls).await;
-                }
+        let urls = added_relays
+            .try_write()
+            .ok()
+            .map(|mut w| std::mem::take(&mut *w))
+            .unwrap_or_else(|| {
+                added_relays
+                    .try_peek()
+                    .ok()
+                    .map(|r| r.clone())
+                    .unwrap_or_default()
             });
+        if !urls.is_empty() {
+            release_view_relays(&urls);
+            crate::platform::spawn::spawn_forever_catch_unwind(
+                "community_relay_cleanup",
+                async move {
+                    if let Some(client) = crate::stores::nostr_client::get_client() {
+                        cleanup_room_relays(&client, &urls).await;
+                    }
+                },
+            );
         }
     });
 
@@ -146,6 +163,29 @@ pub fn CommunityViewer(naddr: String) -> Element {
                 return;
             }
             let stamp = comm_guard.bump();
+            if active_naddr_for_relays
+                .try_peek()
+                .ok()
+                .is_none_or(|prev| prev.as_str() != addr.as_str())
+            {
+                active_naddr_for_relays.set(addr.clone());
+                let prev_urls = added_relays
+                    .try_write()
+                    .ok()
+                    .map(|mut w| std::mem::take(&mut *w))
+                    .unwrap_or_default();
+                if !prev_urls.is_empty() {
+                    release_view_relays(&prev_urls);
+                    crate::platform::spawn::spawn_forever_catch_unwind(
+                        "community_relay_switch_cleanup",
+                        async move {
+                            if let Some(client) = crate::stores::nostr_client::get_client() {
+                                cleanup_room_relays(&client, &prev_urls).await;
+                            }
+                        },
+                    );
+                }
+            }
             if let Some(cached) = get_cached_community_by_naddr(&addr) {
                 community.set(Some(cached));
                 loading_community.set(false);
@@ -165,9 +205,32 @@ pub fn CommunityViewer(naddr: String) -> Element {
                             && let Some(client) = crate::stores::nostr_client::get_client()
                         {
                             let membership = ensure_room_relays(&client, &relay_urls).await;
-                            if !comm_guard.is_stale(stamp) && !membership.newly_added.is_empty() {
-                                added_relays.write().extend(membership.newly_added);
+                            if !membership.newly_added.is_empty() {
+                                if comm_guard.is_stale(stamp)
+                                    || dioxus::core::Runtime::try_current().is_none()
+                                {
+                                    cleanup_room_relays(&client, &membership.newly_added).await;
+                                    return;
+                                }
+                                let Ok(mut tracked) = added_relays.try_write() else {
+                                    cleanup_room_relays(&client, &membership.newly_added).await;
+                                    return;
+                                };
+                                let mut newly_tracked = Vec::new();
+                                for url in membership.newly_added {
+                                    if !tracked.contains(&url) {
+                                        tracked.push(url.clone());
+                                        newly_tracked.push(url);
+                                    }
+                                }
+                                drop(tracked);
+                                if !newly_tracked.is_empty() {
+                                    retain_view_relays(&newly_tracked);
+                                }
                             }
+                        }
+                        if comm_guard.is_stale(stamp) {
+                            return;
                         }
 
                         // Preload owner + moderator profiles in one batch

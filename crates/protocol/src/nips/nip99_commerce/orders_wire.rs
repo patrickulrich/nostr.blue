@@ -1368,7 +1368,14 @@ pub fn parse_event_order_tags(
             && s.get(1).map(String::as_str) == Some("event-market-order")
     });
     let mkt_tag = rumor.tags.iter().find(|t| t.kind() == "event_market");
-    if !has_marker && mkt_tag.is_none() {
+    let has_other_v2_tag = rumor.tags.iter().any(|t| {
+        let s = t.as_slice();
+        matches!(
+            s.first().map(String::as_str),
+            Some("evidence" | "event_schedule" | "event_auth" | "event_assignment")
+        ) || (s.first().map(String::as_str) == Some("event_occurrence") && s.len() >= 3)
+    });
+    if !has_marker && mkt_tag.is_none() && !has_other_v2_tag {
         return Ok(None);
     }
     if !has_marker {

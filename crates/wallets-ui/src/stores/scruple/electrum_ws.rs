@@ -560,7 +560,8 @@ fn spawn_ws_sync_worker(session_gen: u64, ws_gen: u64) -> mpsc::UnboundedSender<
             } else {
                 Some(changed_addrs.into_iter().collect())
             };
-            run_incremental_push_sync(include_pending_mints, changed_vec.as_deref()).await;
+            run_incremental_push_sync(session_gen, include_pending_mints, changed_vec.as_deref())
+                .await;
         }
     });
     tx
@@ -571,16 +572,23 @@ fn spawn_ws_sync_worker(session_gen: u64, ws_gen: u64) -> mpsc::UnboundedSender<
     allow(dead_code)
 )]
 async fn run_incremental_push_sync(
+    session_gen: u64,
     include_pending_mints: bool,
     changed_addr_hashes: Option<&[String]>,
 ) {
-    let Some(_op) = try_acquire_operation("Updating Scruple balance…") else {
+    let Some(_op) = try_acquire_operation("Updating Scruple balance…").await else {
         return;
     };
+    if !auth_store::session_current(session_gen) {
+        return;
+    }
     let owner_pk = auth_store::get_pubkey()
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
-    let (skip_ids, active_watch) = if include_pending_mints && !owner_pk.is_empty() {
+    if owner_pk.is_empty() {
+        return;
+    }
+    let (skip_ids, active_watch) = if include_pending_mints {
         build_active_recovery_inputs(&owner_pk, true)
     } else {
         (Vec::new(), None)
@@ -597,11 +605,70 @@ async fn run_incremental_push_sync(
         active_watch_quote_ids: active_watch,
     })
     .await
+        && auth_store::session_current(session_gen)
+        && snapshot.owner_pubkey.eq_ignore_ascii_case(&owner_pk)
     {
-        if !owner_pk.is_empty() {
-            record_blocked_mint_failures_from_recovery(&owner_pk, &summary);
-        }
+        record_blocked_mint_failures_from_recovery(&owner_pk, &summary);
         apply_snapshot_to_signals(*snapshot);
+    }
+}
+
+#[cfg(feature = "scruple_native")]
+async fn connect_socks5h_tcp(
+    proxy_host: &str,
+    proxy_port: u16,
+    username: Option<&str>,
+    password: Option<&str>,
+    target_host: &str,
+    target_port: u16,
+) -> Result<tokio::net::TcpStream, String> {
+    let dial_proxy = proxy_host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(proxy_host.trim());
+    let dial_target = target_host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(target_host.trim());
+    match (username, password) {
+        (Some(u), Some(p)) if !u.is_empty() && !p.is_empty() => {
+            tokio_socks::tcp::Socks5Stream::connect_with_password(
+                (dial_proxy, proxy_port),
+                (dial_target, target_port),
+                u,
+                p,
+            )
+            .await
+            .map(tokio_socks::tcp::Socks5Stream::into_inner)
+            .map_err(|e| e.to_string())
+        }
+        (Some(_), _) | (_, Some(_)) => {
+            #[cfg(feature = "native")]
+            {
+                crate::platform::webview_proxy::connect_via_socks5h(
+                    dial_proxy,
+                    proxy_port,
+                    username,
+                    password,
+                    dial_target,
+                    target_port,
+                )
+                .await
+            }
+            #[cfg(not(feature = "native"))]
+            {
+                Err("SOCKS5h single-sided authentication requires native feature".to_string())
+            }
+        }
+        (None, None) => tokio_socks::tcp::Socks5Stream::connect(
+            (dial_proxy, proxy_port),
+            (dial_target, target_port),
+        )
+        .await
+        .map(tokio_socks::tcp::Socks5Stream::into_inner)
+        .map_err(|e| e.to_string()),
     }
 }
 
@@ -612,7 +679,7 @@ async fn run_ws_session(
     session_gen: u64,
     ws_gen: u64,
 ) -> WsSessionOutcome {
-    use crate::platform::http::{active_socks5_proxy, Socks5ProxyTarget};
+    use crate::platform::http::{active_socks5_proxy, is_onion_host, Socks5ProxyTarget};
 
     let parsed = match reqwest::Url::parse(ws_url) {
         Ok(u) => u,
@@ -624,9 +691,18 @@ async fn run_ws_session(
             return WsSessionOutcome::ConnectFailed;
         }
     };
-    let target_host = parsed.host_str().unwrap_or_default().to_string();
+    let raw_host = parsed.host_str().unwrap_or_default();
+    let stripped_host = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    let is_onion = is_onion_host(stripped_host);
+    let target_host = if is_onion {
+        stripped_host.trim_end_matches('.').to_string()
+    } else {
+        stripped_host.to_string()
+    };
     let target_port = parsed.port_or_known_default().unwrap_or(443);
-    let is_onion = target_host.ends_with(".onion");
 
     let proxy = active_socks5_proxy();
     match proxy {
@@ -649,15 +725,21 @@ async fn run_ws_session(
         Socks5ProxyTarget::Socks5h {
             host,
             port,
+            username,
+            password,
             onion_only,
         } if !onion_only || is_onion => {
-            let tcp = match tokio_socks::tcp::Socks5Stream::connect(
-                (host.as_str(), port),
-                (target_host.as_str(), target_port),
+            let tcp = match connect_socks5h_tcp(
+                &host,
+                port,
+                username.as_deref(),
+                password.as_deref(),
+                &target_host,
+                target_port,
             )
             .await
             {
-                Ok(s) => s.into_inner(),
+                Ok(s) => s,
                 Err(e) => {
                     log::debug!("Scruple Electrum WS SOCKS5h connect failed: {e}");
                     SCRUPLE_WALLET

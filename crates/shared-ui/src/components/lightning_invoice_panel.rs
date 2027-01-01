@@ -25,6 +25,19 @@ pub fn LightningInvoicePanel(
     on_paid: Option<EventHandler<()>>,
     #[props(default)]
     on_failed: Option<EventHandler<String>>,
+    /// Invoked whenever a payment finishes with an unconfirmed `Ambiguous` outcome
+    /// so parent containers (such as `ClinkOfferPaySheet`) can lock retries across
+    /// all payment views for the same invoice.
+    #[props(default)]
+    on_ambiguous: Option<EventHandler<String>>,
+    /// Optional parent-managed ambiguous lock reason. When `Some`, instant pay and
+    /// external wallet handoff stay disabled until the parent unlocks.
+    #[props(default)]
+    locked_reason: Option<String>,
+    /// Optional callback invoked when an in-flight instant payment starts (`true`)
+    /// or finishes (`false`) so parent sheets can disable close/view-switch controls.
+    #[props(default)]
+    on_paying_change: Option<EventHandler<bool>>,
     /// The amount in sats the invoice was made out for. Re-checked at the pay
     /// site before invoking any wallet rail.
     #[props(default)]
@@ -33,6 +46,21 @@ pub fn LightningInvoicePanel(
     let mut paying = use_signal(|| false);
     let mut selected_rail = use_signal(|| Option::<String>::None);
     let mut ambiguous_warning = use_signal(|| Option::<String>::None);
+    let mut last_invoice = use_signal(|| invoice.clone());
+    let mut was_parent_locked = use_signal(|| locked_reason.is_some());
+
+    let parent_locked = locked_reason.is_some();
+    if *last_invoice.peek() != invoice {
+        last_invoice.set(invoice.clone());
+        ambiguous_warning.set(None);
+    }
+    if *was_parent_locked.peek() && !parent_locked {
+        // Parent explicitly unlocked its ambiguous lock; clear our local mirror too.
+        ambiguous_warning.set(None);
+    }
+    if *was_parent_locked.peek() != parent_locked {
+        was_parent_locked.set(parent_locked);
+    }
 
     // Upfront cryptographic BOLT11 validation before rendering QR, Copy, Open in Wallet, or instant pay.
     let validation_result = {
@@ -65,11 +93,13 @@ pub fn LightningInvoicePanel(
         bolt11: Some(invoice.clone()),
         ..Default::default()
     };
+    let has_signer = *crate::stores::nostr_client::HAS_SIGNER.read();
     let instant_rails: Vec<AvailableRailOption> = if target_sats > 0 {
         coordinator::evaluate_available_rails(&eval_target)
             .into_iter()
             .filter(|opt| {
                 opt.readiness.is_ready()
+                    && (opt.rail_id != rail_ids::CLINK_DEBIT || has_signer)
                     && matches!(
                         opt.rail_id.as_str(),
                         rail_ids::SPARK
@@ -90,15 +120,21 @@ pub fn LightningInvoicePanel(
         .and_then(|sel| instant_rails.iter().find(|r| &r.rail_id == sel).cloned())
         .or_else(|| instant_rails.first().cloned());
 
+    let is_locked = ambiguous_warning.read().is_some() || parent_locked;
+
     let invoice_for_pay = invoice.clone();
     #[cfg(feature = "external_payment_uris")]
     let open_wallet_btn = {
         let invoice_for_wallet = invoice.clone();
         rsx! {
             button {
-                class: "w-full py-2 bg-secondary text-secondary-foreground rounded-lg hover:bg-secondary/80 transition cursor-pointer",
+                class: "w-full py-2 bg-secondary text-secondary-foreground rounded-lg hover:bg-secondary/80 transition disabled:opacity-50 cursor-pointer",
                 r#type: "button",
+                disabled: *paying.read() || is_locked,
                 onclick: move |_| {
+                    if *paying.peek() || ambiguous_warning.peek().is_some() || parent_locked {
+                        return;
+                    }
                     let invoice = invoice_for_wallet.clone();
                     spawn(async move {
                         let exp_res = match expected_sats {
@@ -137,7 +173,9 @@ pub fn LightningInvoicePanel(
                     span { class: "font-semibold text-foreground tabular-nums", "{sats} sats" }
                 }
             }
-            if let Some(ref warn) = *ambiguous_warning.read() {
+            if !parent_locked
+                && let Some(ref warn) = *ambiguous_warning.read()
+            {
                 div { class: "p-3 rounded-xl bg-amber-500/10 border border-amber-500/35 text-xs text-amber-700 dark:text-amber-300 space-y-1.5",
                     p { class: "font-semibold", "Payment Status Unconfirmed — Retry Locked" }
                     p { "{warn}" }
@@ -192,17 +230,22 @@ pub fn LightningInvoicePanel(
                         let chosen_label = chosen.short_label.clone();
                         let chosen_mint = chosen.selected_mint.clone();
                         let inv_click = invoice_for_pay.clone();
-                        let is_locked = ambiguous_warning.read().is_some();
                         rsx! {
                             button {
                                 class: "w-full py-2.5 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition disabled:opacity-50 cursor-pointer",
                                 r#type: "button",
                                 disabled: *paying.read() || is_locked,
                                 onclick: move |_| {
+                                    if *paying.peek() || ambiguous_warning.peek().is_some() || parent_locked {
+                                        return;
+                                    }
                                     let invoice = inv_click.clone();
                                     let rail_id = chosen_id.clone();
                                     let mint = chosen_mint.clone();
                                     paying.set(true);
+                                    if let Some(cb) = on_paying_change {
+                                        cb.call(true);
+                                    }
                                     spawn(async move {
                                         let exp_res = match expected_sats {
                                             Some(sats) => crate::utils::bolt11::InvoiceExpectation::for_sats(sats),
@@ -217,6 +260,9 @@ pub fn LightningInvoicePanel(
                                                 on_failed.call(format!("Invoice check failed: {reason}"));
                                             }
                                             paying.set(false);
+                                            if let Some(cb) = on_paying_change {
+                                                cb.call(false);
+                                            }
                                             return;
                                         }
                                         let pay_target = PaymentTarget {
@@ -236,7 +282,9 @@ pub fn LightningInvoicePanel(
                                                     "Payment status could not be confirmed ({reason}). Check your wallet before retrying so you are not charged twice."
                                                 );
                                                 ambiguous_warning.set(Some(msg.clone()));
-                                                if let Some(on_failed) = on_failed {
+                                                if let Some(on_ambiguous) = on_ambiguous {
+                                                    on_ambiguous.call(msg);
+                                                } else if let Some(on_failed) = on_failed {
                                                     on_failed.call(msg);
                                                 }
                                             }
@@ -248,6 +296,9 @@ pub fn LightningInvoicePanel(
                                             }
                                         }
                                         paying.set(false);
+                                        if let Some(cb) = on_paying_change {
+                                            cb.call(false);
+                                        }
                                     });
                                 },
                                 if *paying.read() {

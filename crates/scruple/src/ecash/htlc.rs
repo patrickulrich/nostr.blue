@@ -7,17 +7,14 @@ use nostrblue_protocol::scruple_types::HtlcHashAlgorithm;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use scruple_cash_core::{
-    compute_commitment, compute_htlc_digest, compute_htlc_sha256_digest, compute_note_id,
-    compute_nullifier, validate_public_key_curve, Hash32, HtlcLock, HtlcSha256Lock, LockDescriptor,
-    SwapResponse, TokenV1, LOCK_TAG_HTLC_SHA256, MAX_MEMO_LEN, PK_LEN,
+    compute_htlc_digest, compute_htlc_sha256_digest, validate_public_key_curve, Hash32, HtlcLock,
+    HtlcSha256Lock, LockDescriptor, SwapResponse, LOCK_TAG_HTLC_SHA256, MAX_MEMO_LEN, PK_LEN,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use super::engine::{ReceiveLockMode, ScrupleEcashEngine, SendResult};
-use super::state::{
-    EcashNote, EcashTxKind, HtlcSecretRecord, OutgoingTokenRecord, OutgoingTokenStatus,
-};
+use super::state::{EcashNote, EcashTxKind, HtlcSecretRecord, OutgoingTokenStatus};
 use super::token::strip_token_uri_prefix;
 use crate::error::{ScrupleError, ScrupleResult};
 use crate::traits::{ScrupleClock, ScrupleStorage, ScrupleTransport, StarkProverBackend};
@@ -173,54 +170,6 @@ where
         Ok(removed)
     }
 
-    fn record_outgoing_htlc_token(
-        &mut self,
-        fed_id: Hash32,
-        memo: &str,
-        lock: &LockDescriptor,
-        res: &mut SendResult,
-    ) {
-        let Ok(tok) = TokenV1::decode_string(&res.token) else {
-            return;
-        };
-        let Some(first_note) = tok.notes.first() else {
-            return;
-        };
-        let lock_hash = lock.lock_hash();
-        let note_id = compute_note_id(&first_note.secret);
-        let Ok(cm) = compute_commitment(
-            &fed_id,
-            first_note.tree_id,
-            first_note.amount,
-            &lock_hash,
-            &note_id,
-        ) else {
-            return;
-        };
-        let nf = compute_nullifier(&fed_id, first_note.tree_id, &cm, &first_note.secret);
-        let out_id = self.state.allocate_local_id("out");
-        res.outgoing_id = Some(out_id.clone());
-        self.state.outgoing_tokens.insert(
-            0,
-            OutgoingTokenRecord {
-                id: out_id,
-                fed_id,
-                amount_grains: res.amount_grains,
-                fee_grains: res.fee_grains,
-                memo: memo.to_string(),
-                token: res.token.clone(),
-                tree_id: first_note.tree_id,
-                leaf_indices: vec![first_note.leaf_index],
-                nullifiers_hex: vec![hex::encode(nf)],
-                created_at: self.clock.now_secs(),
-                status: OutgoingTokenStatus::Unclaimed,
-                send_counter: None,
-                has_lock_descriptor: true,
-            },
-        );
-        self.state.prune_outgoing_tokens();
-    }
-
     /// Mint an HTLC-locked `scashA...` note on `fed_id` whose absolute `locktime` is anchored
     /// strictly to the federation's ML-DSA-65 attested `epoch_timestamp + locktime_secs_from_now`.
     pub async fn htlc_create_note(
@@ -268,18 +217,18 @@ where
             refund_pk: self.user_lock_pk,
         };
         let lock_desc = LockDescriptor::Htlc(lock.clone());
-        let mut res = self
+        // `resume_pending_send_inner` atomically records the locked `OutgoingTokenRecord`
+        // (with `has_lock_descriptor: true`) BEFORE removing `pending_sends`.
+        let res = self
             .send_internal(
                 fed_id,
                 amount_grains,
                 memo,
-                Some(lock_desc.clone()),
+                Some(lock_desc),
                 None,
                 EcashTxKind::SendBearer,
             )
             .await?;
-        self.record_outgoing_htlc_token(*fed_id, memo, &lock_desc, &mut res);
-        self.save().await?;
         Ok((res, lock))
     }
 
@@ -339,18 +288,18 @@ where
             refund_pk: self.user_lock_pk,
         };
         let lock_desc = LockDescriptor::HtlcSha256(lock.clone());
-        let mut res = self
+        // `resume_pending_send_inner` atomically records the locked `OutgoingTokenRecord`
+        // (with `has_lock_descriptor: true`) BEFORE removing `pending_sends`.
+        let res = self
             .send_internal(
                 fed_id,
                 amount_grains,
                 memo,
-                Some(lock_desc.clone()),
+                Some(lock_desc),
                 None,
                 EcashTxKind::SendBearer,
             )
             .await?;
-        self.record_outgoing_htlc_token(*fed_id, memo, &lock_desc, &mut res);
-        self.save().await?;
         Ok((res, lock))
     }
 
@@ -378,9 +327,15 @@ where
         if removed_blake3 || removed_sha256 {
             let _ = self.save().await;
         }
-        let swap = swap_opt.ok_or_else(|| {
-            ScrupleError::InvalidResponse("HTLC claim swap response unavailable".into())
-        })?;
+        let swap = swap_opt.unwrap_or_else(|| SwapResponse {
+            request_id: String::new(),
+            out_tree_id: outcome.note.tree_id,
+            leaf_indices: vec![outcome.note.leaf_index],
+            new_root: outcome.note.cached_anchor_root.unwrap_or([0u8; 32]),
+            epoch_id: 0,
+            epoch_timestamp: 0,
+            guardian_sigs: Vec::new(),
+        });
         Ok((outcome.note, swap))
     }
 
@@ -413,9 +368,15 @@ where
             self.state.prune_outgoing_tokens();
             let _ = self.save().await;
         }
-        let swap = swap_opt.ok_or_else(|| {
-            ScrupleError::InvalidResponse("HTLC refund swap response unavailable".into())
-        })?;
+        let swap = swap_opt.unwrap_or_else(|| SwapResponse {
+            request_id: String::new(),
+            out_tree_id: outcome.note.tree_id,
+            leaf_indices: vec![outcome.note.leaf_index],
+            new_root: outcome.note.cached_anchor_root.unwrap_or([0u8; 32]),
+            epoch_id: 0,
+            epoch_timestamp: 0,
+            guardian_sigs: Vec::new(),
+        });
         Ok((outcome.note, swap))
     }
 }

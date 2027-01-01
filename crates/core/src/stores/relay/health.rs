@@ -42,7 +42,7 @@ use nostr_sdk::relay::RelayStatus;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RelayHealthEntry {
     pub connected: bool,
     /// Consecutive polls in a failure state (`Disconnected` / `Terminated` /
@@ -57,22 +57,22 @@ pub struct RelayHealthEntry {
     pub quarantine_count: u32,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RelayHealthState {
     pub relays: HashMap<String, RelayHealthEntry>,
 }
 
 pub static RELAY_HEALTH: GlobalSignal<RelayHealthState> = Signal::global(RelayHealthState::default);
 
-/// How many consecutive failures before soft-quarantining a relay (log only)
+/// How many consecutive failures before soft-quarantining a relay (5 min at 60s poll, log only)
 const QUARANTINE_THRESHOLD: u32 = 5;
 
-/// How many consecutive failures before actively removing a relay (10 min at 30s poll).
+/// How many consecutive failures before actively removing a relay (20 min at 60s poll).
 /// Uses remove_relay() which respects GOSSIP flag (downgrades rather than kills).
 const REMOVE_THRESHOLD: u32 = 20;
 
 /// Consecutive polls a relay may sit in `Connecting` before that state itself
-/// counts as a failure (2 min at the 30s poll). A normal handshake resolves
+/// counts as a failure (4 min at the 60s poll). A normal handshake resolves
 /// within a poll or two; only a half-open socket (TCP up, websocket stalled)
 /// stays `Connecting` this long.
 const CONNECTING_STRIKE_POLLS: u32 = 4;
@@ -183,7 +183,11 @@ pub async fn poll_relay_health(client: &Client) -> usize {
             };
 
         let last_connected_at = if is_connected {
-            Some(now_millis())
+            if !prev.connected || prev.last_connected_at.is_none() {
+                Some(now_millis())
+            } else {
+                prev.last_connected_at
+            }
         } else {
             prev.last_connected_at
         };
@@ -200,17 +204,19 @@ pub async fn poll_relay_health(client: &Client) -> usize {
         );
     }
 
-    *RELAY_HEALTH.write() = new_state;
+    if *RELAY_HEALTH.peek() != new_state {
+        *RELAY_HEALTH.write() = new_state;
+    }
     connected
 }
 
 /// Two-tier relay quarantine:
 ///
-/// Tier 1 (QUARANTINE_THRESHOLD = 5 failures / 2.5 min):
+/// Tier 1 (QUARANTINE_THRESHOLD = 5 failures / 5 min at 60s poll):
 ///   Soft quarantine — log only. The SDK's built-in adaptive retry
 ///   (10s -> 60s with jitter) continues retrying automatically.
 ///
-/// Tier 2 (REMOVE_THRESHOLD = 20 failures / 10 min):
+/// Tier 2 (REMOVE_THRESHOLD = 20 failures / 20 min at 60s poll):
 ///   Active removal via `client.remove_relay(url)`. In `nostr-sdk 0.45.7`,
 ///   `remove_relay` returns `Ok(())` both when removing a relay and when
 ///   downgrading a GOSSIP relay (removing its READ/WRITE flags).
@@ -308,7 +314,8 @@ pub async fn quarantine_dead_relays(client: &Client) -> Vec<String> {
         }
     }
 
-    {
+    let total = to_soft_quarantine.len() + actually_removed.len();
+    if total > 0 {
         let mut state = RELAY_HEALTH.write();
         for url in &to_soft_quarantine {
             if let Some(entry) = state.relays.get_mut(url) {
@@ -320,10 +327,6 @@ pub async fn quarantine_dead_relays(client: &Client) -> Vec<String> {
                 entry.quarantine_count = 2;
             }
         }
-    }
-
-    let total = to_soft_quarantine.len() + actually_removed.len();
-    if total > 0 {
         log::info!(
             "Quarantined {} relays (soft: {}, removed: {})",
             total,
@@ -400,7 +403,7 @@ pub async fn ensure_min_relays_on_recovery(client: &Client) {
 ///
 /// Churn guard: each URL is pruned at most ONCE per session. If the SDK
 /// re-adds it, we WARN once more and leave it (one timeout error per
-/// session beats 30s remove/re-add churn). `pruned` is the caller's
+/// session beats 60s remove/re-add churn). `pruned` is the caller's
 /// session-lifetime set (both platform poll loops keep one next to `tick`).
 pub async fn prune_unconnectable_relays(client: &Client, pruned: &mut std::collections::HashSet<String>) {
     // `.all()` — NOT the default `relays()` policy (READ|WRITE only): the
@@ -441,7 +444,7 @@ pub async fn sync_ui_signals(client: &Client) {
         *super::signals::RELAY_CONNECTED.write() = false;
     }
 
-    let metadata = super::nip65::USER_RELAY_METADATA.read().clone();
+    let metadata = super::nip65::USER_RELAY_METADATA.peek().clone();
     let mut relay_infos = Vec::new();
 
     for (url, relay) in &all_relays {
@@ -482,9 +485,9 @@ pub async fn sync_ui_signals(client: &Client) {
         ));
     }
 
-    // Check `.all()` pool members (not just READ|WRITE) so GOSSIP, specialty,
-    // DM, and indexer relays do not have their holder cursors falsely pruned.
-    let all_relays = client.relays().all().await;
+    // Reuse the `.all()` pool snapshot captured above (not just READ|WRITE) so
+    // GOSSIP, specialty, DM, and indexer relays do not have their holder
+    // cursors falsely pruned, without querying the pool twice.
     let connected_urls: std::collections::HashSet<nostr::types::url::RelayUrl> = all_relays
         .iter()
         .filter(|(_, relay)| relay.status().is_connected())
@@ -493,12 +496,12 @@ pub async fn sync_ui_signals(client: &Client) {
     crate::stores::subscription_coordinator::prune_disconnected_cursors(&connected_urls);
 
     // Sort deterministically by URL before comparing so HashMap iteration order
-    // does not churn RELAY_POOL and trigger 30s re-renders across subscribers.
+    // does not churn RELAY_POOL and trigger 60s re-renders across subscribers.
     relay_infos.sort_compact_by(|a, b| a.url.cmp(&b.url));
 
     // Only write RELAY_POOL if the data actually changed, to avoid
-    // re-rendering every UI component subscribed to it every 30s.
-    let current = super::signals::RELAY_POOL.resolve().data().read().clone();
+    // re-rendering every UI component subscribed to it every 60s.
+    let current = super::signals::RELAY_POOL.resolve().data().peek().clone();
     if current != relay_infos {
         super::signals::RELAY_POOL
             .resolve()
@@ -542,7 +545,7 @@ pub fn start_health_poll(_client: Arc<Client>) {
     #[cfg(target_arch = "wasm32")]
     {
         // Single sequential loop — matches the native path below.
-        // Previously this spawned a nested `spawn_local` per 30s tick, which
+        // Previously this spawned a nested `spawn_local` per 60s tick, which
         // risked task accumulation and handle churn in the externref table
         // when the tab was idle (the very symptom this file is hardening against).
         crate::platform::spawn::spawn_local_catch_unwind("health_poll", async move {

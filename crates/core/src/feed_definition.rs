@@ -206,6 +206,15 @@ pub enum FeedSource {
         urls: Vec<String>,
     },
     Geohash { prefixes: Vec<String> },
+    Dvm {
+        pubkey: String,
+        #[serde(default)]
+        d_tag: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        relays: Vec<String>,
+    },
 }
 
 /// Ordering strategy for a custom feed.
@@ -310,6 +319,7 @@ impl FeedDefinition {
                     | FeedSource::Geohash { .. }
                     | FeedSource::Relay { .. }
                     | FeedSource::RelaySet { .. }
+                    | FeedSource::Dvm { .. }
             )
         });
         let has_author_scope = self.sources.iter().any(|s| {
@@ -322,7 +332,10 @@ impl FeedDefinition {
             || self.sources.iter().any(|s| {
                 matches!(
                     s,
-                    FeedSource::Global | FeedSource::Relay { .. } | FeedSource::RelaySet { .. }
+                    FeedSource::Global
+                        | FeedSource::Relay { .. }
+                        | FeedSource::RelaySet { .. }
+                        | FeedSource::Dvm { .. }
                 )
             })
     }
@@ -388,6 +401,23 @@ impl FeedDefinition {
                 }
                 FeedSource::Geohash { prefixes } => {
                     format!("Area: {}", prefixes.join(", "))
+                }
+                FeedSource::Dvm {
+                    pubkey,
+                    d_tag,
+                    name,
+                    ..
+                } => {
+                    if let Some(label) = name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        format!("DVM: {label}")
+                    } else if let Some(d) = d_tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        format!("DVM: {d}")
+                    } else {
+                        format!(
+                            "DVM: {}",
+                            nostrblue_protocol::format::truncate_mid(pubkey, 6, 4, "…")
+                        )
+                    }
                 }
             })
             .collect();
@@ -461,6 +491,20 @@ impl FeedDefinition {
 
     pub fn shows_reply_context(&self) -> bool {
         self.include_replies
+    }
+
+    pub fn has_dvm_source(&self) -> bool {
+        self.sources
+            .iter()
+            .any(|s| matches!(s, FeedSource::Dvm { .. }))
+    }
+
+    pub fn is_dvm_only(&self) -> bool {
+        !self.sources.is_empty()
+            && self
+                .sources
+                .iter()
+                .all(|s| matches!(s, FeedSource::Dvm { .. }))
     }
 }
 
@@ -536,5 +580,45 @@ mod tests {
         let parsed: FeedDefinition = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(parsed, def);
         assert_eq!(parsed.collected_hashtags(), vec!["rust", "nostr"]);
+    }
+
+    #[test]
+    fn feed_source_dvm_serde_roundtrip_and_minimal_defaults() {
+        let full = FeedSource::Dvm {
+            pubkey: "0d9ec486275b70f0c4faec277fc4c63b9f14cb1ca1ec029f7d76210e957e5257".to_string(),
+            d_tag: Some("trending".to_string()),
+            name: Some("Trending Global".to_string()),
+            relays: vec!["wss://relay.damus.io".to_string()],
+        };
+        let json = serde_json::to_string(&full).expect("serialize full dvm");
+        assert!(json.contains("\"type\":\"dvm\""));
+        let parsed: FeedSource = serde_json::from_str(&json).expect("deserialize full dvm");
+        assert_eq!(parsed, full);
+
+        // Minimal JSON omitting optional fields must deserialize cleanly.
+        let minimal_json = r#"{"type":"dvm","pubkey":"0d9ec486275b70f0c4faec277fc4c63b9f14cb1ca1ec029f7d76210e957e5257"}"#;
+        let minimal: FeedSource =
+            serde_json::from_str(minimal_json).expect("deserialize minimal dvm");
+        assert_eq!(
+            minimal,
+            FeedSource::Dvm {
+                pubkey: "0d9ec486275b70f0c4faec277fc4c63b9f14cb1ca1ec029f7d76210e957e5257"
+                    .to_string(),
+                d_tag: None,
+                name: None,
+                relays: Vec::new(),
+            }
+        );
+
+        let def = FeedDefinition {
+            id: "dvm-trending".to_string(),
+            name: "Trending DVM".to_string(),
+            sources: vec![full],
+            ..FeedDefinition::default()
+        };
+        assert!(def.has_dvm_source());
+        assert!(def.is_dvm_only());
+        assert!(def.is_open_broadcast());
+        assert_eq!(def.source_summary(), "DVM: Trending Global");
     }
 }

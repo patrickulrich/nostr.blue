@@ -11,13 +11,23 @@ use nostrblue_core::services::payments::asset::PaymentAsset;
 use nostrblue_core::services::payments::coordinator::{
     self, CoordinatorPayOutcome, PaymentTarget,
 };
+#[cfg(feature = "btc")]
+use nostrblue_protocol::nip99_commerce::format_market_price_compact;
 use nostrblue_protocol::nip99_commerce::format_sats_exact;
 use nostrblue_protocol::wallet_keys::rail_ids;
 
 use crate::components::icons::{AlertTriangleIcon, ArrowsExchangeIcon, CheckCircleIcon};
+#[cfg(feature = "btc")]
+use crate::components::icons::{BitcoinIcon, ShieldIcon, ZapIcon};
+#[cfg(feature = "btc")]
+use crate::components::CopyButton;
 use crate::components::wallet_shared::{
     format_btc_fiat_reactive, AmountAsset, PreSendReviewDetails, PreSendReviewModal,
     WalletAmountInput,
+};
+#[cfg(feature = "btc")]
+use crate::components::wallet_shared::{
+    active_fiat_currency_reactive, is_balance_hidden, truncate_middle,
 };
 use crate::stores::{clink_store, nwc_store};
 use crate::utils::bolt11::{validate_invoice, InvoiceExpectation};
@@ -116,7 +126,9 @@ pub fn BitcoinMovePanel() -> Element {
         if nwc_store::is_connected() {
             v.push(BtcSource::Nwc);
         }
-        if clink_store::has_active_debit() {
+        if *crate::stores::nostr_client::HAS_SIGNER.read()
+            && clink_store::active_debit_entry_tracked().is_some()
+        {
             v.push(BtcSource::ClinkDebit);
         }
         v
@@ -194,7 +206,19 @@ pub fn BitcoinMovePanel() -> Element {
     };
 
     rsx! {
-        div { class: "rounded-2xl border border-border bg-card p-5 space-y-5 shadow-xs",
+        div { class: "space-y-5",
+            {
+                #[cfg(feature = "btc")]
+                {
+                    rsx! { NipBcToFundingSweepCard {} }
+                }
+                #[cfg(not(feature = "btc"))]
+                {
+                    rsx! {}
+                }
+            }
+
+            div { class: "rounded-2xl border border-border bg-card p-5 space-y-5 shadow-xs",
             div { class: "flex items-start gap-3",
                 div { class: "w-9 h-9 rounded-full bg-orange-500/12 text-orange-600 dark:text-orange-400 flex items-center justify-center shrink-0",
                     ArrowsExchangeIcon { class: "w-4 h-4".to_string() }
@@ -431,6 +455,9 @@ pub fn BitcoinMovePanel() -> Element {
                     }
                 },
                 on_confirm: move |_| {
+                    if *executing.peek() {
+                        return;
+                    }
                     let Some(mv) = prepared.peek().clone() else {
                         return;
                     };
@@ -536,6 +563,327 @@ pub fn BitcoinMovePanel() -> Element {
                             CoordinatorPayOutcome::Failed { reason, .. } => {
                                 error_msg.set(Some(reason));
                                 review_open.set(false);
+                            }
+                        }
+                        executing.set(false);
+                    });
+                },
+            }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "btc")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SweepFeeTier {
+    Slow,
+    #[default]
+    Normal,
+    Fast,
+}
+
+/// 1-click L1 sweep card transferring incoming NIP-BC Taproot (`bc1p…`) on-chain zaps
+/// into a fresh Funding Key BIP-84 Native SegWit (`bc1q…`) receive address.
+#[cfg(feature = "btc")]
+#[component]
+fn NipBcToFundingSweepCard() -> Element {
+    use crate::stores::btc::{
+        self, BtcOnChainStoreStateStoreExt, WireSendPlanPreview, BTC_ONCHAIN_WALLET,
+        CAP_EXTERNAL_NIP55, CAP_LOCAL_KEY,
+    };
+
+    let hide_balances = is_balance_hidden();
+    let display_currency = active_fiat_currency_reactive();
+    let terms_accepted = btc::terms_accepted_reactive();
+    let st = BTC_ONCHAIN_WALLET.resolve();
+    let initialized = *st.initialized().read();
+    let funding_ready = *st.funding_key_ready().read();
+    let nipbc_total = st
+        .nipbc_confirmed_sats()
+        .read()
+        .saturating_add(*st.nipbc_unconfirmed_sats().read());
+    let funding_addr = st.funding_receive_address().read().clone();
+    let nipbc_cap = st.nipbc_signer_capability().read().clone();
+    let fee_tiers = *st.fee_tiers().read();
+
+    let is_watch_only = nipbc_cap != CAP_LOCAL_KEY && nipbc_cap != CAP_EXTERNAL_NIP55;
+
+    let mut selected_tier = use_signal(|| SweepFeeTier::Normal);
+    let mut building = use_signal(|| false);
+    let mut executing = use_signal(|| false);
+    let mut sweep_preview = use_signal(|| Option::<WireSendPlanPreview>::None);
+    let mut review_open = use_signal(|| false);
+    let mut review_details = use_signal(|| Option::<PreSendReviewDetails>::None);
+    let mut watch_only_psbt = use_signal(|| Option::<String>::None);
+    let mut err_msg = use_signal(|| Option::<String>::None);
+    let mut ok_msg = use_signal(|| Option::<String>::None);
+
+    let chosen_rate = match *selected_tier.read() {
+        SweepFeeTier::Slow => fee_tiers.slow_sat_vb,
+        SweepFeeTier::Normal => fee_tiers.normal_sat_vb,
+        SweepFeeTier::Fast => fee_tiers.fast_sat_vb,
+    };
+
+    rsx! {
+        div { class: "rounded-2xl border border-border bg-card p-5 space-y-4 shadow-xs",
+            div { class: "flex flex-wrap items-start justify-between gap-3",
+                div { class: "flex items-start gap-3 min-w-0",
+                    div { class: "w-9 h-9 rounded-full bg-orange-500/12 text-orange-600 dark:text-orange-400 flex items-center justify-center shrink-0",
+                        BitcoinIcon { class: "w-4 h-4".to_string() }
+                    }
+                    div { class: "space-y-1 min-w-0",
+                        div { class: "flex flex-wrap items-center gap-2",
+                            h3 { class: "text-base font-bold text-foreground",
+                                "NIP-BC Taproot → Funding Key SegWit"
+                            }
+                            span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-orange-500/12 text-orange-700 dark:text-orange-300 text-[10px] font-semibold",
+                                ZapIcon { class: "w-3 h-3".to_string() }
+                                "On-Chain L1 Sweep"
+                            }
+                        }
+                        p { class: "text-xs text-muted-foreground leading-relaxed",
+                            "Consolidate incoming NIP-BC Taproot (bc1p…) zaps into a fresh Funding Key Native SegWit (bc1q…) address with 1-click preview and FEE_ABOVE_PREVIEW protection."
+                        }
+                    }
+                }
+                div { class: "text-end shrink-0",
+                    div { class: "text-[11px] text-muted-foreground", "NIP-BC Balance" }
+                    div { class: "font-mono text-sm font-bold tabular-nums text-foreground",
+                        if hide_balances {
+                            "••••"
+                        } else {
+                            "{format_sats_exact(nipbc_total)}"
+                        }
+                    }
+                }
+            }
+
+            if !terms_accepted {
+                div { class: "rounded-xl border border-dashed border-border bg-muted/30 p-4 text-xs text-muted-foreground",
+                    "Activate On-Chain Bitcoin in the On-Chain tab first to scan your NIP-BC Taproot address and sweep incoming zaps to Funding Key SegWit."
+                }
+            } else if !initialized {
+                div { class: "rounded-xl border border-dashed border-border bg-muted/30 p-4 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground",
+                    span { "Sync your On-Chain Bitcoin wallet to check for sweepable NIP-BC UTXOs." }
+                    button {
+                        r#type: "button",
+                        class: "px-3 py-1.5 rounded-lg border border-border bg-background hover:bg-accent text-foreground font-semibold cursor-pointer",
+                        onclick: move |_| {
+                            err_msg.set(None);
+                            spawn(async move {
+                                if let Err(e) = btc::sync_wallet().await {
+                                    err_msg.set(Some(e));
+                                }
+                            });
+                        },
+                        "Sync Now"
+                    }
+                }
+            } else if !funding_ready {
+                div { class: "rounded-xl border border-amber-500/35 bg-amber-500/10 p-3.5 text-xs text-amber-800 dark:text-amber-200",
+                    "Set up your 24-word Funding Key first so there is a BIP-84 Native SegWit (bc1q…) destination address to sweep into."
+                }
+            } else if nipbc_total == 0 {
+                div { class: "rounded-xl border border-dashed border-border bg-muted/30 p-4 text-xs text-muted-foreground",
+                    "No spendable sats waiting in NIP-BC Taproot right now. Incoming on-chain NIP-BC zaps (kind:8333) will appear here ready for 1-click sweep."
+                }
+            } else {
+                div { class: "space-y-3",
+                    if let Some(ref dest_addr) = funding_addr {
+                        div { class: "rounded-xl border border-border bg-muted/30 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs",
+                            span { class: "text-muted-foreground", "Destination (Fresh SegWit)" }
+                            span { class: "font-mono text-foreground",
+                                "{truncate_middle(dest_addr, 16, 10)}"
+                            }
+                        }
+                    }
+
+                    div { class: "flex flex-wrap items-center gap-2 text-xs",
+                        span { class: "text-muted-foreground", "Fee tier:" }
+                        for (tier, lbl, rate) in [
+                            (SweepFeeTier::Slow, "Slow", fee_tiers.slow_sat_vb),
+                            (SweepFeeTier::Normal, "Normal", fee_tiers.normal_sat_vb),
+                            (SweepFeeTier::Fast, "Fast", fee_tiers.fast_sat_vb),
+                        ] {
+                            {
+                                let active = *selected_tier.read() == tier;
+                                rsx! {
+                                    button {
+                                        key: "sweep-tier-{lbl}",
+                                        r#type: "button",
+                                        class: if active {
+                                            "px-2.5 py-1 rounded-full bg-orange-500/15 text-orange-700 dark:text-orange-300 border border-orange-500/35 font-semibold cursor-pointer"
+                                        } else {
+                                            "px-2.5 py-1 rounded-full border border-border bg-background hover:bg-accent text-muted-foreground hover:text-foreground cursor-pointer"
+                                        },
+                                        onclick: move |_| selected_tier.set(tier),
+                                        "{lbl} ({rate:.1} sat/vB)"
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    div { class: "flex flex-wrap items-center justify-between gap-2",
+                        div { class: "inline-flex items-center gap-1.5 text-[11px] text-muted-foreground",
+                            ShieldIcon { class: "w-3.5 h-3.5 text-emerald-500".to_string() }
+                            if nipbc_cap == CAP_LOCAL_KEY {
+                                "Signs locally with Nostr key (BIP-341 Schnorr)"
+                            } else if nipbc_cap == CAP_EXTERNAL_NIP55 {
+                                "Signs via external NIP-55 Android signer"
+                            } else {
+                                "Watch-only signer: exports unsigned BIP-174 PSBT"
+                            }
+                        }
+
+                        button {
+                            r#type: "button",
+                            disabled: *building.read() || *executing.read(),
+                            class: "px-4 py-2 rounded-xl bg-orange-500 hover:bg-orange-600 text-white text-xs font-semibold transition cursor-pointer disabled:opacity-50",
+                            onclick: move |_| {
+                                building.set(true);
+                                err_msg.set(None);
+                                ok_msg.set(None);
+                                watch_only_psbt.set(None);
+                                let currency = display_currency.clone();
+                                spawn(async move {
+                                    match btc::preview_sweep_nipbc_to_funding(chosen_rate).await {
+                                        Ok(prev) => {
+                                            if is_watch_only {
+                                                watch_only_psbt
+                                                    .set(Some(prev.unsigned_psbt_base64.clone()));
+                                            } else {
+                                                let dest_display = prev
+                                                    .resolved_outputs
+                                                    .first()
+                                                    .map(|o| truncate_middle(&o.resolved_address, 16, 10))
+                                                    .unwrap_or_else(|| "Funding Key SegWit (bc1q…)".to_string());
+                                                let fiat_display = crate::services::payments::btc_price::sats_to_fiat(
+                                                    prev.recipient_total_sats,
+                                                    &currency,
+                                                )
+                                                .map(|v| format_market_price_compact(v, &currency));
+                                                let warnings = vec![format!(
+                                                    "Protected by FEE_ABOVE_PREVIEW: signing aborts if fee exceeds {} ({} vB @ {:.2} sat/vB).",
+                                                    format_sats_exact(prev.fee_sats),
+                                                    prev.vbytes,
+                                                    prev.effective_fee_rate,
+                                                )];
+                                                review_details.set(Some(PreSendReviewDetails {
+                                                    title: "Confirm NIP-BC → Funding Key Sweep".to_string(),
+                                                    recipient_label: dest_display,
+                                                    recipient_pubkey: None,
+                                                    rail_label: "NIP-BC Taproot → Funding Key SegWit".to_string(),
+                                                    amount_display: format_sats_exact(prev.recipient_total_sats),
+                                                    fiat_display,
+                                                    fee_display: Some(format!(
+                                                        "{} ({} vB @ {:.1} sat/vB)",
+                                                        format_sats_exact(prev.fee_sats),
+                                                        prev.vbytes,
+                                                        prev.effective_fee_rate
+                                                    )),
+                                                    total_display: format_sats_exact(prev.total_input_sats),
+                                                    memo: Some(format!(
+                                                        "Sweeps {} UTXO(s) with BIP-125 RBF enabled",
+                                                        prev.selected_inputs.len()
+                                                    )),
+                                                    warnings,
+                                                    confirm_label: format!(
+                                                        "Sweep {}",
+                                                        format_sats_exact(prev.recipient_total_sats)
+                                                    ),
+                                                }));
+                                                sweep_preview.set(Some(prev));
+                                                review_open.set(true);
+                                            }
+                                        }
+                                        Err(e) => err_msg.set(Some(e)),
+                                    }
+                                    building.set(false);
+                                });
+                            },
+                            if *building.read() {
+                                "Preparing Sweep…"
+                            } else if is_watch_only {
+                                "Build Unsigned Sweep PSBT"
+                            } else {
+                                "Sweep NIP-BC → SegWit"
+                            }
+                        }
+                    }
+
+                    if let Some(ref psbt_b64) = *watch_only_psbt.read() {
+                        div { class: "rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 space-y-2 text-xs",
+                            div { class: "flex items-center justify-between gap-2",
+                                span { class: "font-semibold text-amber-800 dark:text-amber-200",
+                                    "Unsigned Sweep PSBT Ready (Watch-Only)"
+                                }
+                                CopyButton {
+                                    value: psbt_b64.clone(),
+                                    label: Some("Copy PSBT".to_string()),
+                                }
+                            }
+                            p { class: "text-[11px] text-amber-800 dark:text-amber-200",
+                                "Sign this PSBT externally, then paste the signed PSBT in the On-Chain → Send tab to broadcast."
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(ref err) = *err_msg.read() {
+                div { class: "rounded-xl border border-destructive/35 bg-destructive/10 p-3 text-xs text-destructive",
+                    "{err}"
+                }
+            }
+            if let Some(ref ok) = *ok_msg.read() {
+                div { class: "rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-2",
+                    CheckCircleIcon { class: "w-4 h-4 shrink-0".to_string() }
+                    span { class: "break-all", "{ok}" }
+                }
+            }
+
+            PreSendReviewModal {
+                open: review_open,
+                details: review_details.read().clone(),
+                submitting: *executing.read(),
+                on_close: move |_| {
+                    if !*executing.peek() {
+                        review_open.set(false);
+                    }
+                },
+                on_confirm: move |_| {
+                    if *executing.peek() {
+                        return;
+                    }
+                    let Some(prev) = sweep_preview.peek().clone() else {
+                        return;
+                    };
+                    executing.set(true);
+                    err_msg.set(None);
+                    ok_msg.set(None);
+                    spawn(async move {
+                        match btc::execute_sweep_nipbc_to_funding(prev).await {
+                            Ok(res) => {
+                                review_open.set(false);
+                                sweep_preview.set(None);
+                                ok_msg.set(Some(if res.ambiguous {
+                                    format!(
+                                        "Sweep broadcast ambiguous for {}. Spend locks remain held until reconciled.",
+                                        res.txid
+                                    )
+                                } else {
+                                    format!(
+                                        "Swept {} to Funding Key SegWit! TxID: {}",
+                                        format_sats_exact(res.recipient_total_sats),
+                                        res.txid
+                                    )
+                                }));
+                            }
+                            Err(e) => {
+                                review_open.set(false);
+                                err_msg.set(Some(e));
                             }
                         }
                         executing.set(false);

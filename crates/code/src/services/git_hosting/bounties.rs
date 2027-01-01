@@ -60,16 +60,19 @@ async fn fetch_fresh_bounties_for_issue(
     Ok(folded)
 }
 
-/// Publish a new bounty on an issue.
-pub async fn publish_bounty(
+/// Build a root Kind 9806 bounty event emitting both standard tags (`amount`, `status`)
+/// and an interoperable JSON `content` payload.
+pub(crate) fn build_bounty_event_builder(
     issue_event_id: EventId,
     amount_sats: u64,
     repository: Option<&Coordinate>,
-) -> Result<EventId, String> {
-    if amount_sats == 0 {
-        return Err("Bounty amount must be greater than 0".into());
-    }
-    let mut builder = EventBuilder::new(Kind::Custom(Bounty::KIND), "")
+) -> EventBuilder {
+    let content = serde_json::json!({
+        "amount": amount_sats,
+        "status": "pending",
+    })
+    .to_string();
+    let mut builder = EventBuilder::new(Kind::Custom(Bounty::KIND), content)
         .tag(Tag::custom(
             "e",
             [issue_event_id.to_hex(), String::new(), "issue".to_string()],
@@ -80,14 +83,72 @@ pub async fn publish_bounty(
             "alt",
             [format!("Issue bounty: {amount_sats} sats")],
         ));
-    let relays = if let Some(coord) = repository {
+    if let Some(coord) = repository {
         builder = builder.tag(Tag::coordinate(coord.clone(), None));
-        repo_relays_for_coordinate(coord)
-    } else {
-        Vec::new()
-    };
+    }
+    builder
+}
+
+/// Publish a new bounty on an issue.
+pub async fn publish_bounty(
+    issue_event_id: EventId,
+    amount_sats: u64,
+    repository: Option<&Coordinate>,
+) -> Result<EventId, String> {
+    if amount_sats == 0 {
+        return Err("Bounty amount must be greater than 0".into());
+    }
+    let builder = build_bounty_event_builder(issue_event_id, amount_sats, repository);
+    let relays = repository
+        .map(repo_relays_for_coordinate)
+        .unwrap_or_default();
     let event = publish_code_event(builder, &relays, QueueEventType::GitHosting).await?;
     Ok(event.id)
+}
+
+pub(crate) fn build_bounty_status_event_builder(
+    root_bounty_id: EventId,
+    issue_event_id: EventId,
+    new_status: &str,
+    amount_sats: u64,
+    claimer: Option<PublicKey>,
+    repository: Option<&Coordinate>,
+    min_created_at: Option<u64>,
+) -> EventBuilder {
+    let content = serde_json::json!({
+        "amount": amount_sats,
+        "status": new_status,
+    })
+    .to_string();
+    let mut builder = EventBuilder::new(Kind::Custom(Bounty::KIND), content)
+        .tag(Tag::custom(
+            "e",
+            [issue_event_id.to_hex(), String::new(), "issue".to_string()],
+        ))
+        .tag(Tag::custom(
+            "e",
+            [root_bounty_id.to_hex(), String::new(), "root".to_string()],
+        ))
+        .tag(Tag::custom("amount", [amount_sats.to_string()]))
+        .tag(Tag::custom("status", [new_status]))
+        .tag(Tag::custom(
+            "alt",
+            [format!("Bounty status updated to {new_status}")],
+        ));
+    if let Some(min_ts) = min_created_at {
+        let ts = crate::platform::timestamp::now_secs().max(min_ts);
+        builder = builder.custom_created_at(Timestamp::from(ts));
+    }
+    if let Some(pk) = claimer {
+        builder = builder.tag(Tag::custom(
+            "p",
+            [pk.to_hex(), String::new(), "claimed_by".to_string()],
+        ));
+    }
+    if let Some(coord) = repository {
+        builder = builder.tag(Tag::coordinate(coord.clone(), None));
+    }
+    builder
 }
 
 async fn update_bounty_status_event(
@@ -111,34 +172,18 @@ async fn update_bounty_status_event(
         return Err("Bounty amount must be greater than 0".into());
     }
 
-    let mut builder = EventBuilder::new(Kind::Custom(Bounty::KIND), "")
-        .tag(Tag::custom(
-            "e",
-            [issue_event_id.to_hex(), String::new(), "issue".to_string()],
-        ))
-        .tag(Tag::custom(
-            "e",
-            [root_bounty_id.to_hex(), String::new(), "root".to_string()],
-        ))
-        .tag(Tag::custom("amount", [amount_sats.to_string()]))
-        .tag(Tag::custom("status", [new_status]))
-        .tag(Tag::custom(
-            "alt",
-            [format!("Bounty status updated to {new_status}")],
-        ));
-    if let Some(min_ts) = min_created_at {
-        let ts = crate::platform::timestamp::now_secs().max(min_ts);
-        builder = builder.custom_created_at(Timestamp::from(ts));
-    }
-    if let Some(pk) = claimer {
-        builder = builder.tag(Tag::public_key(pk));
-    }
-    let relays = if let Some(coord) = repository {
-        builder = builder.tag(Tag::coordinate(coord.clone(), None));
-        repo_relays_for_coordinate(coord)
-    } else {
-        Vec::new()
-    };
+    let builder = build_bounty_status_event_builder(
+        root_bounty_id,
+        issue_event_id,
+        new_status,
+        amount_sats,
+        claimer,
+        repository,
+        min_created_at,
+    );
+    let relays = repository
+        .map(repo_relays_for_coordinate)
+        .unwrap_or_default();
     publish_code_event(builder, &relays, QueueEventType::GitHosting).await
 }
 
@@ -540,4 +585,52 @@ pub async fn reopen_ambiguous_bounty_to_claimed(
     )
     .await
     .map(|ev| ev.id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::event::FinalizeEvent;
+
+    #[test]
+    fn test_build_bounty_event_emits_json_content_alongside_amount_tag() {
+        let creator = Keys::generate();
+        let claimer = Keys::generate();
+        let repo =
+            Coordinate::new(Kind::GitRepoAnnouncement, creator.public_key()).identifier("demo");
+        let issue = EventBuilder::new(Kind::GitIssue, "issue")
+            .finalize(&creator)
+            .unwrap();
+
+        let root_ev = build_bounty_event_builder(issue.id, 25_000, Some(&repo))
+            .finalize(&creator)
+            .unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&root_ev.content).expect("root bounty content must be valid JSON");
+        assert_eq!(json["amount"].as_u64(), Some(25_000));
+        assert_eq!(json["status"].as_str(), Some("pending"));
+        let parsed = Bounty::from_event(&root_ev).expect("root bounty parses back");
+        assert_eq!(parsed.amount_sats, 25_000);
+        assert_eq!(parsed.status, BountyStatus::Pending);
+        assert_eq!(parsed.repository_coord, Some(repo.to_string()));
+
+        let status_ev = build_bounty_status_event_builder(
+            root_ev.id,
+            issue.id,
+            "claimed",
+            25_000,
+            Some(claimer.public_key()),
+            Some(&repo),
+            None,
+        )
+        .finalize(&claimer)
+        .unwrap();
+        let status_json: serde_json::Value = serde_json::from_str(&status_ev.content)
+            .expect("status bounty content must be valid JSON");
+        assert_eq!(status_json["amount"].as_u64(), Some(25_000));
+        assert_eq!(status_json["status"].as_str(), Some("claimed"));
+        let parsed_status = Bounty::from_event(&status_ev).expect("status bounty parses back");
+        assert_eq!(parsed_status.status, BountyStatus::Claimed);
+        assert_eq!(parsed_status.claimer, Some(claimer.public_key().to_hex()));
+    }
 }

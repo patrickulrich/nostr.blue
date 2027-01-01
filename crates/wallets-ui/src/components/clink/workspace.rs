@@ -16,8 +16,25 @@ use crate::components::{ConfirmModal, CopyButton};
 use crate::stores::clink_store::{
     self, ClinkDebitEntry, ClinkDebitPayOutcome, ClinkDebitsStoreStoreExt, CLINK_DEBITS,
 };
-use crate::stores::{auth_store, profiles};
+use crate::stores::{auth_store, nostr_client, profiles};
 use crate::utils::bolt11::{validate_invoice, InvoiceExpectation};
+
+fn validate_manual_bolt11_invoice(raw: &str) -> Result<(String, u64), String> {
+    let cleaned = nostrblue_protocol::nips::spark_uri::strip_lightning_uri_prefix(raw)
+        .trim()
+        .to_string();
+    let parsed = validate_invoice(&cleaned, InvoiceExpectation::default())?;
+    let Some(msats) = parsed.amount_milli_satoshis() else {
+        return Err("Amountless invoices are not supported for safety.".to_string());
+    };
+    if msats == 0 || !msats.is_multiple_of(1000) {
+        return Err(
+            "Invoice must specify a positive whole-satoshi amount (0-msat and sub-satoshi invoices are not supported here)."
+                .to_string(),
+        );
+    }
+    Ok((cleaned, msats / 1000))
+}
 
 /// Cross-hub prefill intent routed into [`ClinkDebitWorkspace`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,6 +182,7 @@ pub fn ClinkDebitWorkspace(
                         for entry in entries {
                             {
                                 let is_active = active_entry.as_ref().is_some_and(|a| a.id == entry.id);
+                                let is_session = entry.parse_pointer().is_ok_and(|d| d.is_session());
                                 let id_for_select = entry.id.clone();
                                 let id_for_remove = entry.id.clone();
                                 let entry_for_budget = entry.clone();
@@ -184,6 +202,11 @@ pub fn ClinkDebitWorkspace(
                                                         "Active"
                                                     }
                                                 }
+                                                if is_session {
+                                                    span { class: "px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-semibold",
+                                                        "Single-use"
+                                                    }
+                                                }
                                             }
                                             div { class: "text-xs font-mono text-muted-foreground",
                                                 "Service: {truncate_middle(&entry.service_pubkey, 10, 8)} · {entry.relays.len()} relay(s)"
@@ -198,15 +221,17 @@ pub fn ClinkDebitWorkspace(
                                                     "Set Active"
                                                 }
                                             }
-                                            button {
-                                                r#type: "button",
-                                                class: "inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-border bg-background hover:bg-accent text-xs font-medium text-foreground cursor-pointer",
-                                                onclick: move |_| {
-                                                    budget_entry.set(Some(entry_for_budget.clone()));
-                                                    budget_modal_open.set(true);
-                                                },
-                                                ShieldIcon { class: "w-3.5 h-3.5 text-orange-500".to_string() }
-                                                "Request Budget"
+                                            if !is_session {
+                                                button {
+                                                    r#type: "button",
+                                                    class: "inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-border bg-background hover:bg-accent text-xs font-medium text-foreground cursor-pointer",
+                                                    onclick: move |_| {
+                                                        budget_entry.set(Some(entry_for_budget.clone()));
+                                                        budget_modal_open.set(true);
+                                                    },
+                                                    ShieldIcon { class: "w-3.5 h-3.5 text-orange-500".to_string() }
+                                                    "Request Budget"
+                                                }
                                             }
                                             button {
                                                 r#type: "button",
@@ -293,23 +318,16 @@ pub fn ClinkDebitWorkspace(
                             add_modal_open.set(true);
                             return;
                         }
-                        let cleaned = raw
-                            .strip_prefix("lightning:")
-                            .or_else(|| raw.strip_prefix("LIGHTNING:"))
-                            .unwrap_or(&raw)
-                            .trim()
-                            .to_string();
+                        if !*nostr_client::HAS_SIGNER.peek() {
+                            pay_error.set(Some("Sign in with a Nostr signer to pay BOLT11 invoices via CLINK Debit.".to_string()));
+                            return;
+                        }
                         let Some(active) = clink_store::active_debit_entry() else {
                             pay_error.set(Some("Connect a CLINK Debit wallet first to pay BOLT11 invoices directly.".to_string()));
                             return;
                         };
-                        match validate_invoice(&cleaned, InvoiceExpectation::default()) {
-                            Ok(parsed) => {
-                                let Some(msats) = parsed.amount_milli_satoshis() else {
-                                    pay_error.set(Some("Amountless invoices are not supported for safety.".to_string()));
-                                    return;
-                                };
-                                let sats = msats / 1000;
+                        match validate_manual_bolt11_invoice(&raw) {
+                            Ok((cleaned, sats)) => {
                                 pending_bolt11.set(Some((cleaned.clone(), sats)));
                                 review_details.set(Some(PreSendReviewDetails {
                                     title: "Confirm CLINK Debit Payment".to_string(),
@@ -365,9 +383,22 @@ pub fn ClinkDebitWorkspace(
                     }
                 },
                 on_confirm: move |_| {
+                    if *paying.peek() || ambiguous_warning.peek().is_some() {
+                        return;
+                    }
                     let Some((bolt11, sats)) = pending_bolt11.peek().clone() else {
                         return;
                     };
+                    if !*nostr_client::HAS_SIGNER.peek() {
+                        pay_error.set(Some("Sign in with a Nostr signer to use CLINK Debits.".to_string()));
+                        review_open.set(false);
+                        return;
+                    }
+                    if let Err(e) = validate_manual_bolt11_invoice(&bolt11) {
+                        pay_error.set(Some(e));
+                        review_open.set(false);
+                        return;
+                    }
                     let Some(active) = clink_store::active_debit_entry() else {
                         pay_error.set(Some("No active CLINK Debit wallet.".to_string()));
                         review_open.set(false);
@@ -423,5 +454,50 @@ pub fn ClinkDebitWorkspace(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bitcoin::hashes::{sha256, Hash};
+    use bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use lightning_invoice::{Currency, InvoiceBuilder};
+
+    fn signed_invoice(msats: Option<u64>, created_offset_secs: i64, expiry_secs: u64) -> String {
+        let secp = Secp256k1::new();
+        let sk = SecretKey::from_slice(&[0x55; 32]).unwrap();
+        let hash = sha256::Hash::hash(b"clink-workspace-test-invoice");
+        let now = crate::platform::timestamp::now_secs() as i64;
+        let ts = (now + created_offset_secs).max(1) as u64;
+        let mut builder = InvoiceBuilder::new(Currency::Bitcoin)
+            .description("CLINK workspace test".to_string())
+            .payment_hash(hash)
+            .payment_secret(lightning_invoice::PaymentSecret([0x66; 32]))
+            .duration_since_epoch(std::time::Duration::from_secs(ts))
+            .expiry_time(std::time::Duration::from_secs(expiry_secs));
+        if let Some(m) = msats {
+            builder = builder.amount_milli_satoshis(m);
+        }
+        builder
+            .min_final_cltv_expiry_delta(40)
+            .build_signed(|msg_hash| secp.sign_ecdsa_recoverable(msg_hash, &sk))
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn clink_manual_bolt11_validator_rejects_subsat_zero_and_expired() {
+        let ok_inv = signed_invoice(Some(100_000), 0, 3600);
+        let (cleaned, sats) =
+            validate_manual_bolt11_invoice(&format!("Lightning:{ok_inv}")).expect("valid");
+        assert_eq!(cleaned, ok_inv);
+        assert_eq!(sats, 100);
+
+        assert!(validate_manual_bolt11_invoice(&signed_invoice(Some(0), 0, 3600)).is_err());
+        assert!(validate_manual_bolt11_invoice(&signed_invoice(Some(500), 0, 3600)).is_err());
+        assert!(validate_manual_bolt11_invoice(&signed_invoice(Some(1_999), 0, 3600)).is_err());
+        assert!(validate_manual_bolt11_invoice(&signed_invoice(None, 0, 3600)).is_err());
+        assert!(validate_manual_bolt11_invoice(&signed_invoice(Some(5_000), -7200, 60)).is_err());
     }
 }

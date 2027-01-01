@@ -19,65 +19,210 @@ use std::time::Duration;
 
 const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Returns `true` if the relay URL points at a public host (rejecting loopback,
-/// RFC1918 private LAN, link-local, `.local` mDNS, and non-ws(s) schemes).
+/// Maximum number of `wss://<origin>` lookup relays derived from non-major-forge
+/// HTTPS `clone[]` URLs for a single repository announcement.
+const MAX_DERIVED_CLONE_RELAYS: usize = 4;
+
+/// Centralized / non-Nostr git forges whose HTTPS clone origins do not serve
+/// NIP-34 Nostr relays and must not be dialed as derived `wss://<origin>` relays.
+const NON_NOSTR_GIT_FORGE_HOSTS: &[&str] = &[
+    "github.com",
+    "gitlab.com",
+    "codeberg.org",
+    "bitbucket.org",
+    "gitea.com",
+    "sr.ht",
+    "sourceforge.net",
+    "launchpad.net",
+    "googlesource.com",
+    "dev.azure.com",
+    "visualstudio.com",
+    "radicle.xyz",
+    "savannah.gnu.org",
+    "savannah.nongnu.org",
+    "git.kernel.org",
+    "pagure.io",
+    "notabug.org",
+    "repo.or.cz",
+    "gitee.com",
+    "framagit.org",
+    "salsa.debian.org",
+    "invent.kde.org",
+    "gitlab.gnome.org",
+    "gitlab.freedesktop.org",
+];
+
+/// Returns `true` if the relay URL points at a public host using `wss://`
+/// (or proxied `.onion` when a native Tor/SOCKS5 proxy is configured), rejecting
+/// cleartext `ws://` on clearnet, embedded credentials, loopback, private LAN,
+/// IPv4-mapped IPv6, trailing-dot local FQDNs, `0.0.0.0/8`, and Tailscale hosts.
 pub fn is_public_relay_url(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if !(trimmed.starts_with("wss://") || trimmed.starts_with("ws://")) {
-        return false;
-    }
     let Ok(parsed) = url::Url::parse(trimmed) else {
         return false;
     };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
     let Some(host) = parsed.host_str() else {
         return false;
     };
-    !is_private_or_local_host(host)
+    let is_onion = crate::platform::http::is_onion_host(host);
+    match parsed.scheme() {
+        "wss" => {
+            if is_onion && !crate::stores::nostr_client::is_native_proxy_configured() {
+                return false;
+            }
+        }
+        "ws" => {
+            if !(is_onion && crate::stores::nostr_client::is_native_proxy_configured()) {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    !is_private_or_local_host(host) && nostrblue_protocol::validation::is_public_host(&parsed)
 }
 
-/// Returns `true` if `host` looks like localhost, loopback, link-local,
-/// RFC1918 private LAN, Tailscale CGNAT (`100.64.0.0/10`), or `.local`.
+/// Returns `true` if `host` is private, loopback, link-local, unspecified,
+/// reserved, IPv4-mapped private IPv6, `.local`/`.localhost`/`.internal`/`.ts.net`
+/// (with or without trailing FQDN dot), or unparseable.
+///
+/// Delegates canonical IP/hostname SSRF checks to `nostrblue_protocol::validation`
+/// so valid public domains starting with `fc*`/`fd*` (e.g. `fdroid.org`) are not
+/// false-positive blocked.
 pub fn is_private_or_local_host(host: &str) -> bool {
-    let h = host
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase();
-    if h.is_empty()
-        || h == "localhost"
-        || h.ends_with(".localhost")
-        || h.ends_with(".local")
-        || h.ends_with(".internal")
-        || h == "::1"
-        || h == "::"
-        || h.starts_with("fe80:")
-        || h.starts_with("fc")
-        || h.starts_with("fd")
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let unbracketed = if let Some(inner) = trimmed.strip_prefix('[') {
+        let Some(inner) = inner.strip_suffix(']') else {
+            return true;
+        };
+        inner
+    } else if trimmed.ends_with(']') {
+        return true;
+    } else {
+        trimmed
+    };
+    if unbracketed.is_empty() {
+        return true;
+    }
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        return !nostrblue_protocol::validation::is_public_ip(ip);
+    }
+    let probe_host = if unbracketed.contains(':') {
+        format!("[{unbracketed}]")
+    } else {
+        unbracketed.to_string()
+    };
+    let Ok(parsed) = url::Url::parse(&format!("https://{probe_host}/")) else {
+        return true;
+    };
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
     {
         return true;
     }
-    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
-        return match ip {
-            std::net::IpAddr::V4(v4) => {
-                let o = v4.octets();
-                v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
-                    || v4.is_documentation()
-                    // 100.64.0.0/10 (RFC 6598 CGNAT / Tailscale)
-                    || (o[0] == 100 && (o[1] & 0xC0) == 0x40)
-            }
-            std::net::IpAddr::V6(v6) => {
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_unique_local()
-                    || v6.is_unicast_link_local()
-            }
-        };
+    if let Some(url::Host::Domain(domain)) = parsed.host() {
+        let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+        if lower == "ts.net" || lower.ends_with(".ts.net") {
+            return true;
+        }
     }
-    false
+    !nostrblue_protocol::validation::is_public_host(&parsed)
+}
+
+fn is_non_nostr_git_forge_host(host: &str) -> bool {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    NON_NOSTR_GIT_FORGE_HOSTS
+        .iter()
+        .any(|forge| lower == *forge || lower.ends_with(&format!(".{forge}")))
+}
+
+/// Derive bounded `wss://<origin>` lookup relays from non-major-forge HTTPS
+/// `clone[]` URLs (never `web[]` links, never private/LAN/Tailscale hosts, and
+/// never unproxied `.onion` endpoints).
+pub fn derive_lookup_relays_from_clone_urls(clone_urls: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw in clone_urls {
+        if out.len() >= MAX_DERIVED_CLONE_RELAYS {
+            break;
+        }
+        let trimmed = raw.trim();
+        let Ok(parsed) = url::Url::parse(trimmed) else {
+            continue;
+        };
+        if parsed.scheme() != "https"
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            continue;
+        }
+        let Some(host) = parsed.host_str() else {
+            continue;
+        };
+        if is_private_or_local_host(host)
+            || !nostrblue_protocol::validation::is_public_host(&parsed)
+            || is_non_nostr_git_forge_host(host)
+        {
+            continue;
+        }
+        if crate::platform::http::is_onion_host(host)
+            && !crate::stores::nostr_client::is_native_proxy_configured()
+        {
+            continue;
+        }
+        let authority = match parsed.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        };
+        let candidate = format!("wss://{authority}");
+        if !is_public_relay_url(&candidate) {
+            continue;
+        }
+        if let Ok(relay_url) = RelayUrl::parse(&candidate) {
+            let normalized = relay_url.to_string();
+            let key = normalized.trim_end_matches('/').to_ascii_lowercase();
+            if seen.insert(key) {
+                out.push(normalized);
+            }
+        }
+    }
+    out
+}
+
+/// Merge explicit repository `relays[]` with `wss://<origin>` lookup relays
+/// derived from non-major-forge HTTPS `clone[]` URLs, deduplicated in order.
+pub fn lookup_relays_from_repo_remotes(
+    relays: &[String],
+    clone_urls: &[String],
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(relays.len() + MAX_DERIVED_CLONE_RELAYS);
+    let mut seen: HashSet<String> = HashSet::new();
+    for r in relays {
+        let trimmed = r.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.trim_end_matches('/').to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+        }
+    }
+    for derived in derive_lookup_relays_from_clone_urls(clone_urls) {
+        let key = derived.trim_end_matches('/').to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(derived);
+        }
+    }
+    out
 }
 
 /// Normalize a user-supplied relay string to `wss://...` (or `ws://...`).
@@ -303,7 +448,7 @@ pub async fn publish_code_event(
     queue_type: QueueEventType,
 ) -> Result<Event, String> {
     let _client = get_client().ok_or_else(|| "Client not initialized".to_string())?;
-    if !*HAS_SIGNER.read() {
+    if !*HAS_SIGNER.peek() {
         return Err("No signer attached. Cannot publish events.".to_string());
     }
 
@@ -349,20 +494,24 @@ pub async fn publish_code_event(
 }
 
 /// Resolve cached repository relay hints for a given coordinate string
-/// (`"30617:<hex>:<d>"`) or bech32 `naddr`.
+/// (`"30617:<hex>:<d>"`) or bech32 `naddr`, including `wss://<origin>` lookup
+/// relays derived from non-major-forge HTTPS `clone[]` URLs.
 pub fn repo_relays_for_naddr(naddr: &str) -> Vec<String> {
     let mut relays = Vec::new();
+    let mut clone_urls = Vec::new();
     if let Ok(parsed) = crate::utils::nips::nip19::parse_naddr(naddr) {
         relays.extend(parsed.relay_hints);
         let coord_key = format!("{}:{}:{}", parsed.kind, parsed.pubkey, parsed.identifier);
         if let Some(repo) = crate::stores::code_store::get_cached_repo(&coord_key) {
             relays.extend(repo.relays);
+            clone_urls = repo.clone;
         }
     }
-    relays
+    lookup_relays_from_repo_remotes(&relays, &clone_urls)
 }
 
-/// Resolve cached repository relay hints from a `Coordinate`.
+/// Resolve cached repository relay hints from a `Coordinate`, including
+/// `wss://<origin>` lookup relays derived from non-major-forge HTTPS `clone[]` URLs.
 pub fn repo_relays_for_coordinate(coord: &Coordinate) -> Vec<String> {
     let key = format!(
         "{}:{}:{}",
@@ -371,6 +520,127 @@ pub fn repo_relays_for_coordinate(coord: &Coordinate) -> Vec<String> {
         coord.identifier
     );
     crate::stores::code_store::get_cached_repo(&key)
-        .map(|r| r.relays)
+        .map(|r| lookup_relays_from_repo_remotes(&r.relays, &r.clone))
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_private_or_local_host_delegates_to_protocol_validation() {
+        for blocked in [
+            "",
+            "localhost",
+            "localhost.",
+            "printer.local",
+            "printer.local.",
+            "meta.internal",
+            "meta.internal.",
+            "0.0.0.0",
+            "0.1.2.3",
+            "127.0.0.1",
+            "127.1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "224.0.0.1",
+            "::1",
+            "[::1]",
+            "[::ffff:127.0.0.1]",
+            "[::ffff:169.254.169.254]",
+            "[::ffff:10.0.0.1]",
+            "::ffff:127.0.0.1",
+            "[fc00::1]",
+            "[fd12:3456:789a::1]",
+            "node.tail51469b.ts.net",
+            "node.tail51469b.ts.net.",
+        ] {
+            assert!(
+                is_private_or_local_host(blocked),
+                "{blocked} must be treated as private/local"
+            );
+        }
+
+        // Public domains starting with `fc`/`fd` must NOT be false-positive blocked.
+        for allowed in [
+            "fdroid.org",
+            "fc-git.example.com",
+            "relay.ngit.dev",
+            "93.184.216.34",
+            "[2606:4700::6810:84e5]",
+        ] {
+            assert!(
+                !is_private_or_local_host(allowed),
+                "{allowed} must be treated as public"
+            );
+        }
+    }
+
+    #[test]
+    fn test_is_public_relay_url_blocks_ssrf_and_clearnet_ws() {
+        assert!(is_public_relay_url("wss://fdroid.org"));
+        assert!(is_public_relay_url("wss://fc-git.example.com/relay"));
+        assert!(is_public_relay_url("wss://relay.ngit.dev"));
+
+        for rejected in [
+            "ws://public.example.com",
+            "ws://relay.ngit.dev",
+            "https://relay.ngit.dev",
+            "wss://user:pass@relay.ngit.dev",
+            "wss://[::ffff:127.0.0.1]",
+            "wss://[::ffff:169.254.169.254]",
+            "wss://localhost.",
+            "wss://printer.local.",
+            "wss://0.1.2.3",
+            "wss://node.tail51469b.ts.net",
+        ] {
+            assert!(
+                !is_public_relay_url(rejected),
+                "{rejected} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_derive_lookup_relays_from_clone_urls_filters_forges_and_private_hosts() {
+        let clones = vec![
+            "https://github.com/org/repo.git".to_string(),
+            "https://gitlab.com/org/repo.git".to_string(),
+            "https://codeberg.org/org/repo.git".to_string(),
+            "https://relay.ngit.dev/npub1abc/repo.git".to_string(),
+            "https://git.shakespeare.diy:8443/npub1abc/repo.git".to_string(),
+            "https://fdroid.org/git/repo.git".to_string(),
+            "http://insecure.example.com/repo.git".to_string(),
+            "git@relay.example.com:org/repo.git".to_string(),
+            "https://192.168.1.50/org/repo.git".to_string(),
+            "https://[::ffff:127.0.0.1]/org/repo.git".to_string(),
+            "https://node.tail51469b.ts.net/org/repo.git".to_string(),
+            "https://user:token@private.example.com/org/repo.git".to_string(),
+        ];
+
+        let derived = derive_lookup_relays_from_clone_urls(&clones);
+        assert_eq!(
+            derived,
+            vec![
+                "wss://relay.ngit.dev".to_string(),
+                "wss://git.shakespeare.diy:8443".to_string(),
+                "wss://fdroid.org".to_string(),
+            ]
+        );
+
+        let merged = lookup_relays_from_repo_remotes(
+            &["wss://relay.ngit.dev/".to_string()],
+            &clones,
+        );
+        assert_eq!(
+            merged,
+            vec![
+                "wss://relay.ngit.dev/".to_string(),
+                "wss://git.shakespeare.diy:8443".to_string(),
+                "wss://fdroid.org".to_string(),
+            ]
+        );
+    }
 }

@@ -108,7 +108,7 @@ pub fn FaithBibleSearch() -> Element {
                                 onclick: move |_| {
                                     let id = dl_trans.clone();
                                     spawn(async move {
-                                        let _ = bible_store::download_translation(&id).await;
+                                        let _ = bible_store::download_translation_for_search(&id).await;
                                     });
                                 },
                                 if downloading.as_deref() == Some(current_translation.as_str()) {

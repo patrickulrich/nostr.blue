@@ -13,6 +13,7 @@ use crate::components::scripture::{
     ScriptureHighlightDraft, ScriptureHighlightModal, VerseCardModal,
 };
 use crate::components::HighlightCard;
+use crate::hooks::use_stale_guard;
 use crate::route_paths;
 use crate::stores::faith_store::{self, PrivateHighlight};
 use crate::stores::settings_store::FaithSettings;
@@ -123,23 +124,45 @@ pub fn FaithJournalPanel(faith: FaithSettings) -> Element {
     let mut verse_card = use_signal(|| None::<(String, String, Option<String>, String, bool)>);
     let toast = consume_toast();
 
-    let is_authenticated = auth_store::is_authenticated();
+    let auth_state = auth_store::AUTH_STATE.read();
+    let is_authenticated = auth_state.is_authenticated;
+    let active_pubkey = auth_state.pubkey.clone();
+    drop(auth_state);
+    let has_signer = *nostr_client::HAS_SIGNER.read();
     let is_syncing = *faith_store::PRIVATE_HIGHLIGHTS_SYNCING.read();
+    let hydrate_guard = use_stale_guard();
+    let mut last_account = use_signal(|| None::<Option<String>>);
 
-    // Hydrate private & public highlights on mount
-    use_effect(move || {
-        spawn(async move {
-            let _ = faith_store::load_private_highlights().await;
-            if auth_store::is_authenticated()
-                && let Ok(pubkey) = nostr_client::get_cached_pubkey()
-            {
-                let _ = futures::join!(
-                    bible_store::fetch_user_highlights(&pubkey),
-                    quran_store::fetch_user_highlights(&pubkey),
-                );
+    // Reactively hydrate private & public highlights on mount, account switch, logout, or signer attach
+    use_effect(use_reactive(
+        (&active_pubkey, &has_signer),
+        move |(pk_opt, _signer_ready)| {
+            let account_changed = last_account.peek().as_ref() != Some(&pk_opt);
+            if account_changed {
+                last_account.set(Some(pk_opt.clone()));
+                editing_private.set(None);
+                verse_card.set(None);
+                promoting_id.set(None);
+                saving_edit.set(false);
             }
-        });
-    });
+            let stamp = hydrate_guard.bump();
+            let session_gen = auth_store::session_generation();
+            spawn(async move {
+                let _ = faith_store::load_private_highlights().await;
+                if hydrate_guard.is_stale(stamp) || !auth_store::session_current(session_gen) {
+                    return;
+                }
+                if let Some(pk_hex) = pk_opt
+                    && let Ok(pubkey) = nostr_sdk::prelude::PublicKey::parse(&pk_hex)
+                {
+                    let _ = futures::join!(
+                        bible_store::fetch_user_highlights(&pubkey),
+                        quran_store::fetch_user_highlights(&pubkey),
+                    );
+                }
+            });
+        },
+    ));
 
     let show_bible = if !faith.enabled && !faith.has_bible() && !faith.has_quran() {
         true
@@ -433,8 +456,13 @@ pub fn FaithJournalPanel(faith: FaithSettings) -> Element {
                                                     onclick: move |_| {
                                                         let id = id_for_delete.clone();
                                                         let toast_c = toast;
+                                                        let session_gen = auth_store::session_generation();
                                                         spawn(async move {
-                                                            match faith_store::delete_private_highlight(&id).await {
+                                                            let res = faith_store::delete_private_highlight(&id).await;
+                                                            if !auth_store::session_current(session_gen) {
+                                                                return;
+                                                            }
+                                                            match res {
                                                                 Ok(()) => toast_c.info(
                                                                     "Private note deleted".to_string(),
                                                                     ToastOptions::new().duration(Duration::from_secs(2)),
@@ -460,9 +488,13 @@ pub fn FaithJournalPanel(faith: FaithSettings) -> Element {
                                                         let item = item_for_promote.clone();
                                                         let pid = item.id.clone();
                                                         let toast_c = toast;
+                                                        let session_gen = auth_store::session_generation();
                                                         promoting_id.set(Some(pid));
                                                         spawn(async move {
                                                             let res = faith_store::promote_private_to_public(&item, false).await;
+                                                            if !auth_store::session_current(session_gen) {
+                                                                return;
+                                                            }
                                                             promoting_id.set(None);
                                                             match res {
                                                                 Ok(_) => toast_c.success(
@@ -505,6 +537,7 @@ pub fn FaithJournalPanel(faith: FaithSettings) -> Element {
                     on_confirm: move |draft: ScriptureHighlightDraft| {
                         let id = item.id.clone();
                         let toast_c = toast;
+                        let session_gen = auth_store::session_generation();
                         saving_edit.set(true);
                         spawn(async move {
                             let res = faith_store::update_private_highlight(
@@ -514,6 +547,9 @@ pub fn FaithJournalPanel(faith: FaithSettings) -> Element {
                                 draft.tags,
                             )
                             .await;
+                            if !auth_store::session_current(session_gen) {
+                                return;
+                            }
                             saving_edit.set(false);
                             match res {
                                 Ok(()) => {

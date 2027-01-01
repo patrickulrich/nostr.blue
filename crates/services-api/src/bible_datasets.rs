@@ -491,6 +491,20 @@ pub struct InterlinearChapterResponse {
     pub chapter: InterlinearChapterData,
 }
 
+/// Normalize all Strong's numbers in a `bsb-interlinear` chapter response to
+/// canonical 4-digit zero-padded suffix-stripped IDs (e.g. `H430` / `H0430G` -> `H0430`),
+/// clearing invalid or malformed entries to `None`.
+pub fn normalize_interlinear_strongs(resp: &mut InterlinearChapterResponse) {
+    for verse in &mut resp.chapter.content {
+        for word in &mut verse.words {
+            word.strongs = word
+                .strongs
+                .as_deref()
+                .and_then(normalize_strongs_id);
+        }
+    }
+}
+
 pub async fn fetch_interlinear_chapter(
     book: &str,
     chapter: u32,
@@ -499,12 +513,14 @@ pub async fn fetch_interlinear_chapter(
         "{BIBLE_API_BASE}/d/bsb-interlinear/{}/{chapter}.json",
         urlencoding::encode(book),
     );
-    fetch_bible_json(
+    let mut data: InterlinearChapterResponse = fetch_bible_json(
         &url,
         "fetch interlinear chapter",
         MAX_CHAPTER_OR_DATASET_BYTES,
     )
-    .await
+    .await?;
+    normalize_interlinear_strongs(&mut data);
+    Ok(data)
 }
 
 // ── STEPBible Lexicon (`stepbible-lexicon`) ────────────────────────────────
@@ -543,7 +559,8 @@ pub struct LexiconEntryResponse {
 }
 
 /// Normalize a Strong's ID like `"G3056"`, `"g3056"`, `"H430"`, or `"H0430G"`
-/// into the zero-padded base identifier (`"G3056"`, `"H0430"`) used by STEPBible Lexicon.
+/// into the 4-digit zero-padded, suffix-stripped base identifier (`"G3056"`, `"H0430"`)
+/// expected by `stepbible-lexicon` and `bsb-interlinear`.
 pub fn normalize_strongs_id(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     let mut chars = trimmed.chars();
@@ -551,11 +568,19 @@ pub fn normalize_strongs_id(raw: &str) -> Option<String> {
     if prefix != 'H' && prefix != 'G' {
         return None;
     }
-    let digits: String = chars.take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
+    let rest = chars.as_str();
+    let digit_end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    let digits = &rest[..digit_end];
+    let suffix = &rest[digit_end..];
+    if digits.is_empty() || !suffix.chars().all(|c| c.is_ascii_alphabetic()) {
         return None;
     }
     let num: u32 = digits.parse().ok()?;
+    if num == 0 || num > 9999 {
+        return None;
+    }
     Some(format!("{prefix}{num:04}"))
 }
 
@@ -957,7 +982,53 @@ mod tests {
     fn strongs_normalization_pads_and_strips_suffixes() {
         assert_eq!(normalize_strongs_id("g3056").as_deref(), Some("G3056"));
         assert_eq!(normalize_strongs_id("H430").as_deref(), Some("H0430"));
+        assert_eq!(normalize_strongs_id("H0430G").as_deref(), Some("H0430"));
+        assert_eq!(normalize_strongs_id("h00430a").as_deref(), Some("H0430"));
         assert_eq!(normalize_strongs_id("H0001G").as_deref(), Some("H0001"));
+        assert_eq!(normalize_strongs_id("G0000"), None);
+        assert_eq!(normalize_strongs_id("H10000"), None);
+        assert_eq!(normalize_strongs_id("H0430/../etc"), None);
+        assert_eq!(normalize_strongs_id("H0430 123"), None);
         assert_eq!(normalize_strongs_id("invalid"), None);
+
+        let mut interlinear = InterlinearChapterResponse {
+            dataset: DatasetSummary::default(),
+            chapter: InterlinearChapterData {
+                number: 1,
+                content: vec![InterlinearVerse {
+                    verse: 1,
+                    words: vec![
+                        InterlinearWord {
+                            pos: 1,
+                            bsb_pos: 1,
+                            language: "hebrew".to_string(),
+                            text: "אֱלֹהִים".to_string(),
+                            transliteration: None,
+                            parsing: None,
+                            parsing_full: None,
+                            strongs: Some("H430G".to_string()),
+                            gloss: Some("God".to_string()),
+                        },
+                        InterlinearWord {
+                            pos: 2,
+                            bsb_pos: 2,
+                            language: "hebrew".to_string(),
+                            text: "x".to_string(),
+                            transliteration: None,
+                            parsing: None,
+                            parsing_full: None,
+                            strongs: Some("H430/../bad".to_string()),
+                            gloss: None,
+                        },
+                    ],
+                }],
+            },
+        };
+        normalize_interlinear_strongs(&mut interlinear);
+        assert_eq!(
+            interlinear.chapter.content[0].words[0].strongs.as_deref(),
+            Some("H0430")
+        );
+        assert_eq!(interlinear.chapter.content[0].words[1].strongs, None);
     }
 }

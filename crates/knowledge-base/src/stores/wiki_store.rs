@@ -8,10 +8,11 @@ use crate::stores::nostr_client::{self, FetchProfile, FetchTarget};
 use crate::stores::relay;
 use crate::stores::social::wot_store;
 use crate::utils::nip54::{
-    extract_wikilinks, normalize_wiki_dtag, parse_merge_request, parse_wiki_article,
-    parse_wiki_redirect, rank_wiki_versions, wiki_backlinks_filter as build_backlinks_filter,
-    wikilinks_to_tags, WikiArticle, WikiMergeRequest, WikiRedirect, WikiVersionRank,
-    KIND_MERGE_REQUEST, KIND_WIKI_ARTICLE, KIND_WIKI_REDIRECT,
+    extract_asciidoc_heading_title, extract_wikilinks, normalize_wiki_dtag, parse_merge_request,
+    parse_wiki_article, parse_wiki_redirect, rank_wiki_versions,
+    wiki_backlinks_filter as build_backlinks_filter, wikilinks_to_tags, WikiArticle,
+    WikiMergeRequest, WikiRedirect, WikiVersionRank, KIND_MERGE_REQUEST, KIND_WIKI_ARTICLE,
+    KIND_WIKI_REDIRECT,
 };
 use crate::utils::nkbip06::{build_mime_filter_tag, CATEGORY_ARTICLE, USE_WIKI};
 use crate::utils::parsing::asciidoc::{detect_content_format_for_event, ContentFormat};
@@ -34,6 +35,7 @@ const WIKI_CACHE_SIZE: usize = 300;
 const BACKLINKS_CACHE_SIZE: usize = 150;
 const REDIRECTS_CACHE_SIZE: usize = 500;
 const MAX_REDIRECT_HOPS: usize = 5;
+const MAX_WIKI_EXTRA_RELAY_HINTS: usize = 6;
 
 /// Cached wiki page with parsed NIP-54 + NKBIP-06 metadata and relay provenance.
 #[derive(Clone, Debug)]
@@ -501,33 +503,104 @@ pub async fn hydrate_seen_on(page: &mut CachedWikiPage) {
     }
 }
 
+/// Sanitize, merge, deduplicate, and bound explicit `naddr` hints together with
+/// an author's NIP-65 write relays for targeted ephemeral wiki lookups.
+pub(crate) fn merge_wiki_lookup_relays(
+    explicit_hints: &[String],
+    author_write_relays: &[String],
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in explicit_hints.iter().chain(author_write_relays.iter()) {
+        if out.len() >= MAX_WIKI_EXTRA_RELAY_HINTS {
+            break;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || relay::is_relay_blocked(trimmed)
+            || !relay::coverage::is_connectable_public_relay_url(trimmed)
+        {
+            continue;
+        }
+        let key = trimmed.trim_end_matches('/').to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+/// Resolve an author's NIP-65 write relays and merge them with any explicit `naddr` hints.
+async fn resolve_wiki_author_lookup_relays(
+    author_pubkey: &PublicKey,
+    explicit_hints: &[String],
+) -> Vec<String> {
+    let author_writes = relay::coverage::resolve_user_relays(
+        &author_pubkey.to_hex(),
+        relay::coverage::RelayPurpose::Write,
+    )
+    .await;
+    merge_wiki_lookup_relays(explicit_hints, &author_writes)
+}
+
 /// Query both local DB + connected READ relays AND user's `10102` + `WIKI_DISCOVERY`
 /// GOSSIP relays (`FetchProfile::Discovery` with `min_collect = 3s`) in parallel.
 async fn fetch_wiki_events_with_discovery(filter: Filter) -> StdResult<Vec<NostrEvent>, String> {
+    fetch_wiki_events_with_discovery_and_hints(filter, &[]).await
+}
+
+/// Query DB + connected READ relays + `WIKI_DISCOVERY` relays + bounded ephemeral
+/// connections for `extra_hints` (such as author NIP-65 write relays and `naddr` hints).
+async fn fetch_wiki_events_with_discovery_and_hints(
+    filter: Filter,
+    extra_hints: &[String],
+) -> StdResult<Vec<NostrEvent>, String> {
     let db_and_read_fut =
         nostr_client::fetch_events_db_merge(filter.clone(), Duration::from_secs(12));
 
     let extra_relays: Vec<String> = WIKI_USER_RELAYS.peek().clone();
+    let safe_hints = merge_wiki_lookup_relays(extra_hints, &[]);
     let wiki_discovery_fut = async move {
         let Some(client) = nostr_client::get_client() else {
             return Vec::new();
         };
-        let urls = relay::specialty::ensure_wiki_relays_connected(
+        let wiki_urls_fut = relay::specialty::ensure_wiki_relays_connected(
             &client,
             &extra_relays,
             Duration::from_secs(4),
-        )
-        .await;
-        if urls.is_empty() {
-            return Vec::new();
+        );
+        let ephemeral_fut = async {
+            if safe_hints.is_empty() {
+                None
+            } else {
+                Some(relay::coverage::connect_ephemeral_relays_guarded(&client, &safe_hints).await)
+            }
+        };
+        let (mut urls, ephemeral) = futures::future::join(wiki_urls_fut, ephemeral_fut).await;
+        if let Some(ref eph) = ephemeral {
+            for u in &eph.connected {
+                if let Ok(parsed) = RelayUrl::parse(u)
+                    && !urls.contains(&parsed)
+                {
+                    urls.push(parsed);
+                }
+            }
         }
-        let targets: Vec<(RelayUrl, Vec<Filter>)> = urls
-            .into_iter()
-            .map(|url| (url, vec![filter.clone()]))
-            .collect();
-        nostr_client::fetch(FetchTarget::Targeted(targets), FetchProfile::Discovery)
-            .await
-            .unwrap_or_default()
+        let fetched = if urls.is_empty() {
+            Vec::new()
+        } else {
+            let targets: Vec<(RelayUrl, Vec<Filter>)> = urls
+                .into_iter()
+                .map(|url| (url, vec![filter.clone()]))
+                .collect();
+            nostr_client::fetch(FetchTarget::Targeted(targets), FetchProfile::Discovery)
+                .await
+                .unwrap_or_default()
+        };
+        if let Some(eph) = ephemeral {
+            eph.cleanup().await;
+        }
+        fetched
     };
 
     let (read_res, discovery_events) = futures::future::join(db_and_read_fut, wiki_discovery_fut).await;
@@ -730,7 +803,8 @@ pub async fn fetch_wiki_page(
         .kind(Kind::Custom(KIND_WIKI_ARTICLE))
         .author(pubkey)
         .identifiers(identifiers);
-    let events = fetch_wiki_events_with_discovery(filter).await?;
+    let author_relays = resolve_wiki_author_lookup_relays(&pubkey, &[]).await;
+    let events = fetch_wiki_events_with_discovery_and_hints(filter, &author_relays).await?;
     if let Some(event) = events.into_iter().max_by_key(|e| e.created_at)
         && let Some(mut page) = parse_wiki_page_event(&event)
     {
@@ -916,7 +990,10 @@ pub async fn fetch_wiki_page_by_naddr(naddr: &str) -> StdResult<Option<CachedWik
         return Err("No identifier in naddr".to_string());
     }
     let filter = wiki_page_by_coord_filter(nip19.coordinate.public_key, &identifier);
-    let events = fetch_wiki_events_with_discovery(filter).await?;
+    let explicit_hints: Vec<String> = nip19.relays.iter().map(|r| r.to_string()).collect();
+    let merged_relays =
+        resolve_wiki_author_lookup_relays(&nip19.coordinate.public_key, &explicit_hints).await;
+    let events = fetch_wiki_events_with_discovery_and_hints(filter, &merged_relays).await?;
     if let Some(event) = events.into_iter().max_by_key(|e| e.created_at)
         && let Some(mut page) = parse_wiki_page_event(&event)
     {
@@ -958,6 +1035,7 @@ pub async fn fetch_wiki_backlink_items(
             .and_then(|t| t.content())
             .filter(|s| !s.trim().is_empty())
             .map(str::to_string)
+            .or_else(|| extract_asciidoc_heading_title(&ev.content))
             .unwrap_or_else(|| d_tag.replace('-', " "));
         let summary = ev
             .tags
@@ -1006,7 +1084,8 @@ pub async fn fetch_wiki_pages_by_author(
 ) -> StdResult<Vec<CachedWikiPage>, String> {
     let pubkey = PublicKey::from_hex(pubkey_hex).map_err(|e| format!("Invalid pubkey: {e}"))?;
     let filter = wiki_pages_by_author_filter(pubkey, limit);
-    let events = fetch_wiki_events_with_discovery(filter).await?;
+    let author_relays = resolve_wiki_author_lookup_relays(&pubkey, &[]).await;
+    let events = fetch_wiki_events_with_discovery_and_hints(filter, &author_relays).await?;
     let pages = dedup_wiki_events(events);
     cache_wiki_pages(&pages);
     Ok(pages)
@@ -1032,7 +1111,15 @@ pub async fn fetch_wiki_merge_requests(
     limit: usize,
 ) -> StdResult<Vec<WikiMergeRequest>, String> {
     let filter = wiki_merge_requests_filter(a_tag, limit);
-    let events = fetch_wiki_events_with_discovery(filter).await?;
+    let author_relays = match a_tag
+        .split(':')
+        .nth(1)
+        .and_then(|hex| PublicKey::from_hex(hex).ok())
+    {
+        Some(pk) => resolve_wiki_author_lookup_relays(&pk, &[]).await,
+        None => Vec::new(),
+    };
+    let events = fetch_wiki_events_with_discovery_and_hints(filter, &author_relays).await?;
     let mut merge_requests: Vec<WikiMergeRequest> = events
         .iter()
         .filter_map(|e| parse_merge_request(e).ok())
@@ -1222,7 +1309,7 @@ pub async fn publish_wiki_page_full(
     params: WikiPublishParams,
 ) -> StdResult<PublishedWikiPage, String> {
     let _client = nostr_client::get_client().ok_or("Client not initialized")?;
-    if !*nostr_client::HAS_SIGNER.read() {
+    if !*nostr_client::HAS_SIGNER.peek() {
         return Err("No signer attached".to_string());
     }
     let title = params.title.trim();
@@ -1376,7 +1463,7 @@ pub async fn publish_merge_request(
     reason: Option<&str>,
 ) -> StdResult<String, String> {
     let _client = nostr_client::get_client().ok_or("Client not initialized")?;
-    if !*nostr_client::HAS_SIGNER.read() {
+    if !*nostr_client::HAS_SIGNER.peek() {
         return Err("No signer attached".to_string());
     }
     let target_pubkey = PublicKey::from_hex(target_pubkey_hex)
@@ -1425,7 +1512,7 @@ pub async fn accept_wiki_merge_request(
     source_event: &NostrEvent,
 ) -> StdResult<CachedWikiPage, String> {
     let _client = nostr_client::get_client().ok_or("Client not initialized")?;
-    if !*nostr_client::HAS_SIGNER.read() {
+    if !*nostr_client::HAS_SIGNER.peek() {
         return Err("No signer attached".to_string());
     }
     let d_tag = current_page.article.identifier.clone();
@@ -1601,5 +1688,43 @@ mod tests {
             get_redirect_target("old-slug-f5").as_deref(),
             Some("new-target-f5")
         );
+    }
+
+    #[test]
+    fn test_merge_wiki_lookup_relays_merges_author_write_and_filters_unsafe_hints() {
+        let merged = merge_wiki_lookup_relays(
+            &[
+                "ws://127.0.0.1:8080".to_string(),
+                "wss://hint.example.com".to_string(),
+                "ws://public.example".to_string(),
+            ],
+            &[
+                "wss://hint.example.com/".to_string(),
+                "wss://author-write.example.com".to_string(),
+                "wss://[::ffff:127.0.0.1]".to_string(),
+                "wss://169.254.169.254".to_string(),
+            ],
+        );
+        assert_eq!(
+            merged,
+            vec![
+                "wss://hint.example.com".to_string(),
+                "wss://author-write.example.com".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_wiki_page_event_uses_asciidoc_heading_fallback() {
+        let keys = Keys::generate();
+        let ev = EventBuilder::new(
+            Kind::Custom(KIND_WIKI_ARTICLE),
+            "= Nostr Protocol Overview\n\nBody text.",
+        )
+        .tags([Tag::identifier("nostr-protocol-overview")])
+        .finalize(&keys)
+        .unwrap();
+        let page = parse_wiki_page_event(&ev).expect("valid wiki event");
+        assert_eq!(page.article.title, "Nostr Protocol Overview");
     }
 }

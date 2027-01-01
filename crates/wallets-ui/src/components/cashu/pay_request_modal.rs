@@ -7,13 +7,33 @@ use crate::stores::cashu;
 use crate::stores::cashu_cdk_bridge::WALLET_BALANCES;
 use dioxus::prelude::*;
 use nostrblue_protocol::cashu_types::{
-    format_cashu_amount, is_auth_unit, normalize_cashu_unit, parse_cashu_amount_input,
+    format_cashu_amount, is_auth_unit, normalize_cashu_unit, nut10_request_to_spending_conditions,
+    parse_cashu_amount_input,
 };
 use nostrblue_protocol::nips::cashu_req::{
     CashuPaymentRequest as PaymentRequest, CashuTransportType as TransportType,
 };
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
+
+/// Validate NUT-10 spending conditions and NUT-18 required `u` (unit) rules for
+/// `CashuPayRequestModal` (`P2-25`).
+///
+/// Returns `Ok(has_valid_p2pk_lock)` when the request is valid to pay, or
+/// `Err(user_facing_reason)` when the Pay button must be disabled.
+fn validate_pay_request_constraints(request: &PaymentRequest) -> Result<bool, String> {
+    let unit = crate::stores::cashu::payment_request::resolve_payment_request_unit(request)?;
+    if is_auth_unit(&unit) {
+        return Err("NUT-22 auth payment requests are not spendable.".to_string());
+    }
+    match request.nut10.as_ref() {
+        None => Ok(false),
+        Some(cond) => {
+            nut10_request_to_spending_conditions(cond)?;
+            Ok(true)
+        }
+    }
+}
 #[derive(Clone)]
 enum PayState {
     Input,
@@ -308,6 +328,14 @@ pub fn CashuPayRequestModal(
                                         }
                                     }
                                 }
+                                if matches!(validate_pay_request_constraints(request), Ok(true)) {
+                                    div { class: "mt-3 pt-3 border-t border-border/60 flex items-center justify-between gap-2",
+                                        span { class: "text-sm text-muted-foreground", "Locking Condition" }
+                                        span { class: "px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-xs font-medium",
+                                            "NUT-10 P2PK"
+                                        }
+                                    }
+                                }
                             }
                             if !amount_specified {
                                 div { class: "mb-4",
@@ -320,8 +348,7 @@ pub fn CashuPayRequestModal(
                                 }
                             }
                             {
-                                let unsupported_unit = is_auth_unit(&req_unit);
-                                let unsupported_nut10 = request.nut10.is_some();
+                                let constraint_error = validate_pay_request_constraints(request).err();
                                 let no_transport = !has_nostr && !has_http;
                                 let pay_amount = if amount_specified {
                                     request_amount
@@ -380,20 +407,15 @@ pub fn CashuPayRequestModal(
                                 let insufficient_balance = !no_compatible_mint
                                     && pay_amount > 0
                                     && required_amount > compatible_balance;
-                                let pay_disabled = unsupported_unit
-                                    || unsupported_nut10
+                                let pay_disabled = constraint_error.is_some()
                                     || no_transport
                                     || no_compatible_mint
                                     || pay_amount == 0
                                     || insufficient_balance;
                                 rsx! {
-                                    if unsupported_unit {
+                                    if let Some(ref reason) = constraint_error {
                                         div { class: "mb-4 p-3 bg-destructive/10 border border-destructive/30 rounded-lg text-destructive text-sm",
-                                            "NUT-22 auth payment requests are not spendable."
-                                        }
-                                    } else if unsupported_nut10 {
-                                        div { class: "mb-4 p-3 bg-destructive/10 border border-destructive/30 rounded-lg text-destructive text-sm",
-                                            "Payment requests with NUT-10 spending conditions are not supported yet."
+                                            "{reason}"
                                         }
                                     } else if no_transport {
                                         div { class: "mb-4 p-3 bg-destructive/10 border border-destructive/30 rounded-lg text-destructive text-sm",
@@ -469,5 +491,60 @@ pub fn CashuPayRequestModal(
                 },
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_pay_request_constraints;
+    use nostrblue_protocol::cashu_types::derive_cashu_compressed_pubkey_hex;
+    use nostrblue_protocol::nips::cashu_req::{CashuNut10SecretRequest, CashuPaymentRequest};
+
+    #[test]
+    fn pay_request_modal_allows_valid_p2pk_and_rejects_htlc_invalid_pubkey_and_missing_unit() {
+        let pk = derive_cashu_compressed_pubkey_hex(&"11".repeat(32)).unwrap();
+
+        let valid_p2pk = CashuPaymentRequest {
+            amount: Some(50),
+            unit: Some("sat".into()),
+            nut10: Some(CashuNut10SecretRequest {
+                kind: "P2PK".into(),
+                data: pk.clone(),
+                tags: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(validate_pay_request_constraints(&valid_p2pk), Ok(true));
+
+        let unsupported_htlc = CashuPaymentRequest {
+            amount: Some(50),
+            unit: Some("sat".into()),
+            nut10: Some(CashuNut10SecretRequest {
+                kind: "HTLC".into(),
+                data: "aa".repeat(32),
+                tags: None,
+            }),
+            ..Default::default()
+        };
+        assert!(validate_pay_request_constraints(&unsupported_htlc).is_err());
+
+        let invalid_pk = CashuPaymentRequest {
+            amount: Some(50),
+            unit: Some("sat".into()),
+            nut10: Some(CashuNut10SecretRequest {
+                kind: "P2PK".into(),
+                data: "not-a-pubkey".into(),
+                tags: None,
+            }),
+            ..Default::default()
+        };
+        assert!(validate_pay_request_constraints(&invalid_pk).is_err());
+
+        let missing_unit = CashuPaymentRequest {
+            amount: Some(50),
+            unit: None,
+            ..Default::default()
+        };
+        assert!(validate_pay_request_constraints(&missing_unit).is_err());
     }
 }

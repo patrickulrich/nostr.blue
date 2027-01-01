@@ -2187,6 +2187,7 @@ mod tests {
 
     #[test]
     fn legacy_redirects_preserve_query_parameters() {
+        #[cfg(any(feature = "mostro", feature = "scripture"))]
         use std::str::FromStr;
 
         #[cfg(feature = "mostro")]

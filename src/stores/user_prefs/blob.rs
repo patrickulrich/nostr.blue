@@ -232,6 +232,11 @@ pub struct UserPrefsBlob {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub legacy_bch_mnemonics: Vec<ZeroizeString>,
 
+    /// Superseded BIP-39 Funding Key phrases archived before 12w -> 24w upgrades so
+    /// Bitcoin L1 BIP-84 SegWit funds can always be swept. Stripped from plaintext cache & zeroized.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub legacy_btc_mnemonics: Vec<ZeroizeString>,
+
     /// Optional user-imported standalone 12- or 24-word BIP-39 Spark mnemonic ("Import Your Own Key").
     /// Encrypted at the blob level via NIP-44 to self; stripped from plaintext cache & zeroized.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -241,6 +246,12 @@ pub struct UserPrefsBlob {
     /// Spark balances can always be swept. Stripped from plaintext cache & zeroized.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub legacy_spark_mnemonics: Vec<ZeroizeString>,
+
+    /// Superseded 24-word Scruple BIP-39 phrases archived on standalone replacement or
+    /// cross-device V3 Funding Key collisions so Scruple funds are never orphaned (`P0-13`).
+    /// Encrypted at the blob level via NIP-44 to self; stripped from plaintext cache & zeroized.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub legacy_scruple_mnemonics: Vec<ZeroizeString>,
 
     /// Funds schema version (`1` = legacy, `2` = unified BIP-39 + seed-scoped DB).
     #[serde(default = "default_funds_schema_version")]
@@ -343,6 +354,7 @@ impl std::fmt::Debug for UserPrefsBlob {
             )
             .field("legacy_cashu_seeds_len", &self.legacy_cashu_seeds.len())
             .field("legacy_bch_mnemonics_len", &self.legacy_bch_mnemonics.len())
+            .field("legacy_btc_mnemonics_len", &self.legacy_btc_mnemonics.len())
             .field(
                 "standalone_spark_mnemonic",
                 &self.standalone_spark_mnemonic.as_ref().map(|_| "<redacted>"),
@@ -350,6 +362,10 @@ impl std::fmt::Debug for UserPrefsBlob {
             .field(
                 "legacy_spark_mnemonics_len",
                 &self.legacy_spark_mnemonics.len(),
+            )
+            .field(
+                "legacy_scruple_mnemonics_len",
+                &self.legacy_scruple_mnemonics.len(),
             )
             .field("funds_schema_version", &self.funds_schema_version)
             .field(
@@ -395,8 +411,10 @@ impl Default for UserPrefsBlob {
             legacy_cashu_p2pk_privkeys: Vec::new(),
             legacy_cashu_seeds: Vec::new(),
             legacy_bch_mnemonics: Vec::new(),
+            legacy_btc_mnemonics: Vec::new(),
             standalone_spark_mnemonic: None,
             legacy_spark_mnemonics: Vec::new(),
+            legacy_scruple_mnemonics: Vec::new(),
             funds_schema_version: default_funds_schema_version(),
             mostro_mnemonic: None,
             weather: None,
@@ -418,13 +436,17 @@ impl Default for UserPrefsBlob {
 static QUEUE: SaveQueue<UserPrefsBlob> = SaveQueue::new();
 
 impl UserPrefsBlob {
+    #[allow(clippy::too_many_arguments)]
     fn snapshot_with_secrets(
         funds_mnemonic: Option<ZeroizeString>,
         legacy_cashu_p2pk_privkeys: Vec<ZeroizeString>,
         legacy_cashu_seeds: Vec<ZeroizeString>,
         legacy_bch_mnemonics: Vec<ZeroizeString>,
+        legacy_btc_mnemonics: Vec<ZeroizeString>,
         standalone_spark_mnemonic: Option<ZeroizeString>,
         legacy_spark_mnemonics: Vec<ZeroizeString>,
+        legacy_scruple_mnemonics: Vec<ZeroizeString>,
+        ai_credentials: AiCredentialsField,
     ) -> Self {
         let mut settings = crate::stores::settings_store::SETTINGS.read().clone();
         // Device-local Tor/SOCKS5 proxy never syncs onto Nostr relays.
@@ -480,7 +502,7 @@ impl UserPrefsBlob {
             fast_pass,
             create_menu,
             reactions,
-            ai_credentials: snapshot_ai_state(),
+            ai_credentials,
             notifications_checked_at,
             app_terms_accepted,
             cashu_terms_accepted: snapshot_cashu_terms(),
@@ -492,8 +514,10 @@ impl UserPrefsBlob {
             legacy_cashu_p2pk_privkeys,
             legacy_cashu_seeds,
             legacy_bch_mnemonics,
+            legacy_btc_mnemonics,
             standalone_spark_mnemonic,
             legacy_spark_mnemonics,
+            legacy_scruple_mnemonics,
             funds_schema_version,
             mostro_mnemonic,
             weather: snapshot_weather_prefs(),
@@ -521,10 +545,13 @@ impl PrefsBlob for UserPrefsBlob {
             crate::stores::onboarding::load_legacy_cashu_p2pk_privkeys(),
             crate::stores::onboarding::load_legacy_cashu_seeds_hex(),
             crate::stores::onboarding::load_legacy_bch_mnemonics(),
+            crate::stores::onboarding::load_legacy_btc_mnemonics(),
             crate::stores::onboarding::try_load_standalone_spark_mnemonic()
                 .ok()
                 .flatten(),
             crate::stores::onboarding::load_legacy_spark_mnemonics(),
+            crate::stores::onboarding::load_legacy_scruple_mnemonics(),
+            try_snapshot_ai_state().unwrap_or_default(),
         )
     }
 
@@ -543,17 +570,24 @@ impl PrefsBlob for UserPrefsBlob {
             crate::stores::onboarding::try_load_legacy_cashu_p2pk_privkeys()?;
         let legacy_cashu_seeds = crate::stores::onboarding::try_load_legacy_cashu_seeds_hex()?;
         let legacy_bch_mnemonics = crate::stores::onboarding::try_load_legacy_bch_mnemonics()?;
+        let legacy_btc_mnemonics = crate::stores::onboarding::try_load_legacy_btc_mnemonics()?;
         let standalone_spark_mnemonic =
             crate::stores::onboarding::try_load_standalone_spark_mnemonic()?;
         let legacy_spark_mnemonics =
             crate::stores::onboarding::try_load_legacy_spark_mnemonics()?;
+        let legacy_scruple_mnemonics =
+            crate::stores::onboarding::try_load_legacy_scruple_mnemonics()?;
+        let ai_credentials = try_snapshot_ai_state()?;
         Ok(Self::snapshot_with_secrets(
             funds_mnemonic,
             legacy_cashu_p2pk_privkeys,
             legacy_cashu_seeds,
             legacy_bch_mnemonics,
+            legacy_btc_mnemonics,
             standalone_spark_mnemonic,
             legacy_spark_mnemonics,
+            legacy_scruple_mnemonics,
+            ai_credentials,
         ))
     }
 
@@ -729,6 +763,9 @@ impl PrefsBlob for UserPrefsBlob {
             for legacy_bch in &self.legacy_bch_mnemonics {
                 let _ = crate::stores::onboarding::archive_legacy_bch_mnemonic(legacy_bch);
             }
+            for legacy_btc in &self.legacy_btc_mnemonics {
+                let _ = crate::stores::onboarding::archive_legacy_btc_mnemonic(legacy_btc);
+            }
             if let Some(ref remote_spark) = self.standalone_spark_mnemonic
                 && let Err(e) = apply_remote_standalone_spark_mnemonic_with(
                     remote_spark,
@@ -743,6 +780,9 @@ impl PrefsBlob for UserPrefsBlob {
             }
             for legacy_spark in &self.legacy_spark_mnemonics {
                 let _ = crate::stores::onboarding::archive_legacy_spark_mnemonic(legacy_spark);
+            }
+            for legacy_scruple in &self.legacy_scruple_mnemonics {
+                let _ = crate::stores::onboarding::archive_legacy_scruple_mnemonic(legacy_scruple);
             }
             let current_schema = *crate::stores::onboarding::FUNDS_SCHEMA_VERSION.peek();
             if self.funds_schema_version > current_schema {
@@ -974,8 +1014,10 @@ impl PrefsBlob for UserPrefsBlob {
         copy.legacy_cashu_p2pk_privkeys.clear();
         copy.legacy_cashu_seeds.clear();
         copy.legacy_bch_mnemonics.clear();
+        copy.legacy_btc_mnemonics.clear();
         copy.standalone_spark_mnemonic = None;
         copy.legacy_spark_mnemonics.clear();
+        copy.legacy_scruple_mnemonics.clear();
         copy.ai_credentials = AiCredentialsField::default();
         copy.shopper_presets = None;
         copy
@@ -989,7 +1031,11 @@ impl PrefsBlob for UserPrefsBlob {
 /// Resolve the active account's normalized hex pubkey for pubkey-scoped local
 /// preference caching (`nostr.blue/prefs/{pubkey}`).
 fn active_cache_pubkey() -> Option<String> {
-    let raw = crate::stores::auth_store::get_pubkey()?;
+    let raw = if dioxus::core::Runtime::try_current().is_some() {
+        crate::stores::auth_store::AUTH_STATE.peek().pubkey.clone()
+    } else {
+        crate::stores::auth_store::mirrored_pubkey()
+    }?;
     crate::utils::nips::nip19::normalize_pubkey(&raw)
         .ok()
         .or_else(|| {
@@ -1024,8 +1070,17 @@ pub fn cache_main_prefs_snapshot() {
     // Local cache strips all secret credentials anyway (`sanitized_for_local_cache`),
     // so never touch `secure_storage` here; remote NIP-78 publishing uses
     // fail-closed `UserPrefsBlob::try_snapshot()` exclusively.
-    let snapshot =
-        UserPrefsBlob::snapshot_with_secrets(None, Vec::new(), Vec::new(), Vec::new(), None, Vec::new());
+    let snapshot = UserPrefsBlob::snapshot_with_secrets(
+        None,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        None,
+        Vec::new(),
+        Vec::new(),
+        AiCredentialsField::default(),
+    );
     cache_main_prefs_blob(&snapshot);
 }
 
@@ -1049,23 +1104,58 @@ pub fn init_main_prefs_from_cache() -> bool {
     false
 }
 
-/// The actual AI provider state / credentials, from the live adapter or
-/// encrypted local cache (so saving prefs before opening `/ai-chat` never
-/// wipes existing credentials).
-fn snapshot_ai_state() -> AiCredentialsField {
-    if let Some(val) = nostrblue_core::lifecycle::snapshot_vertical_prefs_json("ai_credentials") {
-        return val;
+/// Storage key prefix shared with `nostrblue_ai_chat::stores::ai_provider_store`.
+const AI_STATE_KEY_PREFIX: &str = "nostr_blue_ai_provider_state";
+
+fn scoped_ai_state_key(pubkey_hex: &str) -> String {
+    format!("{AI_STATE_KEY_PREFIX}_{}", pubkey_hex.trim().to_ascii_lowercase())
+}
+
+/// Fail-closed snapshot of the active account's AI provider credentials.
+///
+/// - Scoped strictly to `nostr_blue_ai_provider_state_{pubkey_hex}` — never falls
+///   back to unscoped global storage (which could belong to a previous account).
+/// - Uses `secure_storage::lookup_secret` so locked vaults or transient keyring
+///   errors return `Err` instead of silently publishing `Null` and wiping remote
+///   NIP-78 credentials.
+fn try_snapshot_ai_state_with<FPubkey, FLookup, FPending>(
+    active_pubkey: FPubkey,
+    lookup_secret: FLookup,
+    pending_snapshot: FPending,
+) -> Result<AiCredentialsField, String>
+where
+    FPubkey: FnOnce() -> Option<String>,
+    FLookup: FnOnce(&str) -> crate::platform::secure_storage::SecretLookup,
+    FPending: FnOnce() -> Option<serde_json::Value>,
+{
+    let Some(pubkey) = active_pubkey() else {
+        return Ok(serde_json::Value::Null);
+    };
+    let scoped_key = scoped_ai_state_key(&pubkey);
+    match lookup_secret(&scoped_key) {
+        crate::platform::secure_storage::SecretLookup::Found(raw) => {
+            let val = serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| {
+                format!("Failed parsing AI credentials from secure storage: {e}")
+            })?;
+            Ok(val)
+        }
+        crate::platform::secure_storage::SecretLookup::Error(e) => Err(format!(
+            "Failed reading AI credentials from secure storage: {e}"
+        )),
+        crate::platform::secure_storage::SecretLookup::NotFound => {
+            // Preserve buffered remote `ai_credentials` delivered for this
+            // session before the AI chat chunk mounted (cleared on logout/switch).
+            Ok(pending_snapshot().unwrap_or(serde_json::Value::Null))
+        }
     }
-    const AI_STATE_KEY: &str = "nostr_blue_ai_provider_state";
-    if let Some(raw) = crate::platform::secure_storage::get_secret(AI_STATE_KEY)
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-    {
-        return val;
-    }
-    if let Ok(val) = crate::platform::storage::get::<serde_json::Value>(AI_STATE_KEY) {
-        return val;
-    }
-    serde_json::Value::Null
+}
+
+fn try_snapshot_ai_state() -> Result<AiCredentialsField, String> {
+    try_snapshot_ai_state_with(
+        active_cache_pubkey,
+        crate::platform::secure_storage::lookup_secret,
+        || nostrblue_core::lifecycle::snapshot_vertical_prefs_json("ai_credentials"),
+    )
 }
 
 fn snapshot_weather_prefs() -> Option<WeatherPrefsField> {
@@ -1336,8 +1426,10 @@ mod tests {
             legacy_cashu_p2pk_privkeys: vec![ZeroizeString("aa".repeat(32))],
             legacy_cashu_seeds: vec![ZeroizeString("bb".repeat(64))],
             legacy_bch_mnemonics: vec![ZeroizeString::from("secret legacy bch phrase")],
+            legacy_btc_mnemonics: vec![ZeroizeString::from("secret legacy btc phrase")],
             standalone_spark_mnemonic: Some(ZeroizeString::from("secret standalone spark words")),
             legacy_spark_mnemonics: vec![ZeroizeString::from("secret legacy spark phrase")],
+            legacy_scruple_mnemonics: vec![ZeroizeString::from("secret legacy scruple phrase")],
             shopper_presets: Some(serde_json::json!({
                 "default_email": "secret-shopper@example.com"
             })),
@@ -1351,8 +1443,10 @@ mod tests {
         assert!(sanitized.legacy_cashu_p2pk_privkeys.is_empty());
         assert!(sanitized.legacy_cashu_seeds.is_empty());
         assert!(sanitized.legacy_bch_mnemonics.is_empty());
+        assert!(sanitized.legacy_btc_mnemonics.is_empty());
         assert!(sanitized.standalone_spark_mnemonic.is_none());
         assert!(sanitized.legacy_spark_mnemonics.is_empty());
+        assert!(sanitized.legacy_scruple_mnemonics.is_empty());
         assert!(sanitized.shopper_presets.is_none());
         assert_eq!(sanitized.app_terms_accepted, Some(1));
         assert_eq!(sanitized.funds_schema_version, 2);
@@ -1362,6 +1456,7 @@ mod tests {
         assert!(!debug_str.contains("secret legacy bch phrase"));
         assert!(!debug_str.contains("secret standalone spark words"));
         assert!(!debug_str.contains("secret legacy spark phrase"));
+        assert!(!debug_str.contains("secret legacy scruple phrase"));
         assert!(!debug_str.contains("secret-shopper@example.com"));
     }
 
@@ -1585,5 +1680,67 @@ mod tests {
         .expect("v3 replacement should succeed");
         assert!(updated);
         assert_eq!(stored, vec![REMOTE_24.to_string()]);
+    }
+
+    #[test]
+    fn ai_state_snapshot_fails_closed_and_scopes_strictly_by_pubkey() {
+        use crate::platform::secure_storage::SecretLookup;
+
+        // 1. Unauthenticated -> Null without reading storage or leaking pending prefs.
+        let unauth = try_snapshot_ai_state_with(
+            || None,
+            |_| panic!("must not read secure_storage when unauthenticated"),
+            || Some(serde_json::json!({"routstr_api_key": "sk-stale"})),
+        )
+        .expect("unauthenticated snapshot returns Null");
+        assert!(unauth.is_null());
+
+        // 2. Backend error -> fail closed (`Err`), never silently fall back to pending or Null.
+        let err = try_snapshot_ai_state_with(
+            || Some("aa".repeat(32)),
+            |key| {
+                assert_eq!(key, format!("nostr_blue_ai_provider_state_{}", "aa".repeat(32)));
+                SecretLookup::Error("vault locked".to_string())
+            },
+            || Some(serde_json::json!({"routstr_api_key": "sk-should-not-mask-error"})),
+        );
+        assert!(err.is_err());
+
+        // 3. Corrupted JSON in secure_storage -> fail closed (`Err`).
+        let corrupt = try_snapshot_ai_state_with(
+            || Some("bb".repeat(32)),
+            |_| SecretLookup::Found("{not-json".to_string()),
+            || None,
+        );
+        assert!(corrupt.is_err());
+
+        // 4. Scoped key found -> returns parsed JSON and never queries unscoped key.
+        let found = try_snapshot_ai_state_with(
+            || Some("CC".repeat(32)),
+            |key| {
+                assert_eq!(key, format!("nostr_blue_ai_provider_state_{}", "cc".repeat(32)));
+                SecretLookup::Found(r#"{"selected_provider_id":"routstr","routstr_api_key":"sk-c"}"#.to_string())
+            },
+            || None,
+        )
+        .expect("valid scoped secret should parse");
+        assert_eq!(found["routstr_api_key"], "sk-c");
+
+        // 5. NotFound -> returns pending vertical prefs (or Null when absent).
+        let pending = try_snapshot_ai_state_with(
+            || Some("dd".repeat(32)),
+            |_| SecretLookup::NotFound,
+            || Some(serde_json::json!({"selected_provider_id": "ppq"})),
+        )
+        .expect("not found with pending should preserve pending");
+        assert_eq!(pending["selected_provider_id"], "ppq");
+
+        let empty = try_snapshot_ai_state_with(
+            || Some("ee".repeat(32)),
+            |_| SecretLookup::NotFound,
+            || None,
+        )
+        .expect("not found without pending returns Null");
+        assert!(empty.is_null());
     }
 }

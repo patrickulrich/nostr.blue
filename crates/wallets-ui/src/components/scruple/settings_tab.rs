@@ -16,9 +16,10 @@ use super::{
 };
 use crate::components::copy_button::CopyButton;
 use crate::components::icons::{
-    AlertTriangleIcon, CheckCircleIcon, KeyIcon, LayersIcon, PlusIcon, RefreshIcon, ShieldIcon,
-    SparklesIcon, TrashIcon,
+    AlertTriangleIcon, CheckCircleIcon, EyeIcon, EyeOffIcon, KeyIcon, LayersIcon, PlusIcon,
+    RefreshIcon, ShieldIcon, SparklesIcon, TrashIcon,
 };
+use crate::hooks::use_stale_guard;
 use crate::stores::onboarding;
 use crate::stores::scruple::{
     self, ElectrumTransportMode, PendingTipStatus, ScrupleDisplayUnit, ScrupleWalletStoreStoreExt,
@@ -52,6 +53,11 @@ pub fn ScrupleSettingsTab(prefill: Signal<Option<ScruplePrefillAction>>) -> Elem
     let imported_compartments = store.imported_compartments().read().clone();
     let is_sub_seed = active_compartment.is_sub_seed();
     let has_root_key = scruple::has_root_24word_key();
+    let has_standalone_scruple_key = onboarding::try_load_standalone_scruple_mnemonic()
+        .ok()
+        .flatten()
+        .is_some();
+    let legacy_scruple_count = onboarding::load_legacy_scruple_mnemonics().len();
 
     // Join mint state
     let mut join_url = use_signal(String::new);
@@ -149,12 +155,32 @@ pub fn ScrupleSettingsTab(prefill: Signal<Option<ScruplePrefillAction>>) -> Elem
     let mut import_modal_open = use_signal(|| false);
     let mut import_modal_initial_token = use_signal(|| Option::<String>::None);
 
+    // Standalone & Archived Legacy 24-Word Scruple Phrase Reveal Modals (`P0-13`)
+    let mut standalone_key_modal_open = use_signal(|| false);
+    let mut standalone_key_revealed = use_signal(|| false);
+    let mut standalone_key_words = use_signal(|| Zeroizing::new(String::new()));
+    let standalone_auto_hide_guard = use_stale_guard();
+
+    let mut legacy_keys_modal_open = use_signal(|| false);
+    let mut legacy_keys_revealed = use_signal(|| false);
+    let mut legacy_keys_list = use_signal(Vec::<Zeroizing<String>>::new);
+    let legacy_auto_hide_guard = use_stale_guard();
+
     use_drop(move || {
         if let Ok(mut g) = export_modal_data.try_write() {
             if let Some((_, _, ref mut tok)) = *g {
                 tok.zeroize();
             }
             *g = None;
+        }
+        if let Ok(mut g) = standalone_key_words.try_write() {
+            g.zeroize();
+        }
+        if let Ok(mut g) = legacy_keys_list.try_write() {
+            for s in g.iter_mut() {
+                s.zeroize();
+            }
+            g.clear();
         }
     });
 
@@ -863,40 +889,69 @@ pub fn ScrupleSettingsTab(prefill: Signal<Option<ScruplePrefillAction>>) -> Elem
                         div { class: "divide-y divide-border/60",
                             for tip in pending_tips.iter().take(10) {
                                 {
-                                    let tok = tip.raw_token.clone();
+                                    let eid = tip.event_id.clone();
                                     let can_claim = matches!(
                                         tip.status,
                                         PendingTipStatus::Pending | PendingTipStatus::Failed(_)
                                     );
+                                    let is_claiming =
+                                        matches!(tip.status, PendingTipStatus::Claiming);
+                                    let is_claimed =
+                                        matches!(tip.status, PendingTipStatus::Claimed);
+                                    let failed_reason = match &tip.status {
+                                        PendingTipStatus::Failed(reason) => Some(reason.clone()),
+                                        _ => None,
+                                    };
                                     rsx! {
                                         div {
                                             key: "{tip.event_id}",
                                             class: "py-2 flex items-center justify-between gap-2 text-xs",
-                                            div { class: "min-w-0",
-                                                span { class: "font-mono font-semibold text-teal-600 dark:text-teal-400 tabular-nums",
-                                                    "+{format_scruple_unit(tip.amount_grains, unit)}"
+                                            div { class: "min-w-0 space-y-0.5",
+                                                div { class: "flex items-center gap-2 min-w-0",
+                                                    span { class: "font-mono font-semibold text-teal-600 dark:text-teal-400 tabular-nums shrink-0",
+                                                        "+{format_scruple_unit(tip.amount_grains, unit)}"
+                                                    }
+                                                    if !tip.comment.trim().is_empty() {
+                                                        span { class: "text-muted-foreground truncate", "{tip.comment}" }
+                                                    }
                                                 }
-                                                if !tip.comment.trim().is_empty() {
-                                                    span { class: "text-muted-foreground ml-2 truncate", "{tip.comment}" }
+                                                if let Some(ref reason) = failed_reason {
+                                                    p { class: "text-[11px] text-destructive truncate", "{reason}" }
                                                 }
                                             }
-                                            if can_claim {
+                                            if is_claimed {
+                                                span { class: "px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 text-[10px] font-semibold shrink-0",
+                                                    "Claimed"
+                                                }
+                                            } else if can_claim || is_claiming {
                                                 button {
                                                     r#type: "button",
-                                                    class: "px-2.5 py-1 rounded-lg bg-primary text-primary-foreground text-[11px] font-semibold cursor-pointer",
+                                                    disabled: is_claiming || is_sub_seed,
+                                                    title: if is_sub_seed {
+                                                        "Switch back to Root compartment to claim incoming tips"
+                                                    } else {
+                                                        "Claim this incoming Scruple tip"
+                                                    },
+                                                    class: "px-2.5 py-1 rounded-lg bg-primary text-primary-foreground text-[11px] font-semibold cursor-pointer disabled:opacity-50 shrink-0",
                                                     onclick: move |_| {
-                                                        let t = tok.clone();
+                                                        let event_id = eid.clone();
+                                                        tips_feedback.set(None);
                                                         spawn(async move {
-                                                            match scruple::receive_ecash_token(&t).await {
-                                                                Ok(n) => tips_feedback.set(Some(Ok(format!(
+                                                            match scruple::claim_pending_tip(&event_id).await {
+                                                                Ok(res) if res.already_claimed => {
+                                                                    tips_feedback.set(Some(Ok(
+                                                                        "Tip was already claimed.".to_string(),
+                                                                    )));
+                                                                }
+                                                                Ok(res) => tips_feedback.set(Some(Ok(format!(
                                                                     "Claimed {} tip!",
-                                                                    format_scruple_unit(n.amount, unit)
+                                                                    format_scruple_unit(res.amount_grains, unit)
                                                                 )))),
                                                                 Err(e) => tips_feedback.set(Some(Err(e))),
                                                             }
                                                         });
                                                     },
-                                                    "Claim"
+                                                    if is_claiming { "Claiming…" } else { "Claim" }
                                                 }
                                             }
                                         }
@@ -1756,7 +1811,15 @@ pub fn ScrupleSettingsTab(prefill: Signal<Option<ScruplePrefillAction>>) -> Elem
                     }
                 }
                 p { class: "text-xs text-muted-foreground leading-relaxed",
-                    "Both your Spending eCash notes and Saving L1 coins are derived deterministically from your 24-word Funding Key. Back it up offline, or run a full restore across all discovered mints, L1 Electrum, and Nostr tips."
+                    "Both your Spending eCash notes and Saving L1 coins are derived deterministically from your 24-word Scruple key. Back it up offline, or run a full restore across all discovered mints, L1 Electrum, and Nostr tips."
+                }
+                if has_standalone_scruple_key {
+                    div { class: "rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200 flex items-start gap-2",
+                        AlertTriangleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                        span {
+                            "This wallet is using a standalone 24-word Scruple phrase stored locally on this device (separate from your synced unified Funding Key). Write it down offline so you never lose access."
+                        }
+                    }
                 }
                 div { class: "flex flex-wrap items-center gap-2",
                     button {
@@ -1768,9 +1831,50 @@ pub fn ScrupleSettingsTab(prefill: Signal<Option<ScruplePrefillAction>>) -> Elem
                         KeyIcon { class: "w-3.5 h-3.5".to_string() }
                         "View 24-Word Funding Key"
                     }
+                    if has_standalone_scruple_key {
+                        button {
+                            r#type: "button",
+                            class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-amber-500/45 bg-amber-500/10 hover:bg-amber-500/20 text-xs font-semibold text-amber-800 dark:text-amber-200 cursor-pointer",
+                            onclick: move |_| {
+                                standalone_auto_hide_guard.bump();
+                                standalone_key_revealed.set(false);
+                                if let Ok(mut g) = standalone_key_words.try_write() {
+                                    g.zeroize();
+                                }
+                                standalone_key_modal_open.set(true);
+                            },
+                            KeyIcon { class: "w-3.5 h-3.5".to_string() }
+                            "View Standalone 24-Word Scruple Phrase"
+                        }
+                    }
+                    if legacy_scruple_count > 0 {
+                        button {
+                            r#type: "button",
+                            class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-semibold text-foreground cursor-pointer",
+                            onclick: move |_| {
+                                legacy_auto_hide_guard.bump();
+                                legacy_keys_revealed.set(false);
+                                if let Ok(mut g) = legacy_keys_list.try_write() {
+                                    for s in g.iter_mut() {
+                                        s.zeroize();
+                                    }
+                                    g.clear();
+                                }
+                                legacy_keys_modal_open.set(true);
+                            },
+                            KeyIcon { class: "w-3.5 h-3.5".to_string() }
+                            "Archived Legacy Scruple Phrases ({legacy_scruple_count})"
+                        }
+                    }
                     button {
                         r#type: "button",
-                        class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold cursor-pointer",
+                        disabled: is_sub_seed,
+                        title: if is_sub_seed {
+                            "Switch back to Root compartment to run a full 24-word seed restore"
+                        } else {
+                            "Restore Scruple eCash, L1 UTXOs, and Nostr tips from your 24-word key"
+                        },
+                        class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50",
                         onclick: move |_| {
                             restore_error.set(None);
                             restore_modal_open.set(true);
@@ -1790,6 +1894,11 @@ pub fn ScrupleSettingsTab(prefill: Signal<Option<ScruplePrefillAction>>) -> Elem
                             AlertTriangleIcon { class: "w-3.5 h-3.5".to_string() }
                             "Release Stuck Pending Locks ({l1_pending_count})"
                         }
+                    }
+                }
+                if is_sub_seed {
+                    p { class: "text-[11px] text-muted-foreground",
+                        "Full 24-word seed restore is only available in the Root compartment. Switch back to Root first."
                     }
                 }
                 if let Some(ref msg) = *release_locks_msg.read() {
@@ -2100,6 +2209,262 @@ pub fn ScrupleSettingsTab(prefill: Signal<Option<ScruplePrefillAction>>) -> Elem
                             },
                             on_cancel: move |_| remove_imported_confirm.set(None),
                         }
+                    }
+                }
+            }
+
+            // ── Standalone 24-Word Scruple Recovery Phrase Reveal Modal (`P0-13`) ──
+            Modal {
+                open: standalone_key_modal_open,
+                title: Some("Standalone 24-Word Scruple Phrase".to_string()),
+                size: ModalSize::Md,
+                on_close: move |_| {
+                    standalone_auto_hide_guard.bump();
+                    standalone_key_modal_open.set(false);
+                    standalone_key_revealed.set(false);
+                    if let Ok(mut g) = standalone_key_words.try_write() {
+                        g.zeroize();
+                    }
+                },
+                ModalBody {
+                    div { class: "space-y-3 text-xs",
+                        div { class: "rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 text-amber-800 dark:text-amber-200 flex items-start gap-2",
+                            AlertTriangleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                            p {
+                                "This 24-word phrase controls your active Scruple Spending and Saving wallets and is stored locally on this device (not synced via Nostr relays). Write it down offline and keep it secret."
+                            }
+                        }
+                        if !*standalone_key_revealed.read() {
+                            div { class: "rounded-xl border border-border bg-muted/30 p-5 text-center space-y-3",
+                                p { class: "text-muted-foreground",
+                                    "Phrase hidden to prevent shoulder-surfing. Auto-hides 30 seconds after reveal."
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 cursor-pointer",
+                                    onclick: move |_| {
+                                        if let Ok(Some(phrase)) =
+                                            onboarding::try_load_standalone_scruple_mnemonic()
+                                        {
+                                            standalone_key_words
+                                                .set(Zeroizing::new(phrase.to_string()));
+                                            standalone_key_revealed.set(true);
+                                            let stamp = standalone_auto_hide_guard.bump();
+                                            spawn(async move {
+                                                crate::platform::timer::sleep_ms(30_000).await;
+                                                if !standalone_auto_hide_guard.is_stale(stamp) {
+                                                    standalone_key_revealed.set(false);
+                                                    if let Ok(mut g) =
+                                                        standalone_key_words.try_write()
+                                                    {
+                                                        g.zeroize();
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    },
+                                    EyeIcon { class: "w-3.5 h-3.5".to_string() }
+                                    "Reveal 24-Word Phrase"
+                                }
+                            }
+                        } else {
+                            {
+                                let phrase_str = standalone_key_words.read().as_str().to_string();
+                                let words: Vec<String> = phrase_str
+                                    .split_whitespace()
+                                    .map(str::to_string)
+                                    .collect();
+                                rsx! {
+                                    div { class: "grid grid-cols-2 sm:grid-cols-3 gap-1.5 font-mono text-[11px]",
+                                        for (idx, word) in words.iter().enumerate() {
+                                            div {
+                                                key: "sc-standalone-{idx}",
+                                                class: "px-2 py-1.5 rounded-lg border border-border bg-muted/40 flex items-center gap-1.5",
+                                                span { class: "text-muted-foreground tabular-nums select-none", "{idx + 1}." }
+                                                span { class: "text-foreground font-semibold select-all", "{word}" }
+                                            }
+                                        }
+                                    }
+                                    div { class: "flex flex-wrap items-center justify-between gap-2 pt-1",
+                                        CopyButton {
+                                            value: phrase_str,
+                                            label: Some("Copy 24-Word Phrase".to_string()),
+                                            icon: true,
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border bg-background hover:bg-accent text-xs font-medium text-foreground cursor-pointer",
+                                            onclick: move |_| {
+                                                standalone_auto_hide_guard.bump();
+                                                standalone_key_revealed.set(false);
+                                                if let Ok(mut g) = standalone_key_words.try_write() {
+                                                    g.zeroize();
+                                                }
+                                            },
+                                            EyeOffIcon { class: "w-3.5 h-3.5".to_string() }
+                                            "Hide"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ModalFooter {
+                    button {
+                        r#type: "button",
+                        class: "px-3.5 py-2 rounded-lg border border-border bg-background hover:bg-accent text-xs font-semibold text-foreground cursor-pointer",
+                        onclick: move |_| {
+                            standalone_auto_hide_guard.bump();
+                            standalone_key_modal_open.set(false);
+                            standalone_key_revealed.set(false);
+                            if let Ok(mut g) = standalone_key_words.try_write() {
+                                g.zeroize();
+                            }
+                        },
+                        "Close"
+                    }
+                }
+            }
+
+            // ── Archived Legacy 24-Word Scruple Phrases Modal (`P0-13`) ──
+            Modal {
+                open: legacy_keys_modal_open,
+                title: Some("Archived Legacy Scruple Phrases".to_string()),
+                size: ModalSize::Md,
+                on_close: move |_| {
+                    legacy_auto_hide_guard.bump();
+                    legacy_keys_modal_open.set(false);
+                    legacy_keys_revealed.set(false);
+                    if let Ok(mut g) = legacy_keys_list.try_write() {
+                        for s in g.iter_mut() {
+                            s.zeroize();
+                        }
+                        g.clear();
+                    }
+                },
+                ModalBody {
+                    div { class: "space-y-3 text-xs",
+                        p { class: "text-muted-foreground leading-relaxed",
+                            "Superseded 24-word Scruple phrases archived automatically before replacing a standalone phrase or resolving Funding Key updates, so older Scruple funds remain recoverable."
+                        }
+                        if !*legacy_keys_revealed.read() {
+                            div { class: "rounded-xl border border-border bg-muted/30 p-5 text-center space-y-3",
+                                p { class: "text-muted-foreground",
+                                    "{legacy_scruple_count} archived phrase(s) hidden. Auto-hides 30 seconds after reveal."
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 cursor-pointer",
+                                    onclick: move |_| {
+                                        let loaded: Vec<Zeroizing<String>> =
+                                            onboarding::load_legacy_scruple_mnemonics()
+                                                .into_iter()
+                                                .map(|m| Zeroizing::new(m.to_string()))
+                                                .collect();
+                                        legacy_keys_list.set(loaded);
+                                        legacy_keys_revealed.set(true);
+                                        let stamp = legacy_auto_hide_guard.bump();
+                                        spawn(async move {
+                                            crate::platform::timer::sleep_ms(30_000).await;
+                                            if !legacy_auto_hide_guard.is_stale(stamp) {
+                                                legacy_keys_revealed.set(false);
+                                                if let Ok(mut g) = legacy_keys_list.try_write() {
+                                                    for s in g.iter_mut() {
+                                                        s.zeroize();
+                                                    }
+                                                    g.clear();
+                                                }
+                                            }
+                                        });
+                                    },
+                                    EyeIcon { class: "w-3.5 h-3.5".to_string() }
+                                    "Reveal Archived Phrases"
+                                }
+                            }
+                        } else {
+                            {
+                                let phrases: Vec<String> = legacy_keys_list
+                                    .read()
+                                    .iter()
+                                    .map(|p| p.as_str().to_string())
+                                    .collect();
+                                rsx! {
+                                    div { class: "space-y-3 max-h-80 overflow-y-auto pr-1",
+                                        for (p_idx, phrase_str) in phrases.iter().enumerate() {
+                                            {
+                                                let words: Vec<String> = phrase_str
+                                                    .split_whitespace()
+                                                    .map(str::to_string)
+                                                    .collect();
+                                                rsx! {
+                                                    div {
+                                                        key: "sc-legacy-phrase-{p_idx}",
+                                                        class: "rounded-xl border border-border bg-muted/20 p-3 space-y-2",
+                                                        div { class: "flex items-center justify-between gap-2",
+                                                            span { class: "font-semibold text-foreground",
+                                                                "Archived Phrase #{p_idx + 1}"
+                                                            }
+                                                            CopyButton {
+                                                                value: phrase_str.clone(),
+                                                                label: Some("Copy".to_string()),
+                                                                icon: true,
+                                                            }
+                                                        }
+                                                        div { class: "grid grid-cols-2 sm:grid-cols-3 gap-1 font-mono text-[11px]",
+                                                            for (w_idx, word) in words.iter().enumerate() {
+                                                                div {
+                                                                    key: "sc-legacy-{p_idx}-{w_idx}",
+                                                                    class: "px-2 py-1 rounded bg-background border border-border/70 flex items-center gap-1",
+                                                                    span { class: "text-muted-foreground tabular-nums select-none", "{w_idx + 1}." }
+                                                                    span { class: "text-foreground select-all", "{word}" }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    div { class: "flex justify-end pt-1",
+                                        button {
+                                            r#type: "button",
+                                            class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border bg-background hover:bg-accent text-xs font-medium text-foreground cursor-pointer",
+                                            onclick: move |_| {
+                                                legacy_auto_hide_guard.bump();
+                                                legacy_keys_revealed.set(false);
+                                                if let Ok(mut g) = legacy_keys_list.try_write() {
+                                                    for s in g.iter_mut() {
+                                                        s.zeroize();
+                                                    }
+                                                    g.clear();
+                                                }
+                                            },
+                                            EyeOffIcon { class: "w-3.5 h-3.5".to_string() }
+                                            "Hide"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ModalFooter {
+                    button {
+                        r#type: "button",
+                        class: "px-3.5 py-2 rounded-lg border border-border bg-background hover:bg-accent text-xs font-semibold text-foreground cursor-pointer",
+                        onclick: move |_| {
+                            legacy_auto_hide_guard.bump();
+                            legacy_keys_modal_open.set(false);
+                            legacy_keys_revealed.set(false);
+                            if let Ok(mut g) = legacy_keys_list.try_write() {
+                                for s in g.iter_mut() {
+                                    s.zeroize();
+                                }
+                                g.clear();
+                            }
+                        },
+                        "Close"
                     }
                 }
             }

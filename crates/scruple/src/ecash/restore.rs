@@ -21,6 +21,29 @@ use crate::traits::{
     StarkProverBackend,
 };
 
+/// Result of probing `/v1/restore` for a single wallet-owned HD output note.
+#[derive(Debug, Clone)]
+pub(crate) enum HdRestoreOutcome {
+    /// Output commitment matched on the federation and is currently `Unspent` (inserted into `state.notes`).
+    Recovered(Box<EcashNote>),
+    /// Output commitment matched on the federation (proving our swap committed), and the output
+    /// note has already been spent (e.g. on a sibling device).
+    AlreadySpent,
+    /// No matching recovery hint was found on the federation (our swap did not commit).
+    NotFound,
+}
+
+/// Result of probing `/v1/restore` for a single outgoing bearer or locked (HTLC/P2PK) send output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutgoingRestoreOutcome {
+    /// Outgoing output commitment matched and is currently `Unspent` (reconstructed into `state.outgoing_tokens`).
+    Recovered,
+    /// Outgoing output commitment matched and is already `Spent`/`Pruned` (recipient already claimed it).
+    AlreadySpent,
+    /// No matching recovery hint was found on the federation.
+    NotFound,
+}
+
 impl<T, S, P, C> ScrupleEcashEngine<T, S, P, C>
 where
     T: ScrupleTransport,
@@ -104,7 +127,7 @@ where
         expected_amount: u64,
         secret: &Hash32,
         expected_cm: &Hash32,
-    ) -> ScrupleResult<Option<EcashNote>> {
+    ) -> ScrupleResult<HdRestoreOutcome> {
         let fed_rec = self.federation_rec(fed_id)?.clone();
         let tag = derive_hint_tag(secret);
         let all_hints = self.fetch_restore_hints_union(&fed_rec, &[tag]).await?;
@@ -131,35 +154,45 @@ where
             }
             let nf = compute_nullifier(fed_id, tree_id, &cm, secret);
             let states = self.checkstate_padded(fed_id, tree_id, &[nf]).await?;
-            if !matches!(states.first(), Some(NullifierState::Unspent)) {
-                return Ok(None);
+            match states.first() {
+                Some(NullifierState::Unspent) => {
+                    let (path, root) = self
+                        .fetch_verified_subtree_path(fed_id, tree_id, entry.leaf_index, &cm, None)
+                        .await?;
+                    let note = self.insert_unspent_note_if_absent(
+                        *fed_id,
+                        tree_id,
+                        entry.leaf_index,
+                        pt.amount,
+                        pt.lock_hash,
+                        *secret,
+                        Some(counter),
+                        path,
+                        root,
+                    );
+                    return Ok(HdRestoreOutcome::Recovered(Box::new(note)));
+                }
+                Some(NullifierState::Spent | NullifierState::Pruned) => {
+                    return Ok(HdRestoreOutcome::AlreadySpent);
+                }
+                _ => {
+                    return Err(ScrupleError::InvalidResponse(
+                        "inconclusive checkstate for restored HD output note".into(),
+                    ));
+                }
             }
-            let (path, root) = self
-                .fetch_verified_subtree_path(fed_id, tree_id, entry.leaf_index, &cm, None)
-                .await?;
-            let note = self.insert_unspent_note_if_absent(
-                *fed_id,
-                tree_id,
-                entry.leaf_index,
-                pt.amount,
-                pt.lock_hash,
-                *secret,
-                Some(counter),
-                path,
-                root,
-            );
-            return Ok(Some(note));
         }
-        Ok(None)
+        Ok(HdRestoreOutcome::NotFound)
     }
 
-    /// Targeted `/v1/restore` probe for a single deterministic outgoing bearer send secret
-    /// (`scruple-ecash-send-secret-v1`) when a `409/4002` conflict happens after a send swap
-    /// committed before a crash and the server's idempotency cache already expired.
+    /// Targeted `/v1/restore` probe for a single outgoing send secret (bearer, HTLC, or P2PK)
+    /// when a `409/4002` conflict happens after a send swap committed before a crash and the
+    /// server's idempotency cache already expired.
     ///
-    /// If the outgoing bearer note is still `Unspent` on the mint, reconstructs its `scashA...`
-    /// token strictly into `self.state.outgoing_tokens` (`OutgoingTokenStatus::Unclaimed`) so
-    /// the user can re-copy or 1-click reclaim it — NEVER into spendable `self.state.notes`.
+    /// If the outgoing note is still `Unspent` on the mint, reconstructs its `scashA...`
+    /// token (including `recipient_lock_desc` when locked) strictly into
+    /// `self.state.outgoing_tokens` (`OutgoingTokenStatus::Unclaimed`) so the user can
+    /// re-copy, deliver, reclaim, or refund it — NEVER into spendable `self.state.notes`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn reconcile_outgoing_send_via_restore(
         &mut self,
@@ -169,11 +202,13 @@ where
         expected_amount: u64,
         fee_grains: u64,
         secret: &Hash32,
+        expected_lock_hash: &Hash32,
+        recipient_lock_desc: Option<&[u8]>,
         expected_cm: &Hash32,
         memo: &str,
         gateway_url: &str,
         suite_id: u8,
-    ) -> ScrupleResult<Option<OutgoingTokenRecord>> {
+    ) -> ScrupleResult<OutgoingRestoreOutcome> {
         let fed_rec = self.federation_rec(fed_id)?.clone();
         let tag = derive_hint_tag(secret);
         let all_hints = self.fetch_restore_hints_union(&fed_rec, &[tag]).await?;
@@ -185,7 +220,7 @@ where
             let Ok(pt) = decrypt_recovery_hint(secret, &entry.ciphertext) else {
                 continue;
             };
-            if pt.amount != expected_amount || pt.lock_hash != BEARER_LOCK_HASH {
+            if pt.amount != expected_amount || pt.lock_hash != *expected_lock_hash {
                 continue;
             }
             let cm = compute_commitment(
@@ -203,18 +238,25 @@ where
                 .await?;
             let nf = compute_nullifier(fed_id, tree_id, &cm, secret);
             let states = self.checkstate_padded(fed_id, tree_id, &[nf]).await?;
-            if !matches!(states.first(), Some(NullifierState::Unspent)) {
-                return Ok(None);
+            match states.first() {
+                Some(NullifierState::Spent | NullifierState::Pruned) => {
+                    return Ok(OutgoingRestoreOutcome::AlreadySpent);
+                }
+                Some(NullifierState::Unspent) => {}
+                _ => {
+                    return Err(ScrupleError::InvalidResponse(
+                        "inconclusive checkstate for restored outgoing note".into(),
+                    ));
+                }
             }
             let nf_hex = hex::encode(nf);
-            if let Some(existing) = self
+            if self
                 .state
                 .outgoing_tokens
                 .iter()
-                .find(|t| t.fed_id == *fed_id && t.nullifiers_hex.iter().any(|h| h == &nf_hex))
-                .cloned()
+                .any(|t| t.fed_id == *fed_id && t.nullifiers_hex.iter().any(|h| h == &nf_hex))
             {
-                return Ok(Some(existing));
+                return Ok(OutgoingRestoreOutcome::Recovered);
             }
             let resolved_gw = if gateway_url.is_empty() {
                 fed_rec.guardian_urls.first().cloned().unwrap_or_default()
@@ -238,7 +280,7 @@ where
                     leaf_index: entry.leaf_index,
                     amount: pt.amount,
                     secret: *secret,
-                    lock_desc: None,
+                    lock_desc: recipient_lock_desc.map(|b| b.to_vec()),
                 }],
             }
             .encode_string()?;
@@ -256,13 +298,13 @@ where
                 created_at: self.clock.now_secs(),
                 status: OutgoingTokenStatus::Unclaimed,
                 send_counter,
-                has_lock_descriptor: false,
+                has_lock_descriptor: recipient_lock_desc.is_some(),
             };
-            self.state.outgoing_tokens.insert(0, record.clone());
+            self.state.outgoing_tokens.insert(0, record);
             self.state.prune_outgoing_tokens();
-            return Ok(Some(record));
+            return Ok(OutgoingRestoreOutcome::Recovered);
         }
-        Ok(None)
+        Ok(OutgoingRestoreOutcome::NotFound)
     }
 
     /// Privacy-preserving BIP-39 restore across a joined federation using padded

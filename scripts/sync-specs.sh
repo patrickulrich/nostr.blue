@@ -58,14 +58,14 @@ fetch_repo() {
 
 echo "==> Syncing official NIPs (nostr-protocol/nips)..."
 NIPS_DIR="$(fetch_repo nips https://github.com/nostr-protocol/nips.git master)"
-NIPS=(01 02 03 04 05 06 07 09 10 11 13 14 15 17 18 19 21 22 23 24 25 27 28 29 30 31 32 34 36 37 38 39 40 42 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 64 65 66 68 69 70 71 72 73 75 77 78 7D 82 84 85 87 88 89 90 92 94 96 98 99 A0 A3 B0 B7 C0 EE 5A F4)
+NIPS=(01 02 03 04 05 06 07 09 10 11 13 14 15 17 18 19 21 22 23 24 25 27 28 29 30 31 32 34 36 37 38 39 40 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 64 65 66 68 69 70 71 72 73 75 77 78 7D 82 84 85 86 87 88 89 90 92 94 96 98 99 A0 A3 B0 B7 C0 EE 5A F4)
 for n in "${NIPS[@]}"; do
   git -C "$NIPS_DIR" show "HEAD:${n}.md" > "$DOCS_DIR/nip_${n}.md"
 done
 
 echo "==> Syncing Blossom BUDs (hzrd149/blossom)..."
 BLOSSOM_DIR="$(fetch_repo blossom https://github.com/hzrd149/blossom.git master)"
-for n in 01 02 03 04 05 06 07 08 09 10 11 12; do
+for n in 01 02 03 04 05 06 07 08 09 10 11 12 13; do
   cp "$BLOSSOM_DIR/buds/${n}.md" "$DOCS_DIR/bud_${n}.md"
 done
 

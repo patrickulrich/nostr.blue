@@ -26,6 +26,8 @@ pub const MIN_FEED_ASPECT: f64 = 0.8;
 pub const MAX_FEED_ASPECT: f64 = 1.91;
 /// Max character length when deriving a fallback title from caption text.
 const MAX_DERIVED_TITLE_CHARS: usize = 80;
+/// Hard cap on `annotate-user` pins parsed per image to bound hostile events.
+const MAX_ANNOTATIONS_PER_IMAGE: usize = 32;
 
 /// Known non-image webpage hosts whose URLs sometimes appear in malformed `imeta` tags.
 const WEBPAGE_HOST_DENYLIST: &[&str] = &[
@@ -47,8 +49,67 @@ const VIDEO_EXTENSIONS: &[&str] = &[".mp4", ".mov", ".webm", ".mkv", ".m3u8", ".
 /// Explicit raster image extensions used for legacy non-`imeta` fallback URLs.
 const IMAGE_EXTENSIONS: &[&str] = &[".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"];
 
+/// Normalized person-tag pin parsed from a NIP-68 `imeta` `annotate-user` field
+/// (`"<64-hex-pubkey>:<x>:<y>"` with `x` and `y` in `0.0..=1.0`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PhotoUserAnnotation {
+    /// Lowercase 64-char hex pubkey.
+    pub pubkey: String,
+    /// Horizontal normalized coordinate in `0.0..=1.0`.
+    pub x: f64,
+    /// Vertical normalized coordinate in `0.0..=1.0`.
+    pub y: f64,
+}
+
+fn format_normalized_coord(v: f64) -> String {
+    let clamped = (v.clamp(0.0, 1.0) * 10_000.0).round() / 10_000.0;
+    let s = format!("{clamped:.4}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-0" {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+impl PhotoUserAnnotation {
+    /// Parse `"<64-hex-pubkey>:<x>:<y>"`, rejecting non-hex pubkeys, NaN/Inf,
+    /// or coordinates outside `0.0..=1.0`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let mut parts = raw.trim().split(':');
+        let pk_raw = parts.next()?;
+        let x_raw = parts.next()?;
+        let y_raw = parts.next()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let pubkey = normalize_hex_pubkey(pk_raw)?;
+        let x = x_raw.trim().parse::<f64>().ok()?;
+        let y = y_raw.trim().parse::<f64>().ok()?;
+        if !x.is_finite()
+            || !y.is_finite()
+            || !(0.0..=1.0).contains(&x)
+            || !(0.0..=1.0).contains(&y)
+        {
+            return None;
+        }
+        Some(Self { pubkey, x, y })
+    }
+
+    /// Format as `"<64-hex-pubkey>:<x>:<y>"` suitable for an `imeta` `annotate-user` field.
+    pub fn to_imeta_value(&self) -> Option<String> {
+        let pubkey = normalize_hex_pubkey(&self.pubkey)?;
+        if !self.x.is_finite() || !self.y.is_finite() {
+            return None;
+        }
+        let x_str = format_normalized_coord(self.x);
+        let y_str = format_normalized_coord(self.y);
+        Some(format!("{pubkey}:{x_str}:{y_str}"))
+    }
+}
+
 /// One picture frame inside a NIP-68 [`PhotoPost`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PhotoMedia {
     pub url: String,
     pub mime: Option<String>,
@@ -58,6 +119,12 @@ pub struct PhotoMedia {
     pub thumbhash: Option<String>,
     pub sha256: Option<String>,
     pub plain_sha256: Option<String>,
+    /// File byte size from `imeta` `size`.
+    pub size: Option<u64>,
+    /// Media host service identifier from `imeta` `service` (e.g. `"nip96"`, `"blossom"`).
+    pub service: Option<String>,
+    /// Person-tag coordinate annotations from `imeta` `annotate-user`.
+    pub annotations: Vec<PhotoUserAnnotation>,
     pub fallbacks: Vec<String>,
     /// Present on Close Friends E2E-encrypted photos.
     pub encryption: Option<MediaEncryption>,
@@ -66,8 +133,83 @@ pub struct PhotoMedia {
     pub preview_encryption: Option<MediaEncryption>,
 }
 
+impl PhotoMedia {
+    /// Serialize public NIP-68/NIP-92 `imeta` key-value fields (including `size`,
+    /// `service`, and `annotate-user` entries when present).
+    pub fn to_imeta_fields(&self) -> Vec<String> {
+        let mut fields = vec![format!("url {}", self.url.trim())];
+        if let Some(m) = self.mime.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            fields.push(format!("m {m}"));
+        }
+        if let Some(x) = self.sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            fields.push(format!("x {}", x.to_ascii_lowercase()));
+        }
+        if let Some(ox) = self
+            .plain_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            fields.push(format!("ox {}", ox.to_ascii_lowercase()));
+        }
+        if let Some(size) = self.size {
+            fields.push(format!("size {size}"));
+        }
+        if let Some((w, h)) = self.dim
+            && w > 0
+            && h > 0
+        {
+            fields.push(format!("dim {w}x{h}"));
+        }
+        if let Some(bh) = self
+            .blurhash
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            fields.push(format!("blurhash {bh}"));
+        }
+        if let Some(th) = self
+            .thumbhash
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            fields.push(format!("thumbhash {th}"));
+        }
+        if let Some(alt) = self.alt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            fields.push(format!("alt {alt}"));
+        }
+        if let Some(svc) = self
+            .service
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            fields.push(format!("service {svc}"));
+        }
+        for fb in &self.fallbacks {
+            let trimmed = fb.trim();
+            if !trimmed.is_empty() {
+                fields.push(format!("fallback {trimmed}"));
+            }
+        }
+        for ann in self.annotations.iter().take(MAX_ANNOTATIONS_PER_IMAGE) {
+            if let Some(val) = ann.to_imeta_value() {
+                fields.push(format!("annotate-user {val}"));
+            }
+        }
+        fields
+    }
+
+    /// Build a `["imeta", ...]` tag representing this public photo frame.
+    pub fn to_imeta_tag(&self) -> Tag {
+        Tag::custom("imeta", self.to_imeta_fields())
+    }
+}
+
 /// Canonical representation of a public or Close Friends photo moment.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PhotoPost {
     /// Lowercase hex event ID (signed event ID for public, computed rumor ID for private).
     pub id: String,
@@ -194,6 +336,9 @@ impl PhotoPost {
                 thumbhash: enc.thumbhash,
                 sha256: enc.ciphertext_sha256,
                 plain_sha256: enc.plaintext_sha256,
+                size: enc.size,
+                service: None,
+                annotations: Vec::new(),
                 fallbacks: enc.fallbacks,
                 encryption: Some(enc.encryption),
                 preview_url: enc.preview_url,
@@ -293,6 +438,9 @@ fn parse_public_imeta_images(tags: &[Tag]) -> Vec<PhotoMedia> {
         let mut thumbhash: Option<String> = None;
         let mut sha256: Option<String> = None;
         let mut plain_sha256: Option<String> = None;
+        let mut size: Option<u64> = None;
+        let mut service: Option<String> = None;
+        let mut annotations: Vec<PhotoUserAnnotation> = Vec::new();
         let mut fallbacks: Vec<String> = Vec::new();
         let mut has_encryption = false;
 
@@ -316,6 +464,20 @@ fn parse_public_imeta_images(tags: &[Tag]) -> Vec<PhotoMedia> {
                 "thumbhash" => thumbhash = Some(v.to_string()),
                 "x" => sha256 = Some(v.to_ascii_lowercase()),
                 "ox" => plain_sha256 = Some(v.to_ascii_lowercase()),
+                "size" => size = v.parse::<u64>().ok(),
+                "service" => service = Some(v.to_string()),
+                "annotate-user" => {
+                    if annotations.len() < MAX_ANNOTATIONS_PER_IMAGE
+                        && let Some(ann) = PhotoUserAnnotation::parse(v)
+                        && !annotations.iter().any(|existing| {
+                            existing.pubkey == ann.pubkey
+                                && (existing.x - ann.x).abs() < 1e-6
+                                && (existing.y - ann.y).abs() < 1e-6
+                        })
+                    {
+                        annotations.push(ann);
+                    }
+                }
                 "fallback" => {
                     if is_valid_public_image_url(v, mime.as_deref())
                         && !fallbacks.iter().any(|existing| existing == v)
@@ -352,6 +514,9 @@ fn parse_public_imeta_images(tags: &[Tag]) -> Vec<PhotoMedia> {
             thumbhash,
             sha256,
             plain_sha256,
+            size,
+            service,
+            annotations,
             fallbacks,
             encryption: None,
             preview_url: None,
@@ -386,6 +551,11 @@ fn parse_legacy_url_tag(tags: &[Tag]) -> Option<PhotoMedia> {
         thumbhash: first_tag_value(tags, "thumbhash"),
         sha256: first_tag_value(tags, "x"),
         plain_sha256: first_tag_value(tags, "ox"),
+        size: first_tag_value(tags, "size").and_then(|s| s.trim().parse::<u64>().ok()),
+        service: first_tag_value(tags, "service")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        annotations: Vec::new(),
         fallbacks: Vec::new(),
         encryption: None,
         preview_url: None,
@@ -703,5 +873,62 @@ mod tests {
         assert_eq!(g_tags.len(), 6);
         assert_eq!(g_tags.last().and_then(|t| t.content()), Some("u0m70b"));
         assert!(geohash_prefix_tags("invalid_a").is_empty());
+    }
+
+    #[test]
+    fn parses_and_emits_imeta_size_service_and_annotate_user() {
+        let alice = Keys::generate().public_key().to_hex();
+        let bob = Keys::generate().public_key().to_hex();
+        let event = sign_kind20(
+            vec![Tag::custom(
+                "imeta",
+                [
+                    "url https://cdn.example/tagged.jpg".to_string(),
+                    "m image/jpeg".to_string(),
+                    "size 482910".to_string(),
+                    "service blossom".to_string(),
+                    format!("annotate-user {}:0.25:0.75", alice.to_ascii_uppercase()),
+                    format!("annotate-user {bob}:0:1"),
+                    // Invalid annotations must be ignored cleanly
+                    format!("annotate-user {alice}:-0.1:0.5"),
+                    format!("annotate-user {alice}:0.5:1.01"),
+                    format!("annotate-user {alice}:NaN:0.5"),
+                    "annotate-user not-a-pubkey:0.5:0.5".to_string(),
+                    format!("annotate-user {alice}:0.5"),
+                    format!("annotate-user {alice}:0.5:0.5:0.1"),
+                ],
+            )],
+            "Tagged portrait",
+        );
+
+        let post = PhotoPost::parse_public(&event).expect("parses");
+        let img = &post.images[0];
+        assert_eq!(img.size, Some(482_910));
+        assert_eq!(img.service.as_deref(), Some("blossom"));
+        assert_eq!(img.annotations.len(), 2);
+        assert_eq!(
+            img.annotations[0],
+            PhotoUserAnnotation {
+                pubkey: alice.clone(),
+                x: 0.25,
+                y: 0.75,
+            }
+        );
+        assert_eq!(
+            img.annotations[1],
+            PhotoUserAnnotation {
+                pubkey: bob.clone(),
+                x: 0.0,
+                y: 1.0,
+            }
+        );
+
+        // Round-trip via `to_imeta_tag` preserves size, service, and annotations.
+        let round_trip_event = sign_kind20(vec![img.to_imeta_tag()], "round trip");
+        let round_trip_post = PhotoPost::parse_public(&round_trip_event).expect("round-trips");
+        let rt_img = &round_trip_post.images[0];
+        assert_eq!(rt_img.size, Some(482_910));
+        assert_eq!(rt_img.service.as_deref(), Some("blossom"));
+        assert_eq!(rt_img.annotations, img.annotations);
     }
 }

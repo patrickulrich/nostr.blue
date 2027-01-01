@@ -664,8 +664,11 @@ pub(crate) async fn recover_all_pending_melt_quotes_with_options(
                     }
                 };
                 let mut unspent_secrets = Vec::new();
+                let mut unspent_ys = Vec::new();
                 let mut spent_secrets = Vec::new();
-                let mut pending_count = 0;
+                let mut spent_ys = Vec::new();
+                let mut pending_count = 0usize;
+                let mut unresolved_count = 0usize;
                 for (original_proof, state_opt) in super::super::utils::align_proof_states_by_y(
                     &request.proofs_used,
                     |p| p.secret.as_str(),
@@ -678,37 +681,108 @@ pub(crate) async fn recover_all_pending_melt_quotes_with_options(
                                 ProofState::PendingSpent | ProofState::Spent
                             ) {
                                 unspent_secrets.push(original_proof.secret.clone());
+                                match nostrblue_protocol::cashu_types::cashu_secret_to_y_hex(
+                                    &original_proof.secret,
+                                ) {
+                                    Ok(y) => unspent_ys.push(y),
+                                    Err(e) => {
+                                        log::warn!("Failed computing Y for unspent melt proof: {e}");
+                                        unresolved_count += 1;
+                                    }
+                                }
                             }
                         }
                         Some(CashuProofState::Spent) => {
-                            spent_secrets.push(original_proof.secret.clone())
+                            spent_secrets.push(original_proof.secret.clone());
+                            match nostrblue_protocol::cashu_types::cashu_secret_to_y_hex(
+                                &original_proof.secret,
+                            ) {
+                                Ok(y) => spent_ys.push(y),
+                                Err(e) => {
+                                    log::warn!("Failed computing Y for spent melt proof: {e}");
+                                    unresolved_count += 1;
+                                }
+                            }
                         }
                         Some(CashuProofState::Pending | CashuProofState::PendingSpent) => {
-                            pending_count += 1
+                            pending_count += 1;
                         }
-                        Some(CashuProofState::Reserved) | None => {}
+                        Some(CashuProofState::Reserved) | None => {
+                            unresolved_count += 1;
+                        }
                     }
                 }
-                if !spent_secrets.is_empty() {
-                    log::info!(
-                        "Marking {} proofs as spent (confirmed by mint)",
-                        spent_secrets.len()
-                    );
-                    move_proofs_to_spent(&spent_secrets);
-                    remove_from_pending_at_mint(&spent_secrets);
+                // Persist DB state BEFORE `sync_wallet_state()` runs so CDK DB
+                // reloads reflect the reverted Unspent / Spent states instead of
+                // overwriting in-memory signals back to Reserved/Pending (`P2-24`).
+                let mut db_persist_ok = true;
+                if !spent_ys.is_empty() {
+                    if let Err(e) = engine_client::call_cashu_engine_str(
+                        CashuWorkerRequest::MarkProofsSpentInDb {
+                            mint_url: norm_mint.clone(),
+                            y_hexes: spent_ys,
+                        },
+                    )
+                    .await
+                    {
+                        log::warn!(
+                            "Failed marking confirmed spent melt proofs in localstore for {}: {}",
+                            request.quote_id,
+                            e
+                        );
+                        result.errors.push(format!(
+                            "Failed marking spent proofs in localstore for {}: {}",
+                            request.quote_id, e
+                        ));
+                        db_persist_ok = false;
+                    } else {
+                        log::info!(
+                            "Marking {} proofs as spent (confirmed by mint)",
+                            spent_secrets.len()
+                        );
+                        move_proofs_to_spent(&spent_secrets);
+                        remove_from_pending_at_mint(&spent_secrets);
+                    }
                 }
-                if !unspent_secrets.is_empty() {
-                    log::info!(
-                        "Reverting {} proofs to spendable (confirmed unspent by mint)",
-                        unspent_secrets.len()
-                    );
-                    revert_proofs_to_spendable(&unspent_secrets);
-                    remove_from_pending_at_mint(&unspent_secrets);
+                if !unspent_ys.is_empty() {
+                    if let Err(e) = engine_client::call_cashu_engine_str(
+                        CashuWorkerRequest::RevertProofsUnspentInDb {
+                            mint_url: norm_mint.clone(),
+                            y_hexes: unspent_ys,
+                        },
+                    )
+                    .await
+                    {
+                        log::warn!(
+                            "Failed reverting confirmed unspent melt proofs in localstore for {}: {}",
+                            request.quote_id,
+                            e
+                        );
+                        result.errors.push(format!(
+                            "Failed reverting unspent proofs in localstore for {}: {}",
+                            request.quote_id, e
+                        ));
+                        db_persist_ok = false;
+                    } else {
+                        log::info!(
+                            "Reverting {} proofs to spendable (confirmed unspent by mint)",
+                            unspent_secrets.len()
+                        );
+                        revert_proofs_to_spendable(&unspent_secrets);
+                        remove_from_pending_at_mint(&unspent_secrets);
+                    }
                 }
                 if pending_count > 0 {
-                    log::info!("Leaving {} proofs as pending at mint", pending_count);
+                    log::info!(
+                        "Leaving {} proofs as pending at mint; keeping in-flight melt tracking for {}",
+                        pending_count,
+                        request.quote_id
+                    );
                 }
-                remove_in_flight_melt_request(&request.transaction_id);
+                if should_clear_failed_melt_tracking(pending_count, unresolved_count, db_persist_ok)
+                {
+                    remove_in_flight_melt_request(&request.transaction_id);
+                }
                 result.quotes_checked += 1;
             }
         }
@@ -1139,4 +1213,33 @@ mod tests {
             ));
         }
     }
+
+    #[test]
+    fn failed_melt_tracking_only_clears_when_no_pending_or_unresolved_and_db_persisted() {
+        assert!(should_clear_failed_melt_tracking(0, 0, true));
+        assert!(
+            !should_clear_failed_melt_tracking(1, 0, true),
+            "pending proofs at mint must retain melt tracking"
+        );
+        assert!(
+            !should_clear_failed_melt_tracking(0, 1, true),
+            "unresolved proof states must retain melt tracking"
+        );
+        assert!(
+            !should_clear_failed_melt_tracking(0, 0, false),
+            "failed DB reversion persistence must retain melt tracking"
+        );
+    }
+}
+
+/// Gate removal of an `InFlightMeltRequest` on a failed/unpaid quote strictly on:
+/// - zero proofs still `Pending`/`PendingSpent` at the mint,
+/// - zero unresolved proof states, AND
+/// - successful CDK localstore persistence (`RevertProofsUnspentInDb` / `MarkProofsSpentInDb`).
+fn should_clear_failed_melt_tracking(
+    pending_count: usize,
+    unresolved_count: usize,
+    db_persist_ok: bool,
+) -> bool {
+    pending_count == 0 && unresolved_count == 0 && db_persist_ok
 }

@@ -145,7 +145,11 @@ fn WebVaultUnlockModalInner() -> Element {
                                 auth_store::restore_session_async().await;
                                 *crate::stores::user_prefs::AUTH_RESTORING.write() = false;
                                 nostr_client::notify_readiness_gates();
-                                if auth_store::is_authenticated() {
+                                if auth_store::is_authenticated()
+                                    && *nostr_client::HAS_SIGNER.peek()
+                                    && !auth_store::PASSWORD_PROMPT.peek().required
+                                    && !nwc_store::is_connected_or_connecting()
+                                {
                                     nwc_store::restore_connection().await;
                                 }
                             }

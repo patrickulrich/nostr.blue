@@ -101,20 +101,107 @@ where
         }
 
         let fed_rec = self.federation_rec(fed_id)?.clone();
+        let speed_tag = match speed {
+            MeltSpeed::Batched => 0u8,
+            MeltSpeed::Immediate => 1u8,
+        };
+        let melt_cache_key = (*fed_id, addr_ver, addr_hash, amount_grains, speed_tag);
+        let now_secs = self.clock.now_secs();
+        const MELT_QUOTE_REUSE_MARGIN_SECS: u64 = 30;
 
-        let quote: MeltQuote = self
-            .post_json_failover(
-                &fed_rec.guardian_urls,
-                fed_rec.cors_proxy_url.as_deref(),
-                "/v1/melt/quote/xsl",
-                &MeltQuoteRequest {
-                    address: target_address.to_string(),
-                    amount_grains,
-                    speed,
-                },
-                false,
-            )
-            .await?;
+        // Mint Round-4 (`e5d110f`): reuse an existing unsubmitted `PendingMeltRecord` for the
+        // exact same destination address/amount/speed/refund-mode when still `Unpaid` on the mint
+        // so retries never burn the federation's per-address active unpaid melt quote cap.
+        let matching_pending_qid = self
+            .state
+            .pending_melts
+            .values()
+            .find(|pm| {
+                !pm.submitted
+                    && pm.state == MeltState::Unpaid
+                    && pm.fed_id == *fed_id
+                    && pm.amount_grains == amount_grains
+                    && pm.speed == speed
+                    && pm.pending_refund_note.is_some() == use_refund_note
+                    && parse_bech32m_for_network(&pm.target_address, self.state.network)
+                        .is_ok_and(|(v, h)| v == addr_ver && h == addr_hash)
+            })
+            .map(|pm| pm.quote_id.clone());
+        if let Some(existing_qid) = matching_pending_qid {
+            let check_path = format!("/v1/melt/quote/xsl/{existing_qid}");
+            if let Ok(live_q) = self
+                .get_json_failover::<MeltQuote>(
+                    &fed_rec.guardian_urls,
+                    fed_rec.cors_proxy_url.as_deref(),
+                    &check_path,
+                    false,
+                )
+                .await
+                && live_q.quote_id == existing_qid
+                && live_q.state == MeltState::Unpaid
+                && (live_q.expiry_unix == 0
+                    || live_q.expiry_unix > now_secs.saturating_add(MELT_QUOTE_REUSE_MARGIN_SECS))
+            {
+                return self
+                    .execute_pending_melt_inner(&existing_qid, Some(&active_synced_root))
+                    .await;
+            }
+        }
+
+        // Also check the bounded in-memory unpaid melt quote cache for a prior valid quote to the
+        // same destination address/amount/speed (e.g., if a previous attempt failed after quote
+        // creation during coin selection / proving before persisting `pending_melts`).
+        let mut reused_quote: Option<MeltQuote> = None;
+        if let Some(cached) = self.cached_unpaid_melt_quotes.get(&melt_cache_key).cloned() {
+            let still_fresh = cached.state == MeltState::Unpaid
+                && (cached.expiry_unix == 0
+                    || cached.expiry_unix > now_secs.saturating_add(MELT_QUOTE_REUSE_MARGIN_SECS));
+            if still_fresh {
+                let check_path = format!("/v1/melt/quote/xsl/{}", cached.quote_id);
+                if let Ok(live_q) = self
+                    .get_json_failover::<MeltQuote>(
+                        &fed_rec.guardian_urls,
+                        fed_rec.cors_proxy_url.as_deref(),
+                        &check_path,
+                        false,
+                    )
+                    .await
+                    && live_q.quote_id == cached.quote_id
+                    && live_q.state == MeltState::Unpaid
+                    && live_q.amount_grains == amount_grains
+                    && live_q.speed == speed
+                    && (live_q.expiry_unix == 0
+                        || live_q.expiry_unix
+                            > now_secs.saturating_add(MELT_QUOTE_REUSE_MARGIN_SECS))
+                    && parse_bech32m_for_network(&live_q.address, self.state.network)
+                        .is_ok_and(|(v, h)| v == addr_ver && h == addr_hash)
+                {
+                    reused_quote = Some(live_q);
+                } else {
+                    self.cached_unpaid_melt_quotes.remove(&melt_cache_key);
+                }
+            } else {
+                self.cached_unpaid_melt_quotes.remove(&melt_cache_key);
+            }
+        }
+
+        let quote: MeltQuote = match reused_quote {
+            Some(q) => q,
+            None => {
+                self.post_json_failover(
+                    &fed_rec.guardian_urls,
+                    fed_rec.cors_proxy_url.as_deref(),
+                    "/v1/melt/quote/xsl",
+                    &MeltQuoteRequest {
+                        address: target_address.to_string(),
+                        amount_grains,
+                        speed,
+                    },
+                    false,
+                )
+                .await?
+            }
+        };
 
         let (quote_ver, quote_hash) =
             parse_bech32m_for_network(&quote.address, self.state.network)?;
@@ -188,6 +275,17 @@ where
                 quote.fee_reserve_grains
             )));
         }
+
+        // Cache the verified unpaid melt quote in memory so retries to the same destination address
+        // reuse it instead of consuming additional per-address unpaid quote quota.
+        if self.cached_unpaid_melt_quotes.len() >= 16
+            && !self.cached_unpaid_melt_quotes.contains_key(&melt_cache_key)
+            && let Some(oldest_key) = self.cached_unpaid_melt_quotes.keys().next().cloned()
+        {
+            self.cached_unpaid_melt_quotes.remove(&oldest_key);
+        }
+        self.cached_unpaid_melt_quotes
+            .insert(melt_cache_key, quote.clone());
 
         let melt_amount = quote
             .amount_grains
@@ -501,6 +599,8 @@ where
         // Persist `submitted = true` IMMEDIATELY after `POST /v1/melt/xsl` succeeds and
         // BEFORE any follow-up `GET /v1/melt/quote/xsl/{id}` so transient GET failures
         // never cause duplicate re-proving or re-submission on recovery.
+        self.cached_unpaid_melt_quotes
+            .retain(|_, q| q.quote_id != quote_id);
         if let Some(m) = self.state.pending_melts.get_mut(quote_id) {
             m.submitted = true;
             m.state = resp.state;

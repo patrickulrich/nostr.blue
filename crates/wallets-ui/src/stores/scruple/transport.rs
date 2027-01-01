@@ -91,6 +91,68 @@ pub async fn verify_untrusted_gateway_dns(url: &str) -> Result<(), String> {
     }
 }
 
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "scruple_native", test)))]
+const MAX_AUTO_RETRY_AFTER_SECS: u64 = 10;
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "scruple_native", test)))]
+const DEFAULT_RETRY_AFTER_SECS: u64 = 1;
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "scruple_native", test)))]
+const MAX_REPORTED_RETRY_AFTER_SECS: u64 = 3_600;
+
+/// Parse an HTTP `Retry-After` integer seconds header value (clamped to `[1, 3600]`).
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "scruple_native", test)))]
+fn parse_retry_after_secs(header_val: Option<&str>) -> Option<u64> {
+    let raw = header_val.map(str::trim).filter(|s| !s.is_empty())?;
+    raw.parse::<u64>()
+        .ok()
+        .map(|secs| secs.clamp(1, MAX_REPORTED_RETRY_AFTER_SECS))
+}
+
+/// Decide whether an HTTP 429 should be auto-retried once (`<= 10s` token bucket backoff)
+/// or returned immediately (`> 10s`, e.g. Mint Round-4 60s per-address unpaid quote cap).
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "scruple_native", test)))]
+fn retry_after_auto_retry_delay_ms(retry_secs: Option<u64>) -> Option<u32> {
+    let effective = retry_secs.unwrap_or(DEFAULT_RETRY_AFTER_SECS);
+    if effective <= MAX_AUTO_RETRY_AFTER_SECS {
+        Some(effective.saturating_mul(1_000).clamp(250, 10_000) as u32)
+    } else {
+        None
+    }
+}
+
+/// Preserve server-advertised `Retry-After` duration in HTTP 429 response bodies so
+/// callers and UI banners display the exact wait window without changing `HttpResponse`.
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "scruple_native", test)))]
+fn annotate_rate_limit_body(body: Vec<u8>, retry_after_secs: Option<u64>) -> Vec<u8> {
+    let Some(secs) = retry_after_secs else {
+        return body;
+    };
+    if let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(&body)
+        && let Some(obj) = val.as_object_mut()
+        && let Some(detail) = obj.get("detail").and_then(|v| v.as_str())
+    {
+        let lower = detail.to_ascii_lowercase();
+        if !lower.contains("retry after") && !lower.contains("retry_after") {
+            obj.insert(
+                "detail".to_string(),
+                serde_json::Value::String(format!("{detail}; retry after {secs}s")),
+            );
+            if let Ok(bytes) = serde_json::to_vec(&val) {
+                return bytes;
+            }
+        }
+        return body;
+    }
+    let raw_text = String::from_utf8_lossy(&body).trim().to_string();
+    let detail = if raw_text.is_empty() {
+        format!("rate limited (HTTP 429); retry after {secs}s")
+    } else if raw_text.to_ascii_lowercase().contains("retry after") {
+        raw_text
+    } else {
+        format!("{raw_text}; retry after {secs}s")
+    };
+    serde_json::to_vec(&serde_json::json!({ "detail": detail })).unwrap_or(body)
+}
+
 #[cfg(feature = "scruple_native")]
 pub use native_transport::{PlatformScrupleClock, PlatformScrupleTransport};
 
@@ -140,18 +202,6 @@ mod native_transport {
                 return TransportError::Timeout(format!("{url}: {msg}"));
             }
             TransportError::Network(format!("{url}: {msg}"))
-        }
-
-        fn parse_retry_after_ms(header_val: Option<&str>) -> u64 {
-            const MAX_RETRY_AFTER_MS: u64 = 10_000;
-            const DEFAULT_RETRY_AFTER_MS: u64 = 1_000;
-            let Some(raw) = header_val.map(str::trim).filter(|s| !s.is_empty()) else {
-                return DEFAULT_RETRY_AFTER_MS;
-            };
-            raw.parse::<u64>()
-                .ok()
-                .map(|secs| secs.saturating_mul(1_000).clamp(250, MAX_RETRY_AFTER_MS))
-                .unwrap_or(DEFAULT_RETRY_AFTER_MS)
         }
 
         async fn resolve_native_client(
@@ -229,12 +279,24 @@ mod native_transport {
                     .get(reqwest::header::RETRY_AFTER)
                     .and_then(|v| v.to_str().ok())
                     .map(ToString::to_string);
-                if status == 429 && attempt == 0 {
-                    crate::platform::timer::sleep_ms(Self::parse_retry_after_ms(
-                        retry_after.as_deref(),
-                    ) as u32)
-                    .await;
-                    continue;
+                if status == 429 {
+                    let retry_secs = super::parse_retry_after_secs(retry_after.as_deref());
+                    if attempt == 0
+                        && let Some(delay_ms) = super::retry_after_auto_retry_delay_ms(retry_secs)
+                    {
+                        crate::platform::timer::sleep_ms(delay_ms).await;
+                        continue;
+                    }
+                    let body = crate::platform::http::read_response_bytes_bounded(
+                        resp,
+                        MAX_SCRUPLE_HTTP_BODY_BYTES,
+                    )
+                    .await
+                    .map_err(|e| Self::map_transport_error(url, e))?;
+                    return Ok(HttpResponse {
+                        status,
+                        body: super::annotate_rate_limit_body(body, retry_secs),
+                    });
                 }
                 let body = crate::platform::http::read_response_bytes_bounded(
                     resp,
@@ -278,12 +340,24 @@ mod native_transport {
                     .get(reqwest::header::RETRY_AFTER)
                     .and_then(|v| v.to_str().ok())
                     .map(ToString::to_string);
-                if status == 429 && attempt == 0 {
-                    crate::platform::timer::sleep_ms(Self::parse_retry_after_ms(
-                        retry_after.as_deref(),
-                    ) as u32)
-                    .await;
-                    continue;
+                if status == 429 {
+                    let retry_secs = super::parse_retry_after_secs(retry_after.as_deref());
+                    if attempt == 0
+                        && let Some(delay_ms) = super::retry_after_auto_retry_delay_ms(retry_secs)
+                    {
+                        crate::platform::timer::sleep_ms(delay_ms).await;
+                        continue;
+                    }
+                    let body = crate::platform::http::read_response_bytes_bounded(
+                        resp,
+                        MAX_SCRUPLE_HTTP_BODY_BYTES,
+                    )
+                    .await
+                    .map_err(|e| Self::map_transport_error(url, e))?;
+                    return Ok(HttpResponse {
+                        status,
+                        body: super::annotate_rate_limit_body(body, retry_secs),
+                    });
                 }
                 let body = crate::platform::http::read_response_bytes_bounded(
                     resp,
@@ -380,5 +454,29 @@ mod tests {
         let pub_url = reqwest::Url::parse("https://scruple.grownostr.org/v1/info").unwrap();
         assert!(!check_host_policy(pub_url.host_str().unwrap(), false).unwrap());
         assert!(!check_host_policy(pub_url.host_str().unwrap(), true).unwrap());
+    }
+
+    #[test]
+    fn mint_round4_retry_after_policy_distinguishes_short_bucket_from_60s_cap() {
+        assert_eq!(parse_retry_after_secs(None), None);
+        assert_eq!(parse_retry_after_secs(Some("")), None);
+        assert_eq!(parse_retry_after_secs(Some("0")), Some(1));
+        assert_eq!(parse_retry_after_secs(Some("5")), Some(5));
+        assert_eq!(parse_retry_after_secs(Some("60")), Some(60));
+        assert_eq!(parse_retry_after_secs(Some("99999")), Some(3_600));
+
+        // <= 10s token-bucket backoff retries once; 60s per-address unpaid melt cap fast-fails.
+        assert_eq!(retry_after_auto_retry_delay_ms(None), Some(1_000));
+        assert_eq!(retry_after_auto_retry_delay_ms(Some(4)), Some(4_000));
+        assert_eq!(retry_after_auto_retry_delay_ms(Some(10)), Some(10_000));
+        assert_eq!(retry_after_auto_retry_delay_ms(Some(60)), None);
+
+        let body = br#"{"detail":"active unpaid melt quote limit reached (per-address cap reached)"}"#.to_vec();
+        let annotated = annotate_rate_limit_body(body, Some(60));
+        let parsed: serde_json::Value = serde_json::from_slice(&annotated).unwrap();
+        assert_eq!(
+            parsed["detail"].as_str().unwrap(),
+            "active unpaid melt quote limit reached (per-address cap reached); retry after 60s"
+        );
     }
 }

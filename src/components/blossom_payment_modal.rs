@@ -126,7 +126,30 @@ fn PaymentModalInner(prompt: PaymentPrompt) -> Element {
         }
     }
     let default_rail = coordinator::default_selected_rail(&options);
+    let default_rail_for_reset = default_rail.clone();
     let mut selected_rail = use_signal(move || default_rail);
+
+    // When the FIFO 402 queue promotes the next prompt directly (`Some(A) -> Some(B)`
+    // without passing through `None`), reset per-prompt UI state cleanly.
+    let prompt_key = (
+        server.clone(),
+        sha.clone(),
+        operation.verb(),
+        cursor.clone(),
+    );
+    let mut last_prompt_key = use_signal(|| prompt_key.clone());
+    use_effect(use_reactive((&prompt_key,), move |(next_key,)| {
+        if *last_prompt_key.peek() != next_key {
+            last_prompt_key.set(next_key);
+            selected_rail.set(default_rail_for_reset.clone());
+            status.set(None);
+            error.set(None);
+            ambiguous_warning.set(None);
+            paying.set(false);
+            manual_preimage.set(String::new());
+            preimage_error.set(None);
+        }
+    }));
 
     let active_rail = selected_rail
         .read()

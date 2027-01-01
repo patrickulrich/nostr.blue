@@ -30,15 +30,17 @@ pub const UTXO_CONSOLIDATION_HINT_THRESHOLD: usize = 25;
 /// Maximum inputs batched into a single UTXO consolidation transaction.
 pub const MAX_CONSOLIDATION_INPUTS: usize = 100;
 
-/// Conservative P2PKH input byte size (compressed pubkey, worst-case 72-byte DER sig + 0x41).
-pub const P2PKH_COMPRESSED_INPUT_BYTES: usize = 149;
+/// Worst-case Low-S DER ECDSA P2PKH input byte size (compressed pubkey, 71B DER + 0x41 = 72B).
+/// Breakdown: `32 prevout + 4 vout + 1 scriptLen + (1 + 72 sig + 1 + 33 pk) + 4 seq = 148 B`.
+pub const P2PKH_COMPRESSED_INPUT_BYTES: usize = 148;
 
 /// Exact P2PKH input byte size for BCH 2019-05-15 65-byte Schnorr signatures (compressed pubkey).
 /// Breakdown: `32 prevout + 4 vout + 1 scriptLen + (1 + 65 sig + 1 + 33 pk) + 4 seq = 141 B`.
 pub const P2PKH_COMPRESSED_SCHNORR_INPUT_BYTES: usize = 141;
 
-/// Conservative P2PKH input byte size (uncompressed 65-byte pubkey for legacy WIF sweeps).
-pub const P2PKH_UNCOMPRESSED_INPUT_BYTES: usize = 181;
+/// Worst-case Low-S DER ECDSA P2PKH input byte size (uncompressed 65B pubkey, 71B DER + 0x41 = 72B).
+/// Breakdown: `32 prevout + 4 vout + 1 scriptLen + (1 + 72 sig + 1 + 65 pk) + 4 seq = 180 B`.
+pub const P2PKH_UNCOMPRESSED_INPUT_BYTES: usize = 180;
 
 /// Exact P2PKH input byte size for BCH 2019-05-15 65-byte Schnorr signatures (uncompressed 65B pubkey).
 /// Breakdown: `32 prevout + 4 vout + 1 scriptLen + (1 + 65 sig + 1 + 65 pk) + 4 seq = 173 B`.
@@ -48,7 +50,7 @@ pub const P2PKH_UNCOMPRESSED_SCHNORR_INPUT_BYTES: usize = 173;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BchSigScheme {
-    /// Legacy RFC 6979 Low-S DER ECDSA + `0x41` hashtype (`<= 73` bytes).
+    /// Legacy RFC 6979 Low-S DER ECDSA + `0x41` hashtype (`<= 72` bytes).
     #[default]
     Ecdsa,
     /// Bitcoin Cash May 15, 2019 64-byte Schnorr + `0x41` hashtype (`65` bytes exact).
@@ -540,6 +542,9 @@ pub struct StrandedTipReceipt {
 pub struct BchPaymentVerification {
     pub txid: String,
     pub matched_vout: u32,
+    /// All contributing `(vout, value_sats)` outputs whose values were summed into `paid_sats`.
+    #[serde(default)]
+    pub matched_outputs: Vec<(u32, u64)>,
     pub paid_sats: u64,
     pub confirmations: u32,
     pub confirmed: bool,
@@ -1007,9 +1012,19 @@ mod tests {
     }
 
     #[test]
-    fn schnorr_tx_byte_estimates_save_exactly_8_bytes_per_input() {
+    fn low_s_ecdsa_and_schnorr_tx_byte_estimates_are_exact() {
+        assert_eq!(P2PKH_COMPRESSED_INPUT_BYTES, 148);
+        assert_eq!(P2PKH_UNCOMPRESSED_INPUT_BYTES, 180);
         assert_eq!(P2PKH_COMPRESSED_SCHNORR_INPUT_BYTES, 141);
         assert_eq!(P2PKH_UNCOMPRESSED_SCHNORR_INPUT_BYTES, 173);
+        assert_eq!(
+            estimate_tx_bytes_with_scheme(1, false, BchSigScheme::Ecdsa, &[25], false),
+            192
+        );
+        assert_eq!(
+            estimate_tx_bytes_with_scheme(1, true, BchSigScheme::Ecdsa, &[25], false),
+            224
+        );
         assert_eq!(
             estimate_tx_bytes_with_scheme(1, false, BchSigScheme::Schnorr2019, &[25], false),
             185
@@ -1020,7 +1035,7 @@ mod tests {
         );
         assert_eq!(
             estimate_tx_bytes_with_scheme(1, false, BchSigScheme::Ecdsa, &[25], true),
-            227
+            226
         );
         assert_eq!(
             estimate_tx_bytes_with_scheme(100, false, BchSigScheme::Schnorr2019, &[25], false),

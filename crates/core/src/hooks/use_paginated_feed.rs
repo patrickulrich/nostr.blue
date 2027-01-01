@@ -628,7 +628,7 @@ mod hook_tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    static HOOK_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    use crate::stores::nostr_client::CLIENT_STATE_TEST_LOCK as HOOK_TEST_LOCK;
 
     async fn drive_until(vdom: &mut VirtualDom, mut done: impl FnMut() -> bool) -> bool {
         for _ in 0..250 {

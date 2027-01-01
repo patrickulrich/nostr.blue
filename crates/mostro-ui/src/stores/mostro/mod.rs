@@ -221,6 +221,7 @@ pub fn reset_mostro_memory() {
     ratings::clear_ratings();
     waiter::clear_all();
     dedup::clear();
+    client::clear_recent_pre_rotation_keys();
     crate::services::mostro_push::clear_session_state();
     trade_store::clear_memory();
     notification_store::clear_memory();
@@ -283,6 +284,7 @@ pub(crate) fn reset_identity_session_caches(account_pubkey: Option<&str>) {
     ratings::clear_ratings();
     waiter::clear_all();
     dedup::clear();
+    client::clear_recent_pre_rotation_keys();
     pending_retry::clear();
     restore::reset_for_account(account_pubkey);
     if dioxus::core::Runtime::try_current().is_some() {

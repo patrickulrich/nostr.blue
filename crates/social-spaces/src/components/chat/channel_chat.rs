@@ -13,14 +13,15 @@ use crate::components::chat::{
     ChatReplyContext, ChatTimeline,
 };
 use crate::components::icons::{EyeOffIcon, VolumeXIcon};
-use crate::hooks::{use_mute_block_cache, use_relay_subscription, use_stale_guard};
+use crate::hooks::{use_mute_block_cache, use_relay_subscription_to, use_stale_guard, StaleGuard};
 use crate::stores::auth_store;
-use crate::stores::nostr_client::{self, fetch_events_db_merge, HAS_SIGNER};
+use crate::stores::nostr_client::{self, FetchProfile, HAS_SIGNER};
 use crate::stores::profiles;
 use crate::stores::social::channel_store::{
     cache_channel, cache_channel_metadata, channel_creation_by_id_filter,
     channel_messages_realtime_filter_since, channel_metadata_filter,
-    channel_reactions_realtime_filter, decode_channel_id, extract_reply_target,
+    channel_reactions_realtime_filter, compute_channel_target_relays, current_user_read_relays,
+    decode_channel_id, extract_reply_target, fetch_channel_events_with_relays,
     fetch_channel_messages_page, fetch_channel_reactions, get_cached_channel,
     get_channel_effective_info_tracked, get_channel_relay_url, hide_channel_message,
     mute_channel_user, parse_channel_creation, parse_channel_metadata, parse_channel_reaction,
@@ -38,18 +39,74 @@ use std::time::Duration;
 const MESSAGES_PAGE_SIZE: usize = 80;
 const REACTION_SUB_CAP: usize = 150;
 
+fn release_and_cleanup_chat_relays(relays: Vec<String>, task_name: &'static str) {
+    if relays.is_empty() {
+        return;
+    }
+    crate::stores::relay::room_relays::release_view_relays(&relays);
+    crate::platform::spawn::spawn_forever_catch_unwind(task_name, async move {
+        if let Some(client) = nostr_client::get_client() {
+            crate::stores::relay::room_relays::cleanup_room_relays(&client, &relays).await;
+        }
+    });
+}
+
+async fn attach_and_retain_chat_relays(
+    client: &nostr_sdk::client::Client,
+    candidate_urls: &[String],
+    guard: StaleGuard,
+    stamp: u64,
+    mut added_room_relays: Signal<Vec<String>>,
+) {
+    let capped = compute_channel_target_relays(candidate_urls, &[], &[]);
+    if capped.is_empty() {
+        return;
+    }
+    let membership = crate::stores::relay::ensure_room_relays(client, &capped).await;
+    if membership.newly_added.is_empty() {
+        return;
+    }
+    if guard.is_stale(stamp) || dioxus::core::Runtime::try_current().is_none() {
+        crate::stores::relay::room_relays::cleanup_room_relays(client, &membership.newly_added)
+            .await;
+        return;
+    }
+    let Ok(mut tracked) = added_room_relays.try_write() else {
+        crate::stores::relay::room_relays::cleanup_room_relays(client, &membership.newly_added)
+            .await;
+        return;
+    };
+    let mut newly_tracked = Vec::new();
+    for url in membership.newly_added {
+        if !tracked.contains(&url) {
+            tracked.push(url.clone());
+            newly_tracked.push(url);
+        }
+    }
+    drop(tracked);
+    if !newly_tracked.is_empty() {
+        crate::stores::relay::room_relays::retain_view_relays(&newly_tracked);
+    }
+}
+
 fn ingest_reaction_event(
     event: &Event,
     seen_reaction_ids: &mut Signal<HashSet<EventId>>,
     local_reactions: &mut Signal<HashMap<String, HashMap<String, Vec<String>>>>,
 ) {
-    if !seen_reaction_ids.write().insert(event.id) {
+    let Ok(mut seen) = seen_reaction_ids.try_write() else {
+        return;
+    };
+    if !seen.insert(event.id) {
         return;
     }
+    drop(seen);
     let Some((target_id, emoji, author_hex)) = parse_channel_reaction(event) else {
         return;
     };
-    let mut map = local_reactions.write();
+    let Ok(mut map) = local_reactions.try_write() else {
+        return;
+    };
     let entry = map.entry(target_id).or_default();
     let authors = entry.entry(emoji).or_default();
     if !authors.iter().any(|a| a.eq_ignore_ascii_case(&author_hex)) {
@@ -76,6 +133,9 @@ pub fn ChannelChat(
     /// Optional prefetched channel from parent (`ChatDetail`) to avoid duplicate `kind:40`/`41` fetches.
     #[props(default)]
     prefetched_channel: Option<Channel>,
+    /// Channel-scoped relay URLs (`nevent` hints + kind-40/41 declared relays).
+    #[props(default)]
+    channel_relays: Vec<String>,
 ) -> Element {
     let toast = consume_toast();
     let mut messages = use_signal(Vec::<Event>::new);
@@ -91,11 +151,30 @@ pub fn ChannelChat(
     let mut reaction_sub_ids = use_signal(Vec::<EventId>::new);
     let mut channel_info: Signal<Option<Channel>> = use_signal(|| prefetched_channel.clone());
     let mut relay_url_for_send: Signal<Option<RelayUrl>> = use_signal(|| None);
+    let mut added_room_relays: Signal<Vec<String>> = use_signal(Vec::new);
+    let mut active_channel_relays: Signal<Vec<String>> =
+        use_signal(|| compute_channel_target_relays(&channel_relays, &[], &[]));
+    let mut loaded_channel_key: Signal<String> = use_signal(String::new);
 
     let has_signer = *HAS_SIGNER.read();
     let (_, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
     let load_guard = use_stale_guard();
     let reaction_debounce_guard = use_stale_guard();
+
+    use_drop(move || {
+        let to_clean = added_room_relays
+            .try_write()
+            .ok()
+            .map(|mut w| std::mem::take(&mut *w))
+            .unwrap_or_else(|| {
+                added_room_relays
+                    .try_peek()
+                    .ok()
+                    .map(|r| r.clone())
+                    .unwrap_or_default()
+            });
+        release_and_cleanup_chat_relays(to_clean, "channel_chat_room_relays_cleanup");
+    });
 
     // Sync prefetched channel updates from parent
     use_effect(use_reactive(&prefetched_channel, move |ch| {
@@ -109,153 +188,357 @@ pub fn ChannelChat(
         channel_id.chars().take(12).collect::<String>()
     );
 
-    // Initial history fetch (plus channel info only if not prefetched)
+    // Initial history fetch (plus channel info only if not prefetched).
+    // Re-runs when `channel_id` changes (full reset) or when `channel_relays`
+    // expands once kind:40/41 declared relays finish loading (incremental merge).
     let cid_for_load = channel_id.clone();
     let has_prefetched = prefetched_channel.is_some();
-    use_effect(use_reactive(&cid_for_load, move |cid| {
-        let stamp = load_guard.bump();
-        reaction_debounce_guard.bump();
-        messages.write().clear();
-        local_reactions.write().clear();
-        seen_reaction_ids.write().clear();
-        reaction_sub_ids.write().clear();
-        reply_target.set(None);
-        oldest_ts.set(None);
-        has_more.set(true);
-        loading.set(true);
-        spawn(async move {
-            let (event_id, relay_hints) = match decode_channel_id(&cid) {
-                Ok(v) => v,
-                Err(e) => {
-                    log::error!("Failed to decode channel ID: {e}");
-                    if !load_guard.is_stale(stamp) {
-                        loading.set(false);
-                    }
-                    return;
-                }
-            };
-
-            let relay = get_channel_relay_url(&relay_hints).await;
-            if !load_guard.is_stale(stamp) {
-                relay_url_for_send.set(Some(relay));
+    let prop_relays_norm = compute_channel_target_relays(&channel_relays, &[], &[]);
+    use_effect(use_reactive(
+        (&cid_for_load, &prop_relays_norm),
+        move |(cid, prop_relays)| {
+            let stamp = load_guard.bump();
+            let switched_channel = loaded_channel_key
+                .try_peek()
+                .ok()
+                .is_none_or(|prev| prev.as_str() != cid.as_str());
+            if switched_channel {
+                let prev_relays = added_room_relays
+                    .try_write()
+                    .ok()
+                    .map(|mut w| std::mem::take(&mut *w))
+                    .unwrap_or_default();
+                release_and_cleanup_chat_relays(prev_relays, "channel_chat_switch_relays_cleanup");
+                loaded_channel_key.set(cid.clone());
+                reaction_debounce_guard.bump();
+                messages.write().clear();
+                local_reactions.write().clear();
+                seen_reaction_ids.write().clear();
+                reaction_sub_ids.write().clear();
+                reply_target.set(None);
+                oldest_ts.set(None);
+                has_more.set(true);
+                loading.set(true);
+                active_channel_relays.set(prop_relays.clone());
             }
 
-            // Only fetch kind:40/41 here if parent didn't prefetch
-            if !has_prefetched && channel_info.peek().is_none() {
-                if let Some(cached) = get_cached_channel(&event_id.to_hex()) {
-                    if !load_guard.is_stale(stamp) {
-                        channel_info.set(Some(cached));
+            spawn(async move {
+                let (event_id, relay_hints) = match decode_channel_id(&cid) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        log::error!("Failed to decode channel ID: {e}");
+                        if !load_guard.is_stale(stamp) {
+                            loading.set(false);
+                        }
+                        return;
                     }
-                } else if let Ok(events) = fetch_events_db_merge(
-                    channel_creation_by_id_filter(event_id),
-                    Duration::from_secs(10),
-                )
-                .await
-                    && !load_guard.is_stale(stamp)
-                    && let Some(ev) = events.first()
-                    && let Some(ch) = parse_channel_creation(ev)
-                {
-                    cache_channel(ch.clone());
-                    channel_info.set(Some(ch));
-                }
+                };
 
-                if let Some(ch_pk) = channel_info.peek().as_ref().map(|c| c.pubkey.clone())
-                    && let Ok(events) = fetch_events_db_merge(
-                        channel_metadata_filter(event_id),
-                        Duration::from_secs(5),
+                let hint_strings: Vec<String> =
+                    relay_hints.iter().map(|r| r.to_string()).collect();
+                let mut target_channel_relays =
+                    compute_channel_target_relays(&hint_strings, &prop_relays, &[]);
+
+                if !target_channel_relays.is_empty()
+                    && let Some(client) = nostr_client::get_client()
+                {
+                    attach_and_retain_chat_relays(
+                        &client,
+                        &target_channel_relays,
+                        load_guard,
+                        stamp,
+                        added_room_relays,
                     )
-                    .await
-                    && !load_guard.is_stale(stamp)
-                    && let Some(meta) = events
-                        .iter()
-                        .filter_map(|e| parse_channel_metadata(e, &ch_pk))
-                        .max_by_key(|m| m.updated_at)
-                {
-                    cache_channel_metadata(meta);
-                }
-            }
-
-            match fetch_channel_messages_page(event_id, MESSAGES_PAGE_SIZE, None).await {
-                Ok(page) => {
+                    .await;
                     if load_guard.is_stale(stamp) {
                         return;
                     }
-                    let cleaned = filter_broadcast_spam(page);
-                    has_more.set(cleaned.len() >= MESSAGES_PAGE_SIZE / 2);
-                    oldest_ts.set(cleaned.first().map(|e| e.created_at.as_secs()));
-                    let pubkeys: Vec<PublicKey> = cleaned.iter().map(|e| e.pubkey).collect();
-                    let msg_ids: Vec<EventId> = cleaned.iter().map(|e| e.id).collect();
-                    let sub_ids = recent_message_ids_for_reactions(&cleaned);
-                    messages.set(cleaned);
-                    reaction_sub_ids.set(sub_ids);
-                    loading.set(false);
-                    spawn(async move {
-                        if let Ok(rx_events) = fetch_channel_reactions(&msg_ids).await
-                            && !load_guard.is_stale(stamp)
-                        {
-                            for rx in &rx_events {
-                                ingest_reaction_event(rx, &mut seen_reaction_ids, &mut local_reactions);
+                }
+
+                // Only fetch kind:40/41 here if parent didn't prefetch
+                let info_missing = channel_info
+                    .try_peek()
+                    .ok()
+                    .is_none_or(|c| c.is_none());
+                if !has_prefetched && info_missing {
+                    if let Some(cached) = get_cached_channel(&event_id.to_hex()) {
+                        if !load_guard.is_stale(stamp) {
+                            target_channel_relays = compute_channel_target_relays(
+                                &target_channel_relays,
+                                &cached.relays,
+                                &[],
+                            );
+                            channel_info.set(Some(cached));
+                        }
+                    } else if let Ok(events) = fetch_channel_events_with_relays(
+                        channel_creation_by_id_filter(event_id),
+                        &target_channel_relays,
+                        FetchProfile::Std,
+                    )
+                    .await
+                        && !load_guard.is_stale(stamp)
+                        && let Some(ev) = events.first()
+                        && let Some(ch) = parse_channel_creation(ev)
+                    {
+                        target_channel_relays = compute_channel_target_relays(
+                            &target_channel_relays,
+                            &ch.relays,
+                            &[],
+                        );
+                        cache_channel(ch.clone());
+                        channel_info.set(Some(ch));
+                    }
+
+                    if !target_channel_relays.is_empty()
+                        && let Some(client) = nostr_client::get_client()
+                    {
+                        attach_and_retain_chat_relays(
+                            &client,
+                            &target_channel_relays,
+                            load_guard,
+                            stamp,
+                            added_room_relays,
+                        )
+                        .await;
+                        if load_guard.is_stale(stamp) {
+                            return;
+                        }
+                    }
+
+                    let ch_pk_opt = channel_info
+                        .try_peek()
+                        .ok()
+                        .and_then(|c| c.as_ref().map(|ch| ch.pubkey.clone()));
+                    if let Some(ch_pk) = ch_pk_opt
+                        && let Ok(events) = fetch_channel_events_with_relays(
+                            channel_metadata_filter(event_id),
+                            &target_channel_relays,
+                            FetchProfile::Ui,
+                        )
+                        .await
+                        && !load_guard.is_stale(stamp)
+                        && let Some(meta) = events
+                            .iter()
+                            .filter_map(|e| parse_channel_metadata(e, &ch_pk))
+                            .max_by_key(|m| m.updated_at)
+                    {
+                        let meta_relays = meta.relays.clone();
+                        cache_channel_metadata(meta);
+                        if !meta_relays.is_empty() {
+                            target_channel_relays = compute_channel_target_relays(
+                                &target_channel_relays,
+                                &meta_relays,
+                                &[],
+                            );
+                            if let Some(client) = nostr_client::get_client() {
+                                attach_and_retain_chat_relays(
+                                    &client,
+                                    &meta_relays,
+                                    load_guard,
+                                    stamp,
+                                    added_room_relays,
+                                )
+                                .await;
+                                if load_guard.is_stale(stamp) {
+                                    return;
+                                }
                             }
                         }
-                    });
-                    profile_prefetch::prefetch_pubkeys(pubkeys).await;
-                }
-                Err(e) => {
-                    log::error!("Failed to fetch channel messages: {e}");
-                    if !load_guard.is_stale(stamp) {
-                        loading.set(false);
                     }
                 }
-            }
-        });
-    }));
 
-    // Live subscription for incoming kind:42 messages
+                if load_guard.is_stale(stamp) {
+                    return;
+                }
+                if active_channel_relays
+                    .try_peek()
+                    .ok()
+                    .is_none_or(|cur| *cur != target_channel_relays)
+                {
+                    active_channel_relays.set(target_channel_relays.clone());
+                }
+
+                let relay = get_channel_relay_url(&relay_hints, &target_channel_relays).await;
+                if load_guard.is_stale(stamp) {
+                    return;
+                }
+                relay_url_for_send.set(Some(relay));
+
+                match fetch_channel_messages_page(
+                    event_id,
+                    MESSAGES_PAGE_SIZE,
+                    None,
+                    &target_channel_relays,
+                )
+                .await
+                {
+                    Ok(page) => {
+                        if load_guard.is_stale(stamp) {
+                            return;
+                        }
+                        let cleaned = filter_broadcast_spam(page);
+                        let (pubkeys, msg_ids, sub_ids) = if switched_channel {
+                            has_more.set(cleaned.len() >= MESSAGES_PAGE_SIZE / 2);
+                            oldest_ts.set(cleaned.first().map(|e| e.created_at.as_secs()));
+                            let pks: Vec<PublicKey> =
+                                cleaned.iter().map(|e| e.pubkey).collect();
+                            let mids: Vec<EventId> = cleaned.iter().map(|e| e.id).collect();
+                            let sids = recent_message_ids_for_reactions(&cleaned);
+                            messages.set(cleaned);
+                            (pks, mids, sids)
+                        } else {
+                            let existing: HashSet<EventId> = messages
+                                .try_peek()
+                                .ok()
+                                .map(|m| m.iter().map(|e| e.id).collect())
+                                .unwrap_or_default();
+                            let fresh: Vec<Event> = cleaned
+                                .into_iter()
+                                .filter(|e| !existing.contains(&e.id))
+                                .collect();
+                            let pks: Vec<PublicKey> = fresh.iter().map(|e| e.pubkey).collect();
+                            let mids: Vec<EventId> = fresh.iter().map(|e| e.id).collect();
+                            if !fresh.is_empty()
+                                && let Ok(mut cur) = messages.try_write()
+                            {
+                                cur.extend(fresh);
+                                cur.sort_compact_by_key(|e| (e.created_at, e.id));
+                                let first_ts = cur.first().map(|e| e.created_at.as_secs());
+                                let cur_len = cur.len();
+                                let sids = recent_message_ids_for_reactions(&cur);
+                                drop(cur);
+                                oldest_ts.set(first_ts);
+                                if cur_len >= MESSAGES_PAGE_SIZE / 2 {
+                                    has_more.set(true);
+                                }
+                                (pks, mids, sids)
+                            } else {
+                                let sids = messages
+                                    .try_peek()
+                                    .ok()
+                                    .map(|m| recent_message_ids_for_reactions(&m))
+                                    .unwrap_or_default();
+                                (pks, mids, sids)
+                            }
+                        };
+                        if reaction_sub_ids
+                            .try_peek()
+                            .ok()
+                            .is_none_or(|cur| *cur != sub_ids)
+                        {
+                            reaction_sub_ids.set(sub_ids);
+                        }
+                        loading.set(false);
+                        if !msg_ids.is_empty() {
+                            let rx_relays = target_channel_relays.clone();
+                            spawn(async move {
+                                if let Ok(rx_events) =
+                                    fetch_channel_reactions(&msg_ids, &rx_relays).await
+                                    && !load_guard.is_stale(stamp)
+                                {
+                                    for rx in &rx_events {
+                                        ingest_reaction_event(
+                                            rx,
+                                            &mut seen_reaction_ids,
+                                            &mut local_reactions,
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                        if !pubkeys.is_empty() {
+                            profile_prefetch::prefetch_pubkeys(pubkeys).await;
+                        }
+                    }
+                    Err(e) => {
+                        log::error!("Failed to fetch channel messages: {e}");
+                        if !load_guard.is_stale(stamp) {
+                            loading.set(false);
+                        }
+                    }
+                }
+            });
+        },
+    ));
+
+    // Live subscription for incoming kind:42 messages and kind:7 reactions,
+    // explicitly targeting BOTH channel-declared / nevent-hint relays AND user READ relays.
     {
         let decoded_channel_id = decode_channel_id(&channel_id).ok().map(|(eid, _)| eid);
         let since = crate::hooks::use_pinned_since(decoded_channel_id);
         let realtime_filter =
             decoded_channel_id.map(|eid| channel_messages_realtime_filter_since(eid, since));
-        use_relay_subscription(realtime_filter, move |event: &Event| {
-            if !is_clean_chat_event(event) {
-                return;
-            }
-            let already_exists = messages.peek().iter().any(|e| e.id == event.id);
-            if !already_exists {
-                let mut msgs = messages.write();
-                let pos = msgs
-                    .iter()
-                    .position(|m| m.created_at > event.created_at)
-                    .unwrap_or(msgs.len());
-                msgs.insert(pos, event.clone());
-                drop(msgs);
-                let pk = event.pubkey;
-                spawn(async move {
-                    profile_prefetch::prefetch_pubkeys(vec![pk]).await;
-                });
-                // Debounce updating the kind:7 reaction subscription ID list so
-                // bursty rooms never churn subscriptions on every message.
-                let d_stamp = reaction_debounce_guard.bump();
-                spawn(async move {
-                    crate::platform::timer::sleep_ms(3000).await;
-                    if reaction_debounce_guard.is_stale(d_stamp) {
+        let user_read_relays = current_user_read_relays();
+        let subscription_relays = compute_channel_target_relays(
+            &active_channel_relays.read(),
+            &[],
+            &user_read_relays,
+        );
+        use_relay_subscription_to(
+            realtime_filter,
+            None,
+            subscription_relays.clone(),
+            move |event: &Event| {
+                if !is_clean_chat_event(event) {
+                    return;
+                }
+                let already_exists = messages
+                    .try_peek()
+                    .ok()
+                    .is_some_and(|m| m.iter().any(|e| e.id == event.id));
+                if !already_exists {
+                    let Ok(mut msgs) = messages.try_write() else {
                         return;
-                    }
-                    let next_ids = recent_message_ids_for_reactions(&messages.peek());
-                    if *reaction_sub_ids.peek() != next_ids {
-                        reaction_sub_ids.set(next_ids);
-                    }
-                });
-            }
-        });
+                    };
+                    let pos = msgs
+                        .iter()
+                        .position(|m| m.created_at > event.created_at)
+                        .unwrap_or(msgs.len());
+                    msgs.insert(pos, event.clone());
+                    drop(msgs);
+                    let pk = event.pubkey;
+                    spawn(async move {
+                        profile_prefetch::prefetch_pubkeys(vec![pk]).await;
+                    });
+                    // Debounce updating the kind:7 reaction subscription ID list so
+                    // bursty rooms never churn subscriptions on every message.
+                    let d_stamp = reaction_debounce_guard.bump();
+                    spawn(async move {
+                        crate::platform::timer::sleep_ms(3000).await;
+                        if reaction_debounce_guard.is_stale(d_stamp) {
+                            return;
+                        }
+                        let Some(next_ids) = messages
+                            .try_peek()
+                            .ok()
+                            .map(|m| recent_message_ids_for_reactions(&m))
+                        else {
+                            return;
+                        };
+                        if reaction_sub_ids
+                            .try_peek()
+                            .ok()
+                            .is_none_or(|cur| *cur != next_ids)
+                        {
+                            reaction_sub_ids.set(next_ids);
+                        }
+                    });
+                }
+            },
+        );
 
         // Live NIP-25 kind:7 reactions subscription for the newest 150 messages
         let rx_since = crate::hooks::use_pinned_since(decoded_channel_id);
         let rx_filter =
             channel_reactions_realtime_filter(reaction_sub_ids.read().clone(), rx_since);
-        use_relay_subscription(rx_filter, move |event: &Event| {
-            ingest_reaction_event(event, &mut seen_reaction_ids, &mut local_reactions);
-        });
+        use_relay_subscription_to(
+            rx_filter,
+            None,
+            subscription_relays,
+            move |event: &Event| {
+                ingest_reaction_event(event, &mut seen_reaction_ids, &mut local_reactions);
+            },
+        );
     }
 
     // Load older messages handler (true scroll-up pagination beyond 200 messages)
@@ -276,12 +559,18 @@ pub fn ChannelChat(
             return;
         };
         let stamp = load_guard.current();
+        let target_relays = active_channel_relays
+            .try_peek()
+            .ok()
+            .map(|r| r.clone())
+            .unwrap_or_default();
         loading_older.set(true);
         spawn(async move {
             match fetch_channel_messages_page(
                 event_id,
                 MESSAGES_PAGE_SIZE,
                 Some(until_sec.saturating_sub(1)),
+                &target_relays,
             )
             .await
             {
@@ -293,8 +582,11 @@ pub fn ChannelChat(
                     if cleaned.is_empty() {
                         has_more.set(false);
                     } else {
-                        let existing: HashSet<EventId> =
-                            messages.peek().iter().map(|e| e.id).collect();
+                        let existing: HashSet<EventId> = messages
+                            .try_peek()
+                            .ok()
+                            .map(|m| m.iter().map(|e| e.id).collect())
+                            .unwrap_or_default();
                         let fresh: Vec<Event> = cleaned
                             .into_iter()
                             .filter(|e| !existing.contains(&e.id))
@@ -307,14 +599,16 @@ pub fn ChannelChat(
                             }
                             let pubkeys: Vec<PublicKey> = fresh.iter().map(|e| e.pubkey).collect();
                             let older_ids: Vec<EventId> = fresh.iter().map(|e| e.id).collect();
-                            let mut current = messages.write();
-                            let mut merged = fresh;
-                            merged.append(&mut *current);
-                            merged.sort_compact_by_key(|e| (e.created_at, e.id));
-                            *current = merged;
-                            drop(current);
+                            if let Ok(mut current) = messages.try_write() {
+                                let mut merged = fresh;
+                                merged.append(&mut *current);
+                                merged.sort_compact_by_key(|e| (e.created_at, e.id));
+                                *current = merged;
+                            }
+                            let rx_relays = target_relays.clone();
                             spawn(async move {
-                                if let Ok(rx_events) = fetch_channel_reactions(&older_ids).await
+                                if let Ok(rx_events) =
+                                    fetch_channel_reactions(&older_ids, &rx_relays).await
                                     && !load_guard.is_stale(stamp)
                                 {
                                     for rx in &rx_events {
@@ -346,6 +640,11 @@ pub fn ChannelChat(
         }
         let cid = cid_for_send.clone();
         let reply_ev = reply_target.peek().clone();
+        let target_relays = active_channel_relays
+            .try_peek()
+            .ok()
+            .map(|r| r.clone())
+            .unwrap_or_default();
         let toast_c = toast;
         sending.set(true);
         spawn(async move {
@@ -357,18 +656,24 @@ pub fn ChannelChat(
                     return;
                 }
             };
-            let relay = match relay_url_for_send.peek().clone() {
+            let relay = match relay_url_for_send.try_peek().ok().and_then(|r| r.clone()) {
                 Some(r) => r,
-                None => get_channel_relay_url(&relay_hints).await,
+                None => get_channel_relay_url(&relay_hints, &target_relays).await,
             };
             let reply_pair = reply_ev.map(|ev| (ev.id, ev.pubkey));
-            match send_channel_message(event_id, relay, &content, reply_pair).await {
+            match send_channel_message(event_id, relay, &content, reply_pair, &target_relays).await
+            {
                 Ok(event) => {
                     draft.set(String::new());
                     reply_target.set(None);
-                    let exists = messages.peek().iter().any(|e| e.id == event.id);
-                    if !exists {
-                        messages.write().push(event);
+                    let exists = messages
+                        .try_peek()
+                        .ok()
+                        .is_some_and(|m| m.iter().any(|e| e.id == event.id));
+                    if !exists
+                        && let Ok(mut msgs) = messages.try_write()
+                    {
+                        msgs.push(event);
                     }
                 }
                 Err(e) => {
@@ -388,6 +693,11 @@ pub fn ChannelChat(
             .unwrap_or_default()
             .to_ascii_lowercase();
         let eid = msg_ev.id.to_hex();
+        let target_relays = active_channel_relays
+            .try_peek()
+            .ok()
+            .map(|r| r.clone())
+            .unwrap_or_default();
         let toast_c = toast;
         // Optimistic update
         let added = {
@@ -402,19 +712,19 @@ pub fn ChannelChat(
             }
         };
         spawn(async move {
-            if let Err(e) = send_channel_reaction(&msg_ev, &emoji).await {
-                if added {
-                    let mut map = local_reactions.write();
-                    if let Some(entry) = map.get_mut(&eid) {
-                        if let Some(authors) = entry.get_mut(&emoji) {
-                            authors.retain(|a| !a.eq_ignore_ascii_case(&my_pk));
-                            if authors.is_empty() {
-                                entry.remove(&emoji);
-                            }
+            if let Err(e) = send_channel_reaction(&msg_ev, &emoji, &target_relays).await {
+                if added
+                    && let Ok(mut map) = local_reactions.try_write()
+                    && let Some(entry) = map.get_mut(&eid)
+                {
+                    if let Some(authors) = entry.get_mut(&emoji) {
+                        authors.retain(|a| !a.eq_ignore_ascii_case(&my_pk));
+                        if authors.is_empty() {
+                            entry.remove(&emoji);
                         }
-                        if entry.is_empty() {
-                            map.remove(&eid);
-                        }
+                    }
+                    if entry.is_empty() {
+                        map.remove(&eid);
                     }
                 }
                 toast_c.error(e, ToastOptions::new().duration(Duration::from_secs(3)));

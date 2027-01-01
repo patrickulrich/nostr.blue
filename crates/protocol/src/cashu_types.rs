@@ -588,9 +588,19 @@ pub struct CashuMeltQuoteDto {
     pub state: CashuMeltQuoteState,
     pub payment_proof: Option<String>,
     pub mint_url: String,
+    /// Payment method of the quote (`"bolt11"`, `"bolt12"`, `"onchain"`, ...).
+    #[serde(default = "default_payment_method_bolt11")]
+    pub payment_method: String,
     /// Currency unit of the quote (e.g. `"sat"`, `"usd"`, `"eur"`, `"msat"`).
     #[serde(default = "default_unit_sat")]
     pub unit: String,
+}
+
+impl CashuMeltQuoteDto {
+    /// Returns `true` when this melt quote uses NUT-25 BOLT12.
+    pub fn is_bolt12(&self) -> bool {
+        self.payment_method.trim().eq_ignore_ascii_case("bolt12")
+    }
 }
 
 /// Mint info wire DTO.
@@ -1336,14 +1346,62 @@ pub fn sign_cashu_message_schnorr(privkey_hex: &str, msg: &[u8]) -> Result<Strin
     Ok(sig.to_string())
 }
 
+/// Maximum canonical byte length accepted for an escrow Cashu mint URL.
+pub const MAX_ESCROW_MINT_URL_LEN: usize = 512;
+
+/// Parse and canonicalize a Cashu escrow mint URL strictly offline:
+/// - Rejects empty strings and URLs exceeding [`MAX_ESCROW_MINT_URL_LEN`] bytes.
+/// - Requires `https` (or `http` strictly on exact loopback `localhost` / `127.0.0.1` / `[::1]`).
+/// - Rejects missing host, embedded credentials (`user:pass@`), query strings, and fragments.
+/// - Normalizes scheme/host case, strips default ports (`:443` / `:80`), and drops trailing `/`.
+pub fn canonicalize_escrow_mint_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Cashu mint URL is required.".into());
+    }
+    if trimmed.len() > MAX_ESCROW_MINT_URL_LEN {
+        return Err(format!(
+            "Cashu mint URL exceeds maximum length of {MAX_ESCROW_MINT_URL_LEN} bytes."
+        ));
+    }
+    let parsed =
+        url::Url::parse(trimmed).map_err(|e| format!("Invalid Cashu mint URL: {e}"))?;
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "Cashu mint URL must include a host.".to_string())?;
+    let is_loopback = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_loopback => {}
+        other => {
+            return Err(format!(
+                "Cashu mint URL must use https:// (got scheme '{other}')."
+            ));
+        }
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Cashu mint URL must not contain credentials.".into());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("Cashu mint URL must not contain a query string or fragment.".into());
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
 /// Decoded offline summary of a Cashu V3 (`cashuA…`) or V4 (`cashuB…`) token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedCashuTokenOffline {
     pub mint_url: String,
+    /// Effective currency unit (defaults to `Sat` when omitted in non-strict contexts).
     pub unit: CashuCurrencyUnit,
+    /// Explicitly encoded currency unit (`None` when `"unit"` / `"u"` was absent or blank).
+    pub explicit_unit: Option<CashuCurrencyUnit>,
     pub memo: Option<String>,
     pub total_amount: u64,
     pub secrets: Vec<String>,
+    /// Keyset ID per proof in token order (hex string for both V3 and V4 tokens).
+    pub proof_keyset_ids: Vec<String>,
 }
 
 /// Strip an optional NUT-00 `cashu:` (or `cashu://`) URI scheme prefix
@@ -1388,6 +1446,7 @@ pub fn decode_cashu_token_offline(raw: &str) -> Result<DecodedCashuTokenOffline,
         let mut mint_url: Option<String> = None;
         let mut total_amount = 0u64;
         let mut secrets = Vec::new();
+        let mut proof_keyset_ids = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for entry in token_arr {
             let m = entry
@@ -1409,7 +1468,7 @@ pub fn decode_cashu_token_offline(raw: &str) -> Result<DecodedCashuTokenOffline,
                 return Err("cashuA entry has empty 'proofs' array".into());
             }
             for p in proofs {
-                let _ks_id = p
+                let ks_id = p
                     .get("id")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty())
@@ -1435,16 +1494,19 @@ pub fn decode_cashu_token_offline(raw: &str) -> Result<DecodedCashuTokenOffline,
                     .checked_add(amt)
                     .ok_or("cashuA token amount overflow")?;
                 secrets.push(sec.to_string());
+                proof_keyset_ids.push(ks_id.trim().to_string());
             }
         }
         if secrets.is_empty() {
             return Err("cashuA token contains no proofs".into());
         }
-        let unit = json
+        let explicit_unit = json
             .get("unit")
             .and_then(|v| v.as_str())
-            .map(CashuCurrencyUnit::from_unit_str)
-            .unwrap_or_default();
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(CashuCurrencyUnit::from_unit_str);
+        let unit = explicit_unit.clone().unwrap_or_default();
         let memo = json
             .get("memo")
             .and_then(|v| v.as_str())
@@ -1452,9 +1514,11 @@ pub fn decode_cashu_token_offline(raw: &str) -> Result<DecodedCashuTokenOffline,
         return Ok(DecodedCashuTokenOffline {
             mint_url: mint_url.ok_or("cashuA missing mint URL")?,
             unit,
+            explicit_unit,
             memo,
             total_amount,
             secrets,
+            proof_keyset_ids,
         });
     }
 
@@ -1469,11 +1533,13 @@ pub fn decode_cashu_token_offline(raw: &str) -> Result<DecodedCashuTokenOffline,
             .and_then(CborValue::as_str)
             .ok_or("cashuB missing 'm' (mint URL)")?
             .to_string();
-        let unit = cbor
+        let explicit_unit = cbor
             .map_get_str("u")
             .and_then(CborValue::as_str)
-            .map(CashuCurrencyUnit::from_unit_str)
-            .unwrap_or_default();
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(CashuCurrencyUnit::from_unit_str);
+        let unit = explicit_unit.clone().unwrap_or_default();
         let memo = cbor
             .map_get_str("d")
             .and_then(CborValue::as_str)
@@ -1487,13 +1553,15 @@ pub fn decode_cashu_token_offline(raw: &str) -> Result<DecodedCashuTokenOffline,
         }
         let mut total_amount = 0u64;
         let mut secrets = Vec::new();
+        let mut proof_keyset_ids = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for g in groups {
-            let _keyset_id = g
+            let keyset_id = g
                 .map_get_str("i")
                 .and_then(CborValue::as_bytes)
                 .filter(|b| !b.is_empty())
                 .ok_or("cashuB group missing 'i' (keyset id)")?;
+            let keyset_id_hex = hex::encode(keyset_id);
             let proofs = g
                 .map_get_str("p")
                 .and_then(CborValue::as_array)
@@ -1523,6 +1591,7 @@ pub fn decode_cashu_token_offline(raw: &str) -> Result<DecodedCashuTokenOffline,
                     .checked_add(amt)
                     .ok_or("cashuB token amount overflow")?;
                 secrets.push(sec.to_string());
+                proof_keyset_ids.push(keyset_id_hex.clone());
             }
         }
         if secrets.is_empty() {
@@ -1531,9 +1600,11 @@ pub fn decode_cashu_token_offline(raw: &str) -> Result<DecodedCashuTokenOffline,
         return Ok(DecodedCashuTokenOffline {
             mint_url,
             unit,
+            explicit_unit,
             memo,
             total_amount,
             secrets,
+            proof_keyset_ids,
         });
     }
 
@@ -1731,6 +1802,8 @@ pub enum CashuWorkerRequest {
         trade_secret_hex: String,
         mint_url_hint: Option<String>,
         signing_keys_hex: Vec<String>,
+        #[serde(default)]
+        expected_sats: Option<u64>,
     },
 
     // --- Lightning Mint / Melt & MPP ---
@@ -2516,5 +2589,101 @@ mod tests {
         assert!(parse_cashu_amount_input(".", "usd").is_err());
         assert!(parse_cashu_amount_input("1.2.3", "usd").is_err());
         assert!(parse_cashu_amount_input("999999999999999999999", "usd").is_err());
+    }
+
+    #[test]
+    fn cashu_melt_quote_dto_payment_method_roundtrips_and_defaults_legacy_to_bolt11() {
+        let bolt12_dto = CashuMeltQuoteDto {
+            quote_id: "q-b12".into(),
+            invoice: "lno1qgsqvgnwgcg35z6ee2h3yczraddm72xrfua9uve2rlrm9deu7xyfzrcgq".into(),
+            amount: 100,
+            fee_reserve: 2,
+            expiry: 1_800_000_000,
+            state: CashuMeltQuoteState::Unpaid,
+            payment_proof: None,
+            mint_url: "https://mint.example.com".into(),
+            payment_method: "bolt12".into(),
+            unit: "sat".into(),
+        };
+        assert!(bolt12_dto.is_bolt12());
+        let json = serde_json::to_string(&bolt12_dto).unwrap();
+        let parsed: CashuMeltQuoteDto = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.payment_method, "bolt12");
+        assert!(parsed.is_bolt12());
+
+        // Legacy serialized payload without `payment_method` defaults to `"bolt11"`.
+        let legacy_json = serde_json::json!({
+            "quote_id": "q-legacy",
+            "invoice": "lnbc100n1...",
+            "amount": 100,
+            "fee_reserve": 2,
+            "expiry": 1_800_000_000u64,
+            "state": "UNPAID",
+            "payment_proof": null,
+            "mint_url": "https://mint.example.com",
+            "unit": "sat"
+        });
+        let legacy: CashuMeltQuoteDto = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy.payment_method, "bolt11");
+        assert!(!legacy.is_bolt12());
+    }
+
+    #[test]
+    fn decode_cashu_token_offline_preserves_explicit_unit_and_canonicalizes_escrow_mints() {
+        let body_no_unit = serde_json::json!({
+            "token": [{
+                "mint": "https://mint.example.com",
+                "proofs": [{
+                    "id": "009a1f293253e41e",
+                    "amount": 10,
+                    "secret": "sec-no-unit",
+                    "C": format!("02{}", "11".repeat(32))
+                }]
+            }]
+        });
+        let tok_no_unit = format!(
+            "cashuA{}",
+            GeneralPurpose::new(&alphabet::URL_SAFE, GeneralPurposeConfig::new())
+                .encode(serde_json::to_vec(&body_no_unit).unwrap())
+        );
+        let decoded = decode_cashu_token_offline(&tok_no_unit).unwrap();
+        assert_eq!(decoded.unit, CashuCurrencyUnit::Sat);
+        assert_eq!(decoded.explicit_unit, None);
+        assert_eq!(decoded.proof_keyset_ids, vec!["009a1f293253e41e"]);
+
+        let body_sat = serde_json::json!({
+            "token": [{
+                "mint": "https://mint.example.com",
+                "proofs": [{
+                    "id": "009a1f293253e41e",
+                    "amount": 10,
+                    "secret": "sec-sat",
+                    "C": format!("02{}", "11".repeat(32))
+                }]
+            }],
+            "unit": "sat"
+        });
+        let tok_sat = format!(
+            "cashuA{}",
+            GeneralPurpose::new(&alphabet::URL_SAFE, GeneralPurposeConfig::new())
+                .encode(serde_json::to_vec(&body_sat).unwrap())
+        );
+        let decoded_sat = decode_cashu_token_offline(&tok_sat).unwrap();
+        assert_eq!(decoded_sat.explicit_unit, Some(CashuCurrencyUnit::Sat));
+
+        assert_eq!(
+            canonicalize_escrow_mint_url("HTTPS://Mint.Example.com:443/").unwrap(),
+            "https://mint.example.com"
+        );
+        assert_eq!(
+            canonicalize_escrow_mint_url("http://127.0.0.1:3338/").unwrap(),
+            "http://127.0.0.1:3338"
+        );
+        assert!(canonicalize_escrow_mint_url("https://user:pass@mint.example.com").is_err());
+        assert!(canonicalize_escrow_mint_url("https://mint.example.com/?a=1").is_err());
+        assert!(canonicalize_escrow_mint_url("https://mint.example.com/#frag").is_err());
+        assert!(canonicalize_escrow_mint_url("http://mint.example.com").is_err());
+        let too_long = format!("https://{}.example.com", "a".repeat(MAX_ESCROW_MINT_URL_LEN));
+        assert!(canonicalize_escrow_mint_url(&too_long).is_err());
     }
 }

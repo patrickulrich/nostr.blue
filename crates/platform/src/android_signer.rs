@@ -51,6 +51,11 @@ impl From<&str> for SignerError {
 }
 
 const SIGN_EVENT_REJECTED: &str = "NIP-55 signer rejected sign_event or not pre-approved";
+const SIGN_PSBT_REJECTED: &str = "NIP-55 signer rejected sign_psbt or not pre-approved";
+const MAX_PSBT_ENCODED_LEN: usize = 2 * 1024 * 1024;
+const PSBT_MAGIC: &[u8; 5] = b"psbt\xff";
+const PSBT_MAGIC_HEX: &[u8; 10] = b"70736274ff";
+const PSBT_MAGIC_BASE64_PREFIX: &str = "cHNidP";
 const APPROVAL_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(45);
 
@@ -112,6 +117,10 @@ enum ForegroundOperation<'a> {
     SignEvent {
         unsigned: UnsignedEvent,
         event_json: &'a str,
+        current_user: &'a str,
+    },
+    SignPsbt {
+        psbt: &'a str,
         current_user: &'a str,
     },
     Nip04Encrypt {
@@ -189,6 +198,49 @@ fn validate_response_nonce(
         None if supported => Err(SignerError::from(NONCE_MISSING)),
         None => Ok(()),
     }
+}
+
+/// Validate that `psbt` (after trimming surrounding whitespace) is a
+/// non-empty, size-bounded BIP-174 PSBT encoded as base64 (`cHNidP...`) or
+/// hex (`70736274ff...`) whose raw bytes begin with the `psbt\xff` magic header.
+pub fn is_valid_psbt_encoding(psbt: &str) -> bool {
+    let trimmed = psbt.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_PSBT_ENCODED_LEN {
+        return false;
+    }
+
+    if trimmed.len() >= PSBT_MAGIC_HEX.len()
+        && trimmed.len().is_multiple_of(2)
+        && trimmed.as_bytes()[..PSBT_MAGIC_HEX.len()].eq_ignore_ascii_case(PSBT_MAGIC_HEX)
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return true;
+    }
+
+    if trimmed.starts_with(PSBT_MAGIC_BASE64_PREFIX) {
+        use base64::{
+            Engine as _,
+            engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+        };
+        if let Ok(decoded) = STANDARD
+            .decode(trimmed)
+            .or_else(|_| STANDARD_NO_PAD.decode(trimmed))
+        {
+            return decoded.starts_with(PSBT_MAGIC);
+        }
+    }
+
+    false
+}
+
+fn validate_signed_psbt(signed_psbt: &str) -> Result<String, SignerError> {
+    let trimmed = signed_psbt.trim();
+    if !is_valid_psbt_encoding(trimmed) {
+        return Err(SignerError::from(
+            "NIP-55 signer returned invalid signed PSBT payload",
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Pure: map the Kotlin launcher's status string. `Ok(true)` launched,
@@ -382,6 +434,48 @@ impl Nip55Signer {
         &self.signer_package
     }
 
+    /// Sign a BIP-174 PSBT using the connected NIP-55 external Android signer.
+    ///
+    /// Attempts background signing via `ContentResolver` (`SIGN_PSBT`) first;
+    /// if not pre-approved or unsupported via `ContentResolver`, launches a
+    /// foreground approval Intent correlated with a fresh 128-bit `nb_nonce`
+    /// and strict signer package verification.
+    pub async fn sign_psbt(&self, psbt: &str) -> Result<String, SignerError> {
+        let trimmed = psbt.trim();
+        if !is_valid_psbt_encoding(trimmed) {
+            return Err(SignerError::from(
+                "Invalid PSBT payload: expected non-empty base64 or hex BIP-174 PSBT within size limit",
+            ));
+        }
+
+        let package = self.signer_package.clone();
+        let current_user = self.public_key.to_hex();
+
+        if let Some(signed_psbt) = call_content_resolver(
+            "signPsbtContentResolver",
+            &[trimmed, &current_user],
+            &package,
+        )
+        .await
+        {
+            return validate_signed_psbt(&signed_psbt);
+        }
+
+        log::info!(
+            "NIP-55: sign_psbt was not pre-approved; requesting exact foreground approval"
+        );
+
+        let operation = ForegroundOperation::SignPsbt {
+            psbt: trimmed,
+            current_user: &current_user,
+        };
+
+        self.approve_foreground(&package, operation, |e| {
+            format!("{}: {}", SIGN_PSBT_REJECTED, e)
+        })
+        .await
+    }
+
     fn validate_signed_event(
         unsigned: &UnsignedEvent,
         signed_json: &str,
@@ -442,6 +536,10 @@ impl Nip55Signer {
             } => (
                 "launchSignEventIntent",
                 vec![signer_package, event_json, current_user],
+            ),
+            ForegroundOperation::SignPsbt { psbt, current_user } => (
+                "launchSignPsbtIntent",
+                vec![signer_package, psbt, current_user],
             ),
             ForegroundOperation::Nip04Encrypt {
                 content,
@@ -592,6 +690,12 @@ impl Nip55Signer {
                                     "NIP-55 signer returned no sign_event result",
                                 ))
                             }
+                        }
+                        ForegroundOperation::SignPsbt { .. } => {
+                            let signed_psbt = result.ok_or_else(|| {
+                                SignerError::from("NIP-55 signer returned no sign_psbt result")
+                            })?;
+                            validate_signed_psbt(&signed_psbt)
                         }
                         ForegroundOperation::Nip04Encrypt { .. }
                         | ForegroundOperation::Nip04Decrypt { .. }
@@ -865,6 +969,7 @@ impl AsyncNip44 for Nip55Signer {
 struct IpcRequest {
     method: String,
     /// `signEventViaContentResolver`: `[eventJson, currentUser]`;
+    /// `signPsbtContentResolver`: `[psbt, currentUser]`;
     /// `nip04/44Encrypt|DecryptViaContentResolver`:
     /// `[content, pubkey, currentUser]`.
     args: Vec<String>,
@@ -1221,5 +1326,99 @@ mod tests {
         assert!(classify_launch_result("something else")
             .unwrap_err()
             .contains("Unexpected result"));
+    }
+
+    #[test]
+    fn psbt_encoding_accepts_valid_base64_and_hex() {
+        use base64::{
+            Engine as _,
+            engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+        };
+
+        let sample_raw = b"psbt\xff\x01\x00\x02\x00\x00\x00\x00";
+        let sample_b64 = STANDARD.encode(sample_raw);
+        let sample_b64_no_pad = STANDARD_NO_PAD.encode(sample_raw);
+        let sample_hex = hex::encode(sample_raw);
+
+        assert!(is_valid_psbt_encoding("cHNidP8="));
+        assert!(is_valid_psbt_encoding("cHNidP8"));
+        assert!(is_valid_psbt_encoding("cHNidP8BAHECAAAA"));
+        assert!(is_valid_psbt_encoding(&sample_b64));
+        assert!(is_valid_psbt_encoding(&sample_b64_no_pad));
+        assert!(is_valid_psbt_encoding("70736274ff"));
+        assert!(is_valid_psbt_encoding(&sample_hex));
+        assert!(is_valid_psbt_encoding(&sample_hex.to_ascii_uppercase()));
+        assert!(is_valid_psbt_encoding("  cHNidP8= \n"));
+        assert!(is_valid_psbt_encoding("\t70736274ff00\r\n"));
+
+        let max_hex = format!(
+            "70736274ff{}",
+            "00".repeat((MAX_PSBT_ENCODED_LEN - PSBT_MAGIC_HEX.len()) / 2)
+        );
+        assert_eq!(max_hex.len(), MAX_PSBT_ENCODED_LEN);
+        assert!(is_valid_psbt_encoding(&max_hex));
+    }
+
+    #[test]
+    fn psbt_encoding_rejects_empty_oversized_and_garbage() {
+        assert!(!is_valid_psbt_encoding(""));
+        assert!(!is_valid_psbt_encoding("   \n\t "));
+        assert!(!is_valid_psbt_encoding("70736274"));
+        assert!(!is_valid_psbt_encoding("70736274fe00"));
+        assert!(!is_valid_psbt_encoding("70736274ff0"));
+        assert!(!is_valid_psbt_encoding("70736274ffzz"));
+        assert!(!is_valid_psbt_encoding("70736274ff 00"));
+        assert!(!is_valid_psbt_encoding("cHNidP"));
+        // Starts with `cHNidP`, but 5th decoded byte is 0xf0 instead of 0xff.
+        assert!(!is_valid_psbt_encoding("cHNidPAA"));
+        assert!(!is_valid_psbt_encoding("cHNidP8!@#$"));
+        assert!(!is_valid_psbt_encoding("cHNidP8B\nAHECAAAA"));
+        assert!(!is_valid_psbt_encoding("not-a-psbt"));
+        assert!(!is_valid_psbt_encoding("{}"));
+        assert!(!is_valid_psbt_encoding("deadbeef"));
+
+        let oversized_hex = format!(
+            "70736274ff{}",
+            "00".repeat(MAX_PSBT_ENCODED_LEN / 2)
+        );
+        assert!(oversized_hex.len() > MAX_PSBT_ENCODED_LEN);
+        assert!(!is_valid_psbt_encoding(&oversized_hex));
+
+        let oversized_b64 = format!(
+            "cHNidP8B{}",
+            "AAAA".repeat(MAX_PSBT_ENCODED_LEN / 4)
+        );
+        assert!(oversized_b64.len() > MAX_PSBT_ENCODED_LEN);
+        assert!(!is_valid_psbt_encoding(&oversized_b64));
+    }
+
+    #[test]
+    fn validate_signed_psbt_trims_valid_and_rejects_invalid() {
+        assert_eq!(
+            validate_signed_psbt("  cHNidP8= \n").expect("valid base64 psbt"),
+            "cHNidP8="
+        );
+        assert_eq!(
+            validate_signed_psbt("\t70736274ff00 ").expect("valid hex psbt"),
+            "70736274ff00"
+        );
+        assert!(validate_signed_psbt("").is_err());
+        assert!(validate_signed_psbt("rejected").is_err());
+        assert!(validate_signed_psbt("cHNidPAA").is_err());
+    }
+
+    #[test]
+    fn ipc_request_supports_sign_psbt_content_resolver() {
+        let request = IpcRequest::new(
+            "signPsbtContentResolver",
+            &["cHNidP8=", "user"],
+            "app.signer",
+        )
+        .expect("2-arity sign_psbt resolver method");
+        assert_eq!(request.method, "signPsbtContentResolver");
+        assert_eq!(
+            request.string_args(),
+            vec!["app.signer", "cHNidP8=", "user"]
+        );
     }
 }

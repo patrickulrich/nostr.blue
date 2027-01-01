@@ -2,8 +2,9 @@ use nostrblue_protocol::CompactSortExt;
 use super::super::*;
 use super::attribution::{
     apply_count_for_reference, attribute_referenced_events, BchTipAccumulator,
-    ScrupleTipAccumulator,
+    Bolt12ZapAccumulator, OnchainZapAccumulator, ScrupleTipAccumulator,
 };
+use super::onchain_zap_verify::OnchainZapVerifier;
 use super::fetch::{
     fetch_paginated_interaction_events, fetch_paginated_quote_events, resolve_anchor_recipients,
 };
@@ -399,6 +400,7 @@ pub(super) async fn fetch_interaction_counts_batch_with_limits(
         .flat_map(|pks| pks.iter().copied())
         .collect();
     prime_zap_recipient_keys_filtered(&events, Some(&allowed_recipients_union)).await;
+    let verified_onchain_zaps = OnchainZapVerifier::verify_events_batch(&events).await;
     let edit_events: Vec<Event> = events
         .iter()
         .filter(|e| e.kind.as_u16() == 1010)
@@ -417,6 +419,8 @@ pub(super) async fn fetch_interaction_counts_batch_with_limits(
         std::collections::HashSet::new();
     let mut scruple_tips = ScrupleTipAccumulator::default();
     let mut bch_tips = BchTipAccumulator::default();
+    let mut bolt12_zaps = Bolt12ZapAccumulator::default();
+    let mut onchain_zaps = OnchainZapAccumulator::default();
     // R5b: yield to the event loop every INGEST_YIELD_EVERY events so a
     // 300-event parse+count burst cannot hold the single wasm thread for
     // its full duration (the browser gets paint/task opportunities
@@ -446,6 +450,8 @@ pub(super) async fn fetch_interaction_counts_batch_with_limits(
                 &mut reactions_seen,
                 &mut scruple_tips,
                 &mut bch_tips,
+                &mut bolt12_zaps,
+                &mut onchain_zaps,
                 &event_key,
                 current_user_pk,
                 allowed,
@@ -454,6 +460,8 @@ pub(super) async fn fetch_interaction_counts_batch_with_limits(
     }
     scruple_tips.finalize_into(&mut freshly_fetched, current_user_pk);
     bch_tips.finalize_into(&mut freshly_fetched, current_user_pk);
+    bolt12_zaps.finalize_into(&mut freshly_fetched, current_user_pk);
+    onchain_zaps.finalize_into(&mut freshly_fetched, current_user_pk, &verified_onchain_zaps);
     {
         if !edit_events.is_empty() {
             let mut event_map_for_edits: HashMap<String, Event> = HashMap::new();

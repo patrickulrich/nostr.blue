@@ -308,9 +308,13 @@ pub fn remove_account(pubkey_hex: &str) {
     save_roster(&roster);
     let _ = secure_storage::delete_secret(&account_ncryptsec_key(&pk));
     let _ = secure_storage::delete_secret(&account_app_keys_key(&pk));
+    crate::stores::nwc_store::delete_nwc_uri_for_account(&pk);
     crate::lifecycle::run_account_purge_sync_hooks(&pk);
     let _ = storage::delete(&format!("nb_dm_last_read_v1:{pk}"));
     let _ = storage::delete(&format!("nb_dm_prefs_v1:{pk}"));
+    let _ = storage::delete(&format!("nb_dm_unwrap_index_v1:{pk}"));
+    let _ = storage::delete(&format!("nb_ots_pending_v1:{pk}"));
+    let _ = secure_storage::delete_secret(&format!("dm_unwrap_index_key_v1:{pk}"));
     let _ = storage::delete(&format!("marmot_kp_ref_{pk}"));
     let _ = storage::delete(&format!("marmot_kp_slots_{pk}"));
     let _ = storage::delete(&format!("{}{pk}", crate::stores::user_prefs::PREFS_CACHE_PREFIX));
@@ -331,6 +335,8 @@ pub fn remove_account(pubkey_hex: &str) {
     crate::platform::spawn::spawn_detached(async move {
         let _ = secure_storage::delete_blob(&state_key).await;
         let _ = secure_storage::delete_blob(&msgs_key).await;
+        let _ = secure_storage::delete_secret_async(&format!("dm_unwrap_index_key_v1:{purge_pk}")).await;
+        crate::stores::nwc_store::delete_nwc_uri_for_account_async(&purge_pk).await;
         crate::lifecycle::run_account_purge_async_hooks(purge_pk).await;
     });
 }

@@ -1219,9 +1219,18 @@ pub fn decode_token_offline(raw: &str) -> ScrupleResult<DecodedScrupleToken> {
 
     let mut total_grains = 0u64;
     let mut notes = Vec::with_capacity(note_count);
+    let mut seen_positions = std::collections::HashSet::<(u32, u32)>::with_capacity(note_count);
+    let mut seen_secrets = std::collections::HashSet::<[u8; 32]>::with_capacity(note_count);
+    let mut seen_cms = std::collections::HashSet::<[u8; 32]>::with_capacity(note_count);
+    let mut seen_nfs = std::collections::HashSet::<[u8; 32]>::with_capacity(note_count);
     for _ in 0..note_count {
         let tree_id = cur.read_varint_u32(u32::MAX)?;
         let leaf_index = cur.read_varint_u32(MAX_TREE_LEAVES - 1)?;
+        if !seen_positions.insert((tree_id, leaf_index)) {
+            return Err(ScrupleError::InvalidArgument(format!(
+                "duplicate note position (tree_id={tree_id}, leaf_index={leaf_index}) in TokenV1"
+            )));
+        }
         let amount = cur.read_varint()?;
         if amount == 0 || amount >= MAX_NOTE_AMOUNT {
             return Err(ScrupleError::InvalidArgument(format!(
@@ -1235,6 +1244,11 @@ pub fn decode_token_offline(raw: &str) -> ScrupleResult<DecodedScrupleToken> {
             )));
         }
         let secret = cur.read_array::<32>()?;
+        if !seen_secrets.insert(secret) {
+            return Err(ScrupleError::InvalidArgument(
+                "duplicate note secret in TokenV1".into(),
+            ));
+        }
         let (lock, lock_hash) = if (flags & NOTE_FLAG_HAS_LOCK_DESCRIPTOR) != 0 {
             let lock_len = cur.read_varint_usize(MAX_LOCK_DESC_LEN)?;
             if lock_len == 0 {
@@ -1260,7 +1274,17 @@ pub fn decode_token_offline(raw: &str) -> ScrupleResult<DecodedScrupleToken> {
         cm_h.update(&lock_hash);
         cm_h.update(&note_id);
         let cm = *cm_h.finalize().as_bytes();
+        if !seen_cms.insert(cm) {
+            return Err(ScrupleError::InvalidArgument(
+                "duplicate note commitment in TokenV1".into(),
+            ));
+        }
         let nf = compute_nullifier(&fed_id, tree_id, &cm, &secret);
+        if !seen_nfs.insert(nf) {
+            return Err(ScrupleError::InvalidArgument(
+                "duplicate note nullifier in TokenV1".into(),
+            ));
+        }
 
         notes.push(DecodedScrupleNote {
             tree_id,
@@ -3722,6 +3746,68 @@ mod tests {
         assert_eq!(
             hex::encode(digest),
             "66687aadf862bd776c8fc18b8e9f8e20089714856ee233b3902a591d0d5f2925"
+        );
+    }
+
+    #[test]
+    fn decode_token_offline_rejects_duplicate_positions_and_secrets() {
+        let fed_id = [0x11u8; 32];
+        let dup_pos = encode_scash_token_v1(
+            fed_id,
+            "https://mint.example.org",
+            "",
+            &[
+                CompactNoteInput {
+                    tree_id: 1,
+                    leaf_index: 7,
+                    amount: 500,
+                    secret: [0x22u8; 32],
+                    lock_desc: None,
+                },
+                CompactNoteInput {
+                    tree_id: 1,
+                    leaf_index: 7,
+                    amount: 500,
+                    secret: [0x33u8; 32],
+                    lock_desc: None,
+                },
+            ],
+        )
+        .expect("encode dup_pos");
+        assert!(
+            decode_token_offline(&dup_pos)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate note position")
+        );
+
+        let dup_secret = encode_scash_token_v1(
+            fed_id,
+            "https://mint.example.org",
+            "",
+            &[
+                CompactNoteInput {
+                    tree_id: 1,
+                    leaf_index: 7,
+                    amount: 500,
+                    secret: [0x22u8; 32],
+                    lock_desc: None,
+                },
+                CompactNoteInput {
+                    tree_id: 1,
+                    leaf_index: 8,
+                    amount: 500,
+                    secret: [0x22u8; 32],
+                    lock_desc: None,
+                },
+            ],
+        )
+        .expect("encode dup_secret");
+        assert!(
+            decode_token_offline(&dup_secret)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate note secret")
         );
     }
 }

@@ -300,6 +300,112 @@ fn validate_incoming_payment_payload(
     Ok(gross_amount)
 }
 
+/// Resolve the currency unit for a NUT-18 / NUT-26 payment request, failing
+/// closed whenever `a` (amount) or `sm` (supported methods) is present without
+/// an explicit `u` (unit) per NUT-18 (`P2-25`).
+pub(crate) fn resolve_payment_request_unit(request: &PaymentRequest) -> Result<String, String> {
+    let explicit_unit = request
+        .unit
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(normalize_cashu_unit);
+    match explicit_unit {
+        Some(u) => Ok(u),
+        None if request.amount.is_some() || !request.supported_methods.is_empty() => Err(
+            "Invalid NUT-18 payment request: currency unit ('u') is required when 'a' (amount) or 'sm' (supported methods) is set"
+                .to_string(),
+        ),
+        None => Ok("sat".to_string()),
+    }
+}
+
+/// Extract `(normalized_mint_url, proof_keyset_ids)` from an incoming NUT-18
+/// payment payload so receiver-side validation can compute NUT-02 input fees
+/// BEFORE swapping proofs at the mint.
+fn extract_incoming_mint_and_keysets(incoming: &IncomingPaymentPayload) -> Option<(String, Vec<String>)> {
+    match incoming {
+        IncomingPaymentPayload::Legacy(payload) => {
+            let ks_ids: Vec<String> = payload
+                .proofs
+                .iter()
+                .filter_map(|p| {
+                    p.get("id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .collect();
+            if ks_ids.len() == payload.proofs.len() {
+                Some((normalize_mint_url(&payload.mint), ks_ids))
+            } else {
+                None
+            }
+        }
+        IncomingPaymentPayload::Token { token, .. } => {
+            decode_cashu_token_offline(token)
+                .ok()
+                .map(|d| (normalize_mint_url(&d.mint_url), d.proof_keyset_ids))
+        }
+    }
+}
+
+/// Pure NUT-18 input-fee check: verify `gross_amount - input_fee >= expected_amount`
+/// when all proof keyset fees are known (`P2-25`).
+fn verify_gross_minus_input_fees(
+    gross_amount: u64,
+    proof_keyset_ids: &[String],
+    keysets: &[nostrblue_protocol::cashu_types::CashuKeysetInfoDto],
+    expected_amount: Option<u64>,
+    unit: &CashuCurrencyUnit,
+) -> Result<u64, String> {
+    let fee_by_id: HashMap<&str, u64> = keysets
+        .iter()
+        .map(|ks| (ks.id.as_str(), ks.input_fee_ppk))
+        .collect();
+    let mut ppks = Vec::with_capacity(proof_keyset_ids.len());
+    for ks_id in proof_keyset_ids {
+        let Some(&ppk) = fee_by_id.get(ks_id.as_str()) else {
+            // Keyset fee unknown locally; caller will still enforce post-receive net amount.
+            return Ok(gross_amount);
+        };
+        ppks.push(ppk);
+    }
+    let input_fee = super::keyset::nut02_fee_from_ppk(ppks);
+    let net_amount = gross_amount.saturating_sub(input_fee);
+    if let Some(min_amount) = expected_amount
+        && net_amount < min_amount
+    {
+        return Err(format!(
+            "Payment payload net amount {} ({} gross - {} input fee) is below requested {}",
+            format_cashu_amount(net_amount, unit.as_str()),
+            format_cashu_amount(gross_amount, unit.as_str()),
+            format_cashu_amount(input_fee, unit.as_str()),
+            format_cashu_amount(min_amount, unit.as_str()),
+        ));
+    }
+    Ok(net_amount)
+}
+
+/// Verify post-receive net amount (after mint input fees) meets `expected_amount` (`P2-25`).
+fn verify_received_net_amount(
+    net_amount: u64,
+    expected_amount: Option<u64>,
+    unit: &CashuCurrencyUnit,
+) -> Result<u64, String> {
+    if let Some(min_amount) = expected_amount
+        && net_amount < min_amount
+    {
+        return Err(format!(
+            "Received net payment {} after mint input fees is below requested {}",
+            format_cashu_amount(net_amount, unit.as_str()),
+            format_cashu_amount(min_amount, unit.as_str()),
+        ));
+    }
+    Ok(net_amount)
+}
+
 /// Validate either a modern `{"id", "token"}` or legacy NUT-18 incoming payload.
 fn validate_incoming_payment(
     incoming: &IncomingPaymentPayload,
@@ -645,11 +751,7 @@ pub async fn pay_payment_request(
 ) -> Result<u64, String> {
     log::info!("Paying payment request");
     let request = parse_payment_request(&request_string)?;
-    let req_unit = request
-        .unit
-        .as_deref()
-        .map(normalize_cashu_unit)
-        .unwrap_or_else(|| "sat".to_string());
+    let req_unit = resolve_payment_request_unit(&request)?;
     if is_auth_unit(&req_unit) {
         return Err(
             "Unsupported payment request unit 'auth': NUT-22 auth proofs cannot be spent"
@@ -1029,7 +1131,7 @@ pub async fn pay_payment_request(
             });
         }
         if let Err(e) =
-            super::signals::atomic_token_replace(replacement_tokens, &event_ids_to_delete)
+            super::internal::replace_mint_tokens_atomically(replacement_tokens, &event_ids_to_delete)
         {
             log::error!(
                 "Failed to update WALLET_TOKENS after payment request: {}",
@@ -1149,15 +1251,53 @@ pub async fn wait_for_nostr_payment(request_id: String, timeout_secs: u64) -> Re
                             }
                             match parse_incoming_payment_payload(&rumor.content) {
                                 Ok(incoming) => {
-                                    if let Err(reason) = validate_incoming_payment(
+                                    let gross_amount = match validate_incoming_payment(
                                         &incoming,
                                         &expected_request_id,
                                         &expected_unit,
                                         expected_amount,
                                         &accepted_mints,
                                     ) {
-                                        log::warn!("Ignoring invalid payment payload: {}", reason);
-                                        return None;
+                                        Ok(amt) => amt,
+                                        Err(reason) => {
+                                            log::warn!("Ignoring invalid payment payload: {}", reason);
+                                            return None;
+                                        }
+                                    };
+                                    // NUT-18 input-fee pre-check: reject dust/underpaying proofs
+                                    // BEFORE claiming when the mint's keyset fees make net < requested.
+                                    if expected_amount.is_some()
+                                        && let Some((mint_norm, ks_ids)) =
+                                            extract_incoming_mint_and_keysets(&incoming)
+                                    {
+                                        let keysets_res = match super::keyset::fetch_mint_keysets(
+                                            &mint_norm, false, false,
+                                        )
+                                        .await
+                                        {
+                                            Ok(ks) => Ok(ks),
+                                            Err(_) => {
+                                                super::keyset::fetch_mint_keysets(
+                                                    &mint_norm, false, true,
+                                                )
+                                                .await
+                                            }
+                                        };
+                                        if let Ok(keysets) = keysets_res
+                                            && let Err(reason) = verify_gross_minus_input_fees(
+                                                gross_amount,
+                                                &ks_ids,
+                                                &keysets,
+                                                expected_amount,
+                                                &expected_unit,
+                                            )
+                                        {
+                                            log::warn!(
+                                                "Ignoring payment payload underpaid after input fees: {}",
+                                                reason
+                                            );
+                                            return None;
+                                        }
                                     }
                                     match incoming {
                                         IncomingPaymentPayload::Legacy(payload) => {
@@ -1174,7 +1314,20 @@ pub async fn wait_for_nostr_payment(request_id: String, timeout_secs: u64) -> Re
                                             )
                                             .await
                                             {
-                                                Ok(net_amount) => Some(net_amount),
+                                                Ok(net_amount) => match verify_received_net_amount(
+                                                    net_amount,
+                                                    expected_amount,
+                                                    &expected_unit,
+                                                ) {
+                                                    Ok(verified) => Some(verified),
+                                                    Err(reason) => {
+                                                        log::warn!(
+                                                            "Payment request not satisfied: {}",
+                                                            reason
+                                                        );
+                                                        None
+                                                    }
+                                                },
                                                 Err(e) => {
                                                     log::error!(
                                                         "Failed to receive payment proofs: {}",
@@ -1187,7 +1340,20 @@ pub async fn wait_for_nostr_payment(request_id: String, timeout_secs: u64) -> Re
                                         IncomingPaymentPayload::Token { token, .. } => {
                                             log::info!("Received modern NUT-18 token payment payload");
                                             match super::receive::receive_tokens(token).await {
-                                                Ok(net_amount) => Some(net_amount),
+                                                Ok(net_amount) => match verify_received_net_amount(
+                                                    net_amount,
+                                                    expected_amount,
+                                                    &expected_unit,
+                                                ) {
+                                                    Ok(verified) => Some(verified),
+                                                    Err(reason) => {
+                                                        log::warn!(
+                                                            "Payment request not satisfied: {}",
+                                                            reason
+                                                        );
+                                                        None
+                                                    }
+                                                },
                                                 Err(e) => {
                                                     log::error!(
                                                         "Failed to receive payment token: {}",
@@ -1792,5 +1958,71 @@ mod tests {
                 vec!["wss://r1.example.com", "wss://r2.example.com"]
             );
         }
+    }
+
+    #[test]
+    fn nut18_missing_unit_fails_closed_and_receiver_accounts_for_input_fees() {
+        use super::{
+            resolve_payment_request_unit, verify_gross_minus_input_fees, verify_received_net_amount,
+        };
+        use nostrblue_protocol::cashu_types::{CashuCurrencyUnit, CashuKeysetInfoDto};
+        use nostrblue_protocol::nips::cashu_req::{CashuPaymentRequest, CashuSupportedMethod};
+
+        // Missing `u` with `a` set -> must fail closed.
+        let req_missing_unit_a = CashuPaymentRequest {
+            amount: Some(100),
+            unit: None,
+            ..Default::default()
+        };
+        assert!(resolve_payment_request_unit(&req_missing_unit_a).is_err());
+
+        // Missing `u` with `sm` set -> must fail closed.
+        let req_missing_unit_sm = CashuPaymentRequest {
+            amount: None,
+            unit: None,
+            supported_methods: vec![CashuSupportedMethod {
+                method: "bolt11".into(),
+                fee: Some(5),
+            }],
+            ..Default::default()
+        };
+        assert!(resolve_payment_request_unit(&req_missing_unit_sm).is_err());
+
+        // Amountless request with no `sm` and no `u` defaults to "sat".
+        let req_amountless = CashuPaymentRequest::default();
+        assert_eq!(resolve_payment_request_unit(&req_amountless).unwrap(), "sat");
+
+        // Receiver input-fee verification: 100 x 1-sat proofs at 250 ppk => 25 sat input fee => 75 sat net < 100 sat requested.
+        let ks = vec![CashuKeysetInfoDto {
+            id: "009a1f293253e41e".into(),
+            unit: "sat".into(),
+            active: true,
+            input_fee_ppk: 250,
+            final_expiry: None,
+        }];
+        let dust_ids = vec!["009a1f293253e41e".to_string(); 100];
+        let err = verify_gross_minus_input_fees(
+            100,
+            &dust_ids,
+            &ks,
+            Some(100),
+            &CashuCurrencyUnit::Sat,
+        )
+        .unwrap_err();
+        assert!(err.contains("75 sats"), "got: {err}");
+
+        // 125 sats gross with 25 sats input fee => 100 sats net >= 100 requested -> passes.
+        assert_eq!(
+            verify_gross_minus_input_fees(125, &dust_ids, &ks, Some(100), &CashuCurrencyUnit::Sat)
+                .unwrap(),
+            100
+        );
+
+        // Post-receive net amount check rejects underpaid net amounts.
+        assert!(verify_received_net_amount(75, Some(100), &CashuCurrencyUnit::Sat).is_err());
+        assert_eq!(
+            verify_received_net_amount(100, Some(100), &CashuCurrencyUnit::Sat).unwrap(),
+            100
+        );
     }
 }

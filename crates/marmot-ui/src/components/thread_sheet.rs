@@ -6,8 +6,9 @@
 use std::sync::Arc;
 
 use dioxus::prelude::*;
+use nostrblue_core::hooks::use_mute_block_cache;
 use nostrblue_core::lifecycle::marmot_ui_port;
-use nostrblue_core::stores::profiles;
+use nostrblue_core::stores::{auth_store, profiles};
 use nostrblue_icons::{SendIcon, SpinnerIcon};
 use nostrblue_protocol::format::truncate_pubkey;
 use nostrblue_protocol::marmot_types::{
@@ -22,7 +23,7 @@ use super::marmot_markdown_view::{MarmotMarkdownView, extract_mention_p_tags};
 use super::media_attachment::MarmotMediaAttachmentView;
 use super::message_index::{
     GroupMessageIndex, build_nip22_thread_reply_tags, extract_imeta_attachments,
-    format_message_time,
+    format_message_time, withholds_peer_remote_fetches,
 };
 use super::poll_card::MarmotPollCard;
 
@@ -40,6 +41,9 @@ pub fn ThreadDrawerSheet(
     on_close: EventHandler<()>,
 ) -> Element {
     let toast = consume_toast();
+    let (_, blocked_users_sig, _) = use_mute_block_cache();
+    let is_auth = auth_store::AUTH_STATE.read().is_authenticated;
+    let blocked_users = blocked_users_sig.read().clone();
     let mut draft = use_signal(String::new);
     let sending = use_signal(|| false);
     let mut last_root_id = use_signal(|| {
@@ -104,12 +108,18 @@ pub fn ThreadDrawerSheet(
     };
 
     let render_entry = |msg: &DecryptedMarmotMessage, is_root: bool| -> Element {
+        let row_withhold = withholds_peer_remote_fetches(
+            withhold_remote,
+            &msg.sender_pubkey_hex,
+            blocked_users.as_deref(),
+            is_auth,
+        );
         let profile = profiles::get_cached_profile_tracked(&msg.sender_pubkey_hex);
         let name = profile
             .as_ref()
             .map(|p| p.get_display_name())
             .unwrap_or_else(|| truncate_pubkey(&msg.sender_pubkey_hex));
-        let pic = if withhold_remote {
+        let pic = if row_withhold {
             None
         } else {
             profile.as_ref().and_then(|p| p.picture.clone())
@@ -138,7 +148,7 @@ pub fn ThreadDrawerSheet(
                             picture: pic,
                             name: name.clone(),
                             class: "w-6 h-6 rounded-full shrink-0".to_string(),
-                            author_pubkey: (!withhold_remote).then(|| msg.sender_pubkey_hex.clone()),
+                            author_pubkey: (!row_withhold).then(|| msg.sender_pubkey_hex.clone()),
                         }
                         span { class: "text-xs font-semibold text-foreground truncate", "{name}" }
                     }
@@ -162,7 +172,7 @@ pub fn ThreadDrawerSheet(
                         body: body.to_string(),
                         is_own: false,
                         sender_pubkey_hex: msg.sender_pubkey_hex.clone(),
-                        withhold_remote,
+                        withhold_remote: row_withhold,
                         link_previews_enabled,
                     }
                 }
@@ -173,7 +183,7 @@ pub fn ThreadDrawerSheet(
                                 key: "th-att-{msg.event_id}-{i}-{att.ciphertext_sha256}",
                                 group_id: group_id.clone(),
                                 attachment: att,
-                                withhold_remote,
+                                withhold_remote: row_withhold,
                             }
                         }
                     }

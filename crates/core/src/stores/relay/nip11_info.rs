@@ -287,11 +287,68 @@ const MAX_FAILURES: u32 = 2;
 /// Bound concurrent NIP-11 HTTP fetches (mirrors `coverage.rs` patterns).
 const MAX_CONCURRENT_FETCHES: usize = 5;
 
-/// In-flight fetch claims (normalized URLs) for request coalescing.
-/// The lock is never held across an await point. (A `Vec` rather than a
-/// `HashSet` because `HashSet::new` is not a const fn for statics; the
-/// claim list stays tiny.)
-static IN_FLIGHT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Per-URL in-flight fetch coordinator using `tokio::sync::watch` channels
+/// so concurrent `ensure_nip11_for` and `fetch_relay_signing_pubkey` callers
+/// coalesce onto a single HTTP fetch without polling or lost wakeups.
+/// Entries are strictly owned by [`InFlightGuard`] so panics or cancelled
+/// futures can never strand a URL in `IN_FLIGHT`.
+static IN_FLIGHT: std::sync::LazyLock<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct InFlightGuard {
+    url: String,
+    tx: Option<tokio::sync::watch::Sender<bool>>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut map = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        let matches_ours = self
+            .tx
+            .as_ref()
+            .zip(map.get(&self.url))
+            .is_some_and(|(ours, current)| ours.same_channel(current));
+        if matches_ours {
+            map.remove(&self.url);
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+enum InFlightClaim {
+    Leader(InFlightGuard),
+    Follower(tokio::sync::watch::Receiver<bool>),
+}
+
+fn claim_in_flight(normalized: &str) -> InFlightClaim {
+    let mut map = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing_tx) = map.get(normalized) {
+        return InFlightClaim::Follower(existing_tx.subscribe());
+    }
+    let (tx, _rx) = tokio::sync::watch::channel(false);
+    map.insert(normalized.to_string(), tx.clone());
+    InFlightClaim::Leader(InFlightGuard {
+        url: normalized.to_string(),
+        tx: Some(tx),
+    })
+}
+
+fn is_relay_blocked_any(url: &str) -> bool {
+    nostr::types::url::RelayUrl::parse(url)
+        .is_ok_and(|u| crate::services::admission_policy::is_blocked_relay(&u))
+        || super::is_relay_blocked(url)
+}
+
+/// Whether a relay URL is eligible for an outbound NIP-11 HTTP(S) fetch:
+/// not blocked, connectable under our SSRF/proxy/LOCAL_RELAYS policy, and
+/// convertible via [`relay_http_url`].
+fn is_nip11_url_allowed(url: &str) -> bool {
+    !is_relay_blocked_any(url)
+        && super::coverage::is_connectable_relay_url(url)
+        && relay_http_url(url).is_ok()
+}
 
 /// Parse `"nip29": { "subgroups": true }` from raw NIP-11 JSON.
 fn parse_nip29_subgroups(body: &str) -> bool {
@@ -413,19 +470,22 @@ fn parse_row_info(body: &str) -> Result<Nip11RowInfo, String> {
 
 /// Fetch and parse the NIP-11 document for a single (normalized) URL.
 async fn fetch_one(url: &str) -> Result<Nip11RowInfo, String> {
+    if !is_nip11_url_allowed(url) {
+        return Err("Relay URL is blocked or not eligible for NIP-11 fetch".to_string());
+    }
     let http_url = relay_http_url(url)?;
     let body = fetch_nip11_body(&http_url).await?;
     parse_row_info(&body)
 }
 
 /// Pure subset of the pending-selection logic: given cache state and
-/// in-flight claims, return the URLs (normalized + deduped) that still need
-/// fetching.
+/// in-flight/disallowed predicates, return the URLs (normalized + deduped)
+/// that still need fetching.
 fn select_pending_from(
     cache: &Nip11Cache,
-    in_flight: &[String],
+    is_in_flight: impl Fn(&str) -> bool,
     relay_urls: &[String],
-    is_blocked: impl Fn(&str) -> bool,
+    is_disallowed: impl Fn(&str) -> bool,
 ) -> Vec<String> {
     let now = now_secs_safe();
     let mut seen = HashSet::new();
@@ -445,8 +505,8 @@ fn select_pending_from(
         });
         if fresh_doc
             || fresh_failure
-            || in_flight.contains(&normalized)
-            || is_blocked(&normalized)
+            || is_in_flight(&normalized)
+            || is_disallowed(&normalized)
         {
             continue;
         }
@@ -456,47 +516,66 @@ fn select_pending_from(
 }
 
 /// Normalize + dedup the given relay URLs and kick off NIP-11 fetches for
-/// any that are not cached, negative-cached, or already in flight.
-/// Idempotent: safe to call repeatedly (e.g. from a `use_effect`).
+/// any that are not cached, negative-cached, blocked, non-public/SSRF, or
+/// already in flight. Idempotent: safe to call repeatedly (e.g. from a
+/// `use_effect` — uses `.peek()` so it never creates feedback re-render loops).
 ///
 /// Must be called from a Dioxus scope (component/effect/handler) since it
 /// spawns via [`crate::platform::spawn::spawn_forever_catch_unwind`] so the
 /// cache keeps filling even if the user navigates away mid-fetch.
 pub fn ensure_nip11_for(relay_urls: Vec<String>) {
-    let pending = {
-        let Ok(mut in_flight) = IN_FLIGHT.lock() else {
-            return;
-        };
-        let cache = NIP11_INFO.read();
-        let pending = select_pending_from(&cache, &in_flight, &relay_urls, |url| {
-            super::is_relay_blocked(url)
-        });
-        if pending.is_empty() {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return;
+    }
+    let pending: Vec<(String, InFlightGuard)> = {
+        let mut in_flight = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = NIP11_INFO.peek();
+        let candidates = select_pending_from(
+            &cache,
+            |url| in_flight.contains_key(url),
+            &relay_urls,
+            |url| !is_nip11_url_allowed(url),
+        );
+        if candidates.is_empty() {
             return;
         }
-        for url in &pending {
-            in_flight.push(url.clone());
+        let mut claimed = Vec::with_capacity(candidates.len());
+        for url in candidates {
+            if in_flight.contains_key(&url) {
+                continue;
+            }
+            let (tx, _rx) = tokio::sync::watch::channel(false);
+            in_flight.insert(url.clone(), tx.clone());
+            claimed.push((
+                url.clone(),
+                InFlightGuard {
+                    url,
+                    tx: Some(tx),
+                },
+            ));
         }
-        pending
+        claimed
     };
+    if pending.is_empty() {
+        return;
+    }
     crate::platform::spawn::spawn_forever_catch_unwind("nip11-info-fetch", async move {
         use futures::StreamExt;
         futures::stream::iter(pending)
-            .map(|url| async move {
+            .map(|(url, guard)| async move {
                 let outcome = fetch_one(&url).await;
-                (url, outcome)
+                record_outcome(url, outcome);
+                drop(guard);
             })
             .buffer_unordered(MAX_CONCURRENT_FETCHES)
-            .for_each(|(url, outcome)| {
-                record_outcome(url, outcome);
-                futures::future::ready(())
-            })
+            .for_each(|()| futures::future::ready(()))
             .await;
     });
 }
 
 /// Return the cached NIP-11 `pubkey` for `relay_url`, if known.
 pub fn cached_relay_pubkey(relay_url: &str) -> Option<nostr::key::PublicKey> {
+    dioxus::core::Runtime::try_current()?;
     let normalized = normalize_known_relay_url(relay_url);
     let cache = NIP11_INFO.peek();
     cache
@@ -509,6 +588,7 @@ pub fn cached_relay_pubkey(relay_url: &str) -> Option<nostr::key::PublicKey> {
 /// Return the cached NIP-11 signing pubkey (`self` falling back to `pubkey`) for
 /// `relay_url`, used to verify NIP-29 relay-signed events (`39000`–`39003`).
 pub fn cached_relay_signing_pubkey(relay_url: &str) -> Option<nostr::key::PublicKey> {
+    dioxus::core::Runtime::try_current()?;
     let normalized = normalize_known_relay_url(relay_url);
     let cache = NIP11_INFO.peek();
     cache
@@ -518,59 +598,80 @@ pub fn cached_relay_signing_pubkey(relay_url: &str) -> Option<nostr::key::Public
         .and_then(|hex| nostr::key::PublicKey::from_hex(hex).ok())
 }
 
+fn is_known_or_recently_failed(normalized: &str) -> bool {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return false;
+    }
+    let cache = NIP11_INFO.peek();
+    let now = now_secs_safe();
+    cache.docs.contains_key(normalized)
+        || cache.failed.get(normalized).is_some_and(|f| {
+            f.last_failed_at > 0 && now.saturating_sub(f.last_failed_at) < NEGATIVE_TTL_SECS
+        })
+}
+
 /// Resolve `relay_url`'s NIP-11 signing pubkey (`self` falling back to `pubkey`),
-/// fetching and caching the NIP-11 document once on cache miss. Returns `None`
-/// if neither field is advertised or NIP-11 is unreachable (e.g. missing CORS
-/// headers on web).
+/// fetching and caching the NIP-11 document once on cache miss (coalescing
+/// concurrent callers via per-URL `watch` channels). Returns `None` if blocked,
+/// non-public/SSRF, neither field is advertised, or NIP-11 is unreachable.
 pub async fn fetch_relay_signing_pubkey(relay_url: &str) -> Option<nostr::key::PublicKey> {
     let normalized = normalize_known_relay_url(relay_url);
-    if let Some(pk) = cached_relay_signing_pubkey(&normalized) {
-        return Some(pk);
-    }
-    let already_known_or_failed = {
-        let cache = NIP11_INFO.peek();
-        let now = now_secs_safe();
-        cache.docs.contains_key(&normalized)
-            || cache.failed.get(&normalized).is_some_and(|f| {
-                f.last_failed_at > 0 && now.saturating_sub(f.last_failed_at) < NEGATIVE_TTL_SECS
-            })
-    };
-    if already_known_or_failed {
+    if !is_nip11_url_allowed(&normalized) {
+        log::debug!("Refusing NIP-11 signing pubkey fetch for disallowed/blocked relay: {normalized}");
         return None;
     }
-    let outcome = fetch_one(&normalized).await;
-    let pk = outcome
-        .as_ref()
-        .ok()
-        .and_then(|info| info.signing_pubkey_hex())
-        .and_then(|hex| nostr::key::PublicKey::from_hex(hex).ok());
-    record_outcome(normalized, outcome);
-    pk
+    for _ in 0..2 {
+        if let Some(pk) = cached_relay_signing_pubkey(&normalized) {
+            return Some(pk);
+        }
+        if is_known_or_recently_failed(&normalized) {
+            return None;
+        }
+        match claim_in_flight(&normalized) {
+            InFlightClaim::Follower(mut rx) => {
+                let _ = rx.wait_for(|&done| done).await;
+            }
+            InFlightClaim::Leader(guard) => {
+                let outcome = fetch_one(&normalized).await;
+                let pk = outcome
+                    .as_ref()
+                    .ok()
+                    .and_then(|info| info.signing_pubkey_hex())
+                    .and_then(|hex| nostr::key::PublicKey::from_hex(hex).ok());
+                record_outcome(normalized, outcome);
+                drop(guard);
+                return pk;
+            }
+        }
+    }
+    cached_relay_signing_pubkey(&normalized)
 }
 
 /// Record a fetch outcome: success inserts into the cache; failure bumps the
-/// negative cache. Always releases the in-flight claim.
+/// negative cache. Callers hold [`InFlightGuard`] across `record_outcome` so
+/// waiting followers always observe the updated cache upon wakeup.
 fn record_outcome(url: String, outcome: Result<Nip11RowInfo, String>) {
     if let Err(e) = &outcome {
         log::debug!("NIP-11 fetch failed for {}: {}", url, e);
     }
-    if let Ok(mut in_flight) = IN_FLIGHT.lock() {
-        in_flight.retain(|claimed| claimed != &url);
+    if let Ok(ref info) = outcome
+        && info
+            .nip50_extensions
+            .iter()
+            .any(|ext| ext == "ext observer")
+    {
+        WOT_OBSERVER_RELAYS
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(url.clone());
+    }
+    if dioxus::core::Runtime::try_current().is_none() {
+        return;
     }
     let mut cache = NIP11_INFO.write();
     let now = now_secs_safe();
     match outcome {
         Ok(info) => {
-            if info
-                .nip50_extensions
-                .iter()
-                .any(|ext| ext == "ext observer")
-            {
-                WOT_OBSERVER_RELAYS
-                    .write()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(url.clone());
-            }
             cache.failed.remove(&url);
             cache.docs.insert(url, info);
         }
@@ -696,7 +797,7 @@ mod tests {
 
         let pending = select_pending_from(
             &cache,
-            &in_flight,
+            |url| in_flight.iter().any(|u| u == url),
             &[
                 "wss://cached.relay".to_string(),
                 "wss://cached.relay/".to_string(),
@@ -717,7 +818,7 @@ mod tests {
         let cache = cache_with(&[], &[("wss://flaky.relay/", 1)]);
         let pending = select_pending_from(
             &cache,
-            &[],
+            |_| false,
             &["wss://flaky.relay".to_string()],
             |_| false,
         );
@@ -769,5 +870,67 @@ mod tests {
         let legacy_info = parse_row_info(&legacy_body).expect("legacy parse");
         assert_eq!(legacy_info.self_pubkey, None);
         assert_eq!(legacy_info.signing_pubkey_hex(), Some(operator.as_str()));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn in_flight_watch_deduplicates_and_releases_on_drop() {
+        let key = "wss://coalesce-test.example/";
+        let leader = match claim_in_flight(key) {
+            InFlightClaim::Leader(g) => g,
+            InFlightClaim::Follower(_) => panic!("first caller must be leader"),
+        };
+        let mut follower_rx = match claim_in_flight(key) {
+            InFlightClaim::Follower(rx) => rx,
+            InFlightClaim::Leader(_) => panic!("second caller must coalesce as follower"),
+        };
+
+        let waiter = tokio::spawn(async move {
+            follower_rx.wait_for(|&done| done).await.is_ok()
+        });
+        // Dropping the leader guard (including on cancel/panic) must wake the
+        // follower and remove the entry from `IN_FLIGHT`.
+        drop(leader);
+        assert!(waiter.await.unwrap());
+        assert!(
+            !IN_FLIGHT.lock().unwrap().contains_key(key),
+            "IN_FLIGHT entry must be removed on InFlightGuard drop"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn nip11_rejects_ssrf_and_blocked_relays_before_http() {
+        let _lock = crate::stores::nostr_client::proxy_test_lock();
+        crate::stores::nostr_client::set_proxy_mirror(None);
+        crate::services::admission_policy::seed_relays_for_tests(&[], &["wss://blocked.nip11.test"]);
+        crate::services::admission_policy::seed_local_relays_for_tests(&[]);
+
+        for bad in [
+            "ws://127.0.0.1:8080",
+            "wss://localhost:8443",
+            "ws://169.254.169.254/latest/meta-data/",
+            "ws://192.168.1.1/",
+            "ws://foo.localhost/",
+            "wss://blocked.nip11.test",
+            "ws://relay.damus.io",
+        ] {
+            assert!(
+                !is_nip11_url_allowed(bad),
+                "is_nip11_url_allowed must reject {bad}"
+            );
+            assert!(
+                fetch_relay_signing_pubkey(bad).await.is_none(),
+                "fetch_relay_signing_pubkey must reject {bad} without HTTP"
+            );
+        }
+
+        // Public wss:// and explicitly configured LOCAL_RELAYS are permitted.
+        assert!(is_nip11_url_allowed("wss://relay.damus.io"));
+        crate::services::admission_policy::seed_local_relays_for_tests(&["ws://127.0.0.1:7777"]);
+        assert!(is_nip11_url_allowed("ws://127.0.0.1:7777"));
+
+        crate::services::admission_policy::seed_relays_for_tests(&[], &[]);
+        crate::services::admission_policy::seed_local_relays_for_tests(&[]);
     }
 }

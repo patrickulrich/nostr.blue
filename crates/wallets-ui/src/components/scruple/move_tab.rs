@@ -170,7 +170,7 @@ pub fn ScrupleMoveTab(prefill: Signal<Option<ScruplePrefillAction>>) -> Element 
                         }
                         if let Some(ref fed) = active_dep_fed {
                             p { class: "text-[11px] text-muted-foreground tabular-nums",
-                                "Limits: {format_scruple_unit(fed.min_mint_grains, unit)} – {format_scruple_unit(fed.max_mint_grains, unit)} · {fed.standard_confirmations} confirmation(s)"
+                                "Limits: {format_scruple_unit(fed.min_mint_grains, unit)} – {format_scruple_unit(fed.max_mint_grains, unit)} · {fed.standard_confirmations} confirmation(s) · 24 confs for mined coinbase"
                             }
                         }
                     }
@@ -261,6 +261,9 @@ pub fn ScrupleMoveTab(prefill: Signal<Option<ScruplePrefillAction>>) -> Element 
                                 div { class: "rounded-xl border border-teal-500/30 bg-teal-500/[0.06] p-4 space-y-3 text-xs",
                                     p { class: "font-semibold text-foreground",
                                         "Send {format_scruple_unit(q.amount_grains, unit)} to this federation deposit address:"
+                                    }
+                                    p { class: "text-[11px] text-muted-foreground",
+                                        "Standard deposits credit after mint confirmation; direct coinbase mining payouts require 24 L1 confirmations to mature."
                                     }
                                     div { class: "flex flex-col sm:flex-row items-center gap-4",
                                         div { class: "p-2.5 rounded-xl bg-white border border-border shrink-0",

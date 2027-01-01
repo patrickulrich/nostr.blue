@@ -362,7 +362,12 @@ async fn store_key_from_google_restore(
     crate::platform::storage::delete(STORAGE_KEY_NSEC)?;
 
     if let Some(uri) = nwc_uri {
-        let _ = crate::stores::nwc_store::save_nwc_uri_secure_async(uri).await;
+        let _ = crate::stores::nwc_store::save_nwc_uri_secure_for_pubkey_async(
+            &pubkey_str,
+            uri,
+            Some(login_gen),
+        )
+        .await;
         if !session_current(login_gen) {
             return Err("Session changed during Google restore".to_string());
         }
@@ -426,6 +431,10 @@ pub(super) async fn prepare_for_login_transition(
     if !preserve_google_marker {
         let _ = crate::platform::storage::delete(STORAGE_KEY_GOOGLE_BACKUP_USER);
     }
+    // Scrub any orphaned legacy unscoped NWC URI before `STORAGE_KEY_NPUB` can be
+    // overwritten by a different incoming account (e.g. after a boot-restore failure
+    // that called `clear_auth()` without logging out).
+    crate::stores::nwc_store::scrub_legacy_nwc_uri_if_owner_mismatch(incoming_pubkey_hex).await;
     let (prev_account, prev_method) = {
         let auth = AUTH_STATE.peek();
         (auth.pubkey.clone(), auth.login_method.clone())
@@ -469,7 +478,7 @@ pub(super) async fn prepare_for_login_transition(
         let _ = crate::platform::secure_storage::delete_secret_async(STORAGE_KEY_APP_KEYS).await;
         set_bunker_reconnect_error(None);
         clear_nip46_auth_url();
-        crate::stores::nwc_store::disconnect_nwc_async(false).await;
+        crate::stores::nwc_store::disconnect_nwc_async(true).await;
         crate::lifecycle::run_pre_clear_auth_hooks().await;
         clear_auth();
         crate::lifecycle::run_logout_sync_hooks(Some(prev.as_str()));
@@ -584,7 +593,8 @@ pub async fn login_with_npub(npub: &str) -> Result<(), String> {
     let _ = crate::platform::secure_storage::delete_secret_async(STORAGE_KEY_APP_KEYS).await;
     set_bunker_reconnect_error(None);
     clear_nip46_auth_url();
-    crate::stores::nwc_store::disconnect_nwc_async(false).await;
+    crate::stores::nwc_store::scrub_legacy_nwc_uri_if_owner_mismatch(&pubkey_str).await;
+    crate::stores::nwc_store::disconnect_nwc_async(true).await;
     crate::lifecycle::run_pre_clear_auth_hooks().await;
     if !session_current(login_gen) {
         return Err("Session changed during read-only login".to_string());

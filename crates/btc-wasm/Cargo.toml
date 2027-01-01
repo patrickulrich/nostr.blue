@@ -1,0 +1,39 @@
+[workspace]
+
+[package]
+name = "nostrblue-btc-wasm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96.1"
+license = "MIT"
+description = "Lazy-loaded Web Worker WASM sidecar running the Dual Bitcoin L1 (BIP-84 SegWit + NIP-BC Taproot + BIP-352 Silent Payments + Esplora) engine for nostr.blue"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+bitcoin = "0.32"
+console_error_panic_hook = "0.1"
+getrandom = { version = "0.2", features = ["js"] }
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+hex = "0.4"
+js-sys = "0.3"
+nostrblue-btc = { path = "../btc" }
+secp256k1 = { version = "0.30", default-features = false, features = ["lowmemory"] }
+secp256k1_029 = { package = "secp256k1", version = "0.29", default-features = false, features = ["lowmemory"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", default-features = false, features = ["sync"] }
+universal-time = { version = "0.3", features = ["std"] }
+wasm-bindgen = "=0.2.128"
+wasm-bindgen-futures = "0.4"
+zeroize = "1.8"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "none"

@@ -4,7 +4,8 @@
 use dioxus::prelude::*;
 use nostr::prelude::PublicKey;
 use nostrblue_core::hooks::{
-    FileSpec, calculate_multi_hash, use_file_picker, use_stale_guard, use_unsaved_changes,
+    FileSpec, calculate_multi_hash, use_file_picker, use_mute_block_cache, use_stale_guard,
+    use_unsaved_changes,
 };
 use nostrblue_core::lifecycle::{MARMOT_GROUPS, MARMOT_PEER_PQ_ALERTS, marmot_ui_port};
 use nostrblue_core::route_paths;
@@ -26,7 +27,9 @@ use nostrblue_ui::toast::{ToastOptions, consume_toast};
 
 use crate::MARMOT_CHUNK_SENTINEL;
 use crate::components::group_avatar::MarmotGroupAvatar;
-use crate::components::message_index::{format_retention_label, resolve_group_display_title};
+use crate::components::message_index::{
+    format_retention_label, resolve_group_display_title, withholds_remote_fetches,
+};
 
 const AVATAR_SPEC: FileSpec = FileSpec {
     accept: "image/png,image/jpeg,image/webp,image/gif",
@@ -82,6 +85,8 @@ pub fn MarmotInfo(group_id: String) -> Element {
 
     // Declare all hooks unconditionally before any early return so hook slot
     // order stays stable while `MARMOT_GROUPS` hydrates or switches groups.
+    let (_, blocked_users_sig, _) = use_mute_block_cache();
+    let blocked_users = blocked_users_sig.read().clone();
     let mut edit_name = use_signal(|| {
         group_opt
             .as_ref()
@@ -655,12 +660,23 @@ pub fn MarmotInfo(group_id: String) -> Element {
                     div { class: "divide-y divide-border/50",
                         for member_pk in group.members.clone() {
                             {
+                                let member_withhold = withholds_remote_fetches(
+                                    &group,
+                                    &our_pk,
+                                    Some(&member_pk),
+                                    blocked_users.as_deref(),
+                                    is_auth,
+                                );
                                 let prof = profiles::get_cached_profile_tracked(&member_pk);
                                 let name = prof
                                     .as_ref()
                                     .map(|p| p.get_display_name())
                                     .unwrap_or_else(|| truncate_pubkey(&member_pk));
-                                let pic = prof.as_ref().and_then(|p| p.picture.clone());
+                                let pic = if member_withhold {
+                                    None
+                                } else {
+                                    prof.as_ref().and_then(|p| p.picture.clone())
+                                };
                                 let member_is_admin = group
                                     .admin_pubkeys
                                     .iter()
@@ -689,7 +705,7 @@ pub fn MarmotInfo(group_id: String) -> Element {
                                                 picture: pic,
                                                 name: name.clone(),
                                                 class: "w-8 h-8 rounded-full shrink-0".to_string(),
-                                                author_pubkey: Some(member_pk.clone()),
+                                                author_pubkey: (!member_withhold).then(|| member_pk.clone()),
                                             }
                                             div { class: "min-w-0",
                                                 div { class: "flex items-center gap-1.5",

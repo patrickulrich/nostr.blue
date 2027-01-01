@@ -707,6 +707,17 @@ pub fn apply_mostro_action_from(
                     trade.is_bond_invoice = None;
                     trade.needs_bond_invoice = false;
                     trade.counterparty_pubkey = None;
+                    trade.counterparty_reputation = None;
+                    trade.my_payout_invoice = None;
+                    trade.pending_payout_invoice = None;
+                    trade.add_invoice_drift_warning = None;
+                    trade.buyer_net_sats = None;
+                    trade.seller_total_sats = None;
+                    trade.payer_declaration_hash = None;
+                    trade.payer_declared_by_me = false;
+                    trade.payer_history = None;
+                    trade.fiat_was_sent = false;
+                    trade.cancel_initiator = None;
                     republished_to_pending = true;
                     toasts.push(
                         MostroToast::info("Order back on book")
@@ -837,12 +848,28 @@ pub fn apply_mostro_action_from(
                 side_effects.push(ActionSideEffect::RecordPeerReputation(peer.clone()));
             } else {
                 // Late maker key-rotation confirmation arriving via session monitor:
-                // promote any staged pending_rotation_pubkey / pending_rotation_index
-                // and mark the new key for `pow_first_contact` during the daemon's
-                // 60s `SpamGate` refresh window.
+                // promote any staged pending_rotation_pubkey / pending_rotation_index,
+                // keep watching the pre-rotation key briefly for in-flight takes,
+                // keep `maker_pubkey` synced for Maker, and mark the new key for
+                // `pow_first_contact` during the daemon's 60s `SpamGate` refresh window.
+                let prev_pk_and_idx = trade.my_trade_pubkey.clone().zip(trade.trade_index);
                 if let Some(rot_pk) = trade.pending_rotation_pubkey.take() {
                     super::super::node_config::mark_trade_pubkey_needs_first_contact_pow(&rot_pk);
-                    trade.my_trade_pubkey = Some(rot_pk);
+                    if let Some((prev_pk, prev_idx)) = prev_pk_and_idx
+                        && !prev_pk.eq_ignore_ascii_case(&rot_pk)
+                    {
+                        super::orders::register_recent_pre_rotation_key(
+                            &trade.order_id,
+                            &prev_pk,
+                            prev_idx,
+                            trade.privacy_mode,
+                            trade.last_request_id,
+                        );
+                    }
+                    trade.my_trade_pubkey = Some(rot_pk.clone());
+                    if trade.role == super::super::trade_store::TradeRole::Maker {
+                        trade.maker_pubkey = rot_pk;
+                    }
                 }
                 if let Some(rot_idx) = trade.pending_rotation_index.take() {
                     trade.trade_index = Some(rot_idx);
@@ -913,12 +940,18 @@ pub fn apply_mostro_action_from(
         }
         A::CashuPmSignature => {
             if let P::CashuSignatures(sigs) = kind {
-                let encoded: Vec<String> = sigs
-                    .iter()
-                    .filter_map(|s| serde_json::to_string(s).ok())
-                    .collect();
-                if !encoded.is_empty() {
-                    trade.cashu_pm_signatures = encoded;
+                for sig in sigs {
+                    if let Ok(encoded) = serde_json::to_string(sig)
+                        && !trade.cashu_pm_signatures.iter().any(|existing| {
+                            existing == &encoded
+                                || serde_json::from_str::<mostro_core::prelude::CashuProofSignature>(
+                                    existing,
+                                )
+                                .is_ok_and(|e| e.secret == sig.secret && e.signature == sig.signature)
+                        })
+                    {
+                        trade.cashu_pm_signatures.push(encoded);
+                    }
                 }
             }
             toasts.push(
@@ -953,14 +986,21 @@ pub fn apply_mostro_action_from(
 
     let allow_payment_failed_recovery = action == A::AddInvoice;
     let allow_invoice_updated_recovery = action == A::InvoiceUpdated;
+    let is_cashu_escrow = trade
+        .cashu_mint_url
+        .as_deref()
+        .is_some_and(|u| !u.trim().is_empty());
     if let Some(ref new_status) = status
-        && !super::super::trade_store::is_status_transition_allowed_for_trade_with_options(
+        && !super::super::trade_store::is_status_transition_allowed_for_trade_with_flags(
             trade.role,
             &trade.kind,
             &trade.status,
             new_status,
-            allow_payment_failed_recovery,
-            allow_invoice_updated_recovery,
+            super::super::trade_store::StatusTransitionOptions {
+                allow_payment_failed_recovery,
+                allow_invoice_updated_recovery,
+                is_cashu_escrow,
+            },
         )
     {
         log::debug!(

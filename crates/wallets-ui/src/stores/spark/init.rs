@@ -49,8 +49,94 @@ pub(crate) static SPARK_ENGINE: LazyLock<Mutex<Option<SparkEngineHolder>>> =
     LazyLock::new(|| Mutex::new(None));
 static SPARK_ENGINE_GEN: AtomicU64 = AtomicU64::new(0);
 
-fn active_pubkey_hex() -> Option<String> {
-    auth_store::get_pubkey().map(|s| s.trim().to_ascii_lowercase())
+pub(crate) fn active_pubkey_hex() -> Option<String> {
+    if dioxus::core::Runtime::try_current().is_some() {
+        auth_store::AUTH_STATE
+            .peek()
+            .pubkey
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+    } else {
+        auth_store::mirrored_pubkey()
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+    }
+}
+
+pub(crate) fn check_spark_session_matches(
+    session_current: bool,
+    active_pk: Option<&str>,
+    expected_pk_hex: &str,
+) -> Result<(), String> {
+    if !session_current {
+        return Err("Session changed; aborting Spark operation".to_string());
+    }
+    let expected = expected_pk_hex.trim();
+    if expected.is_empty()
+        || !active_pk.is_some_and(|cur| cur.trim().eq_ignore_ascii_case(expected))
+    {
+        return Err("Active account changed; aborting Spark operation".to_string());
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_spark_session(
+    session_gen: u64,
+    expected_pk_hex: &str,
+) -> Result<(), String> {
+    let active_pk = active_pubkey_hex();
+    check_spark_session_matches(
+        auth_store::session_current(session_gen),
+        active_pk.as_deref(),
+        expected_pk_hex,
+    )
+}
+
+pub(crate) fn is_engine_still_current(session_gen: u64, engine_gen: u64) -> bool {
+    auth_store::session_current(session_gen)
+        && SPARK_ENGINE_GEN.load(Ordering::SeqCst) == engine_gen
+}
+
+fn apply_init_error_to_fields(
+    status: &mut SparkWalletStatus,
+    last_error: &mut Option<String>,
+    msg: &str,
+) {
+    *status = SparkWalletStatus::Error(msg.to_string());
+    *last_error = Some(msg.to_string());
+}
+
+fn record_init_error(session_gen: u64, expected_engine_gen: Option<u64>, msg: &str) {
+    let still_current = match expected_engine_gen {
+        Some(engine_gen) => is_engine_still_current(session_gen, engine_gen),
+        None => auth_store::session_current(session_gen),
+    };
+    if still_current && dioxus::core::Runtime::try_current().is_some() {
+        let store = SPARK_WALLET.resolve();
+        let mut next_status = store.status().peek().clone();
+        let mut next_err = store.last_error().peek().clone();
+        apply_init_error_to_fields(&mut next_status, &mut next_err, msg);
+        store.status().set(next_status);
+        store.last_error().set(next_err);
+    }
+}
+
+fn project_snapshot_if_current(
+    session_gen: u64,
+    engine_gen: u64,
+    snap: &nostrblue_spark::SparkWalletSnapshot,
+) {
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return;
+    }
+    let source = if dioxus::core::Runtime::try_current().is_some() {
+        *SPARK_WALLET.resolve().key_source().peek()
+    } else {
+        SparkKeySource::UnifiedFundingKey
+    };
+    project_current_snapshot(snap, source);
 }
 
 fn terms_storage_key(pubkey: &str) -> String {
@@ -82,6 +168,7 @@ pub fn has_effective_api_key() -> bool {
 
 /// Save a device-local Breez API key override in `secure_storage` (NEVER synced to relays).
 pub async fn set_api_key_override(api_key: &str) -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
     let trimmed = api_key.trim();
     if trimmed.is_empty() {
         return Err("API key cannot be empty".to_string());
@@ -89,20 +176,33 @@ pub async fn set_api_key_override(api_key: &str) -> Result<(), String> {
     crate::platform::secure_storage::set_secret_async(KEY_SPARK_API_KEY_OVERRIDE, trimmed)
         .await
         .map_err(|e| format!("Failed saving API key: {e}"))?;
+    if !auth_store::session_current(session_gen) {
+        return Ok(());
+    }
     if dioxus::core::Runtime::try_current().is_some() {
         SPARK_WALLET.resolve().has_api_key_override().set(true);
     }
     disconnect_wallet().await;
+    if !auth_store::session_current(session_gen) {
+        return Ok(());
+    }
     init_wallet().await
 }
 
 /// Clear any device-local Breez API key override and reconnect if a build-time key exists.
 pub async fn clear_api_key_override() -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
     let _ = crate::platform::secure_storage::delete_secret_async(KEY_SPARK_API_KEY_OVERRIDE).await;
+    if !auth_store::session_current(session_gen) {
+        return Ok(());
+    }
     if dioxus::core::Runtime::try_current().is_some() {
         SPARK_WALLET.resolve().has_api_key_override().set(false);
     }
     disconnect_wallet().await;
+    if !auth_store::session_current(session_gen) {
+        return Ok(());
+    }
     if has_effective_api_key() && has_active_spark_key() {
         init_wallet().await
     } else {
@@ -327,15 +427,21 @@ pub fn check_terms_accepted() -> bool {
 
 /// Persist Spark wallet terms acceptance locally and sync to encrypted `UserPrefsBlob`.
 pub async fn accept_terms() -> Result<(), String> {
-    if let Some(pk) = active_pubkey_hex() {
-        let _ = crate::platform::storage::set(&terms_storage_key(&pk), &true);
+    let session_gen = auth_store::session_generation();
+    let expected_pk = active_pubkey_hex();
+    if let Some(ref pk) = expected_pk {
+        let _ = crate::platform::storage::set(&terms_storage_key(pk), &true);
     }
     if auth_store::is_authenticated()
         && let Err(e) = crate::lifecycle::run_prefs_publish_now_hook().await
     {
         log::warn!("spark::accept_terms: main blob publish deferred ({e})");
     }
-    if dioxus::core::Runtime::try_current().is_some() {
+    let still_current = match expected_pk.as_deref() {
+        Some(pk) => ensure_spark_session(session_gen, pk).is_ok(),
+        None => auth_store::session_current(session_gen),
+    };
+    if still_current && dioxus::core::Runtime::try_current().is_some() {
         SPARK_WALLET.resolve().terms_accepted().set(Some(true));
     }
     Ok(())
@@ -463,11 +569,14 @@ pub fn shutdown_runtime() {
 }
 
 async fn get_active_engine_with_gen() -> Result<(SparkEngineClient, u64), String> {
-    let active_pk = auth_store::mirrored_pubkey().map(|s| s.trim().to_ascii_lowercase());
+    let active_pk = active_pubkey_hex();
     let mut guard = SPARK_ENGINE.lock().await;
     if let Some(holder) = guard.as_ref() {
-        if active_pk.as_deref() != Some(holder.owner_pubkey.as_str()) {
-            log::warn!("Spark engine owner mismatch; disconnecting stale engine");
+        let current_gen = SPARK_ENGINE_GEN.load(Ordering::SeqCst);
+        if active_pk.as_deref() != Some(holder.owner_pubkey.as_str())
+            || holder.generation != current_gen
+        {
+            log::warn!("Spark engine owner or generation mismatch; disconnecting stale engine");
             if let Some(stale) = guard.take() {
                 drop(guard);
                 stop_receive_poll();
@@ -483,10 +592,6 @@ async fn get_active_engine_with_gen() -> Result<(SparkEngineClient, u64), String
         return Ok((holder.engine.clone(), holder.generation));
     }
     Err("Spark wallet is not connected".to_string())
-}
-
-async fn get_active_engine() -> Result<SparkEngineClient, String> {
-    Ok(get_active_engine_with_gen().await?.0)
 }
 
 fn project_current_snapshot(snapshot: &nostrblue_spark::SparkWalletSnapshot, source: SparkKeySource) {
@@ -568,13 +673,15 @@ pub async fn init_wallet() -> Result<(), String> {
     // Check if an engine for this exact (pubkey, seed_fingerprint) is already connected.
     let existing_engine = {
         let mut guard = SPARK_ENGINE.lock().await;
+        let current_gen = SPARK_ENGINE_GEN.load(Ordering::SeqCst);
         if let Some(holder) = guard.as_ref()
             && holder.owner_pubkey == pk
             && holder.seed_fingerprint == seed_fp
+            && holder.generation == current_gen
         {
-            Some(holder.engine.clone())
+            Some((holder.engine.clone(), holder.generation))
         } else {
-            // Different account or key source — cleanly disconnect stale engine first.
+            // Different account, key source, or superseded generation — cleanly disconnect stale engine first.
             let stale = guard.take();
             drop(guard);
             if let Some(old) = stale {
@@ -584,16 +691,24 @@ pub async fn init_wallet() -> Result<(), String> {
         }
     };
 
-    if let Some(engine) = existing_engine {
+    if let Some((engine, existing_gen)) = existing_engine {
         if let Ok(snap) = engine.snapshot(false).await {
+            if !is_engine_still_current(session_gen, existing_gen) {
+                return Ok(());
+            }
             project_current_snapshot(&snap, active_source);
         }
-        if dioxus::core::Runtime::try_current().is_some() {
+        if is_engine_still_current(session_gen, existing_gen)
+            && dioxus::core::Runtime::try_current().is_some()
+        {
             SPARK_WALLET.resolve().status().set(SparkWalletStatus::Ready);
         }
         return Ok(());
     }
 
+    if !auth_store::session_current(session_gen) {
+        return Ok(());
+    }
     if dioxus::core::Runtime::try_current().is_some() {
         let store = SPARK_WALLET.resolve();
         store.status().set(SparkWalletStatus::Loading);
@@ -601,7 +716,13 @@ pub async fn init_wallet() -> Result<(), String> {
         store.key_source().set(active_source);
     }
 
-    let init_cfg = build_init_config(mnemonic)?;
+    let init_cfg = match build_init_config(mnemonic) {
+        Ok(cfg) => cfg,
+        Err(msg) => {
+            record_init_error(session_gen, None, &msg);
+            return Err(msg);
+        }
+    };
     let storage_key = format!("spark_wallet_{pk}_{seed_fp}");
     let init_gen = SPARK_ENGINE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
 
@@ -609,25 +730,19 @@ pub async fn init_wallet() -> Result<(), String> {
         init_cfg,
         storage_key,
         false,
-        Some(build_event_listener(session_gen)),
+        Some(build_event_listener(session_gen, init_gen)),
     )
     .await
     {
         Ok(pair) => pair,
         Err(e) => {
             let msg = e.to_string();
-            if auth_store::session_current(session_gen) && dioxus::core::Runtime::try_current().is_some() {
-                let store = SPARK_WALLET.resolve();
-                store.status().set(SparkWalletStatus::Error(msg.clone()));
-                store.last_error().set(Some(msg.clone()));
-            }
+            record_init_error(session_gen, Some(init_gen), &msg);
             return Err(msg);
         }
     };
 
-    if !auth_store::session_current(session_gen)
-        || SPARK_ENGINE_GEN.load(Ordering::SeqCst) != init_gen
-    {
+    if !is_engine_still_current(session_gen, init_gen) {
         let _ = engine.disconnect(listener_id.as_deref()).await;
         return Ok(());
     }
@@ -637,23 +752,14 @@ pub async fn init_wallet() -> Result<(), String> {
         Err(e) => {
             let msg = e.to_string();
             let _ = engine.disconnect(listener_id.as_deref()).await;
-            if auth_store::session_current(session_gen)
-                && dioxus::core::Runtime::try_current().is_some()
-            {
-                SPARK_WALLET
-                    .resolve()
-                    .status()
-                    .set(SparkWalletStatus::Error(msg.clone()));
-            }
+            record_init_error(session_gen, Some(init_gen), &msg);
             return Err(msg);
         }
     };
 
     {
         let mut guard = SPARK_ENGINE.lock().await;
-        if !auth_store::session_current(session_gen)
-            || SPARK_ENGINE_GEN.load(Ordering::SeqCst) != init_gen
-        {
+        if !is_engine_still_current(session_gen, init_gen) {
             drop(guard);
             let _ = engine.disconnect(listener_id.as_deref()).await;
             return Ok(());
@@ -676,18 +782,18 @@ pub async fn init_wallet() -> Result<(), String> {
 
     // Background sync so fresh balance/payments arrive without blocking initial render.
     crate::platform::spawn::spawn_forever_catch_unwind("spark_initial_sync", async move {
-        if !auth_store::session_current(session_gen) {
+        if !is_engine_still_current(session_gen, init_gen) {
             return;
         }
         if let Err(e) = engine.sync_wallet().await {
             log::warn!("spark initial sync failed (cached snapshot preserved): {e}");
-            if auth_store::session_current(session_gen)
+            if is_engine_still_current(session_gen, init_gen)
                 && dioxus::core::Runtime::try_current().is_some()
             {
                 SPARK_WALLET.resolve().last_error().set(Some(e.to_string()));
             }
         } else if let Ok(fresh) = engine.snapshot(false).await
-            && auth_store::session_current(session_gen)
+            && is_engine_still_current(session_gen, init_gen)
         {
             project_current_snapshot(&fresh, active_source);
             if dioxus::core::Runtime::try_current().is_some() {
@@ -699,11 +805,11 @@ pub async fn init_wallet() -> Result<(), String> {
     // Non-intrusive metadata probe for an optional NIP-78 encrypted Spark backup
     // (NEVER auto-decrypts; only sets a UI hint in Settings).
     crate::platform::spawn::spawn_forever_catch_unwind("spark_probe_nip78_backup", async move {
-        if !auth_store::session_current(session_gen) {
+        if !is_engine_still_current(session_gen, init_gen) {
             return;
         }
-        if let Ok(exists) = nip78_backup::probe_backup_exists().await
-            && auth_store::session_current(session_gen)
+        if let Ok(exists) = nip78_backup::probe_backup_exists_for_session(session_gen, &pk).await
+            && is_engine_still_current(session_gen, init_gen)
             && dioxus::core::Runtime::try_current().is_some()
         {
             SPARK_WALLET.resolve().has_nip78_backup().set(exists);
@@ -715,6 +821,7 @@ pub async fn init_wallet() -> Result<(), String> {
 
 /// Non-blocking snapshot refresh invoked by background SDK events and receive polling.
 pub(crate) async fn refresh_snapshot_nonblocking(sync_first: bool) {
+    let session_gen = auth_store::session_generation();
     let Some(_op) = try_acquire_operation(if sync_first {
         "Checking Spark deposits…"
     } else {
@@ -722,40 +829,51 @@ pub(crate) async fn refresh_snapshot_nonblocking(sync_first: bool) {
     }) else {
         return;
     };
-    let Ok(engine) = get_active_engine().await else {
+    let Ok((engine, engine_gen)) = get_active_engine_with_gen().await else {
         return;
     };
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return;
+    }
     if sync_first {
         let _ = engine.sync_wallet().await;
+        if !is_engine_still_current(session_gen, engine_gen) {
+            return;
+        }
     }
     if let Ok(snap) = engine.snapshot(false).await {
-        let source = if dioxus::core::Runtime::try_current().is_some() {
-            *SPARK_WALLET.resolve().key_source().peek()
-        } else {
-            SparkKeySource::UnifiedFundingKey
-        };
-        project_current_snapshot(&snap, source);
+        project_snapshot_if_current(session_gen, engine_gen, &snap);
     }
 }
 
 /// Trigger an explicit user-initiated wallet sync & UI refresh.
 pub async fn sync_wallet() -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
     let _op = acquire_operation("Syncing Spark wallet…").await;
-    let engine = get_active_engine().await?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
+    let (engine, engine_gen) = get_active_engine_with_gen().await?;
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
     engine.sync_wallet().await.map_err(|e| {
         let msg = e.to_string();
-        if dioxus::core::Runtime::try_current().is_some() {
+        if is_engine_still_current(session_gen, engine_gen)
+            && dioxus::core::Runtime::try_current().is_some()
+        {
             SPARK_WALLET.resolve().last_error().set(Some(msg.clone()));
         }
         msg
     })?;
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
     let snap = engine.snapshot(false).await.map_err(|e| e.to_string())?;
-    let source = if dioxus::core::Runtime::try_current().is_some() {
-        *SPARK_WALLET.resolve().key_source().peek()
-    } else {
-        SparkKeySource::UnifiedFundingKey
-    };
-    project_current_snapshot(&snap, source);
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
+    project_snapshot_if_current(session_gen, engine_gen, &snap);
     if dioxus::core::Runtime::try_current().is_some() {
         SPARK_WALLET.resolve().last_error().set(None);
     }
@@ -765,14 +883,18 @@ pub async fn sync_wallet() -> Result<(), String> {
 /// Reconnect the Spark SDK if currently connected so startup-level preferences
 /// (such as real-time sync opt-in or automatic deposit claim fee ceiling) take effect.
 pub async fn reconnect_wallet() -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
     let was_connected = {
         let guard = SPARK_ENGINE.lock().await;
         guard.is_some()
     };
-    if !was_connected {
+    if !was_connected || !auth_store::session_current(session_gen) {
         return Ok(());
     }
     disconnect_wallet().await;
+    if !auth_store::session_current(session_gen) {
+        return Ok(());
+    }
     init_wallet().await
 }
 
@@ -784,6 +906,8 @@ pub async fn reapply_proxy() -> Result<(), String> {
 
 /// Switch between the Unified 24-word Funding Key and an imported standalone key.
 pub async fn switch_key_source(source: SparkKeySource) -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
+    let pk = active_pubkey_hex().ok_or("Not authenticated")?;
     match source {
         SparkKeySource::UnifiedFundingKey => {
             if onboarding::load_funds_mnemonic().is_none() {
@@ -797,14 +921,17 @@ pub async fn switch_key_source(source: SparkKeySource) -> Result<(), String> {
         }
     }
     disconnect_wallet().await;
+    ensure_spark_session(session_gen, &pk)?;
     update_spark_prefs(|p| p.key_source = source);
     init_wallet().await
 }
 
-/// Import a user-supplied 12- or 24-word BIP-39 phrase as a standalone Spark key
-/// ("Import Your Own Key"), persist in `secure_storage`, sync encrypted via
-/// `UserPrefsBlob`, and reconnect Spark under the imported key.
-pub async fn import_standalone_mnemonic(words: &str) -> Result<(), String> {
+async fn import_standalone_mnemonic_for_session(
+    words: &str,
+    session_gen: u64,
+    expected_pk: &str,
+) -> Result<(), String> {
+    ensure_spark_session(session_gen, expected_pk)?;
     let valid = onboarding::validate_funds_mnemonic(words)?;
     // Archive any previously stored distinct standalone Spark mnemonic before overwriting
     // so importing a second phrase or restoring from NIP-78 never orphans prior funds.
@@ -825,7 +952,9 @@ pub async fn import_standalone_mnemonic(words: &str) -> Result<(), String> {
     crate::platform::secure_storage::flush_web_vault()
         .await
         .map_err(|e| format!("Failed to flush imported Spark recovery phrase to secure vault: {e}"))?;
+    ensure_spark_session(session_gen, expected_pk)?;
     disconnect_wallet().await;
+    ensure_spark_session(session_gen, expected_pk)?;
     if dioxus::core::Runtime::try_current().is_some() {
         let store = SPARK_WALLET.resolve();
         store.has_standalone_key().set(true);
@@ -837,16 +966,30 @@ pub async fn import_standalone_mnemonic(words: &str) -> Result<(), String> {
     if auth_store::is_authenticated() {
         let _ = crate::lifecycle::run_prefs_publish_now_hook().await;
     }
+    ensure_spark_session(session_gen, expected_pk)?;
     init_wallet().await
+}
+
+/// Import a user-supplied 12- or 24-word BIP-39 phrase as a standalone Spark key
+/// ("Import Your Own Key"), persist in `secure_storage`, sync encrypted via
+/// `UserPrefsBlob`, and reconnect Spark under the imported key.
+pub async fn import_standalone_mnemonic(words: &str) -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
+    let pk = active_pubkey_hex().ok_or("Not authenticated")?;
+    import_standalone_mnemonic_for_session(words, session_gen, &pk).await
 }
 
 /// Remove the standalone imported Spark key and revert to the Unified Funding Key.
 pub async fn clear_standalone_mnemonic() -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
+    let pk = active_pubkey_hex().ok_or("Not authenticated")?;
     disconnect_wallet().await;
+    ensure_spark_session(session_gen, &pk)?;
     onboarding::delete_standalone_spark_mnemonic()?;
     crate::platform::secure_storage::flush_web_vault()
         .await
         .map_err(|e| format!("Failed to flush Spark recovery phrase removal to secure vault: {e}"))?;
+    ensure_spark_session(session_gen, &pk)?;
     if dioxus::core::Runtime::try_current().is_some() {
         SPARK_WALLET.resolve().has_standalone_key().set(false);
     }
@@ -854,6 +997,7 @@ pub async fn clear_standalone_mnemonic() -> Result<(), String> {
     if auth_store::is_authenticated() {
         let _ = crate::lifecycle::run_prefs_publish_now_hook().await;
     }
+    ensure_spark_session(session_gen, &pk)?;
     if onboarding::load_funds_mnemonic().is_some() {
         init_wallet().await
     } else {
@@ -871,6 +1015,7 @@ pub async fn clear_standalone_mnemonic() -> Result<(), String> {
 /// hosted Lightning Address from the standalone imported Spark key into the
 /// Unified 24-word Funding Key, then switch the active wallet to the Unified key.
 pub async fn migrate_standalone_to_unified(transfer_lightning_address: bool) -> Result<String, String> {
+    let session_gen = auth_store::session_generation();
     let pk = active_pubkey_hex().ok_or("Not authenticated")?;
     let standalone = onboarding::load_standalone_spark_mnemonic()
         .ok_or("No standalone Spark key configured")?;
@@ -880,12 +1025,15 @@ pub async fn migrate_standalone_to_unified(transfer_lightning_address: bool) -> 
         return Err("Standalone key and Unified Funding Key are identical".to_string());
     }
     let _op = acquire_operation("Migrating Spark wallet to Unified Funding Key…").await;
+    ensure_spark_session(session_gen, &pk)?;
 
     // 1. Obtain unified wallet's Spark address & identity pubkey cleanly without concurrent live SDKs.
     disconnect_wallet().await;
+    ensure_spark_session(session_gen, &pk)?;
     let unified_id_pk = SparkEngineClient::derive_identity_pubkey_hex(&unified, SparkNetwork::Mainnet)
         .await
         .map_err(|e| e.to_string())?;
+    ensure_spark_session(session_gen, &pk)?;
     let unified_fp = spark_seed_fingerprint_8hex(&unified).map_err(|e| e.to_string())?;
     let (unified_tmp, _) = SparkEngineClient::connect(
         build_init_config(unified.clone())?,
@@ -895,11 +1043,17 @@ pub async fn migrate_standalone_to_unified(transfer_lightning_address: bool) -> 
     )
     .await
     .map_err(|e| format!("Failed connecting Unified Spark wallet: {e}"))?;
-    let target_spark_addr = unified_tmp
+    if let Err(err) = ensure_spark_session(session_gen, &pk) {
+        let _ = unified_tmp.disconnect(None).await;
+        return Err(err);
+    }
+    let target_spark_addr_res = unified_tmp
         .get_spark_address()
         .await
-        .map_err(|e| format!("Failed reading Unified Spark address: {e}"))?;
+        .map_err(|e| format!("Failed reading Unified Spark address: {e}"));
     let _ = unified_tmp.disconnect(None).await;
+    ensure_spark_session(session_gen, &pk)?;
+    let target_spark_addr = target_spark_addr_res?;
 
     // 2. Connect standalone wallet, authorize Lightning Address transfer if requested, and sweep balance.
     let standalone_fp = spark_seed_fingerprint_8hex(&standalone).map_err(|e| e.to_string())?;
@@ -911,20 +1065,37 @@ pub async fn migrate_standalone_to_unified(transfer_lightning_address: bool) -> 
     )
     .await
     .map_err(|e| format!("Failed connecting standalone Spark wallet: {e}"))?;
+    if let Err(err) = ensure_spark_session(session_gen, &pk) {
+        let _ = standalone_engine.disconnect(None).await;
+        return Err(err);
+    }
     let _ = standalone_engine.sync_wallet().await;
-    let snap = standalone_engine
+    if let Err(err) = ensure_spark_session(session_gen, &pk) {
+        let _ = standalone_engine.disconnect(None).await;
+        return Err(err);
+    }
+    let snap = match standalone_engine
         .snapshot(true)
         .await
-        .map_err(|e| format!("Failed syncing standalone balance: {e}"))?;
+        .map_err(|e| format!("Failed syncing standalone balance: {e}"))
+    {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = standalone_engine.disconnect(None).await;
+            return Err(e);
+        }
+    };
 
     let mut transfer_auth = None;
     let migrate_res: Result<(u64, Option<_>), String> = async {
+        ensure_spark_session(session_gen, &pk)?;
         if transfer_lightning_address && snap.lightning_address.is_some() {
             let auth = standalone_engine
                 .authorize_lightning_address_transfer(&unified_id_pk)
                 .await
                 .map_err(|e| format!("Failed authorizing Lightning Address transfer: {e}"))?;
             transfer_auth = Some(auth);
+            ensure_spark_session(session_gen, &pk)?;
         }
 
         let swept_sats = snap.balance_sats;
@@ -966,26 +1137,39 @@ pub async fn migrate_standalone_to_unified(transfer_lightning_address: bool) -> 
         Ok(pair) => pair,
         Err(err) => {
             drop(_op);
-            let _ = init_wallet().await;
+            if ensure_spark_session(session_gen, &pk).is_ok() {
+                let _ = init_wallet().await;
+            }
             return Err(err);
         }
     };
 
+    ensure_spark_session(session_gen, &pk)?;
     // 3. Switch preferences to Unified Funding Key and connect.
     update_spark_prefs(|p| p.key_source = SparkKeySource::UnifiedFundingKey);
     drop(_op);
+    ensure_spark_session(session_gen, &pk)?;
     init_wallet().await?;
+    ensure_spark_session(session_gen, &pk)?;
 
     // 4. Claim transferred Lightning Address on the newly connected Unified wallet.
     let mut transferred_addr: Option<String> = None;
     if let Some(auth) = transfer_auth {
-        let engine = get_active_engine().await?;
+        let (engine, engine_gen) = get_active_engine_with_gen().await?;
+        ensure_spark_session(session_gen, &pk)?;
+        if !is_engine_still_current(session_gen, engine_gen) {
+            return Err("Spark wallet session changed".to_string());
+        }
         let claimed = engine
             .claim_lightning_address_transfer(auth, None)
             .await
             .map_err(|e| format!("Sats swept, but claiming Lightning Address failed: {e}"))?;
         transferred_addr = Some(claimed.lightning_address);
-        let _ = sync_wallet().await;
+        if is_engine_still_current(session_gen, engine_gen)
+            && ensure_spark_session(session_gen, &pk).is_ok()
+        {
+            let _ = sync_wallet().await;
+        }
     }
 
     Ok(match (swept_sats, transferred_addr) {
@@ -1000,6 +1184,8 @@ pub async fn migrate_standalone_to_unified(transfer_lightning_address: bool) -> 
 /// Sweep funds from an archived superseded Funding Key (`legacy_spark_mnemonics[index]`)
 /// into the active Spark wallet via a zero-fee Spark transfer.
 pub async fn sweep_legacy_spark_mnemonic(index: usize) -> Result<u64, String> {
+    let session_gen = auth_store::session_generation();
+    let pk = active_pubkey_hex().ok_or("Not authenticated")?;
     let legacy_list = onboarding::load_legacy_spark_mnemonics();
     let legacy = legacy_list
         .get(index)
@@ -1007,15 +1193,23 @@ pub async fn sweep_legacy_spark_mnemonic(index: usize) -> Result<u64, String> {
         .ok_or("Archived Spark key not found")?;
 
     let target_spark_addr = {
-        let engine = get_active_engine().await?;
-        engine
+        let (engine, engine_gen) = get_active_engine_with_gen().await?;
+        ensure_spark_session(session_gen, &pk)?;
+        let addr = engine
             .get_spark_address()
             .await
-            .map_err(|e| format!("Failed reading destination Spark address: {e}"))?
+            .map_err(|e| format!("Failed reading destination Spark address: {e}"))?;
+        ensure_spark_session(session_gen, &pk)?;
+        if !is_engine_still_current(session_gen, engine_gen) {
+            return Err("Spark wallet session changed".to_string());
+        }
+        addr
     };
 
     let _op = acquire_operation("Scanning & sweeping archived Spark key…").await;
+    ensure_spark_session(session_gen, &pk)?;
     disconnect_wallet().await;
+    ensure_spark_session(session_gen, &pk)?;
 
     let sweep_res: Result<u64, String> = async {
         let legacy_fp = spark_seed_fingerprint_8hex(&legacy).map_err(|e| e.to_string())?;
@@ -1028,11 +1222,14 @@ pub async fn sweep_legacy_spark_mnemonic(index: usize) -> Result<u64, String> {
         .await
         .map_err(|e| format!("Failed opening archived Spark key: {e}"))?;
         let inner: Result<u64, String> = async {
+            ensure_spark_session(session_gen, &pk)?;
             let _ = legacy_engine.sync_wallet().await;
+            ensure_spark_session(session_gen, &pk)?;
             let snap = legacy_engine
                 .snapshot(true)
                 .await
                 .map_err(|e| format!("Failed reading archived Spark balance: {e}"))?;
+            ensure_spark_session(session_gen, &pk)?;
 
             let mut swept = 0u64;
             if snap.balance_sats > 0 {
@@ -1075,7 +1272,9 @@ pub async fn sweep_legacy_spark_mnemonic(index: usize) -> Result<u64, String> {
     .await;
 
     drop(_op);
-    let _ = init_wallet().await;
+    if ensure_spark_session(session_gen, &pk).is_ok() {
+        let _ = init_wallet().await;
+    }
     sweep_res
 }
 
@@ -1086,14 +1285,16 @@ pub async fn sweep_legacy_spark_mnemonic(index: usize) -> Result<u64, String> {
 /// 2. Canonical NIP-A3 `kind:10133` read-modify-write updating `["payto", "lightning", addr]`
 ///    while preserving every other payment target.
 pub async fn publish_lightning_address_to_nostr(address: &str) -> Result<String, String> {
-    if !*nostr_client::HAS_SIGNER.peek() {
+    let session_gen = auth_store::session_generation();
+    let pk_hex = active_pubkey_hex().ok_or("Not authenticated")?;
+    ensure_spark_session(session_gen, &pk_hex)?;
+    if dioxus::core::Runtime::try_current().is_some() && !*nostr_client::HAS_SIGNER.peek() {
         return Err("Sign in with a signer to publish your Lightning Address".to_string());
     }
     let clean = address.trim().to_ascii_lowercase();
     if !clean.contains('@') || clean.split('@').count() != 2 {
         return Err("Invalid Lightning Address format".to_string());
     }
-    let pk_hex = active_pubkey_hex().ok_or("Not authenticated")?;
     let my_pk = PublicKey::parse(&pk_hex).map_err(|e| e.to_string())?;
 
     // 1. Safe read-modify-write `kind:0` (queries DB, DISCOVERY indexers, and user relays).
@@ -1103,18 +1304,21 @@ pub async fn publish_lightning_address_to_nostr(address: &str) -> Result<String,
         if let Ok(local) = client.database().query(filter_kind0.clone()).await {
             candidates.extend(local);
         }
+        ensure_spark_session(session_gen, &pk_hex)?;
         if let Ok(idx) =
             relay::nip65::fetch_events_from_indexers(&client, filter_kind0.clone(), Duration::from_secs(4))
                 .await
         {
             candidates.extend(idx);
         }
+        ensure_spark_session(session_gen, &pk_hex)?;
     }
     if let Ok(remote) =
         nostr_client::fetch(FetchTarget::Auto(vec![filter_kind0]), FetchProfile::Discovery).await
     {
         candidates.extend(remote);
     }
+    ensure_spark_session(session_gen, &pk_hex)?;
 
     let newest = candidates
         .into_iter()
@@ -1139,14 +1343,17 @@ pub async fn publish_lightning_address_to_nostr(address: &str) -> Result<String,
         );
     }
 
+    ensure_spark_session(session_gen, &pk_hex)?;
     metadata.lud16 = Some(clean.clone());
     nostr_client::publish_metadata_with_extra_tags(metadata, newest.tags.iter().cloned().collect())
         .await?;
+    ensure_spark_session(session_gen, &pk_hex)?;
 
     // 2. Canonical NIP-A3 `kind:10133` safe read-modify-write + indexer broadcast.
     if let Err(e) = nipa3::upsert_payment_target("lightning", &clean).await {
         log::warn!("NIP-A3 kind:10133 lightning publish warning (kind:0 lud16 succeeded): {e}");
     }
+    ensure_spark_session(session_gen, &pk_hex)?;
 
     update_spark_prefs(|p| p.last_published_lud16 = Some(clean.clone()));
     Ok(clean)
@@ -1160,9 +1367,16 @@ pub async fn pay_bolt11_verified(
     amount_sats_override: Option<u64>,
     idempotency_key: Option<String>,
 ) -> SparkPayOutcome {
+    let session_gen = auth_store::session_generation();
     let _op = acquire_operation("Paying Lightning invoice with Spark…").await;
-    let engine = match get_active_engine().await {
-        Ok(e) => e,
+    if !auth_store::session_current(session_gen) {
+        return SparkPayOutcome::Failed {
+            before_send: true,
+            reason: "Spark wallet session changed".to_string(),
+        };
+    }
+    let (engine, engine_gen) = match get_active_engine_with_gen().await {
+        Ok(pair) => pair,
         Err(reason) => {
             return SparkPayOutcome::Failed {
                 before_send: true,
@@ -1170,6 +1384,12 @@ pub async fn pay_bolt11_verified(
             };
         }
     };
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return SparkPayOutcome::Failed {
+            before_send: true,
+            reason: "Spark wallet session changed".to_string(),
+        };
+    }
     let outcome = engine
         .pay_bolt11_verified(
             bolt11,
@@ -1178,20 +1398,22 @@ pub async fn pay_bolt11_verified(
             Some(DEFAULT_LIGHTNING_PAY_TIMEOUT_SECS),
         )
         .await;
-    if let Ok(snap) = engine.snapshot(false).await {
-        let source = if dioxus::core::Runtime::try_current().is_some() {
-            *SPARK_WALLET.resolve().key_source().peek()
-        } else {
-            SparkKeySource::UnifiedFundingKey
-        };
-        project_current_snapshot(&snap, source);
+    if is_engine_still_current(session_gen, engine_gen)
+        && let Ok(snap) = engine.snapshot(false).await
+    {
+        project_snapshot_if_current(session_gen, engine_gen, &snap);
     }
     outcome
 }
 
 pub async fn parse_input(raw: &str) -> Result<SparkParsedInput, String> {
-    let engine = get_active_engine().await?;
-    engine.parse_input(raw).await.map_err(|e| e.to_string())
+    let session_gen = auth_store::session_generation();
+    let (engine, engine_gen) = get_active_engine_with_gen().await?;
+    let parsed = engine.parse_input(raw).await.map_err(|e| e.to_string())?;
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
+    Ok(parsed)
 }
 
 pub async fn preview_send(
@@ -1200,11 +1422,16 @@ pub async fn preview_send(
     comment: Option<String>,
     fees_included: bool,
 ) -> Result<SparkSendPreview, String> {
-    let engine = get_active_engine().await?;
-    engine
+    let session_gen = auth_store::session_generation();
+    let (engine, engine_gen) = get_active_engine_with_gen().await?;
+    let preview = engine
         .preview_send(input, amount_sats, comment, fees_included)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
+    Ok(preview)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1217,8 +1444,17 @@ pub async fn execute_send(
     quote_id: Option<String>,
     idempotency_key: Option<String>,
 ) -> Result<SparkPaymentRow, SparkError> {
+    let session_gen = auth_store::session_generation();
     let _op = acquire_operation("Sending Spark payment…").await;
-    let engine = get_active_engine().await.map_err(|_| SparkError::NotConnected)?;
+    if !auth_store::session_current(session_gen) {
+        return Err(SparkError::NotConnected);
+    }
+    let (engine, engine_gen) = get_active_engine_with_gen()
+        .await
+        .map_err(|_| SparkError::NotConnected)?;
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return Err(SparkError::NotConnected);
+    }
     let row = engine
         .execute_send(
             input,
@@ -1230,23 +1466,25 @@ pub async fn execute_send(
             idempotency_key,
         )
         .await?;
-    if let Ok(snap) = engine.snapshot(false).await {
-        let source = if dioxus::core::Runtime::try_current().is_some() {
-            *SPARK_WALLET.resolve().key_source().peek()
-        } else {
-            SparkKeySource::UnifiedFundingKey
-        };
-        project_current_snapshot(&snap, source);
+    if is_engine_still_current(session_gen, engine_gen)
+        && let Ok(snap) = engine.snapshot(false).await
+    {
+        project_snapshot_if_current(session_gen, engine_gen, &snap);
     }
     Ok(row)
 }
 
 pub async fn get_payment(payment_id: &str) -> Result<Option<SparkPaymentRow>, String> {
-    let engine = get_active_engine().await?;
-    engine
+    let session_gen = auth_store::session_generation();
+    let (engine, engine_gen) = get_active_engine_with_gen().await?;
+    let payment = engine
         .get_payment(payment_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
+    Ok(payment)
 }
 
 /// Read-only paginated Spark payment query (never contends on `SPARK_OP_LOCK`).
@@ -1259,9 +1497,7 @@ pub async fn list_payments_page(query: SparkPaymentsPageQuery) -> Result<SparkPa
         .list_payments_page(query)
         .await
         .map_err(|e| e.to_string())?;
-    if !auth_store::session_current(session_gen)
-        || SPARK_ENGINE_GEN.load(Ordering::SeqCst) != engine_gen
-    {
+    if !is_engine_still_current(session_gen, engine_gen) {
         return Err("Spark wallet session changed".to_string());
     }
     Ok(page)
@@ -1294,9 +1530,7 @@ pub async fn load_more_payments() -> Result<bool, String> {
             .await
             .map_err(|e| e.to_string())?;
 
-        if !auth_store::session_current(session_gen)
-            || SPARK_ENGINE_GEN.load(Ordering::SeqCst) != engine_gen
-        {
+        if !is_engine_still_current(session_gen, engine_gen) {
             return Ok(false);
         }
 
@@ -1344,19 +1578,23 @@ pub async fn claim_lnurl_withdraw(
     lnurl_input: &str,
     amount_sats: u64,
 ) -> Result<Option<SparkPaymentRow>, String> {
+    let session_gen = auth_store::session_generation();
     let _op = acquire_operation("Claiming LNURL-withdraw…").await;
-    let engine = get_active_engine().await?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
+    let (engine, engine_gen) = get_active_engine_with_gen().await?;
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
     let row = engine
         .claim_lnurl_withdraw(lnurl_input, amount_sats)
         .await
         .map_err(|e| e.to_string())?;
-    if let Ok(snap) = engine.snapshot(false).await {
-        let source = if dioxus::core::Runtime::try_current().is_some() {
-            *SPARK_WALLET.resolve().key_source().peek()
-        } else {
-            SparkKeySource::UnifiedFundingKey
-        };
-        project_current_snapshot(&snap, source);
+    if is_engine_still_current(session_gen, engine_gen)
+        && let Ok(snap) = engine.snapshot(false).await
+    {
+        project_snapshot_if_current(session_gen, engine_gen, &snap);
     }
     Ok(row)
 }
@@ -1366,11 +1604,16 @@ pub async fn create_bolt11_invoice(
     description: Option<String>,
     expiry_secs: Option<u32>,
 ) -> Result<String, String> {
-    let engine = get_active_engine().await?;
-    engine
+    let session_gen = auth_store::session_generation();
+    let (engine, engine_gen) = get_active_engine_with_gen().await?;
+    let invoice = engine
         .create_bolt11_invoice(amount_sats, description, expiry_secs)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
+    Ok(invoice)
 }
 
 pub async fn create_spark_invoice(
@@ -1378,32 +1621,51 @@ pub async fn create_spark_invoice(
     description: Option<String>,
     expiry_time: Option<u64>,
 ) -> Result<String, String> {
-    let engine = get_active_engine().await?;
-    engine
+    let session_gen = auth_store::session_generation();
+    let (engine, engine_gen) = get_active_engine_with_gen().await?;
+    let invoice = engine
         .create_spark_invoice(amount_sats, description, expiry_time)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
+    Ok(invoice)
 }
 
 pub async fn check_lightning_address_available(username: &str) -> Result<bool, String> {
-    let engine = get_active_engine().await?;
-    engine
+    let session_gen = auth_store::session_generation();
+    let (engine, engine_gen) = get_active_engine_with_gen().await?;
+    let available = engine
         .check_lightning_address_available(username)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
+    Ok(available)
 }
 
 pub async fn register_lightning_address(
     username: &str,
     description: Option<String>,
 ) -> Result<SparkLightningAddress, String> {
+    let session_gen = auth_store::session_generation();
     let _op = acquire_operation("Registering Lightning Address…").await;
-    let engine = get_active_engine().await?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
+    let (engine, engine_gen) = get_active_engine_with_gen().await?;
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
     let addr = engine
         .register_lightning_address(username, description)
         .await
         .map_err(|e| e.to_string())?;
-    if dioxus::core::Runtime::try_current().is_some() {
+    if is_engine_still_current(session_gen, engine_gen)
+        && dioxus::core::Runtime::try_current().is_some()
+    {
         SPARK_WALLET
             .resolve()
             .lightning_address()
@@ -1413,35 +1675,54 @@ pub async fn register_lightning_address(
 }
 
 pub async fn delete_lightning_address() -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
     let _op = acquire_operation("Removing Lightning Address…").await;
-    let engine = get_active_engine().await?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
+    let (engine, engine_gen) = get_active_engine_with_gen().await?;
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
     engine
         .delete_lightning_address()
         .await
         .map_err(|e| e.to_string())?;
-    if dioxus::core::Runtime::try_current().is_some() {
+    if is_engine_still_current(session_gen, engine_gen)
+        && dioxus::core::Runtime::try_current().is_some()
+    {
         SPARK_WALLET.resolve().lightning_address().set(None);
     }
     Ok(())
 }
 
 pub async fn get_bitcoin_deposit_address(new_address: bool) -> Result<String, String> {
-    let engine = get_active_engine().await?;
-    engine
+    let session_gen = auth_store::session_generation();
+    let (engine, engine_gen) = get_active_engine_with_gen().await?;
+    let addr = engine
         .get_bitcoin_deposit_address(new_address)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
+    Ok(addr)
 }
 
 pub async fn fetch_claim_deposit_quote(
     txid: &str,
     vout: u32,
 ) -> Result<SparkClaimDepositQuote, String> {
-    let engine = get_active_engine().await?;
-    engine
+    let session_gen = auth_store::session_generation();
+    let (engine, engine_gen) = get_active_engine_with_gen().await?;
+    let quote = engine
         .fetch_claim_deposit_quote(txid, vout)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
+    Ok(quote)
 }
 
 pub async fn claim_deposit(
@@ -1449,19 +1730,23 @@ pub async fn claim_deposit(
     vout: u32,
     max_fee: SparkDepositMaxFee,
 ) -> Result<String, String> {
+    let session_gen = auth_store::session_generation();
     let _op = acquire_operation("Claiming Bitcoin L1 deposit…").await;
-    let engine = get_active_engine().await?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
+    let (engine, engine_gen) = get_active_engine_with_gen().await?;
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
     let status = engine
         .claim_deposit(txid, vout, max_fee)
         .await
         .map_err(|e| e.to_string())?;
-    if let Ok(snap) = engine.snapshot(false).await {
-        let source = if dioxus::core::Runtime::try_current().is_some() {
-            *SPARK_WALLET.resolve().key_source().peek()
-        } else {
-            SparkKeySource::UnifiedFundingKey
-        };
-        project_current_snapshot(&snap, source);
+    if is_engine_still_current(session_gen, engine_gen)
+        && let Ok(snap) = engine.snapshot(false).await
+    {
+        project_snapshot_if_current(session_gen, engine_gen, &snap);
     }
     Ok(status)
 }
@@ -1472,19 +1757,23 @@ pub async fn refund_deposit(
     destination_address: &str,
     fee_sat_per_vbyte: u64,
 ) -> Result<String, String> {
+    let session_gen = auth_store::session_generation();
     let _op = acquire_operation("Refunding Bitcoin L1 deposit…").await;
-    let engine = get_active_engine().await?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
+    let (engine, engine_gen) = get_active_engine_with_gen().await?;
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
     let txid = engine
         .refund_deposit(txid, vout, destination_address, fee_sat_per_vbyte)
         .await
         .map_err(|e| e.to_string())?;
-    if let Ok(snap) = engine.snapshot(false).await {
-        let source = if dioxus::core::Runtime::try_current().is_some() {
-            *SPARK_WALLET.resolve().key_source().peek()
-        } else {
-            SparkKeySource::UnifiedFundingKey
-        };
-        project_current_snapshot(&snap, source);
+    if is_engine_still_current(session_gen, engine_gen)
+        && let Ok(snap) = engine.snapshot(false).await
+    {
+        project_snapshot_if_current(session_gen, engine_gen, &snap);
     }
     Ok(txid)
 }
@@ -1493,55 +1782,78 @@ pub async fn quote_full_drain_withdraw(
     destination_address: &str,
     speed: SparkOnchainSpeed,
 ) -> Result<SparkWithdrawQuote, String> {
-    let engine = get_active_engine().await?;
-    engine
+    let session_gen = auth_store::session_generation();
+    let (engine, engine_gen) = get_active_engine_with_gen().await?;
+    let quote = engine
         .quote_full_drain_withdraw(destination_address, speed)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
+    Ok(quote)
 }
 
 pub async fn execute_quoted_withdraw(
     confirmed: &SparkWithdrawQuote,
 ) -> Result<SparkWithdrawOutcome, String> {
+    let session_gen = auth_store::session_generation();
     let _op = acquire_operation("Executing Bitcoin L1 withdrawal…").await;
-    let engine = get_active_engine().await?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
+    let (engine, engine_gen) = get_active_engine_with_gen().await?;
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
     let outcome = engine
         .execute_quoted_withdraw(confirmed)
         .await
         .map_err(|e| e.to_string())?;
-    if let Ok(snap) = engine.snapshot(false).await {
-        let source = if dioxus::core::Runtime::try_current().is_some() {
-            *SPARK_WALLET.resolve().key_source().peek()
-        } else {
-            SparkKeySource::UnifiedFundingKey
-        };
-        project_current_snapshot(&snap, source);
+    if is_engine_still_current(session_gen, engine_gen)
+        && let Ok(snap) = engine.snapshot(false).await
+    {
+        project_snapshot_if_current(session_gen, engine_gen, &snap);
     }
     Ok(outcome)
 }
 
 pub async fn optimize_leaves() -> Result<u32, String> {
+    let session_gen = auth_store::session_generation();
     let _op = acquire_operation("Optimizing Spark leaves…").await;
-    let engine = get_active_engine().await?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
+    let (engine, engine_gen) = get_active_engine_with_gen().await?;
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
     let rounds = engine.optimize_leaves().await.map_err(|e| e.to_string())?;
-    if let Ok(snap) = engine.snapshot(false).await {
-        let source = if dioxus::core::Runtime::try_current().is_some() {
-            *SPARK_WALLET.resolve().key_source().peek()
-        } else {
-            SparkKeySource::UnifiedFundingKey
-        };
-        project_current_snapshot(&snap, source);
+    if is_engine_still_current(session_gen, engine_gen)
+        && let Ok(snap) = engine.snapshot(false).await
+    {
+        project_snapshot_if_current(session_gen, engine_gen, &snap);
     }
     Ok(rounds)
 }
 
 pub async fn set_private_mode(enabled: bool) -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
     let _op = acquire_operation("Updating Spark privacy mode…").await;
-    let engine = get_active_engine().await?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
+    let (engine, engine_gen) = get_active_engine_with_gen().await?;
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
     engine
         .set_private_mode(enabled)
         .await
         .map_err(|e| e.to_string())?;
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
     if dioxus::core::Runtime::try_current().is_some() {
         SPARK_WALLET.resolve().private_mode_enabled().set(enabled);
     }
@@ -1550,29 +1862,38 @@ pub async fn set_private_mode(enabled: bool) -> Result<(), String> {
 }
 
 pub async fn export_unilateral_exit_state() -> Result<SparkExitStateExport, String> {
-    let engine = get_active_engine().await?;
-    engine
+    let session_gen = auth_store::session_generation();
+    let (engine, engine_gen) = get_active_engine_with_gen().await?;
+    let exported = engine
         .export_unilateral_exit_state()
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
+    Ok(exported)
 }
 
 pub async fn import_unilateral_exit_state(
     exit_state: &str,
 ) -> Result<SparkExitStateImportResult, String> {
+    let session_gen = auth_store::session_generation();
     let _op = acquire_operation("Importing unilateral exit state…").await;
-    let engine = get_active_engine().await?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
+    let (engine, engine_gen) = get_active_engine_with_gen().await?;
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
     let res = engine
         .import_unilateral_exit_state(exit_state)
         .await
         .map_err(|e| e.to_string())?;
-    if let Ok(snap) = engine.snapshot(false).await {
-        let source = if dioxus::core::Runtime::try_current().is_some() {
-            *SPARK_WALLET.resolve().key_source().peek()
-        } else {
-            SparkKeySource::UnifiedFundingKey
-        };
-        project_current_snapshot(&snap, source);
+    if is_engine_still_current(session_gen, engine_gen)
+        && let Ok(snap) = engine.snapshot(false).await
+    {
+        project_snapshot_if_current(session_gen, engine_gen, &snap);
     }
     Ok(res)
 }
@@ -1582,31 +1903,46 @@ pub async fn prepare_recover_funds(
     fee_rate_sat_per_vbyte: u64,
     selection: SparkRecoverySelection,
 ) -> Result<SparkPrepareRecoverFundsResult, String> {
+    let session_gen = auth_store::session_generation();
     let _op = acquire_operation("Preparing Spark fund recovery quote…").await;
-    let engine = get_active_engine().await?;
-    engine
+    if !auth_store::session_current(session_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
+    let (engine, engine_gen) = get_active_engine_with_gen().await?;
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
+    let res = engine
         .prepare_recover_funds(destination, fee_rate_sat_per_vbyte, selection)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
+    Ok(res)
 }
 
 pub async fn recover_funds(
     prepared_json: &str,
     cooperative_only: bool,
 ) -> Result<SparkRecoverFundsResult, String> {
+    let session_gen = auth_store::session_generation();
     let _op = acquire_operation("Building signed Spark recovery transactions…").await;
-    let engine = get_active_engine().await?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
+    let (engine, engine_gen) = get_active_engine_with_gen().await?;
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
     let res = engine
         .recover_funds(prepared_json, cooperative_only)
         .await
         .map_err(|e| e.to_string())?;
-    if let Ok(snap) = engine.snapshot(false).await {
-        let source = if dioxus::core::Runtime::try_current().is_some() {
-            *SPARK_WALLET.resolve().key_source().peek()
-        } else {
-            SparkKeySource::UnifiedFundingKey
-        };
-        project_current_snapshot(&snap, source);
+    if is_engine_still_current(session_gen, engine_gen)
+        && let Ok(snap) = engine.snapshot(false).await
+    {
+        project_snapshot_if_current(session_gen, engine_gen, &snap);
     }
     Ok(res)
 }
@@ -1614,19 +1950,23 @@ pub async fn recover_funds(
 pub async fn check_recover_funds(
     recovery_json: &str,
 ) -> Result<SparkCheckRecoverFundsResult, String> {
+    let session_gen = auth_store::session_generation();
     let _op = acquire_operation("Checking Spark recovery transactions on-chain…").await;
-    let engine = get_active_engine().await?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
+    let (engine, engine_gen) = get_active_engine_with_gen().await?;
+    if !is_engine_still_current(session_gen, engine_gen) {
+        return Err("Spark wallet session changed".to_string());
+    }
     let res = engine
         .check_recover_funds(recovery_json)
         .await
         .map_err(|e| e.to_string())?;
-    if let Ok(snap) = engine.snapshot(false).await {
-        let source = if dioxus::core::Runtime::try_current().is_some() {
-            *SPARK_WALLET.resolve().key_source().peek()
-        } else {
-            SparkKeySource::UnifiedFundingKey
-        };
-        project_current_snapshot(&snap, source);
+    if is_engine_still_current(session_gen, engine_gen)
+        && let Ok(snap) = engine.snapshot(false).await
+    {
+        project_snapshot_if_current(session_gen, engine_gen, &snap);
     }
     Ok(res)
 }
@@ -1634,9 +1974,13 @@ pub async fn check_recover_funds(
 /// Publish the active Spark mnemonic to Nostr relays as a strictly NIP-44 self-encrypted
 /// NIP-78 backup event (`d = "spark-wallet-backup:<sha256_16hex>"`).
 pub async fn publish_nip78_backup() -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
+    let pk = active_pubkey_hex().ok_or("Not authenticated")?;
+    ensure_spark_session(session_gen, &pk)?;
     let (mnemonic, _) =
         resolve_active_mnemonic().ok_or("No active Spark recovery phrase to back up")?;
-    nip78_backup::publish_encrypted_backup(&mnemonic).await?;
+    nip78_backup::publish_encrypted_backup_for_session(session_gen, Some(&pk), &mnemonic).await?;
+    ensure_spark_session(session_gen, &pk)?;
     if dioxus::core::Runtime::try_current().is_some() {
         SPARK_WALLET.resolve().has_nip78_backup().set(true);
     }
@@ -1645,7 +1989,11 @@ pub async fn publish_nip78_backup() -> Result<(), String> {
 
 /// List all active (non-tombstoned) NIP-78 encrypted Spark backup slots on relays.
 pub async fn list_nip78_backup_slots() -> Result<Vec<nip78_backup::SparkBackupSlotInfo>, String> {
-    let slots = nip78_backup::list_backup_slots().await?;
+    let session_gen = auth_store::session_generation();
+    let pk = active_pubkey_hex().ok_or("Not authenticated")?;
+    ensure_spark_session(session_gen, &pk)?;
+    let slots = nip78_backup::list_backup_slots_for_session(session_gen, Some(&pk)).await?;
+    ensure_spark_session(session_gen, &pk)?;
     if dioxus::core::Runtime::try_current().is_some() {
         SPARK_WALLET
             .resolve()
@@ -1658,8 +2006,14 @@ pub async fn list_nip78_backup_slots() -> Result<Vec<nip78_backup::SparkBackupSl
 /// Restore and import a Spark mnemonic from a specific NIP-78 `spark-wallet-backup*`
 /// slot (`Some(d_tag)`) or the newest active slot (`None`) as the standalone Spark key.
 pub async fn restore_from_nip78_backup_slot(d_tag: Option<&str>) -> Result<(), String> {
-    let mnemonic = nip78_backup::restore_encrypted_backup_for_slot(d_tag).await?;
-    import_standalone_mnemonic(&mnemonic).await
+    let session_gen = auth_store::session_generation();
+    let pk = active_pubkey_hex().ok_or("Not authenticated")?;
+    ensure_spark_session(session_gen, &pk)?;
+    let mnemonic =
+        nip78_backup::restore_encrypted_backup_for_slot_session(session_gen, Some(&pk), d_tag)
+            .await?;
+    ensure_spark_session(session_gen, &pk)?;
+    import_standalone_mnemonic_for_session(&mnemonic, session_gen, &pk).await
 }
 
 /// Restore and import a Spark mnemonic from the newest active NIP-44 self-encrypted
@@ -1671,10 +2025,14 @@ pub async fn restore_from_nip78_backup() -> Result<(), String> {
 /// Tombstone (delete) a single verified `spark-wallet-backup*` NIP-78 slot on relays
 /// (defaults to the active user's primary pubkey-scoped slot when `d_tag` is `None`).
 pub async fn delete_nip78_backup(d_tag: Option<&str>) -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
+    let pk_hex = active_pubkey_hex().ok_or("Not authenticated")?;
+    ensure_spark_session(session_gen, &pk_hex)?;
     let resolved_tag = match d_tag {
         Some(tag) => tag.to_string(),
         None => {
-            if !*nostr_client::HAS_SIGNER.peek() {
+            if dioxus::core::Runtime::try_current().is_some() && !*nostr_client::HAS_SIGNER.peek()
+            {
                 return Err("Sign in with a signer to delete an encrypted backup".to_string());
             }
             let active = crate::stores::signer::get_signer()
@@ -1684,11 +2042,18 @@ pub async fn delete_nip78_backup(d_tag: Option<&str>) -> Result<(), String> {
                 .get_public_key()
                 .await
                 .map_err(|e| format!("Failed resolving signer public key: {e}"))?;
+            ensure_spark_session(session_gen, &pk_hex)?;
+            if !pk.to_hex().eq_ignore_ascii_case(&pk_hex) {
+                return Err("Active account changed; aborting Spark backup deletion".to_string());
+            }
             nip78_backup::backup_d_tag(&pk.to_hex())
         }
     };
-    nip78_backup::delete_encrypted_backup(&resolved_tag).await?;
-    if let Ok(exists) = nip78_backup::probe_backup_exists().await
+    nip78_backup::delete_encrypted_backup_for_session(session_gen, Some(&pk_hex), &resolved_tag)
+        .await?;
+    ensure_spark_session(session_gen, &pk_hex)?;
+    if let Ok(exists) = nip78_backup::probe_backup_exists_for_session(session_gen, &pk_hex).await
+        && ensure_spark_session(session_gen, &pk_hex).is_ok()
         && dioxus::core::Runtime::try_current().is_some()
     {
         SPARK_WALLET.resolve().has_nip78_backup().set(exists);
@@ -1786,5 +2151,52 @@ mod tests {
         // Reject half-set credentials (username without password, or password without username).
         assert!(parse_native_proxy_url("socks5h://onlyuser@127.0.0.1:9050").is_err());
         assert!(parse_native_proxy_url("socks5h://:onlypass@127.0.0.1:9050").is_err());
+    }
+
+    #[test]
+    fn spark_session_and_engine_generation_guards_fail_closed_on_switch() {
+        let pk_a = "aa".repeat(32);
+        let pk_b = "bb".repeat(32);
+        assert!(check_spark_session_matches(true, Some(&pk_a), &pk_a).is_ok());
+        assert!(check_spark_session_matches(true, Some(&pk_a.to_uppercase()), &pk_a).is_ok());
+        assert!(check_spark_session_matches(false, Some(&pk_a), &pk_a).is_err());
+        assert!(check_spark_session_matches(true, Some(&pk_b), &pk_a).is_err());
+        assert!(check_spark_session_matches(true, None, &pk_a).is_err());
+        assert!(check_spark_session_matches(true, Some(&pk_a), "").is_err());
+
+        let cur_session = auth_store::session_generation();
+        let prev_gen = SPARK_ENGINE_GEN.fetch_add(1, Ordering::SeqCst);
+        let next_gen = prev_gen + 1;
+        assert!(
+            !is_engine_still_current(cur_session, prev_gen),
+            "superseded SPARK_ENGINE_GEN must immediately fail is_engine_still_current"
+        );
+        assert!(
+            !is_engine_still_current(cur_session.wrapping_add(1), next_gen),
+            "mismatched session_generation must fail is_engine_still_current"
+        );
+        assert!(
+            ensure_spark_session(cur_session.wrapping_add(1), &pk_a).is_err(),
+            "stale session generation must fail ensure_spark_session"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn get_active_engine_with_gen_fails_closed_when_disconnected() {
+        assert!(get_active_engine_with_gen().await.is_err());
+    }
+
+    #[test]
+    fn init_config_proxy_failure_transitions_loading_status_to_error() {
+        let proxy_err = parse_native_proxy_url("http://127.0.0.1:8080")
+            .expect_err("HTTP proxy scheme must fail closed for Spark");
+        let mut status = SparkWalletStatus::Loading;
+        let mut last_error = None;
+
+        apply_init_error_to_fields(&mut status, &mut last_error, &proxy_err);
+
+        assert_eq!(status, SparkWalletStatus::Error(proxy_err.clone()));
+        assert_eq!(last_error, Some(proxy_err));
     }
 }

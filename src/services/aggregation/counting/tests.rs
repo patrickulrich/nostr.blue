@@ -1,7 +1,8 @@
 use super::super::*;
 use super::attribution::{
-    apply_count_for_reference, attribute_referenced_events, BchTipAccumulator, ReferencedEvent,
-    ScrupleTipAccumulator,
+    apply_count_for_reference, attribute_referenced_events, record_live_onchain_zap,
+    verify_live_bolt12_zap, BchTipAccumulator, Bolt12ZapAccumulator, OnchainZapAccumulator,
+    ReferencedEvent, ScrupleTipAccumulator,
 };
 use super::fetch::enforce_max_total;
 use super::local_db::fold_interaction_events;
@@ -704,6 +705,8 @@ fn unverified_zap_receipt_does_not_increment_zap_count() {
     let mut reactions_seen = HashSet::new();
     let mut scruple_tips = ScrupleTipAccumulator::default();
     let mut bch_tips = BchTipAccumulator::default();
+    let mut bolt12_zaps = Bolt12ZapAccumulator::default();
+    let mut onchain_zaps = OnchainZapAccumulator::default();
     apply_count_for_reference(
         &forged,
         false,
@@ -711,6 +714,8 @@ fn unverified_zap_receipt_does_not_increment_zap_count() {
         &mut reactions_seen,
         &mut scruple_tips,
         &mut bch_tips,
+        &mut bolt12_zaps,
+        &mut onchain_zaps,
         &anchor.to_hex(),
         None,
         &[],
@@ -770,6 +775,8 @@ fn attacker_recipient_zap_for_victim_note_is_rejected_and_split_recipient_accept
     let mut reactions_seen = HashSet::new();
     let mut scruple_tips = ScrupleTipAccumulator::default();
     let mut bch_tips = BchTipAccumulator::default();
+    let mut bolt12_zaps = Bolt12ZapAccumulator::default();
+    let mut onchain_zaps = OnchainZapAccumulator::default();
     apply_count_for_reference(
         &attacker_receipt,
         false,
@@ -777,6 +784,8 @@ fn attacker_recipient_zap_for_victim_note_is_rejected_and_split_recipient_accept
         &mut reactions_seen,
         &mut scruple_tips,
         &mut bch_tips,
+        &mut bolt12_zaps,
+        &mut onchain_zaps,
         &note.id.to_hex(),
         None,
         &allowed,
@@ -808,6 +817,8 @@ fn attacker_recipient_zap_for_victim_note_is_rejected_and_split_recipient_accept
         &mut reactions_seen,
         &mut scruple_tips,
         &mut bch_tips,
+        &mut bolt12_zaps,
+        &mut onchain_zaps,
         &note.id.to_hex(),
         None,
         &allowed,
@@ -824,6 +835,8 @@ fn attacker_recipient_zap_for_victim_note_is_rejected_and_split_recipient_accept
         &mut reactions_seen,
         &mut scruple_tips,
         &mut bch_tips,
+        &mut bolt12_zaps,
+        &mut onchain_zaps,
         &note.id.to_hex(),
         None,
         &[],
@@ -987,6 +1000,8 @@ fn bch_tip_dual_publish_9323_and_legacy_9735_dedups_by_txid_vout_without_zap_lea
     let mut reactions_seen = HashSet::new();
     let mut scruple_tips = ScrupleTipAccumulator::default();
     let mut bch_tips = BchTipAccumulator::default();
+    let mut bolt12_zaps = Bolt12ZapAccumulator::default();
+    let mut onchain_zaps = OnchainZapAccumulator::default();
 
     for ev in [&ev_9323, &ev_9735] {
         let counts = counts_map.entry(note_hex.clone()).or_default();
@@ -997,6 +1012,8 @@ fn bch_tip_dual_publish_9323_and_legacy_9735_dedups_by_txid_vout_without_zap_lea
             &mut reactions_seen,
             &mut scruple_tips,
             &mut bch_tips,
+            &mut bolt12_zaps,
+            &mut onchain_zaps,
             &note_hex,
             Some(tipper.public_key()),
             &allowed,
@@ -1072,6 +1089,8 @@ fn bch_tip_external_one_percent_fee_credits_verified_actual_paid_sats() {
     let mut reactions_seen = HashSet::new();
     let mut scruple_tips = ScrupleTipAccumulator::default();
     let mut bch_tips = BchTipAccumulator::default();
+    let mut bolt12_zaps = Bolt12ZapAccumulator::default();
+    let mut onchain_zaps = OnchainZapAccumulator::default();
 
     apply_count_for_reference(
         &ev,
@@ -1080,6 +1099,8 @@ fn bch_tip_external_one_percent_fee_credits_verified_actual_paid_sats() {
         &mut reactions_seen,
         &mut scruple_tips,
         &mut bch_tips,
+        &mut bolt12_zaps,
+        &mut onchain_zaps,
         &note_hex,
         None,
         &allowed,
@@ -1188,6 +1209,8 @@ fn bch_tip_spoofed_unverified_or_dsproof_fails_closed() {
     let mut reactions_seen = HashSet::new();
     let mut scruple_tips = ScrupleTipAccumulator::default();
     let mut bch_tips = BchTipAccumulator::default();
+    let mut bolt12_zaps = Bolt12ZapAccumulator::default();
+    let mut onchain_zaps = OnchainZapAccumulator::default();
 
     for ev in [&ev_unverified, &ev_dsproof, &ev_wrong_recipient] {
         apply_count_for_reference(
@@ -1197,6 +1220,8 @@ fn bch_tip_spoofed_unverified_or_dsproof_fails_closed() {
             &mut reactions_seen,
             &mut scruple_tips,
             &mut bch_tips,
+            &mut bolt12_zaps,
+            &mut onchain_zaps,
             &note_hex,
             None,
             &allowed,
@@ -1219,4 +1244,411 @@ fn bch_tip_spoofed_unverified_or_dsproof_fails_closed() {
     let c = counts_map.get(&note_hex).expect("counts row");
     assert_eq!(c.bch_tips, 0);
     assert_eq!(c.bch_tip_sats, 0);
+}
+
+#[test]
+fn bolt12_zap_verifies_dedups_payment_hash_and_binds_recipients() {
+    use nostr::event::{EventBuilder, FinalizeEvent};
+    use nostr::key::Keys;
+    use nostrblue_protocol::CompactSortExt;
+    use nostrblue_protocol::nips::bolt12::BITCOIN_MAINNET_CHAIN_HASH;
+    use nostrblue_protocol::nips::nip_b1::{
+        bolts1346_constants::*, build_bolt12_zap_event_builder, build_bolt12_zap_intent_builder,
+        expected_payer_note, generate_zap_id, ln_branch, tagged_hash, Bolt12ZapIntentParams,
+        KIND_BOLT12_ZAP,
+    };
+    use secp256k1::{Keypair, PublicKey as SecpPublicKey, Secp256k1, SecretKey};
+    use sha2::{Digest, Sha256};
+
+    fn write_bigsize(val: u64, out: &mut Vec<u8>) {
+        if val < 0xfd {
+            out.push(val as u8);
+        } else if val <= 0xffff {
+            out.push(0xfd);
+            out.extend_from_slice(&(val as u16).to_be_bytes());
+        } else if val <= 0xffff_ffff {
+            out.push(0xfe);
+            out.extend_from_slice(&(val as u32).to_be_bytes());
+        } else {
+            out.push(0xff);
+            out.extend_from_slice(&val.to_be_bytes());
+        }
+    }
+
+    fn encode_tu64(val: u64) -> Vec<u8> {
+        if val == 0 {
+            return Vec::new();
+        }
+        let be = val.to_be_bytes();
+        let i = be.iter().position(|&b| b != 0).unwrap_or(8);
+        be[i..].to_vec()
+    }
+
+    fn make_tlv(tlv_type: u64, value: &[u8]) -> (u64, Vec<u8>) {
+        let mut out = Vec::new();
+        write_bigsize(tlv_type, &mut out);
+        write_bigsize(value.len() as u64, &mut out);
+        out.extend_from_slice(value);
+        (tlv_type, out)
+    }
+
+    fn encode_bech32_no_cs(hrp: &str, payload: &[u8]) -> String {
+        const CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+        let mut out = format!("{hrp}1");
+        let mut acc = 0u32;
+        let mut bits = 0u32;
+        for &b in payload {
+            acc = (acc << 8) | u32::from(b);
+            bits += 8;
+            while bits >= 5 {
+                bits -= 5;
+                out.push(CHARSET[((acc >> bits) & 0x1f) as usize] as char);
+            }
+        }
+        if bits > 0 {
+            out.push(CHARSET[((acc << (5 - bits)) & 0x1f) as usize] as char);
+        }
+        out
+    }
+
+    fn reduce_nodes(nodes: &[[u8; 32]]) -> [u8; 32] {
+        if nodes.len() == 1 {
+            return nodes[0];
+        }
+        let k = 1usize << (usize::BITS - 1 - (nodes.len() - 1).leading_zeros());
+        ln_branch(reduce_nodes(&nodes[..k]), reduce_nodes(&nodes[k..]))
+    }
+
+    fn ln_nonce(first_tlv: &[u8], tlv_type: u64) -> [u8; 32] {
+        let mut tag = Vec::with_capacity(TAG_LN_NONCE.len() + first_tlv.len());
+        tag.extend_from_slice(TAG_LN_NONCE);
+        tag.extend_from_slice(first_tlv);
+        let mut type_bytes = Vec::new();
+        write_bigsize(tlv_type, &mut type_bytes);
+        tagged_hash(&tag, &type_bytes)
+    }
+
+    fn build_bolt12_zap(
+        payer: &Keys,
+        recipient: &Keys,
+        target_eid: EventId,
+        amount_msats: u64,
+        preimage: [u8; 32],
+    ) -> Event {
+        let secp = Secp256k1::new();
+        let payer_kp = Keypair::from_secret_key(&secp, &SecretKey::from_byte_array(&[0x11; 32]).unwrap());
+        let payee_kp = Keypair::from_secret_key(&secp, &SecretKey::from_byte_array(&[0x22; 32]).unwrap());
+        let payer_pk = SecpPublicKey::from_keypair(&payer_kp).serialize();
+        let payee_pk = SecpPublicKey::from_keypair(&payee_kp).serialize();
+
+        let mut offer_payload = Vec::new();
+        offer_payload.extend_from_slice(&make_tlv(2, &BITCOIN_MAINNET_CHAIN_HASH).1);
+        offer_payload.extend_from_slice(&make_tlv(10, b"test offer").1);
+        offer_payload.extend_from_slice(&make_tlv(22, &payee_pk).1);
+        let offer = encode_bech32_no_cs("lno", &offer_payload);
+
+        let intent = build_bolt12_zap_intent_builder(&Bolt12ZapIntentParams {
+            recipient_pubkey: recipient.public_key(),
+            amount_msats,
+            offer,
+            zap_id: generate_zap_id().unwrap(),
+            target_event_id: Some(target_eid),
+            target_coordinate: None,
+            target_kind: Some(1),
+            comment: "bolt12!".to_string(),
+            relays: vec![],
+        })
+        .unwrap()
+        .finalize(payer)
+        .unwrap();
+
+        let payment_hash: [u8; 32] = Sha256::digest(preimage).into();
+        let payer_note = expected_payer_note(&intent.id.to_hex());
+
+        let t0 = make_tlv(TLV_INVREQ_METADATA, &[0xaa; 8]);
+        let included = vec![
+            make_tlv(TLV_INVREQ_PAYER_ID, &payer_pk),
+            make_tlv(TLV_INVREQ_PAYER_NOTE, payer_note.as_bytes()),
+            make_tlv(TLV_INVOICE_CREATED_AT, &encode_tu64(1_700_000_000)),
+            make_tlv(TLV_INVOICE_PAYMENT_HASH, &payment_hash),
+            make_tlv(TLV_INVOICE_AMOUNT, &encode_tu64(amount_msats)),
+            make_tlv(TLV_INVOICE_NODE_ID, &payee_pk),
+        ];
+
+        let mut all_nodes = Vec::with_capacity(1 + included.len());
+        let n0 = ln_branch(tagged_hash(TAG_LN_LEAF, &t0.1), ln_nonce(&t0.1, TLV_INVREQ_METADATA));
+        all_nodes.push(n0);
+        let mut leaf_hashes = Vec::new();
+        for (t, raw) in &included {
+            let nonce = ln_nonce(&t0.1, *t);
+            leaf_hashes.extend_from_slice(&nonce);
+            all_nodes.push(ln_branch(tagged_hash(TAG_LN_LEAF, raw), nonce));
+        }
+
+        let inv_root = reduce_nodes(&all_nodes);
+        let inv_sig = secp
+            .sign_schnorr_no_aux_rand(&tagged_hash(TAG_INVOICE_SIGNATURE, &inv_root), &payee_kp)
+            .to_byte_array();
+
+        let mut proof_body = included;
+        proof_body.push(make_tlv(TLV_PROOF_PREIMAGE, &preimage));
+        proof_body.push(make_tlv(TLV_PROOF_MISSING_HASHES, &n0));
+        proof_body.push(make_tlv(TLV_PROOF_LEAF_HASHES, &leaf_hashes));
+        proof_body.sort_compact_by_key(|(t, _)| *t);
+
+        let first_proof_tlv = &proof_body[0].1;
+        let proof_nodes: Vec<[u8; 32]> = proof_body
+            .iter()
+            .map(|(t, raw)| ln_branch(tagged_hash(TAG_LN_LEAF, raw), ln_nonce(first_proof_tlv, *t)))
+            .collect();
+        let proof_root = reduce_nodes(&proof_nodes);
+        let proof_sig = secp
+            .sign_schnorr_no_aux_rand(
+                &tagged_hash(TAG_PAYER_PROOF_SIGNATURE, &proof_root),
+                &payer_kp,
+            )
+            .to_byte_array();
+
+        let mut final_tlvs = proof_body;
+        final_tlvs.push(make_tlv(TLV_SIGNATURE, &inv_sig));
+        final_tlvs.push(make_tlv(TLV_PROOF_SIGNATURE, &proof_sig));
+        final_tlvs.sort_compact_by_key(|(t, _)| *t);
+        let final_bytes: Vec<u8> = final_tlvs.into_iter().flat_map(|(_, b)| b).collect();
+        let proof_lnp = encode_bech32_no_cs(HRP_PAYER_PROOF, &final_bytes);
+
+        build_bolt12_zap_event_builder(&intent, &proof_lnp, false)
+            .unwrap()
+            .finalize(payer)
+            .unwrap()
+    }
+
+    let author = Keys::generate();
+    let payer = Keys::generate();
+    let attacker = Keys::generate();
+    let note = EventBuilder::new(Kind::TextNote, "bolt12 target")
+        .finalize(&author)
+        .unwrap();
+    let note_hex = note.id.to_hex();
+    let allowed = vec![author.public_key()];
+
+    // Two distinct kind:9736 events sharing the SAME preimage/payment_hash -> counted strictly ONCE.
+    let z1 = build_bolt12_zap(&payer, &author, note.id, 42_000, [0x51; 32]);
+    let z1_replay = build_bolt12_zap(&payer, &author, note.id, 42_000, [0x51; 32]);
+    // Wrong recipient (attacker pays self while tagging victim note) -> rejected.
+    let z_wrong_recipient = build_bolt12_zap(&attacker, &attacker, note.id, 100_000, [0x52; 32]);
+    // Forged unsigned/broken kind:9736 -> rejected.
+    let z_forged = EventBuilder::new(Kind::Custom(KIND_BOLT12_ZAP), "fake")
+        .tag(nostr::event::Tag::parse(["e", &note_hex]).unwrap())
+        .finalize(&attacker)
+        .unwrap();
+
+    let mut counts_map: HashMap<String, InteractionCounts> = HashMap::new();
+    let mut reactions_seen = HashSet::new();
+    let mut scruple_tips = ScrupleTipAccumulator::default();
+    let mut bch_tips = BchTipAccumulator::default();
+    let mut bolt12_zaps = Bolt12ZapAccumulator::default();
+    let mut onchain_zaps = OnchainZapAccumulator::default();
+
+    for ev in [&z1, &z1_replay, &z_wrong_recipient, &z_forged] {
+        apply_count_for_reference(
+            ev,
+            false,
+            counts_map.entry(note_hex.clone()).or_default(),
+            &mut reactions_seen,
+            &mut scruple_tips,
+            &mut bch_tips,
+            &mut bolt12_zaps,
+            &mut onchain_zaps,
+            &note_hex,
+            Some(payer.public_key()),
+            &allowed,
+        );
+    }
+    bolt12_zaps.finalize_into(&mut counts_map, Some(payer.public_key()));
+
+    let c = counts_map.get(&note_hex).expect("counts row");
+    assert_eq!(c.zaps, 1, "replayed payment_hash must count strictly once");
+    assert_eq!(c.zap_amount_sats, 42);
+    assert_eq!(c.bolt12_zap_sats, 42);
+    assert_eq!(c.user_zapped, Some(true));
+
+    // Live helper also deduplicates by payment_hash_hex and enforces allowed_recipients.
+    let mut live_seen = HashSet::new();
+    assert_eq!(
+        verify_live_bolt12_zap(&z1, &note_hex, &allowed, &mut live_seen),
+        Some((42, Some(payer.public_key().to_hex())))
+    );
+    assert_eq!(
+        verify_live_bolt12_zap(&z1_replay, &note_hex, &allowed, &mut live_seen),
+        None
+    );
+    assert_eq!(
+        verify_live_bolt12_zap(&z_wrong_recipient, &note_hex, &allowed, &mut live_seen),
+        None
+    );
+}
+
+#[test]
+fn onchain_zap_credits_confirmed_only_dedups_txid_target_and_binds_recipients() {
+    use nostr::event::{EventBuilder, FinalizeEvent};
+    use nostr::key::Keys;
+    use nostrblue_protocol::nips::nip_bc::{
+        build_onchain_zap_event_builder, derive_nostr_taproot_script_pubkey,
+        parse_onchain_zap_event, OnchainZapParams,
+    };
+
+    let author = Keys::generate();
+    let payer = Keys::generate();
+    let attacker = Keys::generate();
+    let note = EventBuilder::new(Kind::TextNote, "onchain target")
+        .finalize(&author)
+        .unwrap();
+    let note_hex = note.id.to_hex();
+    let author_hex = author.public_key().to_hex();
+    let attacker_hex = attacker.public_key().to_hex();
+    let allowed = vec![author.public_key()];
+
+    let tx_confirmed = "1".repeat(64);
+    let tx_pending = "2".repeat(64);
+
+    let ev_conf_1 = build_onchain_zap_event_builder(&OnchainZapParams {
+        txid: &tx_confirmed,
+        recipient_pubkey: &author_hex,
+        amount_sats: 21_000,
+        target_event_id: Some(&note_hex),
+        target_relay_hint: None,
+        target_coordinate: None,
+        block_height: None,
+        spv_block_hash: None,
+        spv_proof_hex: None,
+        comment: "first",
+    })
+    .unwrap()
+    .finalize(&payer)
+    .unwrap();
+
+    // Duplicate kind:8333 referencing the SAME (txid, target) -> counted strictly once.
+    let ev_conf_dup = build_onchain_zap_event_builder(&OnchainZapParams {
+        txid: &tx_confirmed,
+        recipient_pubkey: &author_hex,
+        amount_sats: 21_000,
+        target_event_id: Some(&note_hex),
+        target_relay_hint: None,
+        target_coordinate: None,
+        block_height: None,
+        spv_block_hash: None,
+        spv_proof_hex: None,
+        comment: "duplicate",
+    })
+    .unwrap()
+    .finalize(&payer)
+    .unwrap();
+
+    // Pending (0-conf) tx -> strictly excluded from confirmed totals.
+    let ev_pending = build_onchain_zap_event_builder(&OnchainZapParams {
+        txid: &tx_pending,
+        recipient_pubkey: &author_hex,
+        amount_sats: 50_000,
+        target_event_id: Some(&note_hex),
+        target_relay_hint: None,
+        target_coordinate: None,
+        block_height: None,
+        spv_block_hash: None,
+        spv_proof_hex: None,
+        comment: "unconfirmed",
+    })
+    .unwrap()
+    .finalize(&payer)
+    .unwrap();
+
+    // Wrong recipient (attacker pays unrelated third party) -> rejected.
+    let bystander = Keys::generate();
+    let ev_wrong_recipient = build_onchain_zap_event_builder(&OnchainZapParams {
+        txid: &tx_confirmed,
+        recipient_pubkey: &attacker_hex,
+        amount_sats: 99_000,
+        target_event_id: Some(&note_hex),
+        target_relay_hint: None,
+        target_coordinate: None,
+        block_height: None,
+        spv_block_hash: None,
+        spv_proof_hex: None,
+        comment: "wrong recipient",
+    })
+    .unwrap()
+    .finalize(&bystander)
+    .unwrap();
+
+    let author_spk = hex::encode(derive_nostr_taproot_script_pubkey(&author_hex).unwrap());
+    let confirmed_json = serde_json::json!({
+        "txid": tx_confirmed,
+        "vout": [{ "scriptpubkey": author_spk, "value": 21_000 }],
+        "status": { "confirmed": true, "block_height": 880_000 }
+    });
+    let pending_json = serde_json::json!({
+        "txid": tx_pending,
+        "vout": [{ "scriptpubkey": author_spk, "value": 50_000 }],
+        "status": { "confirmed": false }
+    });
+
+    let mut counts_map: HashMap<String, InteractionCounts> = HashMap::new();
+    let mut reactions_seen = HashSet::new();
+    let mut scruple_tips = ScrupleTipAccumulator::default();
+    let mut bch_tips = BchTipAccumulator::default();
+    let mut bolt12_zaps = Bolt12ZapAccumulator::default();
+    let mut onchain_zaps = OnchainZapAccumulator::default();
+
+    for ev in [&ev_conf_1, &ev_conf_dup, &ev_pending, &ev_wrong_recipient] {
+        apply_count_for_reference(
+            ev,
+            false,
+            counts_map.entry(note_hex.clone()).or_default(),
+            &mut reactions_seen,
+            &mut scruple_tips,
+            &mut bch_tips,
+            &mut bolt12_zaps,
+            &mut onchain_zaps,
+            &note_hex,
+            Some(payer.public_key()),
+            &allowed,
+        );
+    }
+
+    onchain_zaps.finalize_with_verifier(&mut counts_map, Some(payer.public_key()), |ev| {
+        let receipt = parse_onchain_zap_event(ev).ok()?;
+        if receipt.txid == tx_confirmed {
+            verify_esplora_tx_json(&receipt, &confirmed_json, Some(880_003)).ok()
+        } else if receipt.txid == tx_pending {
+            verify_esplora_tx_json(&receipt, &pending_json, Some(880_003)).ok()
+        } else {
+            None
+        }
+    });
+
+    let c = counts_map.get(&note_hex).expect("counts row");
+    assert_eq!(c.zaps, 1, "duplicate (txid, target) & pending must not inflate count");
+    assert_eq!(c.zap_amount_sats, 21_000);
+    assert_eq!(c.onchain_zap_sats, 21_000);
+    assert_eq!(c.user_zapped, Some(true));
+
+    // Live helper also rejects Pending and deduplicates (txid, target).
+    let v_conf = verify_esplora_tx_json(
+        &parse_onchain_zap_event(&ev_conf_1).unwrap(),
+        &confirmed_json,
+        Some(880_003),
+    )
+    .unwrap();
+    let v_pend = verify_esplora_tx_json(
+        &parse_onchain_zap_event(&ev_pending).unwrap(),
+        &pending_json,
+        Some(880_003),
+    )
+    .unwrap();
+    let mut live_seen = HashSet::new();
+    assert!(record_live_onchain_zap(&v_pend, &note_hex, &allowed, &mut live_seen).is_none());
+    assert_eq!(
+        record_live_onchain_zap(&v_conf, &note_hex, &allowed, &mut live_seen),
+        Some((21_000, payer.public_key().to_hex()))
+    );
+    assert!(record_live_onchain_zap(&v_conf, &note_hex, &allowed, &mut live_seen).is_none());
 }

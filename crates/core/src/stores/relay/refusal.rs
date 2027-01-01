@@ -28,15 +28,31 @@
 //!
 //! The registry is per session: call [`reset_for_session`] on login/logout.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, RwLock};
 
 use nostr::event::EventId;
+use nostr::filter::Filter;
 use nostr::types::url::RelayUrl;
 
 /// How long a refusal stamp keeps a relay out of fetch targets.
 pub const REFUSAL_TTL_MS: u64 = 3 * 60 * 1000;
+
+/// How long learned relay limits and disallowed kinds stay cached before expiring.
+pub const LEARNED_HINTS_TTL_MS: u64 = 15 * 60 * 1000;
+
+/// Maximum number of distinct relays tracked in the learned hints LRU map.
+pub const MAX_TRACKED_HINT_RELAYS: usize = 256;
+
+/// Maximum number of disallowed kinds tracked per relay.
+pub const MAX_DISALLOWED_KINDS_PER_RELAY: usize = 64;
+
+/// Maximum rate-limit cooldown accepted from a relay `retry-after` hint (5 min).
+pub const MAX_RATE_LIMIT_COOLDOWN_MS: u64 = 5 * 60 * 1000;
+
+/// Minimum per-lane rate-limit cooldown (100ms).
+pub const MIN_LANE_COOLDOWN_MS: u64 = 100;
 
 /// How long an authentication-in-flight mark suppresses `auth-required`
 /// stamps when no completion is ever observed (the SDK's auth handshake
@@ -44,42 +60,103 @@ pub const REFUSAL_TTL_MS: u64 = 3 * 60 * 1000;
 /// damage of a missed [`clear_auth_in_flight`] to a relay re-challenging.
 pub const AUTH_IN_FLIGHT_TTL_MS: u64 = 30_000;
 
+/// Command lane for per-relay rate-limit pacing so an `EVENT` rate-limit never
+/// stalls `REQ` fetches or `COUNT` queries (and vice versa).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CommandLane {
+    Req,
+    Event,
+    Count,
+}
+
+impl CommandLane {
+    const ALL: [Self; 3] = [Self::Req, Self::Event, Self::Count];
+}
+
+/// Summary of adaptive hints extracted from a relay `CLOSED`, `OK`, or `NOTICE` frame.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RelayFeedbackOutcome {
+    pub retry_after_ms: Option<u64>,
+    pub rate_limited: bool,
+    pub max_limit: Option<usize>,
+    pub max_filters: Option<usize>,
+    pub min_pow_difficulty: Option<u8>,
+    pub disallowed_kinds: Vec<u16>,
+}
+
+impl RelayFeedbackOutcome {
+    /// True when the relay rejected only a query shape, kind, or pacing window
+    /// that the client can immediately adapt to (without benching the whole
+    /// relay for 3 minutes).
+    pub fn is_adaptable_only(&self) -> bool {
+        self.rate_limited
+            || self.retry_after_ms.is_some()
+            || self.max_limit.is_some()
+            || self.max_filters.is_some()
+            || self.min_pow_difficulty.is_some()
+            || !self.disallowed_kinds.is_empty()
+    }
+}
+
+/// Canonical normalized map key for relay hint and rate-limit tables so
+/// `"wss://relay.example"` and `"wss://relay.example/"` always share state.
+fn relay_hint_key(url: &str) -> String {
+    crate::services::admission_policy::relay_key(url)
+}
+
 /// Classify a `CLOSED` message as a fetch refusal (vs a normal close ack).
 ///
-/// Refusal shapes seen in the wild:
-/// - `error: too many subscriptions` (ditto.pub)
-/// - `auth-required: ...` (paywall/auth-gated relays)
-/// - `blocked: ...` (pubkey/IP blocks)
+/// Covers both NIP-01 machine-readable prefixed frames (`error:`,
+/// `auth-required:`, `blocked:`, `restricted:`, `payment-required:`) and
+/// unprefixed real-world refusal frames (`unauthorized`, `access denied`,
+/// `too many subscriptions`, `too many concurrent`, `overloaded`, etc.).
 ///
-/// Case-insensitive; deliberately narrow so routine close reasons
-/// ("going offline", "", "duplicate subscription") never match.
+/// Case-insensitive; deliberately avoids matching routine close reasons
+/// ("going offline", "", "duplicate subscription").
 pub fn is_refusal_message(message: &str) -> bool {
-    let m = message.trim().to_lowercase();
+    let m = message.trim().to_ascii_lowercase();
     if m.is_empty() {
         return false;
     }
-    m.starts_with("error:")
-        || m.starts_with("auth-required")
-        || m.starts_with("blocked:")
-        || m.starts_with("restricted:")
+    is_structural_refusal(&m)
+        || m.starts_with("error:")
         || m.contains("too many subscriptions")
+        || m.contains("too many concurrent")
+        || m.contains("max subscriptions")
+        || m.contains("subscription limit")
+        || m.contains("subscription refused")
+        || m.contains("overloaded")
+        || m.contains("server busy")
+        || m.contains("service unavailable")
 }
 
 /// Structural refusals (R2 review): the relay genuinely will not serve
-/// us (paywall/auth gate, pubkey/IP block, restricted access) — a single
-/// CLOSED is proof, so these stamp the skip-list immediately. Everything else
-/// (generic `error:*`, "too many subscriptions") is TRANSIENT and frequently
-/// reflects client-side concurrency (this app itself runs realtime
-/// subs + per-relay pagination pages + count backfills against the
-/// same relays simultaneously) — those require
-/// [`TRANSIENT_REFUSAL_STRIKES`] hits within the TTL before the relay
-/// is skipped for user-facing fetches (the common
-/// threshold-of-2 refusal rule).
+/// us (paywall/auth gate, pubkey/IP block, restricted access, unprefixed
+/// authorization/membership denial) — a single `CLOSED` is proof, so these
+/// stamp the skip-list immediately. Everything else (generic `error:*`,
+/// "too many subscriptions") is TRANSIENT and requires
+/// [`TRANSIENT_REFUSAL_STRIKES`] hits within the TTL before the relay is
+/// skipped for user-facing fetches.
 pub fn is_structural_refusal(message: &str) -> bool {
-    let m = message.trim().to_lowercase();
+    let m = message.trim().to_ascii_lowercase();
+    if m.is_empty() {
+        return false;
+    }
     m.starts_with("auth-required")
         || m.starts_with("blocked:")
         || m.starts_with("restricted:")
+        || m.starts_with("payment-required")
+        || m.contains("auth-required")
+        || m.contains("payment required")
+        || m.contains("unauthorized")
+        || m.contains("not authorized")
+        || m.contains("access denied")
+        || m.contains("membership required")
+        || m.contains("not a member")
+        || m.contains("pubkey is banned")
+        || m.contains("you are banned")
+        || m.contains("ip is banned")
+        || m.contains("permanently banned")
 }
 
 /// R9: is this the NIP-42 gate specifically (`auth-required: ...`)? The one
@@ -235,18 +312,22 @@ pub fn reset_for_session(has_signer: bool) {
     set_auth_available(has_signer);
 }
 
-/// Learned per-relay refusal hints (e.g. max filter limit or required NIP-13
-/// PoW difficulty reported via machine-readable `CLOSED`/`OK` reasons).
-/// Bounded by TTL and cleared on session change so transient rejections never
-/// permanently ban a relay.
+/// Learned per-relay refusal hints (e.g. dynamic `max_limit`, `max_filters`,
+/// `disallowed_kinds`, or required NIP-13 PoW difficulty reported via NIP-11,
+/// `CLOSED`, `OK`, or `NOTICE`).
+/// Bounded by LRU capacity and TTL, and cleared on session change so stale
+/// rejections never permanently alter relay routing.
 #[derive(Clone, Debug, Default)]
 pub struct LearnedRelayHints {
     pub max_filter_limit: Option<usize>,
+    pub max_filters: Option<usize>,
     pub min_pow_difficulty: Option<u8>,
+    pub disallowed_kinds: HashSet<u16>,
     pub expires_at_ms: u64,
+    pub last_seen_ms: u64,
 }
 
-static LEARNED_HINTS: LazyLock<Mutex<HashMap<RelayUrl, LearnedRelayHints>>> =
+static LEARNED_HINTS: LazyLock<Mutex<HashMap<String, LearnedRelayHints>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub fn clear_learned_capabilities() {
@@ -254,6 +335,301 @@ pub fn clear_learned_capabilities() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+}
+
+fn prune_and_evict_hints(map: &mut HashMap<String, LearnedRelayHints>, now_ms: u64) {
+    map.retain(|_, h| h.expires_at_ms > now_ms);
+    while map.len() >= MAX_TRACKED_HINT_RELAYS {
+        let oldest = map
+            .iter()
+            .min_by_key(|(_, h)| h.last_seen_ms)
+            .map(|(k, _)| k.clone());
+        if let Some(key) = oldest {
+            map.remove(&key);
+        } else {
+            break;
+        }
+    }
+}
+
+/// Parse a NIP-01 trailing `retry-after <ms>` (or `retry after <n>ms`/`<n>s`,
+/// `retry_after=<ms>`, `retry in <n>s`) pacing hint from a relay message.
+pub fn parse_retry_after_ms(message: &str) -> Option<u64> {
+    let lower = message.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let markers: &[(&str, bool)] = &[
+        ("retry-after", true),
+        ("retry_after", true),
+        ("retry after", true),
+        ("retry in", false),
+        ("try again in", false),
+        ("wait ", false),
+    ];
+    for &(marker, allow_bare_ms) in markers {
+        if let Some(idx) = lower.rfind(marker) {
+            let mut tail = &lower[idx + marker.len()..];
+            tail = tail.trim_start_matches(|c: char| {
+                c.is_ascii_whitespace() || c == ':' || c == '=' || c == '('
+            });
+            let digit_len = tail.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digit_len == 0 {
+                continue;
+            }
+            let Ok(value) = tail[..digit_len].parse::<u64>() else {
+                continue;
+            };
+            if value == 0 {
+                continue;
+            }
+            let after_digits = tail[digit_len..].trim_start();
+            let unit: String = after_digits
+                .chars()
+                .take_while(|c| c.is_ascii_alphabetic())
+                .collect();
+            let ms = match unit.as_str() {
+                "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => value,
+                "s" | "sec" | "secs" | "second" | "seconds" => value.saturating_mul(1_000),
+                "m" | "min" | "mins" | "minute" | "minutes" => value.saturating_mul(60_000),
+                _ if allow_bare_ms => value,
+                _ => continue,
+            };
+            if ms > 0 {
+                return Some(ms.min(MAX_RATE_LIMIT_COOLDOWN_MS));
+            }
+        }
+    }
+    None
+}
+
+/// Extract a leading positive `usize` from `tail` allowing short filler words
+/// (`is`, `of`, `max`, `maximum`, `at`, `most`, `to`, `<=`, `:`, `=`, `(`).
+fn extract_cap_number(tail: &str, max_allowed: usize) -> Option<usize> {
+    let mut scanned_tokens = 0usize;
+    for raw in tail.split(|c: char| {
+        c.is_ascii_whitespace()
+            || matches!(c, ':' | '=' | '(' | ')' | '[' | ']' | ',' | ';' | '<' | '>')
+    }) {
+        let tok = raw.trim_matches('.');
+        if tok.is_empty() {
+            continue;
+        }
+        scanned_tokens += 1;
+        if scanned_tokens > 6 {
+            break;
+        }
+        if let Ok(n) = tok.parse::<usize>() {
+            if (1..=max_allowed).contains(&n) {
+                return Some(n);
+            }
+            return None;
+        }
+        if !matches!(
+            tok,
+            "is" | "of" | "max" | "maximum" | "at" | "most" | "to" | "be" | "limit" | "allowed"
+                | "capped" | "exceed" | "exceeds" | "cannot" | "must" | "high" | "filters"
+                | "filter"
+        ) {
+            break;
+        }
+    }
+    None
+}
+
+/// Extract a relay-reported `max_limit` from a `CLOSED`, `OK`, or `NOTICE` message.
+/// Returns the exact reported value when present, falling back to `200` only when
+/// the relay explicitly signals `limit too high` / `max limit` without a number.
+pub fn parse_max_limit_from_message(message: &str) -> Option<usize> {
+    let lower = message.trim().to_ascii_lowercase();
+    if lower.is_empty() || !lower.contains("limit") {
+        return None;
+    }
+    // Avoid confusing rate/subscription/filter/message-length limits with filter `limit`.
+    let mentions_explicit_limit = lower.contains("max_limit")
+        || lower.contains("max limit")
+        || lower.contains("maximum limit")
+        || lower.contains("limit too high")
+        || lower.contains("limit must")
+        || lower.contains("limit cannot exceed")
+        || lower.contains("limit exceeds")
+        || lower.contains("limit capped");
+    if !mentions_explicit_limit {
+        return None;
+    }
+    for marker in [
+        "max_limit",
+        "max limit",
+        "maximum limit",
+        "limit capped",
+        "limit cannot exceed",
+        "limit exceeds",
+        "limit must",
+        "limit too high",
+    ] {
+        if let Some(idx) = lower.rfind(marker) {
+            let tail = &lower[idx + marker.len()..];
+            if let Some(n) = extract_cap_number(tail, 50_000) {
+                return Some(n);
+            }
+        }
+    }
+    if lower.contains("limit too high")
+        || lower.contains("max_limit")
+        || lower.contains("max limit")
+    {
+        return Some(200);
+    }
+    None
+}
+
+/// Extract a relay-reported `max_filters` cap from a `CLOSED` or `NOTICE` message.
+/// Returns the exact reported value when present, falling back to `4` when a relay
+/// sends `too many filters` without specifying a concrete maximum.
+pub fn parse_max_filters_from_message(message: &str) -> Option<usize> {
+    let lower = message.trim().to_ascii_lowercase();
+    if lower.is_empty() || !lower.contains("filter") {
+        return None;
+    }
+    for marker in [
+        "max_filters",
+        "max filters",
+        "maximum filters",
+        "filter limit",
+        "filters limit",
+        "filters must",
+        "too many filters",
+    ] {
+        if let Some(idx) = lower.rfind(marker) {
+            let tail = &lower[idx + marker.len()..];
+            if let Some(n) = extract_cap_number(tail, 1_000) {
+                return Some(n);
+            }
+        }
+    }
+    // Handle "<cap word> <N> filters" phrasing (e.g. "maximum 5 filters", "at most 4 filters",
+    // "more than 10 filters", "limit of 3 filters").
+    let tokens: Vec<&str> = lower
+        .split(|c: char| {
+            c.is_ascii_whitespace()
+                || matches!(c, ':' | '=' | '(' | ')' | '[' | ']' | ',' | ';' | '.')
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    for (idx, tok) in tokens.iter().enumerate() {
+        if (*tok == "filters" || *tok == "filter")
+            && idx >= 2
+            && let Ok(n) = tokens[idx - 1].parse::<usize>()
+            && (1..=1_000).contains(&n)
+            && matches!(
+                tokens[idx - 2],
+                "max" | "maximum" | "most" | "than" | "exceeds" | "exceed" | "of" | "to" | "only"
+                    | "<="
+            )
+        {
+            return Some(n);
+        }
+    }
+    if lower.contains("too many filters")
+        || lower.contains("max_filters")
+        || lower.contains("max filters")
+    {
+        return Some(4);
+    }
+    None
+}
+
+/// Extract explicitly rejected event kind numbers from a `CLOSED`, `OK`, or `NOTICE`
+/// kind-rejection message (e.g. `blocked: kind 1059 not allowed`, `unsupported kind: 30078`,
+/// `kinds [4, 1059] not supported`).
+pub fn parse_disallowed_kinds_from_message(message: &str) -> Vec<u16> {
+    let lower = message.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return Vec::new();
+    }
+    let has_rejection_cue = [
+        "not allowed",
+        "disallowed",
+        "unsupported",
+        "not supported",
+        "forbidden",
+        "blocked",
+        "rejected",
+        "not accepted",
+        "prohibited",
+        "denied",
+        "cannot store",
+        "cannot accept",
+        "disabled",
+        "refused",
+        "invalid kind",
+        "bad kind",
+    ]
+    .iter()
+    .any(|cue| lower.contains(cue));
+    if !has_rejection_cue {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &lower[i..];
+        let matched_len = if rest.starts_with("kinds") {
+            5
+        } else if rest.starts_with("kind") {
+            4
+        } else {
+            0
+        };
+        if matched_len > 0 {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let after_idx = i + matched_len;
+            let next_ok = after_idx >= bytes.len()
+                || !bytes[after_idx].is_ascii_alphabetic();
+            if prev_ok && next_ok {
+                let mut cursor = &lower[after_idx..];
+                cursor = cursor.trim_start_matches(|c: char| {
+                    c.is_ascii_whitespace() || matches!(c, ':' | '=' | '[' | '(' | '#')
+                });
+                loop {
+                    let digit_len = cursor.bytes().take_while(|b| b.is_ascii_digit()).count();
+                    if digit_len == 0 {
+                        break;
+                    }
+                    if let Ok(kind_num) = cursor[..digit_len].parse::<u16>()
+                        && !out.contains(&kind_num)
+                    {
+                        out.push(kind_num);
+                    }
+                    cursor = &cursor[digit_len..];
+                    // Allow list separators between multiple kinds (`4, 1059`, `4 and 1059`).
+                    let trimmed = cursor.trim_start_matches(|c: char| {
+                        c.is_ascii_whitespace() || matches!(c, ',' | '/')
+                    });
+                    if let Some(after_conj) = trimmed
+                        .strip_prefix("and ")
+                        .or_else(|| trimmed.strip_prefix("or "))
+                    {
+                        cursor = after_conj.trim_start();
+                        continue;
+                    }
+                    if trimmed.len() != cursor.len()
+                        && trimmed.starts_with(|c: char| c.is_ascii_digit())
+                    {
+                        cursor = trimmed;
+                        continue;
+                    }
+                    break;
+                }
+                i = after_idx;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
 }
 
 /// Whether a relay `OK`/`CLOSED` message indicates a NIP-13 proof-of-work
@@ -302,108 +678,305 @@ pub fn parse_pow_difficulty_from_message(message: &str) -> Option<u8> {
         .max()
 }
 
-/// Record a learned relay limit, PoW requirement, or rate-limit hint from a
-/// `CLOSED` or `OK` error message when a recognizable pattern appears.
-pub fn record_learned_hint_from_message(relay_url: &RelayUrl, message: &str) {
-    let lower = message.trim().to_ascii_lowercase();
-    if lower.is_empty() {
+/// Record relay-advertised NIP-11 `limitation.max_limit` / `limitation.max_filters`
+/// into the runtime-free learned hints table so `split_filters_for_relay` and
+/// background threads respect NIP-11 limits immediately.
+pub fn record_nip11_limits(
+    relay_url: &RelayUrl,
+    max_limit: Option<usize>,
+    max_filters: Option<usize>,
+) {
+    let max_limit = max_limit.filter(|&n| n > 0);
+    let max_filters = max_filters.filter(|&n| n > 0);
+    if max_limit.is_none() && max_filters.is_none() {
         return;
     }
-    let is_rate_limited =
-        lower.contains("rate-limited") || lower.contains("too fast") || lower.contains("rate limit");
-    let is_limit_too_high = lower.contains("limit too high") || lower.contains("max limit");
-    let learned_pow = parse_pow_difficulty_from_message(message);
-    if is_limit_too_high || learned_pow.is_some() {
+    let now_ms = clock_now_ms();
+    let key = relay_hint_key(relay_url.as_str());
+    let mut map = LEARNED_HINTS.lock().unwrap_or_else(|e| e.into_inner());
+    prune_and_evict_hints(&mut map, now_ms);
+    let entry = map.entry(key).or_default();
+    if let Some(lim) = max_limit {
+        entry.max_filter_limit = Some(entry.max_filter_limit.map_or(lim, |cur| cur.min(lim)));
+    }
+    if let Some(mf) = max_filters {
+        entry.max_filters = Some(entry.max_filters.map_or(mf, |cur| cur.min(mf)));
+    }
+    entry.last_seen_ms = now_ms;
+    entry.expires_at_ms = now_ms.saturating_add(LEARNED_HINTS_TTL_MS);
+}
+
+/// Record adaptive hints from a `CLOSED`, `OK`, or `NOTICE` relay message scoped
+/// to a specific [`CommandLane`].
+pub fn record_relay_feedback(
+    relay_url: &RelayUrl,
+    lane: CommandLane,
+    message: &str,
+) -> RelayFeedbackOutcome {
+    let lower = message.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return RelayFeedbackOutcome::default();
+    }
+    let retry_after_ms = parse_retry_after_ms(message);
+    let rate_limited = retry_after_ms.is_some()
+        || lower.contains("rate-limited")
+        || lower.contains("rate limit")
+        || lower.contains("too fast")
+        || lower.contains("slow down")
+        || lower.contains("too many requests");
+    let max_limit = parse_max_limit_from_message(message);
+    let max_filters = parse_max_filters_from_message(message);
+    let min_pow_difficulty = parse_pow_difficulty_from_message(message);
+    let disallowed_kinds = parse_disallowed_kinds_from_message(message);
+
+    if max_limit.is_some()
+        || max_filters.is_some()
+        || min_pow_difficulty.is_some()
+        || !disallowed_kinds.is_empty()
+    {
         let now_ms = clock_now_ms();
+        let key = relay_hint_key(relay_url.as_str());
         let mut map = LEARNED_HINTS.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, h| h.expires_at_ms > now_ms);
-        let entry = map.entry(relay_url.clone()).or_default();
-        if is_limit_too_high {
-            entry.max_filter_limit = Some(entry.max_filter_limit.map_or(200, |cur| cur.min(200)));
+        prune_and_evict_hints(&mut map, now_ms);
+        let entry = map.entry(key).or_default();
+        if let Some(lim) = max_limit {
+            entry.max_filter_limit = Some(entry.max_filter_limit.map_or(lim, |cur| cur.min(lim)));
         }
-        if let Some(bits) = learned_pow {
+        if let Some(mf) = max_filters {
+            entry.max_filters = Some(entry.max_filters.map_or(mf, |cur| cur.min(mf)));
+        }
+        if let Some(bits) = min_pow_difficulty {
             entry.min_pow_difficulty = Some(entry.min_pow_difficulty.map_or(bits, |cur| cur.max(bits)));
         }
-        entry.expires_at_ms = now_ms.saturating_add(REFUSAL_TTL_MS);
+        for kind in &disallowed_kinds {
+            if entry.disallowed_kinds.len() < MAX_DISALLOWED_KINDS_PER_RELAY {
+                entry.disallowed_kinds.insert(*kind);
+            }
+        }
+        entry.last_seen_ms = now_ms;
+        entry.expires_at_ms = now_ms.saturating_add(LEARNED_HINTS_TTL_MS);
     }
-    if is_rate_limited {
-        record_rate_limit(relay_url, DEFAULT_RATE_LIMIT_COOLDOWN_MS);
+
+    if rate_limited {
+        let cooldown = retry_after_ms.unwrap_or(DEFAULT_RATE_LIMIT_COOLDOWN_MS);
+        record_lane_rate_limit(relay_url, lane, cooldown);
     }
+
+    RelayFeedbackOutcome {
+        retry_after_ms,
+        rate_limited,
+        max_limit,
+        max_filters,
+        min_pow_difficulty,
+        disallowed_kinds,
+    }
+}
+
+/// Record adaptive hints from a relay `NOTICE` frame. Infers the target command
+/// lane from the notice text (e.g. `count` -> `Count`, `event`/`publish` -> `Event`,
+/// otherwise `Req`) and records dynamic limits, disallowed kinds, and `retry-after`.
+pub fn record_notice_feedback(relay_url: &RelayUrl, message: &str) -> RelayFeedbackOutcome {
+    let lower = message.trim().to_ascii_lowercase();
+    let lane = if lower.contains("count") {
+        CommandLane::Count
+    } else if lower.contains("publish") || lower.contains("event rejected") || lower.contains("writing too fast") {
+        CommandLane::Event
+    } else {
+        CommandLane::Req
+    };
+    record_relay_feedback(relay_url, lane, message)
+}
+
+/// Record a learned relay limit, PoW requirement, disallowed kind, or rate-limit
+/// hint from a `CLOSED` or `OK` error message when a recognizable pattern appears.
+pub fn record_learned_hint_from_message(relay_url: &RelayUrl, message: &str) {
+    let _ = record_relay_feedback(relay_url, CommandLane::Req, message);
 }
 
 /// Return any learned max filter limit for `relay_url` if still within TTL.
 pub fn learned_max_limit(relay_url: &RelayUrl) -> Option<usize> {
     let now_ms = clock_now_ms();
+    let key = relay_hint_key(relay_url.as_str());
     LEARNED_HINTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(relay_url)
+        .get(&key)
         .filter(|h| h.expires_at_ms > now_ms)
         .and_then(|h| h.max_filter_limit)
+}
+
+/// Return any learned max filter count per REQ (`max_filters`) for `relay_url`
+/// if still within TTL.
+pub fn learned_max_filters(relay_url: &RelayUrl) -> Option<usize> {
+    let now_ms = clock_now_ms();
+    let key = relay_hint_key(relay_url.as_str());
+    LEARNED_HINTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .filter(|h| h.expires_at_ms > now_ms)
+        .and_then(|h| h.max_filters)
+}
+
+/// Return the set of event kinds learned to be disallowed by `relay_url` if
+/// still within TTL.
+pub fn learned_disallowed_kinds(relay_url: &RelayUrl) -> HashSet<u16> {
+    let now_ms = clock_now_ms();
+    let key = relay_hint_key(relay_url.as_str());
+    LEARNED_HINTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .filter(|h| h.expires_at_ms > now_ms)
+        .map(|h| h.disallowed_kinds.clone())
+        .unwrap_or_default()
 }
 
 /// Return any learned minimum NIP-13 PoW difficulty for `relay_url` if still within TTL.
 pub fn learned_min_pow_difficulty(relay_url: &RelayUrl) -> Option<u8> {
     let now_ms = clock_now_ms();
+    let key = relay_hint_key(relay_url.as_str());
     LEARNED_HINTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(relay_url)
+        .get(&key)
         .filter(|h| h.expires_at_ms > now_ms)
         .and_then(|h| h.min_pow_difficulty)
 }
 
-/// Filter `relays` to omit currently refused or rate-limited relays whenever at
-/// least one healthy relay remains.
+/// Adapt `filters` for `relay_url` and split oversized batches into sibling REQs:
+///
+/// 1. Strips relay-learned `disallowed_kinds` from filters that carry an explicit
+///    `kinds` list (dropping a filter completely only if every one of its kinds
+///    was disallowed; wildcard filters without explicit `kinds` are preserved).
+/// 2. Clamps each filter's `limit` to the relay's effective `max_limit` (tighter
+///    of runtime-learned `max_filter_limit` and cached NIP-11 `limitation.max_limit`).
+/// 3. Chunks the resulting filters into sibling `Vec<Filter>` batches respecting
+///    the relay's learned `max_filters` cap.
+pub fn split_filters_for_relay(relay_url: &str, filters: Vec<Filter>) -> Vec<Vec<Filter>> {
+    if filters.is_empty() {
+        return Vec::new();
+    }
+    let now_ms = clock_now_ms();
+    let key = relay_hint_key(relay_url);
+    let (learned_limit, learned_max_filters, disallowed) = {
+        let map = LEARNED_HINTS.lock().unwrap_or_else(|e| e.into_inner());
+        match map.get(&key).filter(|h| h.expires_at_ms > now_ms) {
+            Some(h) => (
+                h.max_filter_limit,
+                h.max_filters,
+                h.disallowed_kinds.clone(),
+            ),
+            None => (None, None, HashSet::new()),
+        }
+    };
+
+    let nip11_limit = if dioxus::core::Runtime::try_current().is_some() {
+        RelayUrl::parse(relay_url)
+            .ok()
+            .and_then(|parsed| crate::stores::relay::nip11_info::effective_max_limit(&parsed))
+    } else {
+        None
+    };
+    let effective_limit = match (learned_limit, nip11_limit) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+    .filter(|&n| n > 0);
+
+    let mut adapted = Vec::with_capacity(filters.len());
+    for mut filter in filters {
+        if !disallowed.is_empty()
+            && let Some(ref mut kinds) = filter.kinds
+            && !kinds.is_empty()
+        {
+            kinds.retain(|k| !disallowed.contains(&k.as_u16()));
+            if kinds.is_empty() {
+                continue;
+            }
+        }
+        if let Some(cap) = effective_limit
+            && let Some(lim) = filter.limit
+            && lim > cap
+        {
+            filter.limit = Some(cap);
+        }
+        adapted.push(filter);
+    }
+
+    if adapted.is_empty() {
+        return Vec::new();
+    }
+
+    match learned_max_filters.filter(|&n| n > 0) {
+        Some(chunk_size) if adapted.len() > chunk_size => {
+            adapted.chunks(chunk_size).map(|c| c.to_vec()).collect()
+        }
+        _ => vec![adapted],
+    }
+}
+
+/// Filter `relays` for a specific [`CommandLane`] to omit currently refused or
+/// lane-rate-limited relays whenever at least one healthy relay remains.
 ///
 /// Fail-closed guarantee: if ALL candidate relays are currently rate-limited
-/// (and not structurally refused), returns the single relay with the shortest
-/// remaining rate-limit cooldown rather than an empty list so targeted callers
-/// never degrade to public relays or return blank screens.
-pub fn filter_available_relays(relays: Vec<RelayUrl>) -> Vec<RelayUrl> {
+/// on `lane` (and not structurally refused), returns the single relay with the
+/// shortest remaining cooldown on `lane` rather than an empty list.
+pub fn filter_available_relays_for_lane(
+    relays: Vec<RelayUrl>,
+    lane: CommandLane,
+) -> Vec<RelayUrl> {
     if relays.is_empty() {
         return relays;
     }
     let available: Vec<RelayUrl> = relays
         .iter()
-        .filter(|u| !is_recently_refused(u) && !is_rate_limited(u))
+        .filter(|u| !is_recently_refused(u) && !is_lane_rate_limited(u, lane))
         .cloned()
         .collect();
     if !available.is_empty() {
         return available;
     }
-    // Every candidate is either refused or rate-limited: prefer the
-    // non-refused relay with the shortest remaining rate-limit cooldown.
     if let Some(best) = relays
         .into_iter()
         .filter(|u| !is_recently_refused(u))
-        .min_by_key(rate_limit_remaining_ms)
+        .min_by_key(|u| lane_rate_limit_remaining_ms(u, lane))
     {
         return vec![best];
     }
     Vec::new()
 }
 
-/// Default cooldown (ms) when a relay answers `rate-limited:`.
+/// Filter `relays` for `REQ` fetches to omit currently refused or REQ-lane
+/// rate-limited relays whenever at least one healthy relay remains.
+pub fn filter_available_relays(relays: Vec<RelayUrl>) -> Vec<RelayUrl> {
+    filter_available_relays_for_lane(relays, CommandLane::Req)
+}
+
+/// Default cooldown (ms) when a relay answers `rate-limited:` without a `retry-after`.
 pub const DEFAULT_RATE_LIMIT_COOLDOWN_MS: u64 = 15_000;
 
-/// Per-relay rate-limit cooldown gate (`relay_url -> unblock_at_ms`).
+/// Per-(relay, lane) rate-limit cooldown gate (`(relay_key, CommandLane) -> unblock_at_ms`).
 /// Runtime-free so both the notification dispatcher and the publish queue can
 /// update and consult it without touching Dioxus signals.
-static RATE_LIMIT_UNTIL: LazyLock<Mutex<HashMap<RelayUrl, u64>>> =
+static RATE_LIMIT_UNTIL: LazyLock<Mutex<HashMap<(String, CommandLane), u64>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn rate_limit_map() -> std::sync::MutexGuard<'static, HashMap<RelayUrl, u64>> {
+fn rate_limit_map() -> std::sync::MutexGuard<'static, HashMap<(String, CommandLane), u64>> {
     RATE_LIMIT_UNTIL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Record a rate-limit cooldown for `relay_url`.
-pub fn record_rate_limit(relay_url: &RelayUrl, cooldown_ms: u64) {
+/// Record a rate-limit cooldown for `(relay_url, lane)`.
+pub fn record_lane_rate_limit(relay_url: &RelayUrl, lane: CommandLane, cooldown_ms: u64) {
     let now_ms = clock_now_ms();
-    let until = now_ms.saturating_add(cooldown_ms.max(1_000));
+    let clamped = cooldown_ms.clamp(MIN_LANE_COOLDOWN_MS, MAX_RATE_LIMIT_COOLDOWN_MS);
+    let until = now_ms.saturating_add(clamped);
+    let key = (relay_hint_key(relay_url.as_str()), lane);
     let mut map = rate_limit_map();
     map.retain(|_, exp| *exp > now_ms);
-    map.entry(relay_url.clone())
+    map.entry(key)
         .and_modify(|exp| {
             if until > *exp {
                 *exp = until;
@@ -412,16 +985,43 @@ pub fn record_rate_limit(relay_url: &RelayUrl, cooldown_ms: u64) {
         .or_insert(until);
 }
 
-/// Remaining cooldown in milliseconds (0 if not rate-limited).
-pub fn rate_limit_remaining_ms(relay_url: &RelayUrl) -> u64 {
+/// Record a rate-limit cooldown for `relay_url` across all command lanes.
+pub fn record_rate_limit(relay_url: &RelayUrl, cooldown_ms: u64) {
+    let clamped = cooldown_ms.clamp(1_000, MAX_RATE_LIMIT_COOLDOWN_MS);
+    for lane in CommandLane::ALL {
+        record_lane_rate_limit(relay_url, lane, clamped);
+    }
+}
+
+/// Remaining cooldown in milliseconds for `(relay_url, lane)` (0 if unblocked).
+pub fn lane_rate_limit_remaining_ms(relay_url: &RelayUrl, lane: CommandLane) -> u64 {
     let now_ms = clock_now_ms();
+    let key = (relay_hint_key(relay_url.as_str()), lane);
     rate_limit_map()
-        .get(relay_url)
+        .get(&key)
         .map(|exp| exp.saturating_sub(now_ms))
         .unwrap_or(0)
 }
 
-/// Whether `relay_url` is currently inside a rate-limit cooldown window.
+/// Whether `(relay_url, lane)` is currently inside a rate-limit cooldown window.
+pub fn is_lane_rate_limited(relay_url: &RelayUrl, lane: CommandLane) -> bool {
+    lane_rate_limit_remaining_ms(relay_url, lane) > 0
+}
+
+/// Remaining cooldown in milliseconds across any lane for `relay_url` (0 if unblocked).
+pub fn rate_limit_remaining_ms(relay_url: &RelayUrl) -> u64 {
+    let now_ms = clock_now_ms();
+    let relay_k = relay_hint_key(relay_url.as_str());
+    let map = rate_limit_map();
+    CommandLane::ALL
+        .into_iter()
+        .filter_map(|lane| map.get(&(relay_k.clone(), lane)))
+        .map(|exp| exp.saturating_sub(now_ms))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Whether `relay_url` is currently inside a rate-limit cooldown window on any lane.
 pub fn is_rate_limited(relay_url: &RelayUrl) -> bool {
     rate_limit_remaining_ms(relay_url) > 0
 }
@@ -610,6 +1210,8 @@ mod tests {
     /// otherwise still be effective for this test's clock value.
     fn reset_for_test() {
         clear_refusals();
+        clear_rate_limits();
+        clear_learned_capabilities();
         set_auth_available(false);
         TEST_CLOCK.store(0, std::sync::atomic::Ordering::Relaxed);
     }
@@ -883,6 +1485,205 @@ mod tests {
         assert!(is_rate_limited(&relay));
         reset_for_session(false);
         assert!(!is_rate_limited(&relay));
+        TEST_CLOCK.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[test]
+    fn retry_after_parsing_and_per_lane_cooldown_isolation() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_for_test();
+        TEST_CLOCK.store(1_000_000, std::sync::atomic::Ordering::Relaxed);
+
+        assert_eq!(
+            parse_retry_after_ms("rate-limited: slow down; retry-after 2500"),
+            Some(2_500)
+        );
+        assert_eq!(parse_retry_after_ms("retry after 750ms"), Some(750));
+        assert_eq!(parse_retry_after_ms("slow down, retry-after: 5s"), Some(5_000));
+        assert_eq!(parse_retry_after_ms("try again in 3 seconds"), Some(3_000));
+        assert_eq!(parse_retry_after_ms("retry-after 999999999"), Some(MAX_RATE_LIMIT_COOLDOWN_MS));
+        assert_eq!(parse_retry_after_ms("normal close"), None);
+
+        let relay = url("wss://lanes.example.com/");
+        let same_without_slash = url("wss://lanes.example.com");
+
+        // Rate-limit EVENT lane only via OK feedback.
+        let outcome = record_relay_feedback(
+            &relay,
+            CommandLane::Event,
+            "rate-limited: publishing too fast; retry-after 4200",
+        );
+        assert_eq!(outcome.retry_after_ms, Some(4_200));
+        assert!(outcome.rate_limited);
+        assert!(outcome.is_adaptable_only());
+
+        // Event lane is cooled down; Req and Count lanes remain unblocked!
+        assert!(is_lane_rate_limited(&same_without_slash, CommandLane::Event));
+        assert_eq!(
+            lane_rate_limit_remaining_ms(&same_without_slash, CommandLane::Event),
+            4_200
+        );
+        assert!(!is_lane_rate_limited(&relay, CommandLane::Req));
+        assert!(!is_lane_rate_limited(&relay, CommandLane::Count));
+
+        // filter_available_relays filters on Req lane, so relay stays available for REQs.
+        let other = url("wss://other.example.com");
+        assert_eq!(
+            filter_available_relays(vec![relay.clone(), other.clone()]),
+            vec![relay.clone(), other.clone()]
+        );
+
+        // Now rate-limit Count lane independently via NOTICE.
+        let notice = record_notice_feedback(&relay, "count queries rate-limited; retry-after 900");
+        assert_eq!(notice.retry_after_ms, Some(900));
+        assert!(is_lane_rate_limited(&relay, CommandLane::Count));
+        assert_eq!(lane_rate_limit_remaining_ms(&relay, CommandLane::Count), 900);
+        assert!(!is_lane_rate_limited(&relay, CommandLane::Req));
+
+        // Advance past Count cooldown (900ms) while Event cooldown (4200ms) still active.
+        TEST_CLOCK.store(1_001_000, std::sync::atomic::Ordering::Relaxed);
+        assert!(!is_lane_rate_limited(&relay, CommandLane::Count));
+        assert!(is_lane_rate_limited(&relay, CommandLane::Event));
+        assert_eq!(lane_rate_limit_remaining_ms(&relay, CommandLane::Event), 3_200);
+        TEST_CLOCK.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[test]
+    fn classifies_unprefixed_closed_refusal_frames() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_for_test();
+        assert!(is_refusal_message("unauthorized: member access only"));
+        assert!(is_structural_refusal("access denied for this pubkey"));
+        assert!(is_structural_refusal("membership required"));
+        assert!(is_structural_refusal("you are banned from this relay"));
+        assert!(is_refusal_message("too many concurrent subscriptions"));
+        assert!(is_refusal_message("server busy, try later"));
+        assert!(is_refusal_message("overloaded"));
+        // Normal close frames must remain non-refusals.
+        assert!(!is_refusal_message("going offline"));
+        assert!(!is_refusal_message("duplicate subscription sub-1"));
+    }
+
+    #[test]
+    fn parses_dynamic_max_limit_and_max_filters_without_hardcoded_200() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_for_test();
+        TEST_CLOCK.store(2_000_000, std::sync::atomic::Ordering::Relaxed);
+
+        assert_eq!(parse_max_limit_from_message("limit too high: max 500"), Some(500));
+        assert_eq!(parse_max_limit_from_message("max_limit: 75"), Some(75));
+        assert_eq!(parse_max_limit_from_message("limit must be <= 128"), Some(128));
+        assert_eq!(parse_max_limit_from_message("limit too high"), Some(200));
+        assert_eq!(parse_max_limit_from_message("rate-limited: slow down"), None);
+
+        assert_eq!(parse_max_filters_from_message("too many filters: max 10"), Some(10));
+        assert_eq!(parse_max_filters_from_message("max_filters: 3"), Some(3));
+        assert_eq!(parse_max_filters_from_message("maximum 6 filters per REQ"), Some(6));
+        assert_eq!(parse_max_filters_from_message("more than 4 filters not allowed"), Some(4));
+        assert_eq!(parse_max_filters_from_message("too many filters"), Some(4));
+
+        let relay = url("wss://dynamic-limits.example.com");
+        record_relay_feedback(&relay, CommandLane::Req, "error: limit too high, max 75");
+        record_notice_feedback(&relay, "NOTICE: maximum 2 filters per subscription");
+        assert_eq!(learned_max_limit(&relay), Some(75));
+        assert_eq!(learned_max_filters(&relay), Some(2));
+
+        // NIP-11 tighter cap overrides looser learned cap.
+        record_nip11_limits(&relay, Some(50), Some(3));
+        assert_eq!(learned_max_limit(&relay), Some(50));
+        assert_eq!(learned_max_filters(&relay), Some(2));
+
+        // Expires after LEARNED_HINTS_TTL_MS.
+        TEST_CLOCK.store(
+            2_000_000 + LEARNED_HINTS_TTL_MS + 1,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        assert_eq!(learned_max_limit(&relay), None);
+        assert_eq!(learned_max_filters(&relay), None);
+        TEST_CLOCK.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[test]
+    fn learns_disallowed_kinds_and_splits_sibling_reqs() {
+        use nostr::event::Kind;
+
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_for_test();
+        TEST_CLOCK.store(3_000_000, std::sync::atomic::Ordering::Relaxed);
+
+        assert_eq!(
+            parse_disallowed_kinds_from_message("blocked: kind 1059 not allowed"),
+            vec![1059]
+        );
+        assert_eq!(
+            parse_disallowed_kinds_from_message("unsupported: kinds [4, 1059] are not supported"),
+            vec![4, 1059]
+        );
+        assert_eq!(
+            parse_disallowed_kinds_from_message("disallowed kind: 30078"),
+            vec![30078]
+        );
+        // Must not match unrelated sentences containing "kindly" or no rejection cue.
+        assert!(parse_disallowed_kinds_from_message("kindly reconnect in 5s").is_empty());
+        assert!(parse_disallowed_kinds_from_message("kind 1 accepted").is_empty());
+
+        let relay = url("wss://adaptive.example.com/");
+        let fb = record_relay_feedback(
+            &relay,
+            CommandLane::Req,
+            "blocked: kind 1059 not allowed; max_filters: 2; max_limit: 50",
+        );
+        assert!(fb.is_adaptable_only());
+        assert_eq!(fb.disallowed_kinds, vec![1059]);
+        assert!(learned_disallowed_kinds(&relay).contains(&1059));
+
+        let filters = vec![
+            // Mixed kinds: 1059 stripped, kind 1 kept, limit 300 clamped to 50.
+            Filter::new()
+                .kinds([Kind::TextNote, Kind::GiftWrap])
+                .limit(300),
+            // Only disallowed kind: dropped completely.
+            Filter::new().kind(Kind::GiftWrap).limit(20),
+            // Allowed kind under limit: kept intact.
+            Filter::new().kind(Kind::Reaction).limit(25),
+            // Wildcard filter (no explicit kinds): preserved safely, limit clamped to 50.
+            Filter::new().limit(120),
+        ];
+
+        // Trailing-slash-agnostic lookup splits 3 surviving filters into [2, 1] sibling REQs.
+        let batches = split_filters_for_relay("wss://adaptive.example.com", filters);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].len(), 2);
+        assert_eq!(batches[1].len(), 1);
+
+        // First filter had kind 1059 stripped and limit clamped to 50.
+        let f0 = &batches[0][0];
+        assert_eq!(
+            f0.kinds.as_ref().map(|ks| ks.iter().map(|k| k.as_u16()).collect::<Vec<_>>()),
+            Some(vec![1])
+        );
+        assert_eq!(f0.limit, Some(50));
+
+        // Second surviving filter is Reaction with limit 25.
+        assert_eq!(batches[0][1].limit, Some(25));
+        assert_eq!(
+            batches[0][1]
+                .kinds
+                .as_ref()
+                .map(|ks| ks.iter().map(|k| k.as_u16()).collect::<Vec<_>>()),
+            Some(vec![7])
+        );
+
+        // Third surviving filter (in second sibling REQ) is wildcard with limit clamped to 50.
+        assert!(batches[1][0].kinds.is_none());
+        assert_eq!(batches[1][0].limit, Some(50));
+
+        // Disallowed kinds expire after TTL.
+        TEST_CLOCK.store(
+            3_000_000 + LEARNED_HINTS_TTL_MS + 1,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        assert!(learned_disallowed_kinds(&relay).is_empty());
         TEST_CLOCK.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 

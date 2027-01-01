@@ -29,16 +29,19 @@ pub use setup_card::BchSetupCard;
 pub use transfer_tab::BchTransferTab;
 pub use workspace::{BchWalletTab, BchWalletWorkspace};
 
+use std::fmt;
+
 use dioxus::prelude::ReadableExt;
 use nostrblue_protocol::bch_tips::{format_bch_number, parse_bch_to_sats};
 use nostrblue_protocol::nip99_commerce::{format_int_commas, format_market_price_compact};
+use zeroize::Zeroizing;
 
 use crate::services::payments::btc_price;
 use crate::stores::bch::{BchDisplayUnit, LegacyTipWalletSweepOutcome};
 use crate::stores::ui::settings_store::SETTINGS;
 
 /// Cross-tab navigation & prefill intent emitted by Quick Actions, Scan QR, and Banners.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum BchPrefillAction {
     Send {
         address: Option<String>,
@@ -47,9 +50,32 @@ pub enum BchPrefillAction {
     },
     Receive,
     SweepWif {
-        wif: String,
+        wif: Zeroizing<String>,
         from_stamp_qr: bool,
     },
+}
+
+impl fmt::Debug for BchPrefillAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Send {
+                address,
+                amount_sats,
+                memo,
+            } => f
+                .debug_struct("Send")
+                .field("address", address)
+                .field("amount_sats", amount_sats)
+                .field("memo", memo)
+                .finish(),
+            Self::Receive => f.write_str("Receive"),
+            Self::SweepWif { from_stamp_qr, .. } => f
+                .debug_struct("SweepWif")
+                .field("wif", &"<redacted>")
+                .field("from_stamp_qr", from_stamp_qr)
+                .finish(),
+        }
+    }
 }
 
 /// Active user fiat currency preference (defaults to `"USD"`, reactive to settings changes).

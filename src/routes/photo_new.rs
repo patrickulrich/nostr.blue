@@ -10,6 +10,8 @@
 //! - "Use my location" button + coarse 5-char geohash (`g` pyramid)
 //! - "With people" (`p`-tag) picker for public moments
 
+use std::collections::HashMap;
+
 use dioxus::prelude::*;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::key::PublicKey;
@@ -72,6 +74,20 @@ struct LocalStagedBytes {
     mime_type: String,
 }
 
+#[derive(Clone, Debug)]
+struct CachedBlossomUpload {
+    url: String,
+    attachment: crate::stores::media::imeta::ImetaAttachment,
+}
+
+/// Deterministic local file identity key (`<mime>:<sha256>`) used to cache
+/// uploaded Blossom artifacts across publish retries without serving stale
+/// uploads after crop/rotate edits.
+fn local_file_identity_hash(bytes: &[u8], mime_type: &str) -> String {
+    let sha = blossom_store::calculate_sha256(bytes);
+    format!("{}:{sha}", mime_type.trim().to_ascii_lowercase())
+}
+
 /// Maximum raw byte size allowed for an inline base64 `data:` preview fallback
 /// when `platform::download::create_object_url` is unavailable (native targets).
 /// Larger files skip inline base64 DOM injection while remaining staged for
@@ -98,11 +114,13 @@ pub fn PhotoNew() -> Element {
     let navigator = navigator();
     let toast = consume_toast();
     let picker = use_file_picker();
+    let camera_picker = use_file_picker();
 
     let mut audience = use_signal(|| PhotoAudience::Public);
     let mut title = use_signal(String::new);
     let mut caption = use_signal(String::new);
     let mut staged = use_signal(Vec::<StagedPhoto>::new);
+    let mut blossom_upload_cache = use_signal(HashMap::<String, CachedBlossomUpload>::new);
     let mut next_photo_id = use_signal(|| 1u64);
     let mut editing_crop_idx = use_signal(|| Option::<usize>::None);
     let mut paste_url_input = use_signal(String::new);
@@ -358,41 +376,64 @@ pub fn PhotoNew() -> Element {
                     }
                 }
             } else {
-                // Public NIP-68 flow: upload any locally staged photos to Blossom first
+                // Public NIP-68 flow: upload any locally staged photos to Blossom first,
+                // reusing cached Blossom artifacts keyed by local file identity across retries.
                 let mut final_urls = Vec::with_capacity(staged_snap.len());
+                let mut all_blossom_uploads = true;
                 for item in staged_snap {
                     if let Some(url) = item.remote_url {
+                        all_blossom_uploads = false;
                         if !item.alt.trim().is_empty() {
                             crate::stores::media::imeta::set_alt_text(&url, Some(item.alt));
                         }
                         final_urls.push(url);
                     } else if let Some(local) = item.local {
-                        match blossom_store::upload_image_with_meta(
-                            local.bytes,
-                            local.mime_type,
-                            88,
-                            None,
-                        )
-                        .await
-                        {
-                            Ok(meta) => {
-                                let url = meta.url.clone();
-                                let mut attachment: crate::stores::media::imeta::ImetaAttachment =
-                                    meta.into();
-                                if attachment.dim.is_none() {
-                                    attachment.dim = item.dim;
-                                }
-                                let trimmed_alt = item.alt.trim();
-                                if !trimmed_alt.is_empty() {
-                                    attachment.alt = Some(trimmed_alt.to_string());
-                                }
-                                crate::stores::media::imeta::register_attachment(attachment);
-                                final_urls.push(url);
+                        let identity_key = local_file_identity_hash(&local.bytes, &local.mime_type);
+                        let cached_opt = blossom_upload_cache.peek().get(&identity_key).cloned();
+                        if let Some(cached) = cached_opt {
+                            let mut attachment = cached.attachment;
+                            if attachment.dim.is_none() {
+                                attachment.dim = item.dim;
                             }
-                            Err(e) => {
-                                error_message.set(Some(format!("Upload failed: {e}")));
-                                is_publishing.set(false);
-                                return;
+                            let trimmed_alt = item.alt.trim();
+                            attachment.alt = (!trimmed_alt.is_empty()).then(|| trimmed_alt.to_string());
+                            crate::stores::media::imeta::register_attachment(attachment);
+                            final_urls.push(cached.url);
+                        } else {
+                            match blossom_store::upload_image_with_meta(
+                                local.bytes,
+                                local.mime_type,
+                                88,
+                                None,
+                            )
+                            .await
+                            {
+                                Ok(meta) => {
+                                    let url = meta.url.clone();
+                                    let mut attachment: crate::stores::media::imeta::ImetaAttachment =
+                                        meta.into();
+                                    if attachment.dim.is_none() {
+                                        attachment.dim = item.dim;
+                                    }
+                                    let trimmed_alt = item.alt.trim();
+                                    if !trimmed_alt.is_empty() {
+                                        attachment.alt = Some(trimmed_alt.to_string());
+                                    }
+                                    blossom_upload_cache.write().insert(
+                                        identity_key,
+                                        CachedBlossomUpload {
+                                            url: url.clone(),
+                                            attachment: attachment.clone(),
+                                        },
+                                    );
+                                    crate::stores::media::imeta::register_attachment(attachment);
+                                    final_urls.push(url);
+                                }
+                                Err(e) => {
+                                    error_message.set(Some(format!("Upload failed: {e}")));
+                                    is_publishing.set(false);
+                                    return;
+                                }
                             }
                         }
                     }
@@ -406,11 +447,14 @@ pub fn PhotoNew() -> Element {
                     location: (!location_val.is_empty()).then_some(location_val),
                     geohash: gh_opt,
                     tagged_pubkeys: people_vec,
+                    image_annotations: HashMap::new(),
+                    image_service: all_blossom_uploads.then(|| "blossom".to_string()),
                     options: opts,
                 })
                 .await
                 {
                     Ok(_) => {
+                        blossom_upload_cache.write().clear();
                         show_queued_toast(toast_api, "Photo");
                         unsaved.mark_saved(*content_hash.peek());
                         is_publishing.set(false);
@@ -475,6 +519,7 @@ pub fn PhotoNew() -> Element {
     };
 
     let input_id = picker.input_id();
+    let camera_input_id = camera_picker.input_id();
 
     rsx! {
         ComposerShell {
@@ -515,7 +560,7 @@ pub fn PhotoNew() -> Element {
                 }
             }),
 
-            // Hidden multi-file input for Web
+            // Hidden multi-file gallery input for Web
             input {
                 id: "{input_id}",
                 r#type: "file",
@@ -525,6 +570,20 @@ pub fn PhotoNew() -> Element {
                 onchange: move |_| {
                     picker.take_input_multiple(IMAGE_SPEC, move |files| {
                         ingest_picked.call(files);
+                    });
+                },
+            }
+
+            // Hidden direct camera capture input (rear camera on mobile browsers/WebViews)
+            input {
+                id: "{camera_input_id}",
+                r#type: "file",
+                accept: "image/*",
+                capture: "environment",
+                class: "hidden",
+                onchange: move |_| {
+                    camera_picker.take_input(IMAGE_SPEC, move |res| {
+                        ingest_picked.call(vec![res]);
                     });
                 },
             }
@@ -793,7 +852,7 @@ pub fn PhotoNew() -> Element {
                             }
                         }
 
-                        // Action buttons: Add Photos + optional Paste URL
+                        // Action buttons: Add Photos, Take Photo (direct camera), + optional Paste URL
                         div { class: "flex flex-wrap items-center gap-2",
                             button {
                                 r#type: "button",
@@ -810,6 +869,18 @@ pub fn PhotoNew() -> Element {
                                 } else {
                                     "Add More Photos"
                                 }
+                            }
+                            button {
+                                r#type: "button",
+                                disabled: *is_publishing.read(),
+                                class: "inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl bg-muted hover:bg-accent text-sm font-medium text-foreground transition cursor-pointer",
+                                onclick: move |_| {
+                                    camera_picker.pick(IMAGE_SPEC, move |res| {
+                                        ingest_picked.call(vec![res]);
+                                    });
+                                },
+                                CameraIcon { class: "w-4 h-4".to_string() }
+                                "Take Photo"
                             }
                             if !is_cf {
                                 button {
@@ -1101,5 +1172,21 @@ pub fn PhotoNew() -> Element {
 
             CloseFriendsModal { show: show_cf_modal }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_file_identity_hash_is_stable_and_sensitive_to_content_and_mime() {
+        let a = local_file_identity_hash(b"jpeg-bytes-1", "image/jpeg");
+        let a_upper = local_file_identity_hash(b"jpeg-bytes-1", "IMAGE/JPEG");
+        let b = local_file_identity_hash(b"jpeg-bytes-cropped", "image/jpeg");
+        let c = local_file_identity_hash(b"jpeg-bytes-1", "image/png");
+        assert_eq!(a, a_upper);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
     }
 }

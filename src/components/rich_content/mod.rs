@@ -1,10 +1,12 @@
 mod blossom_renderer;
 pub(crate) mod embeds;
+mod math_render;
 pub(crate) mod mentions;
 mod minicards;
 mod nostr_blue_renderers;
 
 pub use blossom_renderer::BlossomUriRenderer;
+use math_render::MathRenderer;
 
 use crate::components::media::ImageGrid;
 use crate::components::ResilientImage;
@@ -252,6 +254,7 @@ fn is_inline_token(token: &ContentToken) -> bool {
             | ContentToken::Link(_)
             | ContentToken::Mention(_)
             | ContentToken::Hashtag(_)
+            | ContentToken::Math { display: false, .. }
     )
 }
 
@@ -575,6 +578,14 @@ fn token_key(token: &ContentToken, idx: usize) -> String {
         }
         ContentToken::NostrBlueMap(query) => {
             format!("nb-map-{}-{:x}", idx, hash_str(query))
+        }
+        ContentToken::Math { tex, display } => {
+            format!(
+                "math-{}-{}-{:x}",
+                idx,
+                if *display { "b" } else { "i" },
+                hash_str(tex)
+            )
         }
     }
 }
@@ -1239,6 +1250,11 @@ fn render_token(token: &ContentToken, ctx: &TokenRenderCtx<'_>) -> Element {
                 NostrBlueMapRenderer { query: query.clone() }
             }
         }
+        ContentToken::Math { tex, display } => {
+            rsx! {
+                MathRenderer { tex: tex.clone(), display: *display }
+            }
+        }
     }
 }
 #[cfg(test)]
@@ -1326,17 +1342,21 @@ mod tests {
             ContentToken::NostrBlueAlbum("wavlake-uuid".to_string()),
             ContentToken::NostrBlueArtist("artist-id".to_string()),
             ContentToken::NostrBlueMap("lat=40.7&lon=-74.0".to_string()),
+            ContentToken::Math {
+                tex: "E = mc^2".to_string(),
+                display: false,
+            },
         ];
         #[cfg(feature = "cashu")]
         assert_eq!(
             test_cases.len(),
-            68,
+            69,
             "Test cases should cover all ContentToken variants. If you added a new variant, add it to this test.",
         );
         #[cfg(not(feature = "cashu"))]
         assert_eq!(
             test_cases.len(),
-            67,
+            68,
             "Test cases should cover all ContentToken variants. If you added a new variant, add it to this test.",
         );
         for (idx, token) in test_cases.iter().enumerate() {

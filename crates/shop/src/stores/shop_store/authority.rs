@@ -23,10 +23,10 @@ use super::*;
 use crate::stores::nostr_client::RelayPageOutcome;
 use crate::utils::nip99::{CartItem, ListingStatus, Product, ProductType, ShippingOption};
 use nostrblue_protocol::nip99_commerce::{
-    is_assignment_product_suitable_full, parse_product_coordinate, DeletionCandidate,
-    EventAssignmentInventory, EventAssignmentState, EventAuthReductionState,
-    EventFulfillmentMethod, EventMarketOrganizerFee, EventMarketStatus, EventOrderAssignmentRef,
-    EventOrderTagsInput, EventPickupHandoffMode, ProductDeletionIndex,
+    is_assignment_product_suitable_for_handoff, is_valid_fee_lightning_address,
+    parse_product_coordinate, DeletionCandidate, EventAssignmentInventory, EventAssignmentState,
+    EventAuthReductionState, EventFulfillmentMethod, EventMarketOrganizerFee, EventMarketStatus,
+    EventOrderAssignmentRef, EventOrderTagsInput, EventPickupHandoffMode, ProductDeletionIndex,
 };
 use std::cmp::Reverse;
 
@@ -38,6 +38,7 @@ pub struct MerchantEventMarketAuthority {
     pub market_title: String,
     pub organizer_pubkey: String,
     pub occurrence_coordinate: String,
+    pub roster_created_at: u64,
     pub organizer_fee: Option<EventMarketOrganizerFee>,
     pub organizer_fee_malformed: bool,
     pub order_tags: Option<EventOrderTagsInput>,
@@ -1308,6 +1309,15 @@ pub async fn run_checkout_authority_preflight(
             market_blocked = true;
         }
 
+        if bundle.roster.created_at > now {
+            issues.push(ProductAuthorityIssue::EventMarketBlocked {
+                reason: format!(
+                    "Event Market \"{market_title}\" roster timestamp is in the future and cannot be verified yet."
+                ),
+            });
+            market_blocked = true;
+        }
+
         if bundle.roster.organizer_fee_malformed {
             issues.push(ProductAuthorityIssue::EventMarketBlocked {
                 reason: format!(
@@ -1327,6 +1337,18 @@ pub async fn run_checkout_authority_preflight(
                 issues.push(ProductAuthorityIssue::EventMarketBlocked {
                     reason: format!(
                         "Event Market \"{market_title}\" organizer fee terms have expired; the organizer must renew fee terms before checkout."
+                    ),
+                });
+                market_blocked = true;
+            } else if fee.is_active()
+                && fee
+                    .lightning_address
+                    .as_deref()
+                    .is_none_or(|a| !is_valid_fee_lightning_address(a))
+            {
+                issues.push(ProductAuthorityIssue::EventMarketBlocked {
+                    reason: format!(
+                        "Event Market \"{market_title}\" requires an organizer fee but has no valid organizer Lightning address."
                     ),
                 });
                 market_blocked = true;
@@ -1404,17 +1426,29 @@ pub async fn run_checkout_authority_preflight(
             market_blocked = true;
         }
 
-        // Verify Kind-30410 assignments, fulfillment mode, suitability, and tracked event stock
+        // Verify Kind-30410 assignments, fulfillment mode, suitability, and tracked event stock.
+        // Collect COMPLETE required v2 signed evidence:
+        // - 30409 roster, 31922/31923 occurrence, optional 31924 calendar series
+        // - ALL 3841 DAG ancestry transitions (`seq=0..tip`) + scoped organizer `kind 5` deletions
+        // - Every 30410 assignment + every ordered 30402 product (and variation parent 30402).
         let mut assignment_refs: Vec<EventOrderAssignmentRef> = Vec::new();
-        let mut evidence_ids: Vec<String> = vec![
+        let mut required_evidence_ids: Vec<String> = vec![
             bundle.roster.event_id.clone(),
             occ.event.event_id.clone(),
         ];
         if let Some(ref cal) = bundle.calendar_series {
-            evidence_ids.push(cal.event_id.clone());
+            required_evidence_ids.push(cal.event_id.clone());
         }
+        let mut pre_verified_evidence: Vec<NostrEvent> = Vec::new();
         if let Some(ref tip_id) = auth_tip_id {
-            evidence_ids.push(tip_id.clone());
+            let auth_ancestry_ids = bundle.auth_dag_ancestry_ids(&pk_hex, tip_id);
+            for aid in &auth_ancestry_ids {
+                required_evidence_ids.push(aid.clone());
+            }
+            for del_ev in bundle.scoped_auth_deletion_events(&pk_hex, &auth_ancestry_ids) {
+                required_evidence_ids.push(del_ev.id.to_hex().to_ascii_lowercase());
+                pre_verified_evidence.push(del_ev);
+            }
         }
 
         let mut resolved_fulfillment_mode = "pickup".to_string();
@@ -1494,7 +1528,7 @@ pub async fn run_checkout_authority_preflight(
                 false
             };
 
-            if let Err(reason) = is_assignment_product_suitable_full(
+            if let Err(reason) = is_assignment_product_suitable_for_handoff(
                 live_prod.product_type.as_str(),
                 live_prod.format.is_digital(),
                 live_prod.listing_status(),
@@ -1504,6 +1538,7 @@ pub async fn run_checkout_authority_preflight(
                 asg.inventory,
                 &asg.fulfillment_methods,
                 asg.stock_pool.as_ref(),
+                Some(handoff_mode),
             ) {
                 issues.push(ProductAuthorityIssue::EventMarketBlocked {
                     reason: format!("\"{}\" is not eligible at \"{market_title}\": {reason}", live_prod.title),
@@ -1536,19 +1571,52 @@ pub async fn run_checkout_authority_preflight(
             }
             if let Some(ref pool) = asg.stock_pool
                 && pool.state.eq_ignore_ascii_case("active")
-                && item.quantity > pool.quantity
             {
-                issues.push(ProductAuthorityIssue::InsufficientStock {
-                    title: live_prod.title.clone(),
-                    coordinate: live_prod.coordinate.clone(),
-                    requested: item.quantity,
-                    available: pool.quantity,
-                });
-                market_blocked = true;
-                continue;
+                let remaining_pool = pool.quantity.saturating_sub(pool.imported_quantity);
+                if item.quantity > remaining_pool {
+                    issues.push(ProductAuthorityIssue::InsufficientStock {
+                        title: live_prod.title.clone(),
+                        coordinate: live_prod.coordinate.clone(),
+                        requested: item.quantity,
+                        available: remaining_pool,
+                    });
+                    market_blocked = true;
+                    continue;
+                }
             }
 
-            evidence_ids.push(asg.event_id.clone());
+            required_evidence_ids.push(asg.event_id.clone());
+            // Embed signed 30402 product snapshot (and variation parent 30402 when applicable).
+            if let Some(prod_ev) = newest_event_by_coord.get(&prod_coord) {
+                required_evidence_ids.push(prod_ev.id.to_hex().to_ascii_lowercase());
+                pre_verified_evidence.push(prod_ev.clone());
+            } else {
+                required_evidence_ids.push(live_prod.event_id.clone());
+            }
+            if live_prod.product_type == ProductType::Variation
+                && let Some(parent_raw) = live_prod.parent_product.as_deref()
+            {
+                let parent_key = normalize_shop_coord(parent_raw);
+                if let Some(parent_ev) = newest_event_by_coord.get(&parent_key) {
+                    required_evidence_ids.push(parent_ev.id.to_hex().to_ascii_lowercase());
+                    pre_verified_evidence.push(parent_ev.clone());
+                } else if let Some(parent_prod) = parsed_live_products
+                    .get(&parent_key)
+                    .cloned()
+                    .or_else(|| get_cached_product(&parent_key))
+                {
+                    required_evidence_ids.push(parent_prod.event_id.clone());
+                } else {
+                    issues.push(ProductAuthorityIssue::EventMarketBlocked {
+                        reason: format!(
+                            "Variation parent listing for \"{}\" could not be verified for Event Market evidence.",
+                            live_prod.title
+                        ),
+                    });
+                    market_blocked = true;
+                    continue;
+                }
+            }
             assignment_refs.push(EventOrderAssignmentRef {
                 product_coordinate: prod_coord,
                 assignment_coordinate: normalize_shop_coord(&asg.coordinate),
@@ -1557,27 +1625,53 @@ pub async fn run_checkout_authority_preflight(
         }
 
         let order_tags = if !market_blocked && !assignment_refs.is_empty() {
-            let evidence_events =
-                fetch_verified_evidence_events(&client, &target_urls, &evidence_ids).await;
-            let (schedule_coordinate, schedule_event_id) =
-                if let Some(ref cal) = bundle.calendar_series {
-                    (Some(cal.coordinate.clone()), Some(cal.event_id.clone()))
-                } else {
-                    (None, None)
-                };
-            Some(EventOrderTagsInput {
-                market_coordinate: bundle.roster.coordinate.clone(),
-                market_event_id: bundle.roster.event_id.clone(),
-                occurrence_coordinate: occ.coordinate.clone(),
-                occurrence_event_id: occ.event.event_id.clone(),
-                schedule_coordinate,
-                schedule_event_id,
-                auth_grant_event_id: auth_tip_id,
-                assignments: assignment_refs,
-                fulfillment_mode: resolved_fulfillment_mode,
-                claim_ref: None,
-                evidence_events,
-            })
+            let pre_ids: HashSet<String> = pre_verified_evidence
+                .iter()
+                .map(|e| e.id.to_hex().to_ascii_lowercase())
+                .collect();
+            let ids_to_fetch: Vec<String> = required_evidence_ids
+                .iter()
+                .map(|id| id.trim().to_ascii_lowercase())
+                .filter(|id| !id.is_empty() && !pre_ids.contains(id))
+                .collect();
+            let mut combined_evidence = pre_verified_evidence;
+            if !ids_to_fetch.is_empty() {
+                combined_evidence.extend(
+                    fetch_verified_evidence_events(&client, &target_urls, &ids_to_fetch).await,
+                );
+            }
+            match verify_complete_evidence_bundle(&required_evidence_ids, &combined_evidence) {
+                Ok(evidence_events) => {
+                    let (schedule_coordinate, schedule_event_id) =
+                        if let Some(ref cal) = bundle.calendar_series {
+                            (Some(cal.coordinate.clone()), Some(cal.event_id.clone()))
+                        } else {
+                            (None, None)
+                        };
+                    Some(EventOrderTagsInput {
+                        market_coordinate: bundle.roster.coordinate.clone(),
+                        market_event_id: bundle.roster.event_id.clone(),
+                        occurrence_coordinate: occ.coordinate.clone(),
+                        occurrence_event_id: occ.event.event_id.clone(),
+                        schedule_coordinate,
+                        schedule_event_id,
+                        auth_grant_event_id: auth_tip_id,
+                        assignments: assignment_refs,
+                        fulfillment_mode: resolved_fulfillment_mode,
+                        claim_ref: None,
+                        evidence_events,
+                    })
+                }
+                Err(missing_ids) => {
+                    issues.push(ProductAuthorityIssue::EventMarketBlocked {
+                        reason: format!(
+                            "Could not fetch complete signed Event Market evidence ({} required event(s) missing); checkout blocked fail-closed.",
+                            missing_ids.len()
+                        ),
+                    });
+                    None
+                }
+            }
         } else {
             None
         };
@@ -1588,6 +1682,7 @@ pub async fn run_checkout_authority_preflight(
                 market_title,
                 organizer_pubkey: bundle.roster.organizer_pubkey.clone(),
                 occurrence_coordinate: occ.coordinate.clone(),
+                roster_created_at: bundle.roster.created_at,
                 organizer_fee: bundle.roster.organizer_fee.clone(),
                 organizer_fee_malformed: bundle.roster.organizer_fee_malformed,
                 order_tags,
@@ -1606,6 +1701,42 @@ pub async fn run_checkout_authority_preflight(
         issues,
         verified_at: now,
     })
+}
+
+/// Verify that every required Event Market evidence event ID is present in
+/// `candidate_events` with a valid cryptographic signature. Fails closed with the
+/// sorted list of missing/unverified IDs on any partial fetch.
+pub(crate) fn verify_complete_evidence_bundle(
+    required_ids: &[String],
+    candidate_events: &[NostrEvent],
+) -> std::result::Result<Vec<NostrEvent>, Vec<String>> {
+    let mut verified_by_id: HashMap<String, NostrEvent> = HashMap::new();
+    for ev in candidate_events {
+        if ev.verify().is_ok() {
+            verified_by_id
+                .entry(ev.id.to_hex().to_ascii_lowercase())
+                .or_insert_with(|| ev.clone());
+        }
+    }
+    let mut ordered: Vec<NostrEvent> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+    let mut seen_req: HashSet<String> = HashSet::new();
+    for raw_id in required_ids {
+        let norm = raw_id.trim().to_ascii_lowercase();
+        if norm.is_empty() || !seen_req.insert(norm.clone()) {
+            continue;
+        }
+        if let Some(ev) = verified_by_id.get(&norm) {
+            ordered.push(ev.clone());
+        } else {
+            missing.push(norm);
+        }
+    }
+    if !missing.is_empty() {
+        missing.sort();
+        return Err(missing);
+    }
+    Ok(ordered)
 }
 
 #[cfg(test)]
@@ -1801,5 +1932,41 @@ mod tests {
         assert!(conflicts_new.is_empty());
         assert_eq!(deduped_new.get(&coord).unwrap().event_id, "ffff");
         assert_eq!(deduped_new.get(&coord).unwrap().base_price, 15.0);
+    }
+
+    #[test]
+    fn verify_complete_evidence_bundle_fails_closed_on_partial_or_forged_evidence() {
+        let keys = Keys::generate();
+        let ev1 = EventBuilder::new(Kind::Custom(30402), "prod")
+            .tags([Tag::identifier("p1")])
+            .finalize(&keys)
+            .unwrap();
+        let ev2 = EventBuilder::new(Kind::Custom(3841), "")
+            .tags([Tag::custom("seq", ["0"])])
+            .finalize(&keys)
+            .unwrap();
+        let id1 = ev1.id.to_hex();
+        let id2 = ev2.id.to_hex();
+
+        // Complete verified bundle succeeds
+        let ok = verify_complete_evidence_bundle(
+            &[id1.clone(), id2.clone(), id1.clone()],
+            &[ev1.clone(), ev2.clone()],
+        )
+        .expect("complete bundle succeeds");
+        assert_eq!(ok.len(), 2);
+
+        // Partial fetch missing ev2 fails closed with missing ID
+        let missing = verify_complete_evidence_bundle(&[id1.clone(), id2.clone()], &[ev1.clone()])
+            .expect_err("partial evidence must fail closed");
+        assert_eq!(missing, vec![id2.clone()]);
+
+        // Tampered signature event fails closed
+        let mut bad_val = serde_json::to_value(&ev2).unwrap();
+        bad_val["content"] = serde_json::Value::String("tampered".into());
+        let bad_ev2: NostrEvent = serde_json::from_value(bad_val).unwrap();
+        let forged = verify_complete_evidence_bundle(&[id1, id2.clone()], &[ev1, bad_ev2])
+            .expect_err("forged evidence must fail closed");
+        assert_eq!(forged, vec![id2]);
     }
 }

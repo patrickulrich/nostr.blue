@@ -6,19 +6,19 @@ use std::collections::HashMap;
 
 use dioxus::prelude::*;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
-use nostr_sdk::prelude::{Event, ToBech32};
+use nostr_sdk::prelude::{Event, PublicKey, ToBech32};
 use nostrblue_protocol::nip68::{clamped_aspect, PhotoPost, KIND_PICTURE};
 use nostrblue_ui::action_menu::MENU_ITEM_CLASS;
 
 use crate::components::icons::{
-    BookmarkIcon, ChevronLeftAltIcon, ChevronRightAltIcon, CopyIcon, ExternalLinkIcon, FlagIcon,
-    HeartIcon, LockIcon, MapPinIcon, MessageCircleIcon, Repeat2Icon, SendIcon, SpinnerIcon,
-    StarFilledIcon, XCircleIcon, ZapIcon,
+    BookmarkIcon, ChevronLeftAltIcon, ChevronRightAltIcon, CopyIcon, DownloadIcon,
+    ExternalLinkIcon, FlagIcon, HeartIcon, LockIcon, MapPinIcon, MessageCircleIcon, Repeat2Icon,
+    SendIcon, ShareIcon, SpinnerIcon, StarFilledIcon, UserIcon, XCircleIcon,
 };
 use crate::components::{
     ActionMenuPanel, ActionMenuTrigger, AuthorHeader, EncryptedMediaImage, NoteFollowReportBanner,
-    PinSaveButton, ReactionButton, ReportModal, ResilientImage, RichContent, SensitiveGuard,
-    WotAuthorCue, ZapModal,
+    PinSaveButton, QuickZapButton, ReactionButton, ReportModal, ResilientImage, RichContent,
+    SensitiveGuard, WotAuthorCue, ZapModal,
 };
 use crate::hooks::{
     apply_global_interaction_delta, get_global_interaction, use_author_metadata, use_follow_action,
@@ -36,7 +36,132 @@ use crate::stores::nostr_client::{
 };
 use crate::stores::social::content_policy::use_metadata_visibility;
 use crate::stores::{auth_store, profiles};
-use crate::utils::{format_relative_time_or, format_sats_compact, truncate_pubkey};
+use crate::utils::{format_relative_time_or, truncate_pubkey};
+
+fn detect_photo_mime_and_ext(bytes: &[u8], url: &str) -> (&'static str, &'static str) {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return ("image/png", "png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return ("image/jpeg", "jpg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return ("image/gif", "gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return ("image/webp", "webp");
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        if brand == b"avif" || brand == b"avis" {
+            return ("image/avif", "avif");
+        }
+    }
+    let path = url
+        .split('#')
+        .next()
+        .unwrap_or(url)
+        .split('?')
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
+    if path.ends_with(".png") {
+        ("image/png", "png")
+    } else if path.ends_with(".webp") {
+        ("image/webp", "webp")
+    } else if path.ends_with(".gif") {
+        ("image/gif", "gif")
+    } else if path.ends_with(".avif") {
+        ("image/avif", "avif")
+    } else {
+        ("image/jpeg", "jpg")
+    }
+}
+
+fn derive_photo_filename(url: &str, ext: &str) -> String {
+    let raw_seg = url::Url::parse(url)
+        .ok()
+        .and_then(|u| {
+            u.path()
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    let cleaned: String = raw_seg
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(64)
+        .collect();
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() {
+        return format!("nostr-photo.{ext}");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".png")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".avif")
+    {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.{ext}")
+    }
+}
+
+async fn save_photo_source(src: &str, sha256: Option<&str>) -> Result<(), String> {
+    let (bytes, mime, filename) = if let Some(rest) = src.strip_prefix("data:") {
+        let (header, payload) = rest
+            .split_once(',')
+            .ok_or_else(|| "Malformed data URI".to_string())?;
+        if !header.to_ascii_lowercase().contains(";base64") {
+            return Err("Unsupported data URI encoding".to_string());
+        }
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(payload.trim())
+            .map_err(|e| format!("Failed to decode photo data: {e}"))?;
+        let (mime, ext) = detect_photo_mime_and_ext(&bytes, "");
+        (bytes, mime.to_string(), format!("nostr-photo.{ext}"))
+    } else if src.starts_with("blob:") {
+        #[cfg(feature = "web")]
+        {
+            let client =
+                crate::platform::http::http_client().map_err(|e| format!("http client: {e}"))?;
+            let resp = client
+                .get(src)
+                .send()
+                .await
+                .map_err(|e| format!("Failed to read photo blob: {e}"))?;
+            let bytes =
+                crate::platform::http::read_response_bytes_bounded(resp, 25 * 1024 * 1024).await?;
+            let (mime, ext) = detect_photo_mime_and_ext(&bytes, "");
+            (bytes, mime.to_string(), format!("nostr-photo.{ext}"))
+        }
+        #[cfg(not(feature = "web"))]
+        {
+            return Err("Blob download is unavailable on this platform".to_string());
+        }
+    } else {
+        let bytes =
+            crate::stores::media::blossom_store::download_public_blob_unauthenticated(src, sha256)
+                .await?;
+        let (mime, ext) = detect_photo_mime_and_ext(&bytes, src);
+        let filename = derive_photo_filename(src, ext);
+        (bytes, mime.to_string(), filename)
+    };
+    crate::platform::download::save_bytes(&filename, &bytes, &mime)
+}
+
+fn profile_route_target(pubkey_hex: &str) -> String {
+    PublicKey::from_hex(pubkey_hex)
+        .ok()
+        .and_then(|pk| pk.to_bech32().ok())
+        .unwrap_or_else(|| pubkey_hex.to_string())
+}
 
 /// Skeleton loader matching the elevated visual moment card geometry (semantic tokens).
 #[component]
@@ -171,9 +296,13 @@ fn MomentCardInner(
         .and_then(|m| m.picture.clone());
     let timestamp = format_relative_time_or(post.created_at, "just now");
 
-    // Carousel & lightbox state
+    // Carousel, swipe, annotations & lightbox state
     let mut current_image_index = use_signal(|| 0usize);
     let mut resolved_private_uris = use_signal(HashMap::<usize, String>::new);
+    let mut swipe_origin = use_signal(|| Option::<(f64, f64)>::None);
+    let mut swipe_drag_dx = use_signal(|| 0.0f64);
+    let mut suppress_next_click = use_signal(|| false);
+    let mut show_annotations = use_signal(|| false);
     let mut heart_bloom_tick = use_signal(|| 0u64);
     let mut caption_expanded = use_signal(|| is_detail_view);
     let mut menu_open = use_signal(|| false);
@@ -314,6 +443,10 @@ fn MomentCardInner(
     let author_for_lb = author_pubkey.clone();
     let open_photo_lightbox = move |e: MouseEvent| {
         e.stop_propagation();
+        if *suppress_next_click.peek() {
+            suppress_next_click.set(false);
+            return;
+        }
         let idx = (*current_image_index.peek()).min(images_for_lb.len().saturating_sub(1));
         let resolved_map = resolved_private_uris.peek();
         let lb_images: Vec<LightboxImage> = images_for_lb
@@ -404,6 +537,19 @@ fn MomentCardInner(
     let eid_repost = event_id.clone();
     let eid_bookmark = event_id.clone();
     let first_public_url = (!is_private).then(|| current_img.url.clone());
+    let current_img_sha = current_img.sha256.clone();
+    let share_title_val = post
+        .title
+        .clone()
+        .unwrap_or_else(|| format!("Photo by {display_name}"));
+    let share_text_val = {
+        let cap = post.caption.trim();
+        if !cap.is_empty() {
+            cap.lines().next().unwrap_or(cap).chars().take(120).collect()
+        } else {
+            share_title_val.clone()
+        }
+    };
 
     let subtitle_el = rsx! {
         div { class: "flex items-center flex-wrap gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground mt-0.5",
@@ -536,6 +682,74 @@ fn MomentCardInner(
                                             r#type: "button",
                                             role: "menuitem",
                                             class: "{MENU_ITEM_CLASS} text-sm",
+                                            onclick: {
+                                                let save_url = img_url.clone();
+                                                let save_sha = current_img_sha.clone();
+                                                move |e: MouseEvent| {
+                                                    e.stop_propagation();
+                                                    menu_open.set(false);
+                                                    let url = save_url.clone();
+                                                    let sha = save_sha.clone();
+                                                    spawn(async move {
+                                                        match save_photo_source(&url, sha.as_deref()).await {
+                                                            Ok(()) => toast.success(
+                                                                "Photo saved".to_string(),
+                                                                ToastOptions::new(),
+                                                            ),
+                                                            Err(err) => toast.error(
+                                                                format!("Save failed: {err}"),
+                                                                ToastOptions::new(),
+                                                            ),
+                                                        }
+                                                    });
+                                                }
+                                            },
+                                            DownloadIcon { class: "w-4 h-4 text-muted-foreground".to_string() }
+                                            "Save photo"
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            role: "menuitem",
+                                            class: "{MENU_ITEM_CLASS} text-sm",
+                                            onclick: {
+                                                let share_url = bech32_nevent
+                                                    .as_ref()
+                                                    .map(|n| format!("https://nostr.blue/photos/{n}"))
+                                                    .unwrap_or_else(|| img_url.clone());
+                                                let s_title = share_title_val.clone();
+                                                let s_text = share_text_val.clone();
+                                                move |e: MouseEvent| {
+                                                    e.stop_propagation();
+                                                    menu_open.set(false);
+                                                    let url = share_url.clone();
+                                                    let t = s_title.clone();
+                                                    let body = s_text.clone();
+                                                    spawn(async move {
+                                                        match crate::platform::external_nav::share(&t, &body, &url).await {
+                                                            Ok(()) => {}
+                                                            Err(_) => {
+                                                                match crate::platform::clipboard::copy_to_clipboard(&url).await {
+                                                                    Ok(()) => toast.success(
+                                                                        "Share link copied".to_string(),
+                                                                        ToastOptions::new(),
+                                                                    ),
+                                                                    Err(_) => toast.error(
+                                                                        "Unable to share photo".to_string(),
+                                                                        ToastOptions::new(),
+                                                                    ),
+                                                                }
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                            },
+                                            ShareIcon { class: "w-4 h-4 text-muted-foreground".to_string() }
+                                            "Share photo"
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            role: "menuitem",
+                                            class: "{MENU_ITEM_CLASS} text-sm",
                                             onclick: move |e: MouseEvent| {
                                                 e.stop_propagation();
                                                 menu_open.set(false);
@@ -596,6 +810,40 @@ fn MomentCardInner(
                                         LockIcon { class: "w-3.5 h-3.5 text-emerald-500 shrink-0".to_string() }
                                         span { "End-to-end encrypted moment" }
                                     }
+                                    button {
+                                        r#type: "button",
+                                        role: "menuitem",
+                                        class: "{MENU_ITEM_CLASS} text-sm",
+                                        onclick: move |e: MouseEvent| {
+                                            e.stop_propagation();
+                                            menu_open.set(false);
+                                            let idx = (*current_image_index.peek())
+                                                .min(image_count.saturating_sub(1));
+                                            let resolved_opt =
+                                                resolved_private_uris.peek().get(&idx).cloned();
+                                            let Some(uri) = resolved_opt else {
+                                                toast.info(
+                                                    "Wait for photo to finish decrypting".to_string(),
+                                                    ToastOptions::new(),
+                                                );
+                                                return;
+                                            };
+                                            spawn(async move {
+                                                match save_photo_source(&uri, None).await {
+                                                    Ok(()) => toast.success(
+                                                        "Photo saved".to_string(),
+                                                        ToastOptions::new(),
+                                                    ),
+                                                    Err(err) => toast.error(
+                                                        format!("Save failed: {err}"),
+                                                        ToastOptions::new(),
+                                                    ),
+                                                }
+                                            });
+                                        },
+                                        DownloadIcon { class: "w-4 h-4 text-muted-foreground".to_string() }
+                                        "Save photo"
+                                    }
                                 }
                             }
                         }
@@ -613,51 +861,207 @@ fn MomentCardInner(
             SensitiveGuard {
                 reason: post.content_warning.clone(),
                 div {
-                    // Full-bleed Media Stage
+                    // Full-bleed Media Stage (aspect-locked to slide 0 clamped [0.8, 1.91] + PointerEvent swipe)
                     div {
-                        class: "relative w-full bg-muted/40 overflow-hidden select-none cursor-zoom-in group",
+                        class: "relative w-full bg-muted/40 overflow-hidden select-none cursor-zoom-in group touch-pan-y",
                         style: "aspect-ratio: {frame_aspect:.4}; max-height: 78vh;",
                         onclick: open_photo_lightbox,
                         ondoubleclick: handle_double_tap,
-
-                        if let Some(enc) = current_img.encryption.clone() {
-                            for enc in std::iter::once(enc) {
-                                EncryptedMediaImage {
-                                    key: "{post.id}-{current_idx}",
-                                    url: current_img.url.clone(),
-                                    mime: current_img.mime.clone(),
-                                    encryption: enc,
-                                    sha256: current_img.sha256.clone(),
-                                    plain_sha256: current_img.plain_sha256.clone(),
-                                    alt: current_img.alt.clone().unwrap_or_else(|| "Private photo".to_string()),
-                                    dim: current_img.dim,
-                                    blurhash: current_img.blurhash.clone(),
-                                    thumbhash: current_img.thumbhash.clone(),
-                                    container_class: "w-full h-full".to_string(),
-                                    class: "w-full h-full object-cover".to_string(),
-                                    reserve_aspect: false,
-                                    on_resolved: move |uri: String| {
-                                        resolved_private_uris.write().insert(current_idx, uri);
-                                    },
+                        onpointerdown: move |evt: PointerEvent| {
+                            if image_count <= 1 {
+                                return;
+                            }
+                            let c = evt.client_coordinates();
+                            swipe_origin.set(Some((c.x, c.y)));
+                            swipe_drag_dx.set(0.0);
+                        },
+                        onpointermove: move |evt: PointerEvent| {
+                            if image_count <= 1 {
+                                return;
+                            }
+                            let Some((sx, sy)) = *swipe_origin.peek() else {
+                                return;
+                            };
+                            let c = evt.client_coordinates();
+                            let dx = c.x - sx;
+                            let dy = c.y - sy;
+                            if dx.abs() > 8.0 && dx.abs() > dy.abs() {
+                                let idx = *current_image_index.peek();
+                                let at_edge =
+                                    (idx == 0 && dx > 0.0) || (idx + 1 >= image_count && dx < 0.0);
+                                let damped = if at_edge { dx * 0.25 } else { dx };
+                                swipe_drag_dx.set(damped.clamp(-96.0, 96.0));
+                            }
+                        },
+                        onpointerup: move |evt: PointerEvent| {
+                            if image_count <= 1 {
+                                return;
+                            }
+                            let Some((sx, sy)) = *swipe_origin.peek() else {
+                                return;
+                            };
+                            let c = evt.client_coordinates();
+                            let dx = c.x - sx;
+                            let dy = c.y - sy;
+                            swipe_origin.set(None);
+                            swipe_drag_dx.set(0.0);
+                            if dx.abs() >= 44.0 && dx.abs() > dy.abs() * 1.2 {
+                                suppress_next_click.set(true);
+                                show_annotations.set(false);
+                                if dx < 0.0 {
+                                    current_image_index.with_mut(|i| {
+                                        if *i + 1 < image_count {
+                                            *i += 1;
+                                        }
+                                    });
+                                } else {
+                                    current_image_index.with_mut(|i| *i = i.saturating_sub(1));
                                 }
                             }
-                        } else {
-                            for _ in std::iter::once(()) {
-                                ResilientImage {
-                                    key: "{post.id}-{current_idx}",
-                                    url: current_img.url.clone(),
-                                    alt: current_img.alt.clone().unwrap_or_else(|| {
-                                        post.title.clone().unwrap_or_else(|| "Photo".to_string())
-                                    }),
-                                    dim: current_img.dim,
-                                    blurhash: current_img.blurhash.clone(),
-                                    thumbhash: current_img.thumbhash.clone(),
-                                    fallbacks: current_img.fallbacks.clone(),
-                                    sha256: current_img.sha256.clone(),
-                                    author_pubkey: Some(author_pubkey.clone()),
-                                    container_class: "w-full h-full".to_string(),
-                                    class: "w-full h-full object-cover".to_string(),
-                                    reserve_aspect: false,
+                        },
+                        onpointercancel: move |_| {
+                            swipe_origin.set(None);
+                            swipe_drag_dx.set(0.0);
+                        },
+
+                        {
+                            let drag_dx = *swipe_drag_dx.read();
+                            let slide_wrapper_class = if drag_dx.abs() > 0.1 {
+                                "w-full h-full"
+                            } else {
+                                "w-full h-full transition-transform duration-150 ease-out"
+                            };
+                            rsx! {
+                                div {
+                                    class: "{slide_wrapper_class}",
+                                    style: "transform: translateX({drag_dx:.1}px);",
+                                    draggable: "false",
+                                    if let Some(enc) = current_img.encryption.clone() {
+                                        for enc in std::iter::once(enc) {
+                                            EncryptedMediaImage {
+                                                key: "{post.id}-{current_idx}",
+                                                url: current_img.url.clone(),
+                                                mime: current_img.mime.clone(),
+                                                encryption: enc,
+                                                sha256: current_img.sha256.clone(),
+                                                plain_sha256: current_img.plain_sha256.clone(),
+                                                alt: current_img.alt.clone().unwrap_or_else(|| "Private photo".to_string()),
+                                                dim: current_img.dim,
+                                                blurhash: current_img.blurhash.clone(),
+                                                thumbhash: current_img.thumbhash.clone(),
+                                                container_class: "w-full h-full".to_string(),
+                                                class: "w-full h-full object-cover".to_string(),
+                                                reserve_aspect: false,
+                                                on_resolved: move |uri: String| {
+                                                    resolved_private_uris.write().insert(current_idx, uri);
+                                                },
+                                            }
+                                        }
+                                    } else {
+                                        for _ in std::iter::once(()) {
+                                            ResilientImage {
+                                                key: "{post.id}-{current_idx}",
+                                                url: current_img.url.clone(),
+                                                alt: current_img.alt.clone().unwrap_or_else(|| {
+                                                    post.title.clone().unwrap_or_else(|| "Photo".to_string())
+                                                }),
+                                                dim: current_img.dim,
+                                                blurhash: current_img.blurhash.clone(),
+                                                thumbhash: current_img.thumbhash.clone(),
+                                                fallbacks: current_img.fallbacks.clone(),
+                                                sha256: current_img.sha256.clone(),
+                                                author_pubkey: Some(author_pubkey.clone()),
+                                                container_class: "w-full h-full".to_string(),
+                                                class: "w-full h-full object-cover".to_string(),
+                                                reserve_aspect: false,
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // NIP-68 `annotate-user` interactive person-tag pins (revealed on hover or tap)
+                        if !current_img.annotations.is_empty() {
+                            {
+                                let pins_visible = *show_annotations.read();
+                                let ann_count = current_img.annotations.len();
+                                rsx! {
+                                    for (pin_idx, ann) in current_img.annotations.iter().enumerate() {
+                                        {
+                                            let label = profiles::get_profile(&ann.pubkey)
+                                                .and_then(|p| p.display_name.or(p.name))
+                                                .filter(|s| !s.trim().is_empty())
+                                                .unwrap_or_else(|| truncate_pubkey(&ann.pubkey));
+                                            let profile_target = profile_route_target(&ann.pubkey);
+                                            let tx = if ann.x < 0.16 {
+                                                "0%"
+                                            } else if ann.x > 0.84 {
+                                                "-100%"
+                                            } else {
+                                                "-50%"
+                                            };
+                                            let ty = if ann.y < 0.18 {
+                                                "6px"
+                                            } else {
+                                                "calc(-100% - 6px)"
+                                            };
+                                            let pin_pos_style = format!(
+                                                "left: {:.2}%; top: {:.2}%;",
+                                                ann.x * 100.0,
+                                                ann.y * 100.0,
+                                            );
+                                            let pin_visibility = if pins_visible {
+                                                "opacity-100 pointer-events-auto scale-100"
+                                            } else {
+                                                "opacity-0 group-hover:opacity-100 pointer-events-none group-hover:pointer-events-auto scale-95 group-hover:scale-100"
+                                            };
+                                            rsx! {
+                                                div {
+                                                    key: "pin-{current_idx}-{pin_idx}-{ann.pubkey}",
+                                                    class: "absolute z-20 transition-all duration-150 {pin_visibility}",
+                                                    style: "{pin_pos_style}",
+                                                    onpointerdown: move |e: PointerEvent| e.stop_propagation(),
+                                                    onclick: move |e: MouseEvent| e.stop_propagation(),
+                                                    // Exact anchor dot at (x, y)
+                                                    span { class: "block w-2.5 h-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white ring-2 ring-black/60 shadow-sm pointer-events-none" }
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "absolute left-0 top-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-black/80 hover:bg-black text-white text-xs font-medium whitespace-nowrap backdrop-blur-md shadow-lg border border-white/15 cursor-pointer transition",
+                                                        style: "transform: translate({tx}, {ty});",
+                                                        aria_label: "View tagged profile {label}",
+                                                        onpointerdown: move |e: PointerEvent| e.stop_propagation(),
+                                                        onclick: move |e: MouseEvent| {
+                                                            e.stop_propagation();
+                                                            nav.push(Route::Profile {
+                                                                pubkey: profile_target.clone(),
+                                                            });
+                                                        },
+                                                        UserIcon { class: "w-3 h-3 text-white/80 shrink-0".to_string() }
+                                                        "@{label}"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        aria_label: if pins_visible { "Hide tagged people" } else { "Show tagged people" },
+                                        aria_pressed: pins_visible,
+                                        title: "Tagged people",
+                                        class: if pins_visible {
+                                            "absolute bottom-3 left-3 z-20 inline-flex items-center gap-1 px-2 py-1 rounded-full bg-primary text-primary-foreground text-xs font-semibold shadow-md cursor-pointer transition"
+                                        } else {
+                                            "absolute bottom-3 left-3 z-20 inline-flex items-center gap-1 px-2 py-1 rounded-full bg-black/60 hover:bg-black/80 text-white text-xs font-medium backdrop-blur-md cursor-pointer transition"
+                                        },
+                                        onpointerdown: move |e: PointerEvent| e.stop_propagation(),
+                                        onclick: move |e: MouseEvent| {
+                                            e.stop_propagation();
+                                            show_annotations.with_mut(|v| *v = !*v);
+                                        },
+                                        UserIcon { class: "w-3.5 h-3.5".to_string() }
+                                        span { class: "tabular-nums", "{ann_count}" }
+                                    }
                                 }
                             }
                         }
@@ -689,8 +1093,10 @@ fn MomentCardInner(
                                     r#type: "button",
                                     class: "absolute left-2.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-black/45 hover:bg-black/65 backdrop-blur-md text-white flex items-center justify-center transition opacity-90 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 z-10 cursor-pointer",
                                     aria_label: "Previous photo",
+                                    onpointerdown: move |e: PointerEvent| e.stop_propagation(),
                                     onclick: move |e: MouseEvent| {
                                         e.stop_propagation();
+                                        show_annotations.set(false);
                                         current_image_index.with_mut(|i| *i = i.saturating_sub(1));
                                     },
                                     ChevronLeftAltIcon { class: "w-4 h-4".to_string() }
@@ -701,8 +1107,10 @@ fn MomentCardInner(
                                     r#type: "button",
                                     class: "absolute right-2.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-black/45 hover:bg-black/65 backdrop-blur-md text-white flex items-center justify-center transition opacity-90 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 z-10 cursor-pointer",
                                     aria_label: "Next photo",
+                                    onpointerdown: move |e: PointerEvent| e.stop_propagation(),
                                     onclick: move |e: MouseEvent| {
                                         e.stop_propagation();
+                                        show_annotations.set(false);
                                         current_image_index.with_mut(|i| {
                                             if *i + 1 < image_count {
                                                 *i += 1;
@@ -715,6 +1123,7 @@ fn MomentCardInner(
                             // Bottom pagination pills
                             div {
                                 class: "absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-1.5 px-2 py-1 rounded-full bg-black/35 backdrop-blur-sm z-10",
+                                onpointerdown: move |e: PointerEvent| e.stop_propagation(),
                                 onclick: move |e: MouseEvent| e.stop_propagation(),
                                 for idx in 0..image_count {
                                     button {
@@ -728,6 +1137,7 @@ fn MomentCardInner(
                                         },
                                         onclick: move |e: MouseEvent| {
                                             e.stop_propagation();
+                                            show_annotations.set(false);
                                             current_image_index.set(idx);
                                         },
                                     }
@@ -887,25 +1297,56 @@ fn MomentCardInner(
                             }
                                 }
                             }
-                            if has_lightning {
-                                button {
-                                    r#type: "button",
-                                    class: if *is_zapped.read() {
+                            {
+                                let photo_zap_splits = post
+                                    .event
+                                    .as_ref()
+                                    .map(|ev| nostrblue_protocol::zap_splits::parse_zap_splits(ev.tags.as_slice()))
+                                    .unwrap_or_default();
+                                let has_photo_split_recipients = post
+                                    .event
+                                    .as_ref()
+                                    .is_some_and(|ev| {
+                                        !nostrblue_protocol::zap_splits::parse_zap_split_recipients(ev.tags.as_slice())
+                                            .is_empty()
+                                    });
+                                let can_zap_photo = has_lightning
+                                    || !photo_zap_splits.is_empty()
+                                    || has_photo_split_recipients
+                                    || *zap_amount_sats.read() > 0;
+                                if can_zap_photo {
+                                    let lud16 = author_metadata.read().as_ref().and_then(|m| m.lud16.clone());
+                                    let lud06 = author_metadata.read().as_ref().and_then(|m| m.lud06.clone());
+                                    let zap_btn_cls = if *is_zapped.read() {
                                         "inline-flex items-center gap-1 text-amber-500 transition cursor-pointer"
                                     } else {
                                         "inline-flex items-center gap-1 text-foreground/80 hover:text-amber-500 transition cursor-pointer"
-                                    },
-                                    aria_label: "Zap photo",
-                                    onclick: move |e: MouseEvent| {
-                                        e.stop_propagation();
-                                        show_zap_modal.set(true);
-                                    },
-                                    ZapIcon { class: "w-5 h-5".to_string(), filled: *is_zapped.read() }
-                                    if *zap_amount_sats.read() > 0 {
-                                        span { class: "text-sm tabular-nums",
-                                            "{format_sats_compact(*zap_amount_sats.read())}"
+                                    };
+                                    rsx! {
+                                        QuickZapButton {
+                                            recipient_pubkey: author_pubkey.clone(),
+                                            recipient_name: display_name.clone(),
+                                            lud16,
+                                            lud06,
+                                            event_id: Some(event_id.clone()),
+                                            target_kind: Some(KIND_PICTURE),
+                                            zap_splits: photo_zap_splits,
+                                            zap_amount_sats: *zap_amount_sats.read(),
+                                            is_zapped: *is_zapped.read(),
+                                            button_class: zap_btn_cls.to_string(),
+                                            icon_class: "w-5 h-5".to_string(),
+                                            count_class: "text-sm tabular-nums".to_string(),
+                                            aria_label: "Zap photo".to_string(),
+                                            on_open_modal: move |_| show_zap_modal.set(true),
+                                            on_quick_zap_success: move |sats: u64| {
+                                                is_zapped.set(true);
+                                                let next = zap_amount_sats.peek().saturating_add(sats);
+                                                zap_amount_sats.set(next);
+                                            },
                                         }
                                     }
+                                } else {
+                                    rsx! {}
                                 }
                             }
                             div { class: "ml-auto flex items-center gap-2",
@@ -1122,7 +1563,9 @@ fn MomentCardInner(
                 lud16: author_metadata.read().as_ref().and_then(|m| m.lud16.clone()),
                 lud06: author_metadata.read().as_ref().and_then(|m| m.lud06.clone()),
                 event_id: Some(event_id.clone()),
+                target_kind: Some(KIND_PICTURE),
                 zap_splits: nostrblue_protocol::zap_splits::parse_zap_splits(ev.tags.as_slice()),
+                zap_split_recipients: nostrblue_protocol::zap_splits::parse_zap_split_recipients(ev.tags.as_slice()),
                 zapraiser_target_sats: nostrblue_protocol::zap_splits::parse_zapraiser_sats(
                     ev.tags.as_slice(),
                 ),

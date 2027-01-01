@@ -263,7 +263,40 @@ pub async fn publish_issue_with_tags(
     publish_issue_builder(repository, builder).await
 }
 
-/// Update issue status (Kind 1630-1633) with NIP-34 `"root"` marker, `a`, `p`, and `k`.
+/// Build a NIP-34 issue status event (Kind 1630-1633) with `"root"` marker,
+/// `a`, `p`, optional `r` (earliest unique commit), and `k` tags.
+pub(crate) fn build_issue_status_event_builder(
+    issue_id: EventId,
+    status: IssueStatus,
+    repo_coord: Option<&Coordinate>,
+    issue_author: Option<PublicKey>,
+    euc: Option<&str>,
+) -> EventBuilder {
+    use nostr::nips::nip34::Nip34Tag;
+    let mut builder = EventBuilder::new(status.to_kind(), "").tag(Tag::custom(
+        "e",
+        [issue_id.to_hex(), String::new(), "root".to_string()],
+    ));
+    if let Some(coord) = repo_coord {
+        builder = builder
+            .tag(Tag::coordinate(coord.clone(), None))
+            .tag(Tag::public_key(coord.public_key));
+    }
+    if let Some(author_pk) = issue_author {
+        builder = builder.tag(Tag::public_key(author_pk));
+    }
+    if let Some(euc_val) = euc.map(str::trim).filter(|s| !s.is_empty()) {
+        let euc_tag = std::str::FromStr::from_str(euc_val)
+            .map(|sha1| Tag::from(Nip34Tag::Reference(sha1)))
+            .unwrap_or_else(|_| Tag::custom("r", [euc_val.to_string()]));
+        builder = builder.tag(euc_tag);
+    }
+    builder
+        .tag(Tag::custom("k", [Kind::GitIssue.as_u16().to_string()]))
+        .tag(Tag::custom("alt", [format!("Issue status: {}", status.label())]))
+}
+
+/// Update issue status (Kind 1630-1633) with NIP-34 `"root"` marker, `a`, `p`, `r` (EUC), and `k`.
 pub async fn update_issue_status(
     issue_id: EventId,
     status: IssueStatus,
@@ -271,24 +304,26 @@ pub async fn update_issue_status(
     let issue_hex = issue_id.to_hex();
     let cached = get_cached_issue(&issue_hex);
     let (repo_coord, relays) = issue_repo_context(&issue_hex);
+    let issue_author = cached
+        .as_ref()
+        .and_then(|issue| PublicKey::from_hex(&issue.pubkey).ok());
+    let euc = repo_coord.as_ref().and_then(|coord| {
+        let coord_key = format!(
+            "{}:{}:{}",
+            coord.kind.as_u16(),
+            coord.public_key.to_hex(),
+            coord.identifier
+        );
+        get_cached_repo(&coord_key).and_then(|repo| repo.euc)
+    });
 
-    let mut builder = EventBuilder::new(status.to_kind(), "").tag(Tag::custom(
-        "e",
-        [issue_hex, String::new(), "root".to_string()],
-    ));
-    if let Some(ref coord) = repo_coord {
-        builder = builder
-            .tag(Tag::coordinate(coord.clone(), None))
-            .tag(Tag::public_key(coord.public_key));
-    }
-    if let Some(ref issue) = cached
-        && let Ok(author_pk) = PublicKey::from_hex(&issue.pubkey)
-    {
-        builder = builder.tag(Tag::public_key(author_pk));
-    }
-    builder = builder
-        .tag(Tag::custom("k", [Kind::GitIssue.as_u16().to_string()]))
-        .tag(Tag::custom("alt", [format!("Issue status: {}", status.label())]));
+    let builder = build_issue_status_event_builder(
+        issue_id,
+        status,
+        repo_coord.as_ref(),
+        issue_author,
+        euc.as_deref(),
+    );
 
     let event = publish_code_event(builder, &relays, QueueEventType::GitHosting).await?;
     update_issue_statuses(std::slice::from_ref(&event));
@@ -465,5 +500,49 @@ mod tests {
         assert!(tags.iter().any(|t| t.first().map(String::as_str) == Some("p")
             && t.get(1).map(String::as_str) == Some(&assignee.to_hex())));
         assert!(tags.iter().any(|t| t.first().map(String::as_str) == Some("content-warning")));
+    }
+
+    #[test]
+    fn build_issue_status_event_builder_includes_euc_r_tag_across_1630_to_1633() {
+        let owner_keys = Keys::generate();
+        let author_keys = Keys::generate();
+        let repo =
+            Coordinate::new(Kind::GitRepoAnnouncement, owner_keys.public_key()).identifier("demo");
+        let issue = EventBuilder::new(Kind::GitIssue, "body")
+            .finalize(&author_keys)
+            .unwrap();
+        let euc = "0123456789abcdef0123456789abcdef01234567";
+
+        for status in [
+            IssueStatus::Open,
+            IssueStatus::Applied,
+            IssueStatus::Closed,
+            IssueStatus::Draft,
+        ] {
+            let signed = build_issue_status_event_builder(
+                issue.id,
+                status,
+                Some(&repo),
+                Some(author_keys.public_key()),
+                Some(euc),
+            )
+            .finalize(&owner_keys)
+            .unwrap();
+            assert_eq!(signed.kind, status.to_kind());
+            let tags: Vec<Vec<String>> = signed
+                .tags
+                .iter()
+                .map(|t| t.as_slice().to_vec())
+                .collect();
+            assert!(
+                tags.iter().any(|t| t.first().map(String::as_str) == Some("r")
+                    && t.get(1).map(String::as_str) == Some(euc)),
+                "status {:?} must include ['r', earliestUniqueCommit]",
+                status
+            );
+            assert!(tags.iter().any(|t| t.first().map(String::as_str) == Some("e")
+                && t.get(1).map(String::as_str) == Some(&issue.id.to_hex())
+                && t.get(3).map(String::as_str) == Some("root")));
+        }
     }
 }

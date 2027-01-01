@@ -233,6 +233,31 @@ pub struct VideoCredit {
     pub relay_hint: Option<String>,
 }
 
+/// One NIP-71 chapter segment parsed from a `["segment", start, end, title, (thumb)]` tag.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoSegment {
+    pub start_secs: f64,
+    pub end_secs: f64,
+    pub title: String,
+    pub thumbnail: Option<String>,
+}
+
+impl VideoSegment {
+    /// Convert this chapter segment into a canonical NIP-71 `["segment", ...]` tag.
+    pub fn to_tag(&self) -> nostr::event::Tag {
+        let start = format_segment_timestamp(self.start_secs);
+        let end = format_segment_timestamp(self.end_secs.max(self.start_secs));
+        let title = self.title.trim().to_string();
+        if let Some(ref thumb) = self.thumbnail
+            && let Some(safe) = sanitize_playable_url(thumb)
+        {
+            nostr::event::Tag::custom("segment", [start, end, title, safe])
+        } else {
+            nostr::event::Tag::custom("segment", [start, end, title])
+        }
+    }
+}
+
 /// Canonical parsed representation of a NIP-71 video event (kinds 21, 22, 34235, 34236).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ParsedVideo {
@@ -282,6 +307,8 @@ pub struct ParsedVideo {
     pub captions: ResolvedCaptionTracks,
     /// Collaborator, audio, and inspiration credits.
     pub credits: Vec<VideoCredit>,
+    /// Chronologically ordered NIP-71 chapter segments (`["segment", ...]`).
+    pub segments: Vec<VideoSegment>,
     /// Referenced NIP-51 series coordinate (`a` tag with `series` marker).
     pub series_coordinate: Option<String>,
     /// Relay hints found on tags (`r` relay tags or `text-track` hints).
@@ -479,6 +506,73 @@ pub fn format_video_duration(secs: f64) -> Option<String> {
     }
     let rounded = secs.round().max(1.0) as u64;
     Some(format_duration_timecode(rounded))
+}
+
+/// Parse a NIP-71 chapter segment timestamp (`HH:MM:SS.sss`, `HH:MM:SS`,
+/// `MM:SS.sss`, `MM:SS`, or non-negative seconds) into seconds (`>= 0.0`).
+///
+/// Unlike [`parse_duration_secs`], zero (`00:00:00.000` / `0`) is valid since
+/// chapters commonly begin at the start of a video.
+pub fn parse_segment_timestamp(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.contains(':') {
+        let secs: f64 = trimmed.parse().ok()?;
+        return (secs.is_finite() && secs >= 0.0).then_some(secs);
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    match parts.as_slice() {
+        [m, s] => {
+            let mins: f64 = m.trim().parse().ok()?;
+            let secs: f64 = s.trim().parse().ok()?;
+            if !mins.is_finite()
+                || !secs.is_finite()
+                || mins < 0.0
+                || secs < 0.0
+                || secs >= 60.0
+            {
+                return None;
+            }
+            let total = mins * 60.0 + secs;
+            total.is_finite().then_some(total)
+        }
+        [h, m, s] => {
+            let hours: f64 = h.trim().parse().ok()?;
+            let mins: f64 = m.trim().parse().ok()?;
+            let secs: f64 = s.trim().parse().ok()?;
+            if !hours.is_finite()
+                || !mins.is_finite()
+                || !secs.is_finite()
+                || hours < 0.0
+                || mins < 0.0
+                || mins >= 60.0
+                || secs < 0.0
+                || secs >= 60.0
+            {
+                return None;
+            }
+            let total = hours * 3600.0 + mins * 60.0 + secs;
+            total.is_finite().then_some(total)
+        }
+        _ => None,
+    }
+}
+
+/// Format non-negative seconds as canonical NIP-71 `HH:MM:SS.sss` timestamp.
+pub fn format_segment_timestamp(secs: f64) -> String {
+    let clamped = if secs.is_finite() && secs >= 0.0 {
+        secs
+    } else {
+        0.0
+    };
+    let total_ms = (clamped * 1000.0).round() as u64;
+    let hours = total_ms / 3_600_000;
+    let mins = (total_ms % 3_600_000) / 60_000;
+    let whole_secs = (total_ms % 60_000) / 1000;
+    let millis = total_ms % 1000;
+    format!("{hours:02}:{mins:02}:{whole_secs:02}.{millis:03}")
 }
 
 fn parse_dim_u32(raw: &str) -> Option<(u32, u32)> {
@@ -903,7 +997,17 @@ pub fn parse_video_event(event: &Event, pref: PlaybackPreference) -> ParsedVideo
             match key {
                 "url" => {
                     if let Some(u) = sanitize_playable_url(val) {
-                        v.url = u;
+                        if v.url.is_empty() {
+                            v.url = u;
+                        } else if u != v.url {
+                            if is_hls_candidate(&u, None) && v.hls_url.is_none() {
+                                v.hls_url = Some(u);
+                            } else if v.hls_url.as_deref() != Some(u.as_str())
+                                && !v.fallbacks.contains(&u)
+                            {
+                                v.fallbacks.push(u);
+                            }
+                        }
                     }
                 }
                 "hls" | "stream" | "streaming" => {
@@ -982,9 +1086,10 @@ pub fn parse_video_event(event: &Event, pref: PlaybackPreference) -> ParsedVideo
         }
     }
 
-    // Collect top-level `url`, `streaming`, and unmarked `r` video URLs plus relay hints & credits
+    // Collect top-level `url`, `streaming`, and unmarked `r` video URLs plus relay hints, credits & chapters
     let mut relay_hints: Vec<String> = Vec::new();
     let mut credits: Vec<VideoCredit> = Vec::new();
+    let mut segments: Vec<VideoSegment> = Vec::new();
     let mut series_coordinate: Option<String> = None;
     let mut hashtags: Vec<String> = Vec::new();
     let mut content_warning = nip36::get_content_warning(&event.tags);
@@ -1177,9 +1282,35 @@ pub fn parse_video_event(event: &Event, pref: PlaybackPreference) -> ParsedVideo
                     content_warning = Some(Some(val.to_string()));
                 }
             }
+            "segment" => {
+                let end_raw = slice.get(2).map(|s| s.trim()).unwrap_or("");
+                let title_raw = slice.get(3).map(|s| s.trim()).unwrap_or("");
+                if !title_raw.is_empty()
+                    && let Some(start_secs) = parse_segment_timestamp(val)
+                    && let Some(end_secs) = parse_segment_timestamp(end_raw)
+                    && end_secs >= start_secs
+                {
+                    let thumbnail = slice
+                        .get(4)
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .and_then(sanitize_playable_url);
+                    segments.push(VideoSegment {
+                        start_secs,
+                        end_secs,
+                        title: title_raw.to_string(),
+                        thumbnail,
+                    });
+                }
+            }
             _ => {}
         }
     }
+    segments.sort_compact_by(|a, b| {
+        a.start_secs
+            .total_cmp(&b.start_secs)
+            .then_with(|| a.end_secs.total_cmp(&b.end_secs))
+    });
 
     // Content URL fallback when no tag provided a playable candidate
     if variants.iter().all(|v| !v.can_be_video())
@@ -1301,6 +1432,7 @@ pub fn parse_video_event(event: &Event, pref: PlaybackPreference) -> ParsedVideo
         content_warning,
         captions,
         credits,
+        segments,
         series_coordinate,
         relay_hints,
         is_vertical,
@@ -1962,5 +2094,134 @@ mod tests {
         let parsed_link_only = parse_video_event(&link_only, PlaybackPreference::Adaptive);
         assert!(parsed_link_only.primary_url.is_none());
         assert!(parsed_link_only.playback_candidates.is_empty());
+    }
+
+    #[test]
+    fn multi_url_imeta_keeps_first_url_and_preserves_fallbacks_and_hls() {
+        let ev = build_event(
+            VIDEO_HORIZONTAL,
+            "",
+            vec![Tag::custom(
+                "imeta",
+                [
+                    "url https://primary.example.com/clip.mp4",
+                    "url https://mirror.example.com/clip.mp4",
+                    "url https://hls.example.com/master.m3u8",
+                    "url https://primary.example.com/clip.mp4",
+                    "m video/mp4",
+                    "dim 1920x1080",
+                ],
+            )],
+            1700000000,
+        );
+
+        // ShortLoop keeps the first progressive MP4 URL as primary, with HLS + mirror as fallbacks.
+        let short_parsed = parse_video_event(&ev, PlaybackPreference::ShortLoop);
+        assert_eq!(
+            short_parsed.primary_url.as_deref(),
+            Some("https://primary.example.com/clip.mp4")
+        );
+        let short_urls: Vec<&str> = short_parsed
+            .playback_candidates
+            .iter()
+            .map(|c| c.url.as_str())
+            .collect();
+        assert_eq!(
+            short_urls,
+            vec![
+                "https://primary.example.com/clip.mp4",
+                "https://hls.example.com/master.m3u8",
+                "https://mirror.example.com/clip.mp4",
+            ]
+        );
+
+        // Adaptive promotes the extracted `.m3u8` HLS entry first, keeping primary MP4 and mirror behind it.
+        let adaptive_parsed = parse_video_event(&ev, PlaybackPreference::Adaptive);
+        assert_eq!(
+            adaptive_parsed.primary_url.as_deref(),
+            Some("https://hls.example.com/master.m3u8")
+        );
+        assert!(adaptive_parsed.primary_is_hls);
+        let adaptive_urls: Vec<&str> = adaptive_parsed
+            .playback_candidates
+            .iter()
+            .map(|c| c.url.as_str())
+            .collect();
+        assert_eq!(
+            adaptive_urls,
+            vec![
+                "https://hls.example.com/master.m3u8",
+                "https://primary.example.com/clip.mp4",
+                "https://mirror.example.com/clip.mp4",
+            ]
+        );
+    }
+
+    #[test]
+    fn segment_timestamp_formatter_parser_and_chapter_tags_round_trip() {
+        assert_eq!(format_segment_timestamp(0.0), "00:00:00.000");
+        assert_eq!(format_segment_timestamp(65.25), "00:01:05.250");
+        assert_eq!(format_segment_timestamp(3723.5), "01:02:03.500");
+
+        assert_eq!(parse_segment_timestamp("00:00:00.000"), Some(0.0));
+        assert_eq!(parse_segment_timestamp("00:01:05.250"), Some(65.25));
+        assert_eq!(parse_segment_timestamp("01:02:03.500"), Some(3723.5));
+        assert_eq!(parse_segment_timestamp("02:30"), Some(150.0));
+        assert_eq!(parse_segment_timestamp("42.5"), Some(42.5));
+        assert_eq!(parse_segment_timestamp("-1"), None);
+        assert_eq!(parse_segment_timestamp("00:65:00"), None);
+        assert_eq!(parse_segment_timestamp("not-a-time"), None);
+
+        let ch1 = VideoSegment {
+            start_secs: 0.0,
+            end_secs: 45.5,
+            title: "Intro".to_string(),
+            thumbnail: Some("https://cdn.example.com/ch1.jpg".to_string()),
+        };
+        let ch2 = VideoSegment {
+            start_secs: 45.5,
+            end_secs: 180.0,
+            title: "Deep Dive".to_string(),
+            thumbnail: None,
+        };
+
+        let ev = build_event(
+            VIDEO_HORIZONTAL,
+            "Chaptered video",
+            vec![
+                Tag::custom("imeta", ["url https://cdn.example.com/vid.mp4", "m video/mp4"]),
+                // Out of order on the wire: parser must sort chronologically.
+                ch2.to_tag(),
+                ch1.to_tag(),
+                // Private/non-public thumbnail is stripped while keeping the chapter.
+                Tag::custom(
+                    "segment",
+                    [
+                        "00:03:00.000",
+                        "00:04:15.000",
+                        "Outro",
+                        "http://127.0.0.1/private.jpg",
+                    ],
+                ),
+                // Malformed/inverted/empty-title segments are rejected cleanly.
+                Tag::custom("segment", ["00:02:00.000", "00:01:00.000", "Backwards"]),
+                Tag::custom("segment", ["00:00:10.000", "00:00:20.000", "   "]),
+            ],
+            1700000000,
+        );
+
+        let parsed = parse_video_event(&ev, PlaybackPreference::Adaptive);
+        assert_eq!(parsed.segments.len(), 3);
+        assert_eq!(parsed.segments[0], ch1);
+        assert_eq!(parsed.segments[1], ch2);
+        assert_eq!(
+            parsed.segments[2],
+            VideoSegment {
+                start_secs: 180.0,
+                end_secs: 255.0,
+                title: "Outro".to_string(),
+                thumbnail: None,
+            }
+        );
     }
 }

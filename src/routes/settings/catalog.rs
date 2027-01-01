@@ -79,7 +79,23 @@ impl SettingsCategory {
             Self::Account => "Identity, keys, saved accounts, recovery backup, and Proof of Work",
             Self::Appearance => "Theme, language, + Create menu, sidebar, reactions, and units",
             Self::Notifications => "Feed audience, encrypted read sync, OS alerts, and quiet hours",
-            Self::Payments => "Bitcoin, Bitcoin Cash & Scruple providers, priority order, currency, and funding key",
+            Self::Payments => {
+                if cfg!(all(feature = "scruple", feature = "bch")) {
+                    "Bitcoin, Bitcoin Cash & Scruple providers, priority order, currency, and funding key"
+                } else if cfg!(feature = "bch") {
+                    "Bitcoin & Bitcoin Cash providers, priority order, currency, and funding key"
+                } else if cfg!(feature = "scruple") {
+                    "Bitcoin & Scruple providers, priority order, currency, and funding key"
+                } else if cfg!(all(feature = "cashu", feature = "spark")) {
+                    "Bitcoin providers (Spark, Cashu, NWC, QR), priority order, currency, and funding key"
+                } else if cfg!(feature = "cashu") {
+                    "Bitcoin providers (Cashu, NWC, QR), priority order, currency, and funding key"
+                } else if cfg!(feature = "spark") {
+                    "Bitcoin providers (Spark, NWC, QR), priority order, currency, and funding key"
+                } else {
+                    "Bitcoin providers (NWC, QR), priority order, and display currency"
+                }
+            }
             Self::TrustSafety => "Web of Trust threshold, NIP-85 providers, content warnings, and mutes",
             Self::RelaysPrivacy => "NIP-65 & DM relays, NIP-42 auth, link previews, and Tor proxy",
             Self::Apps => "Blossom storage, Sites sandbox, AI providers, Maps, and Nests",
@@ -600,5 +616,24 @@ mod tests {
             spark_hits.iter().any(|i| i.id == "payments-portal"),
             cfg!(feature = "spark")
         );
+    }
+
+    #[test]
+    fn payments_category_description_respects_feature_gates() {
+        let desc = SettingsCategory::Payments.description().to_ascii_lowercase();
+        assert_eq!(desc.contains("bitcoin cash"), cfg!(feature = "bch"));
+        assert_eq!(desc.contains("scruple"), cfg!(feature = "scruple"));
+        assert_eq!(
+            desc.contains("funding key"),
+            cfg!(any(
+                feature = "cashu",
+                feature = "spark",
+                feature = "bch",
+                feature = "scruple"
+            ))
+        );
+        if !cfg!(feature = "cashu") {
+            assert!(!desc.contains("cashu"));
+        }
     }
 }

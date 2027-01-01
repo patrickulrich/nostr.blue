@@ -485,13 +485,8 @@ fn MarmotEncryptedSidebarAvatar(
             return;
         }
         let trusted = crate::stores::blossom_store::get_servers();
-        let endpoints_trusted = !group.blossom_endpoints.is_empty()
-            && group.blossom_endpoints.iter().all(|ep| {
-                let ep_norm = ep.trim().trim_end_matches('/').to_ascii_lowercase();
-                trusted
-                    .iter()
-                    .any(|t| t.trim().trim_end_matches('/').to_ascii_lowercase() == ep_norm)
-            });
+        let endpoints_trusted =
+            group_blossom_endpoints_trusted(&group.blossom_endpoints, &trusted);
         if !endpoints_trusted {
             return;
         }
@@ -530,5 +525,76 @@ fn MarmotEncryptedSidebarAvatar(
                 LockIcon { class: "w-5 h-5".to_string() }
             }
         }
+    }
+}
+
+fn canonical_https_origin(raw: &str) -> Option<(String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('#')
+        || !crate::utils::validation::is_public_media_url(trimmed)
+    {
+        return None;
+    }
+    let parsed = crate::utils::validation::parse_http_url(trimmed)?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed.port_or_known_default()?;
+    Some((host, port))
+}
+
+/// True when `group.blossom_endpoints` is either empty (so avatar fetch falls
+/// back exclusively to the user's own configured trusted Blossom servers) or
+/// every advertised group Blossom endpoint matches a configured trusted HTTPS
+/// Blossom origin (`P3-06`).
+fn group_blossom_endpoints_trusted(
+    blossom_endpoints: &[String],
+    trusted_servers: &[String],
+) -> bool {
+    if blossom_endpoints.is_empty() {
+        return true;
+    }
+    let trusted_origins: Vec<(String, u16)> = trusted_servers
+        .iter()
+        .filter_map(|srv| canonical_https_origin(srv))
+        .collect();
+    if trusted_origins.is_empty() {
+        return false;
+    }
+    blossom_endpoints.iter().all(|ep| {
+        canonical_https_origin(ep).is_some_and(|origin| trusted_origins.contains(&origin))
+    })
+}
+
+#[cfg(test)]
+mod avatar_trust_tests {
+    use super::*;
+
+    #[test]
+    fn group_blossom_endpoints_trusted_allows_empty_and_checks_canonical_https_origins() {
+        let trusted = vec!["https://blossom.example.com".to_string()];
+        // Empty endpoints fall back to the user's own trusted Blossom servers -> allowed (`P3-06`).
+        assert!(group_blossom_endpoints_trusted(&[], &trusted));
+        // Equivalent origin with explicit default port / trailing slash -> allowed.
+        assert!(group_blossom_endpoints_trusted(
+            &["https://BLOSSOM.example.com:443/".to_string()],
+            &trusted
+        ));
+        // Untrusted third-party origin -> rejected.
+        assert!(!group_blossom_endpoints_trusted(
+            &["https://tracker.evil.example/".to_string()],
+            &trusted
+        ));
+        // Non-HTTPS or loopback/SSRF endpoints -> rejected even if listed.
+        assert!(!group_blossom_endpoints_trusted(
+            &["http://blossom.example.com".to_string()],
+            &trusted
+        ));
+        assert!(!group_blossom_endpoints_trusted(
+            &["https://127.0.0.1/".to_string()],
+            &["https://127.0.0.1/".to_string()]
+        ));
     }
 }

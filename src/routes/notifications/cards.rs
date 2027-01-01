@@ -3,14 +3,14 @@ use super::grouping::{
 };
 use super::NotificationType;
 use crate::components::icons::{
-    AlertTriangleIcon, AtSignIcon, AwardIcon, BoltIcon, CalendarIcon, ChevronDownIcon,
-    ChevronUpIcon, GitMergeIcon, HeartIcon, HighlighterIcon, LockIcon, MessageCircleIcon,
-    QuoteIcon, Repeat2Icon, ShieldIcon,
+    AlertTriangleIcon, AtSignIcon, AwardIcon, BitcoinIcon, BoltIcon, CalendarIcon, CheckIcon,
+    ChevronDownIcon, ChevronUpIcon, CopyIcon, ExternalLinkIcon, GitMergeIcon, HeartIcon,
+    HighlighterIcon, LockIcon, MessageCircleIcon, QuoteIcon, Repeat2Icon, ShieldIcon,
 };
 #[cfg(feature = "scruple")]
 use crate::components::icons::ScrupleIcon;
 #[cfg(feature = "bch")]
-use crate::components::icons::{BchIcon, ExternalLinkIcon};
+use crate::components::icons::BchIcon;
 use crate::components::note_card::NoteFollowReportBanner;
 use crate::components::{
     ArticleCard, NoteCard, PhotoCard, PollCard, UserAvatar, VideoCard, VoiceMessageCard,
@@ -355,6 +355,18 @@ fn render_notification(
         },
         NotificationType::Zap(event) => rsx! {
             ZapNotification {
+                key: "{event.id}",
+                event: event.clone(),
+            }
+        },
+        NotificationType::Bolt12Zap(event) => rsx! {
+            Bolt12ZapNotification {
+                key: "{event.id}",
+                event: event.clone(),
+            }
+        },
+        NotificationType::OnchainZap(event) => rsx! {
+            OnchainZapNotification {
                 key: "{event.id}",
                 event: event.clone(),
             }
@@ -1878,6 +1890,316 @@ fn BchTipNotification(event: NostrEvent) -> Element {
                         class: "inline-flex items-center gap-1 text-muted-foreground hover:text-foreground hover:underline",
                         "Explorer"
                         ExternalLinkIcon { class: "w-3 h-3".to_string() }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn Bolt12ZapNotification(event: NostrEvent) -> Element {
+    let Ok(verified) = nostrblue_protocol::nips::nip_b1::verify_bolt12_zap_event(&event) else {
+        return rsx! {};
+    };
+    let payer_pk = verified.payer_pubkey.clone().unwrap_or_default();
+    let is_anonymous = payer_pk.is_empty();
+    let sats = verified.amount_msats / 1_000;
+    let comment = verified.comment.trim().to_string();
+    let validated_eid = verified
+        .target_event_id
+        .clone()
+        .or_else(|| first_e_tag_validated(&event));
+
+    let meta = (!is_anonymous)
+        .then(|| profiles::get_profile_tracked(&payer_pk))
+        .flatten();
+    let pk_for_queue = payer_pk.clone();
+    use_effect(use_reactive!(|pk_for_queue| {
+        if !pk_for_queue.is_empty() && profiles::get_profile(&pk_for_queue).is_none() {
+            profiles::queue_profile_request(pk_for_queue.clone());
+        }
+    }));
+
+    let target_post = validated_eid
+        .as_deref()
+        .and_then(notification_event_cache::get_cached_referenced_event_tracked);
+    let post_route = target_post.as_ref().map(route_for_event);
+    let target_label = target_post
+        .as_ref()
+        .map(|p| format!("your {}", content_label_for_event(p).to_lowercase()))
+        .unwrap_or_else(|| "your post".to_string());
+    let display_name = display_name_for_tracked(&payer_pk, meta.as_ref());
+    let avatar_picture = meta.as_ref().and_then(|m| m.picture.clone());
+    let rel_time = format_relative_time_or(event.created_at.as_secs(), "just now");
+
+    rsx! {
+        div { class: "px-4 py-3.5 hover:bg-accent/35 transition-colors",
+            div { class: "flex items-start justify-between gap-2",
+                div { class: "flex items-center gap-2.5 min-w-0",
+                    if !is_anonymous {
+                        Link {
+                            to: Route::AddressViewer {
+                                address: crate::utils::nips::nip19_urls::profile_route_id(&payer_pk),
+                            },
+                            onclick: move |e: MouseEvent| e.stop_propagation(),
+                            UserAvatar {
+                                picture: avatar_picture,
+                                name: display_name.clone(),
+                                class: "w-9 h-9 rounded-full shrink-0".to_string(),
+                                alt: display_name.clone(),
+                                author_pubkey: Some(payer_pk.clone()),
+                            }
+                        }
+                    } else {
+                        div { class: "w-9 h-9 rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0",
+                            BoltIcon { class: "w-5 h-5".to_string() }
+                        }
+                    }
+                    div { class: "flex items-center gap-1.5 text-sm flex-wrap min-w-0",
+                        BoltIcon { class: "w-4 h-4 text-amber-500 shrink-0".to_string() }
+                        if !is_anonymous {
+                            Link {
+                                to: Route::AddressViewer {
+                                    address: crate::utils::nips::nip19_urls::profile_route_id(&payer_pk),
+                                },
+                                onclick: move |e: MouseEvent| e.stop_propagation(),
+                                class: "font-semibold hover:underline truncate",
+                                "{display_name}"
+                            }
+                            WotAuthorCue { author_pubkey: payer_pk.clone() }
+                        } else {
+                            span { class: "font-semibold text-foreground", "Anonymous" }
+                        }
+                        if validated_eid.is_some() {
+                            span { class: "text-muted-foreground", "zapped" }
+                            TargetInlineLink {
+                                label: target_label,
+                                route: post_route,
+                                target_event_id: validated_eid.clone().unwrap_or_default(),
+                                is_calendar: false,
+                            }
+                        } else {
+                            span { class: "text-muted-foreground", "zapped you" }
+                        }
+                        if sats > 0 {
+                            span { class: "inline-flex items-center px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 text-xs font-mono font-semibold tabular-nums",
+                                "{format_sats_exact(sats)}"
+                            }
+                        }
+                        span { class: "inline-flex items-center px-1.5 py-0.5 rounded-md bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[11px] font-medium",
+                            "BOLT12"
+                        }
+                    }
+                }
+                span { class: "text-[11px] text-muted-foreground tabular-nums shrink-0 mt-1",
+                    "{rel_time}"
+                }
+            }
+            if !comment.is_empty() {
+                div { class: "pl-11 mt-1.5",
+                    p { class: "text-sm text-foreground/90 border-l-2 border-amber-500/50 pl-2.5",
+                        "{comment}"
+                    }
+                }
+            }
+            if let Some(post) = target_post {
+                div { class: "pl-11",
+                    NotificationTargetPreview { event: post }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn OnchainZapNotification(event: NostrEvent) -> Element {
+    let Some(verified) =
+        crate::services::aggregation::OnchainZapVerifier::peek_verified(&event)
+    else {
+        return rsx! {};
+    };
+    let crate::services::aggregation::OnchainZapStatus::Confirmed {
+        amount_sats,
+        confirmations,
+        ..
+    } = verified.status
+    else {
+        return rsx! {};
+    };
+
+    let mut copied_txid = use_signal(|| false);
+    let sender_pk = verified.sender_pubkey.clone();
+    let txid = verified.txid.clone();
+    let txid_short = if txid.len() >= 16 {
+        format!("{}…{}", &txid[..8], &txid[txid.len() - 8..])
+    } else {
+        txid.clone()
+    };
+    let comment = verified.comment.trim().to_string();
+    let validated_eid = verified
+        .target_event_id
+        .clone()
+        .or_else(|| first_e_tag_validated(&event));
+
+    let meta = (!sender_pk.is_empty())
+        .then(|| profiles::get_profile_tracked(&sender_pk))
+        .flatten();
+    let pk_for_queue = sender_pk.clone();
+    use_effect(use_reactive!(|pk_for_queue| {
+        if !pk_for_queue.is_empty() && profiles::get_profile(&pk_for_queue).is_none() {
+            profiles::queue_profile_request(pk_for_queue.clone());
+        }
+    }));
+
+    let target_post = validated_eid
+        .as_deref()
+        .and_then(notification_event_cache::get_cached_referenced_event_tracked);
+    let post_route = target_post.as_ref().map(route_for_event);
+    let target_label = target_post
+        .as_ref()
+        .map(|p| format!("your {}", content_label_for_event(p).to_lowercase()))
+        .unwrap_or_else(|| "your post".to_string());
+    let display_name = display_name_for_tracked(&sender_pk, meta.as_ref());
+    let avatar_picture = meta.as_ref().and_then(|m| m.picture.clone());
+    let rel_time = format_relative_time_or(event.created_at.as_secs(), "just now");
+    let txid_for_copy = txid.clone();
+
+    rsx! {
+        div { class: "px-4 py-3.5 hover:bg-accent/35 transition-colors",
+            div { class: "flex items-start justify-between gap-2",
+                div { class: "flex items-center gap-2.5 min-w-0",
+                    Link {
+                        to: Route::AddressViewer {
+                            address: crate::utils::nips::nip19_urls::profile_route_id(&sender_pk),
+                        },
+                        onclick: move |e: MouseEvent| e.stop_propagation(),
+                        UserAvatar {
+                            picture: avatar_picture,
+                            name: display_name.clone(),
+                            class: "w-9 h-9 rounded-full shrink-0".to_string(),
+                            alt: display_name.clone(),
+                            author_pubkey: Some(sender_pk.clone()),
+                        }
+                    }
+                    div { class: "flex items-center gap-1.5 text-sm flex-wrap min-w-0",
+                        BitcoinIcon { class: "w-4 h-4 text-orange-500 shrink-0".to_string() }
+                        Link {
+                            to: Route::AddressViewer {
+                                address: crate::utils::nips::nip19_urls::profile_route_id(&sender_pk),
+                            },
+                            onclick: move |e: MouseEvent| e.stop_propagation(),
+                            class: "font-semibold hover:underline truncate",
+                            "{display_name}"
+                        }
+                        WotAuthorCue { author_pubkey: sender_pk.clone() }
+                        if validated_eid.is_some() {
+                            span { class: "text-muted-foreground", "zapped" }
+                            TargetInlineLink {
+                                label: target_label,
+                                route: post_route,
+                                target_event_id: validated_eid.clone().unwrap_or_default(),
+                                is_calendar: false,
+                            }
+                        } else {
+                            span { class: "text-muted-foreground", "zapped you" }
+                        }
+                        span { class: "inline-flex items-center px-2 py-0.5 rounded-full bg-orange-500/15 text-orange-700 dark:text-orange-300 text-xs font-mono font-semibold tabular-nums",
+                            "{format_sats_exact(amount_sats)}"
+                        }
+                        span { class: "inline-flex items-center px-1.5 py-0.5 rounded-md bg-orange-500/10 text-orange-700 dark:text-orange-300 text-[11px] font-medium",
+                            "On-Chain BTC"
+                        }
+                        span { class: "text-[11px] text-muted-foreground tabular-nums",
+                            "{confirmations} conf"
+                        }
+                    }
+                }
+                span { class: "text-[11px] text-muted-foreground tabular-nums shrink-0 mt-1",
+                    "{rel_time}"
+                }
+            }
+            if !comment.is_empty() {
+                div { class: "pl-11 mt-1.5",
+                    p { class: "text-sm text-foreground/90 border-l-2 border-orange-500/50 pl-2.5",
+                        "{comment}"
+                    }
+                }
+            }
+            if let Some(post) = target_post {
+                div { class: "pl-11",
+                    NotificationTargetPreview { event: post }
+                }
+            }
+            div { class: "pl-11 mt-2 flex flex-wrap items-center gap-3 text-xs",
+                button {
+                    r#type: "button",
+                    title: "Copy transaction ID",
+                    class: "inline-flex items-center gap-1 font-mono text-[11px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground hover:text-foreground transition cursor-pointer",
+                    onclick: move |e: MouseEvent| {
+                        e.stop_propagation();
+                        let val = txid_for_copy.clone();
+                        spawn(async move {
+                            if crate::platform::clipboard::copy_to_clipboard(&val).await.is_ok() {
+                                copied_txid.set(true);
+                                crate::platform::timer::sleep_ms(1_500).await;
+                                copied_txid.set(false);
+                            }
+                        });
+                    },
+                    if *copied_txid.read() {
+                        CheckIcon { class: "w-3 h-3 text-emerald-500".to_string() }
+                        "Copied"
+                    } else {
+                        CopyIcon { class: "w-3 h-3".to_string() }
+                        "tx {txid_short}"
+                    }
+                }
+                a {
+                    href: "{nostrblue_protocol::spark_uri::btc_explorer_tx_url(&txid)}",
+                    target: "_blank",
+                    rel: "noopener noreferrer",
+                    onclick: move |e: MouseEvent| e.stop_propagation(),
+                    class: "inline-flex items-center gap-1 text-muted-foreground hover:text-foreground hover:underline",
+                    "Explorer"
+                    ExternalLinkIcon { class: "w-3 h-3".to_string() }
+                }
+                {
+                    #[cfg(all(
+                        feature = "btc",
+                        any(
+                            feature = "cashu",
+                            feature = "scruple",
+                            feature = "bch",
+                            feature = "spark"
+                        )
+                    ))]
+                    {
+                        rsx! {
+                            Link {
+                                to: Route::WalletHub {
+                                    asset: Some("btc".to_string()),
+                                    wallet: Some("onchain".to_string()),
+                                    tab: None,
+                                    uri: None,
+                                },
+                                onclick: move |e: MouseEvent| e.stop_propagation(),
+                                class: "inline-flex items-center gap-1 font-medium text-orange-600 dark:text-orange-400 hover:underline",
+                                "View in Wallet"
+                            }
+                        }
+                    }
+                    #[cfg(not(all(
+                        feature = "btc",
+                        any(
+                            feature = "cashu",
+                            feature = "scruple",
+                            feature = "bch",
+                            feature = "spark"
+                        )
+                    )))]
+                    {
+                        rsx! {}
                     }
                 }
             }

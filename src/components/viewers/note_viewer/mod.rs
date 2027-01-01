@@ -934,6 +934,7 @@ pub fn NoteViewer(
                                          cached_blocked_users: cached_blocked_users.read().clone(),
                                          cached_muted_words: cached_muted_words.read().clone(),
                                          collapsed_ids: Some(collapsed_ids),
+                                         parent_created_at: Some(event.created_at.as_secs()),
                                          on_reply: move |reply_event: NostrEvent| {
                                             if reply_ids.write().insert(reply_event.id) {
                                                 log::info!("Adding reply optimistically: {}", reply_event.id.to_hex());

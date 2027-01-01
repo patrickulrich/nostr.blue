@@ -423,4 +423,105 @@ mod tests {
             Some(NativeQuoteNotification::Melt(CashuMeltQuoteState::Pending))
         );
     }
+
+    #[tokio::test]
+    async fn proxied_native_subscriptions_never_dial_direct_websocket_to_mint() {
+        use std::net::TcpListener;
+        use std::str::FromStr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Bind a mock mint listener on loopback and count any direct TCP connection.
+        let mint_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock mint");
+        let mint_port = mint_listener.local_addr().unwrap().port();
+        mint_listener
+            .set_nonblocking(true)
+            .expect("set nonblocking");
+        let direct_hits = Arc::new(AtomicUsize::new(0));
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hits_bg = Arc::clone(&direct_hits);
+        let stop_bg = Arc::clone(&stop_flag);
+        let listener_thread = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                if let Ok((stream, _)) = mint_listener.accept() {
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                    drop(stream);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+
+        // Reserve an ephemeral port and close it immediately to act as a fail-closed proxy.
+        let dead_proxy = TcpListener::bind("127.0.0.1:0").expect("bind temp proxy port");
+        let dead_proxy_port = dead_proxy.local_addr().unwrap().port();
+        drop(dead_proxy);
+
+        let mint_url_str = format!("http://127.0.0.1:{mint_port}");
+        let proxy_spec = format!("http://127.0.0.1:{dead_proxy_port}");
+        let mint_url = cdk::mint_url::MintUrl::from_str(&mint_url_str).unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "nostrblue-cashu-ws-proxy-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let (ls, _) = crate::localstore::EngineLocalstore::open(
+            Some("testacct"),
+            None,
+            Some(dir.to_str().unwrap()),
+            false,
+            false,
+        )
+        .await
+        .expect("open localstore");
+
+        let repo = Arc::new(
+            cdk::wallet::WalletRepositoryBuilder::new()
+                .localstore(ls.erased())
+                .seed([9u8; 64])
+                .proxy_url(url::Url::parse(&proxy_spec).unwrap())
+                .build()
+                .await
+                .expect("build repo"),
+        );
+        let cfg = crate::host::wallet_config_for_mint(&mint_url, Some(&proxy_spec))
+            .expect("build proxied http-only wallet config");
+        repo.get_or_create_wallet(mint_url, CurrencyUnit::Sat, Some(cfg))
+            .await
+            .expect("register proxied wallet");
+
+        // Attempt both quote and proof-state subscriptions; neither may bypass the proxy.
+        let sub1 = subscribe_quote_native(
+            Arc::clone(&repo),
+            &mint_url_str,
+            "q-proxy-test".to_string(),
+            NativeQuoteSubscriptionKind::Bolt11MintQuote,
+        )
+        .await;
+        let sub2 = subscribe_proof_states_native(
+            Arc::clone(&repo),
+            &mint_url_str,
+            vec!["02".repeat(33)],
+        )
+        .await;
+
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        if let Ok((_rx, cancel)) = sub1 {
+            let _ = cancel.send(());
+        }
+        if let Ok((_rx, cancel)) = sub2 {
+            let _ = cancel.send(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        stop_flag.store(true, Ordering::Relaxed);
+        let _ = listener_thread.join();
+        drop(repo);
+        ls.close();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            direct_hits.load(Ordering::SeqCst),
+            0,
+            "proxied native Cashu subscriptions must NEVER open direct clearnet connections to mint"
+        );
+    }
 }

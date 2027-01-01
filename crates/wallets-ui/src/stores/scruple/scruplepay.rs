@@ -28,6 +28,7 @@ use super::engine_client::{call_scruple_engine, call_scruple_engine_result};
 use super::init::{
     apply_snapshot_to_signals, record_scruple_error, run_detached_wallet_op,
 };
+use super::operation_gate::acquire_operation;
 use super::signals::ScruplePayMerchantSummary;
 use crate::stores::auth_store;
 
@@ -1188,6 +1189,10 @@ async fn record_scruplepay_receipt_activity(
     if !auth_store::session_current(session_gen) {
         return;
     }
+    let _op = acquire_operation("Recording ScruplePay activity…").await;
+    if !auth_store::session_current(session_gen) {
+        return;
+    }
     let memo = if conflict {
         format!(
             "ScruplePay conflict-after-swap ({origin}, invoice {invoice_id}, receipt {})",
@@ -1523,6 +1528,7 @@ pub async fn save_merchant_scruplepay_connector(
         store_name,
     };
 
+    let _op = acquire_operation("Saving ScruplePay connector…").await;
     if !auth_store::session_current(session_gen) {
         return Err("Account session changed while saving ScruplePay connector".into());
     }
@@ -1530,7 +1536,11 @@ pub async fn save_merchant_scruplepay_connector(
         ScrupleWorkerRequest::SetScruplePayMerchantConnector {
             record: Some(record),
         },
-        apply_snapshot_to_signals,
+        |snap| {
+            if auth_store::session_current(session_gen) {
+                apply_snapshot_to_signals(snap);
+            }
+        },
     )
     .await
     .map_err(|e| record_scruple_error(&e))?;
@@ -1545,12 +1555,17 @@ pub async fn save_merchant_scruplepay_connector(
 /// Remove the encrypted Merchant ScruplePay Connector from the vault.
 pub async fn clear_merchant_scruplepay_connector() -> Result<(), String> {
     let session_gen = auth_store::session_generation();
+    let _op = acquire_operation("Removing ScruplePay connector…").await;
     if !auth_store::session_current(session_gen) {
         return Err("Account session changed".into());
     }
     let resp = call_scruple_engine_result(
         ScrupleWorkerRequest::SetScruplePayMerchantConnector { record: None },
-        apply_snapshot_to_signals,
+        |snap| {
+            if auth_store::session_current(session_gen) {
+                apply_snapshot_to_signals(snap);
+            }
+        },
     )
     .await
     .map_err(|e| record_scruple_error(&e))?;

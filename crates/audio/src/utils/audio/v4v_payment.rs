@@ -545,14 +545,19 @@ pub async fn pay_recipient_via_nwc_verified(
 }
 
 /// Publish a public NIP-73 Kind-1 boostagram note when the user opts in after
-/// a confirmed V4V boost.
+/// a confirmed V4V boost, aborting if the account session changed since boost
+/// initiation.
 pub async fn publish_nip73_boostagram(
     track: &crate::stores::music_player::MusicTrack,
     amount_sats: u64,
     comment: &str,
+    session_gen: u64,
 ) -> Result<String, String> {
     use nostr_sdk::prelude::{EventBuilder, Kind, Tag};
 
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Account session changed before publishing boostagram".to_string());
+    }
     if !crate::stores::nostr_client::has_signer() {
         return Err("Sign in to publish a boostagram note".to_string());
     }
@@ -602,6 +607,9 @@ pub async fn publish_nip73_boostagram(
             track.artist
         )
     };
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Account session changed before publishing boostagram".to_string());
+    }
     let builder = EventBuilder::new(Kind::TextNote, body).tags(tags);
     let ev = crate::stores::publish_queue::enqueue_builder(
         builder,
@@ -731,5 +739,43 @@ mod tests {
         assert_eq!(ctx.feed_id, Some(9876));
         assert_eq!(ctx.message.as_deref(), Some("Love it!"));
         assert_eq!(ctx.timestamp_secs, Some(125));
+    }
+
+    #[test]
+    fn publish_nip73_boostagram_rejects_stale_session_before_signing() {
+        let track = crate::stores::music_player::MusicTrack {
+            id: "rss-stale".to_string(),
+            title: "Episode".to_string(),
+            artist: "Host".to_string(),
+            album: None,
+            media_url: "https://cdn.example/ep.mp3".to_string(),
+            album_art_url: None,
+            artist_art_url: None,
+            duration: Some(60),
+            artist_id: None,
+            album_id: None,
+            artist_npub: None,
+            source: crate::stores::nostr_music::TrackSource::RssPodcast {
+                feed_url: "https://show.example/rss.xml".to_string(),
+                podcast_id: None,
+                episode_guid: "guid-1".to_string(),
+                podcast_title: "Show".to_string(),
+            },
+            msat_total: None,
+            created_at: None,
+            is_podcast: true,
+            is_live_stream: false,
+            value_block: None,
+            chapters_url: None,
+            transcripts: Vec::new(),
+            description: None,
+            alternate_enclosures: Vec::new(),
+        };
+        let stale_gen = crate::stores::auth_store::session_generation().wrapping_sub(1);
+        let err = futures::executor::block_on(publish_nip73_boostagram(
+            &track, 100, "hi", stale_gen,
+        ))
+        .expect_err("stale session must abort before signing");
+        assert!(err.contains("session changed"), "unexpected error: {err}");
     }
 }

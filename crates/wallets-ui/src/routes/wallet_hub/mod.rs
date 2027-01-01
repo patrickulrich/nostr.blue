@@ -16,6 +16,8 @@ use dioxus::prelude::*;
 use nostrblue_protocol::clink::ClinkPointer;
 use nostrblue_protocol::spark_uri::ParsedSparkInput;
 use nostrblue_protocol::wallet_uri::{ParsedCashuInput, ParsedLightningInput, UniversalWalletInput};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
+use zeroize::{Zeroize, Zeroizing};
 
 use add_wallet_sheet::{AddWalletAction, AddWalletSheet};
 use btc_hub::{BitcoinHub, BitcoinPrefillChannels, BitcoinSubWallet};
@@ -24,6 +26,8 @@ use qr_modal::UniversalWalletQrModal;
 
 #[cfg(feature = "bch")]
 use crate::components::bch::{BchPrefillAction, BchWalletWorkspace};
+#[cfg(feature = "btc")]
+use crate::components::btc::BtcOnChainPrefillAction;
 #[cfg(feature = "cashu")]
 use crate::components::cashu::CashuPrefillAction;
 use crate::components::clink::{AddClinkDebitModal, ClinkOfferPaySheet, ClinkPrefillAction};
@@ -141,6 +145,7 @@ pub fn WalletHub(
     let mut add_sheet_open = use_signal(|| false);
     let mut offer_sheet_open = use_signal(|| false);
     let mut offer_sheet_bech32 = use_signal(String::new);
+    let mut offer_sheet_recipient = use_signal(|| Option::<String>::None);
     let mut add_debit_modal_open = use_signal(|| false);
     let mut add_debit_initial = use_signal(|| Option::<String>::None);
     let mut scanned_nwc_uri = use_signal(|| Option::<String>::None);
@@ -149,10 +154,22 @@ pub fn WalletHub(
     let mut nwc_connecting = use_signal(|| false);
     let mut nwc_connect_error = use_signal(|| Option::<String>::None);
     let mut last_handled_uri = use_signal(|| Option::<String>::None);
+    let recipient_lookup_guard = crate::hooks::use_stale_guard();
+    let toast = consume_toast();
     #[cfg(feature = "scruple")]
     let mut scruple_deep_uri = use_signal(|| Option::<String>::None);
 
+    dioxus::core::use_drop(move || {
+        if let Ok(mut guard) = scanned_nwc_uri.try_write()
+            && let Some(ref mut s) = *guard
+        {
+            s.zeroize();
+        }
+    });
+
     // Per-workspace prefill channels
+    #[cfg(feature = "btc")]
+    let mut btc_onchain_prefill = use_signal(|| Option::<BtcOnChainPrefillAction>::None);
     #[cfg(feature = "spark")]
     let mut spark_prefill = use_signal(|| Option::<SparkPrefillAction>::None);
     #[cfg(feature = "cashu")]
@@ -310,18 +327,44 @@ pub fn WalletHub(
         ));
     };
 
+    let clear_uri_query_param = move || {
+        let cur_a = *active_asset.peek();
+        let cur_s = *active_btc_sub.peek();
+        let _ = navigator.replace(crate::route_paths::wallet_hub(
+            Some(cur_a.as_param()),
+            if cur_a == WalletAssetTab::Bitcoin {
+                cur_s.as_param()
+            } else {
+                None
+            },
+            None,
+            None,
+        ));
+    };
+
+    let mut clear_scanned_nwc_uri = move || {
+        let mut guard = scanned_nwc_uri.write();
+        if let Some(ref mut secret) = *guard {
+            secret.zeroize();
+        }
+        *guard = None;
+    };
+
     let handle_universal_input = use_callback(move |parsed: UniversalWalletInput| match parsed {
         UniversalWalletInput::Clink(ClinkPointer::Offer(offer)) => {
             if let Ok(encoded) = offer.encode() {
                 offer_sheet_bech32.set(encoded);
+                offer_sheet_recipient.set(None);
                 offer_sheet_open.set(true);
             }
+            clear_uri_query_param();
         }
         UniversalWalletInput::Clink(ClinkPointer::Debit(debit)) => {
             if let Ok(encoded) = debit.encode() {
                 add_debit_initial.set(Some(encoded));
                 add_debit_modal_open.set(true);
             }
+            clear_uri_query_param();
         }
         UniversalWalletInput::Clink(ClinkPointer::Manage(_)) => {
             navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Clink));
@@ -329,8 +372,15 @@ pub fn WalletHub(
         UniversalWalletInput::NwcConnectUri { uri } => {
             nwc_connect_error.set(None);
             nwc_connect_remember.set(true);
-            scanned_nwc_uri.set(Some(uri));
+            {
+                let mut guard = scanned_nwc_uri.write();
+                if let Some(ref mut prev) = *guard {
+                    prev.zeroize();
+                }
+                *guard = Some(uri);
+            }
             nwc_modal_open.set(true);
+            clear_uri_query_param();
         }
         #[cfg(feature = "cashu")]
         UniversalWalletInput::Cashu(ParsedCashuInput::Token { raw_token: tok }) => {
@@ -386,13 +436,48 @@ pub fn WalletHub(
                 navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Overview));
             }
         }
+        UniversalWalletInput::BitcoinOnchain {
+            raw,
+            address,
+            amount_sats,
+            ..
+        } => {
+            let target = address.unwrap_or(raw);
+            #[cfg(feature = "btc")]
+            if crate::stores::btc::is_wallet_ready() || crate::stores::btc::has_accepted_terms() {
+                btc_onchain_prefill.set(Some(BtcOnChainPrefillAction::Send {
+                    target,
+                    amount_sats,
+                }));
+                navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::OnChain));
+                return;
+            }
+            #[cfg(feature = "spark")]
+            {
+                let _ = amount_sats;
+                spark_prefill.set(Some(SparkPrefillAction::SendTo(Some(target))));
+                navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Spark));
+            }
+            #[cfg(all(not(feature = "spark"), feature = "btc"))]
+            {
+                btc_onchain_prefill.set(Some(BtcOnChainPrefillAction::Send {
+                    target,
+                    amount_sats,
+                }));
+                navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::OnChain));
+            }
+            #[cfg(all(not(feature = "spark"), not(feature = "btc")))]
+            {
+                let _ = (target, amount_sats);
+                navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Overview));
+            }
+        }
         UniversalWalletInput::Lightning(ParsedLightningInput::LightningAddress { address: val })
         | UniversalWalletInput::Lightning(ParsedLightningInput::Lnurl { lnurl: val })
         | UniversalWalletInput::Spark(ParsedSparkInput::SparkBech32m { raw: val, .. })
         | UniversalWalletInput::Spark(ParsedSparkInput::LightningAddress { address: val })
         | UniversalWalletInput::Spark(ParsedSparkInput::Lnurl { lnurl: val })
-        | UniversalWalletInput::Spark(ParsedSparkInput::BitcoinOnchain { raw: val })
-        | UniversalWalletInput::BitcoinOnchain { raw: val, .. } => {
+        | UniversalWalletInput::Spark(ParsedSparkInput::BitcoinOnchain { raw: val }) => {
             #[cfg(feature = "spark")]
             {
                 spark_prefill.set(Some(SparkPrefillAction::SendTo(Some(val))));
@@ -451,13 +536,30 @@ pub fn WalletHub(
                     let _ = offer;
                 }
             }
-            let target = bip.raw;
+            let target = bip.onchain_address.unwrap_or(bip.raw);
+            #[cfg(feature = "btc")]
+            if crate::stores::btc::is_wallet_ready() || crate::stores::btc::has_accepted_terms() {
+                btc_onchain_prefill.set(Some(BtcOnChainPrefillAction::Send {
+                    target,
+                    amount_sats: bip.amount_sats,
+                }));
+                navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::OnChain));
+                return;
+            }
             #[cfg(feature = "spark")]
             {
                 spark_prefill.set(Some(SparkPrefillAction::SendTo(Some(target))));
                 navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Spark));
             }
-            #[cfg(not(feature = "spark"))]
+            #[cfg(all(not(feature = "spark"), feature = "btc"))]
+            {
+                btc_onchain_prefill.set(Some(BtcOnChainPrefillAction::Send {
+                    target,
+                    amount_sats: bip.amount_sats,
+                }));
+                navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::OnChain));
+            }
+            #[cfg(all(not(feature = "spark"), not(feature = "btc")))]
             {
                 let _ = target;
                 navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Overview));
@@ -553,19 +655,101 @@ pub fn WalletHub(
             }));
             navigate_hub(WalletAssetTab::Scruple, None);
         }
+        UniversalWalletInput::NostrRecipient { pubkey_hex, .. } => {
+            clear_uri_query_param();
+            let stamp = recipient_lookup_guard.bump();
+            let session_gen = auth_store::session_generation();
+            let toast_api = toast;
+            spawn(async move {
+                match crate::stores::profiles::fetch_profile(pubkey_hex.clone()).await {
+                    Ok(profile) => {
+                        if recipient_lookup_guard.is_stale(stamp)
+                            || !auth_store::session_current(session_gen)
+                        {
+                            return;
+                        }
+                        if let Some(offer) = profile
+                            .clink_offer
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            offer_sheet_bech32.set(offer.to_string());
+                            offer_sheet_recipient.set(Some(pubkey_hex));
+                            offer_sheet_open.set(true);
+                            return;
+                        }
+                        if let Some(ln_target) = profile
+                            .lud16
+                            .as_deref()
+                            .or(profile.lud06.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            #[cfg(feature = "spark")]
+                            {
+                                spark_prefill.set(Some(SparkPrefillAction::SendTo(Some(
+                                    ln_target.to_string(),
+                                ))));
+                                navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Spark));
+                                return;
+                            }
+                            #[cfg(not(feature = "spark"))]
+                            {
+                                let _ = ln_target;
+                            }
+                        }
+                        #[cfg(feature = "bch")]
+                        if let Some(bch_addr) = profile
+                            .bch_address
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            bch_prefill.set(Some(BchPrefillAction::Send {
+                                address: Some(bch_addr.to_string()),
+                                amount_sats: None,
+                                memo: None,
+                            }));
+                            navigate_hub(WalletAssetTab::Bch, None);
+                            return;
+                        }
+                        toast_api.info(
+                            "No payment address found".to_string(),
+                            ToastOptions::new().description(
+                                "This Nostr contact has no CLINK, Lightning, or BCH address on their profile.",
+                            ),
+                        );
+                    }
+                    Err(e) => {
+                        if recipient_lookup_guard.is_stale(stamp)
+                            || !auth_store::session_current(session_gen)
+                        {
+                            return;
+                        }
+                        toast_api.error(
+                            "Could not load Nostr contact".to_string(),
+                            ToastOptions::new().description(e),
+                        );
+                    }
+                }
+            });
+        }
+        #[allow(unreachable_patterns)]
         _ => {}
     });
 
-    // Route incoming `?uri=` deep links once per distinct URI string (recovering
-    // cold-boot raw query params or `b64u:` encoded multi-param URIs intact).
-    let incoming_uri = nostrblue_core::stores::ui::resolve_router_query_param(
-        &["/wallet", "/scruplewallet"],
-        "uri",
-        uri,
-    )
-    .filter(|s| !s.trim().is_empty());
-    use_effect(use_reactive((&incoming_uri,), move |(maybe_uri,)| {
-        let Some(raw) = maybe_uri else {
+    // Route incoming `?uri=` deep links strictly inside `use_effect` (never in
+    // the render body!) so `INITIAL_RAW_QUERY_PARAMS` is consumed at most once
+    // per navigation and re-renders never clobber multi-param deep links with
+    // a truncated router `uri` prop.
+    use_effect(use_reactive((&uri,), move |(uri_prop,)| {
+        let Some(raw) = nostrblue_core::stores::ui::resolve_router_query_param(
+            &["/wallet", "/scruplewallet"],
+            "uri",
+            uri_prop,
+        )
+        .filter(|s| !s.trim().is_empty()) else {
             return;
         };
         if last_handled_uri.peek().as_deref() == Some(raw.as_str()) {
@@ -575,9 +759,20 @@ pub fn WalletHub(
         if let Ok(classified) = nostrblue_protocol::wallet_uri::classify_universal_input(&raw) {
             handle_universal_input.call(classified);
         } else {
+            #[cfg(feature = "btc")]
+            if let Ok(parsed_btc) = crate::stores::btc::parse_btc_onchain_send_input(&raw) {
+                btc_onchain_prefill.set(Some(BtcOnChainPrefillAction::Send {
+                    target: parsed_btc.address,
+                    amount_sats: parsed_btc.amount_sats,
+                }));
+                navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::OnChain));
+                clear_uri_query_param();
+                return;
+            }
             #[cfg(feature = "scruple")]
             if *active_asset.peek() == WalletAssetTab::Scruple {
                 scruple_deep_uri.set(Some(raw));
+                clear_uri_query_param();
             }
         }
     }));
@@ -653,6 +848,10 @@ pub fn WalletHub(
                                 refreshing.set(true);
                                 spawn(async move {
                                     crate::services::payments::btc_price::ensure_prices_fresh().await;
+                                    #[cfg(feature = "btc")]
+                                    if crate::stores::btc::has_accepted_terms() {
+                                        let _ = crate::stores::btc::sync_wallet().await;
+                                    }
                                     #[cfg(feature = "spark")]
                                     if crate::stores::spark::is_wallet_ready() {
                                         let _ = crate::stores::spark::sync_wallet().await;
@@ -805,6 +1004,8 @@ pub fn WalletHub(
                             on_tab_change: navigate_tab,
                             on_open_qr: move |_| qr_modal_open.set(true),
                             prefills: BitcoinPrefillChannels {
+                                #[cfg(feature = "btc")]
+                                onchain: btc_onchain_prefill,
                                 #[cfg(feature = "spark")]
                                 spark: spark_prefill,
                                 #[cfg(feature = "cashu")]
@@ -874,6 +1075,7 @@ pub fn WalletHub(
                 ClinkOfferPaySheet {
                     open: offer_sheet_open,
                     offer_bech32: offer_sheet_bech32.read().clone(),
+                    recipient_pubkey: offer_sheet_recipient.read().clone(),
                     on_close: move |_| offer_sheet_open.set(false),
                 }
             }
@@ -890,6 +1092,7 @@ pub fn WalletHub(
             if let Some(pending_uri) = scanned_nwc_uri.read().clone() {
                 {
                     use std::str::FromStr;
+                    let pending_uri = Zeroizing::new(pending_uri);
                     let parsed_nwc =
                         nostr::nips::nip47::NostrWalletConnectUri::from_str(pending_uri.trim())
                             .ok();
@@ -902,7 +1105,7 @@ pub fn WalletHub(
                             on_close: move |_| {
                                 if !*nwc_connecting.peek() {
                                     nwc_modal_open.set(false);
-                                    scanned_nwc_uri.set(None);
+                                    clear_scanned_nwc_uri();
                                     nwc_connect_error.set(None);
                                 }
                             },
@@ -917,7 +1120,7 @@ pub fn WalletHub(
                                     class: "p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent cursor-pointer disabled:opacity-50",
                                     onclick: move |_| {
                                         nwc_modal_open.set(false);
-                                        scanned_nwc_uri.set(None);
+                                        clear_scanned_nwc_uri();
                                         nwc_connect_error.set(None);
                                     },
                                     XIcon { class: "w-4 h-4".to_string() }
@@ -980,7 +1183,7 @@ pub fn WalletHub(
                                         class: "px-4 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium text-foreground cursor-pointer disabled:opacity-50",
                                         onclick: move |_| {
                                             nwc_modal_open.set(false);
-                                            scanned_nwc_uri.set(None);
+                                            clear_scanned_nwc_uri();
                                             nwc_connect_error.set(None);
                                         },
                                         "Cancel"
@@ -990,7 +1193,7 @@ pub fn WalletHub(
                                         disabled: *nwc_connecting.read() || parsed_nwc.is_none(),
                                         class: "px-4 py-2 rounded-xl bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 cursor-pointer disabled:opacity-50",
                                         onclick: move |_| {
-                                            let uri = uri_to_connect.clone();
+                                            let uri = Zeroizing::new((*uri_to_connect).clone());
                                             let remember = *nwc_connect_remember.peek();
                                             nwc_connecting.set(true);
                                             nwc_connect_error.set(None);
@@ -998,7 +1201,7 @@ pub fn WalletHub(
                                                 match nwc_store::connect_nwc(&uri, remember).await {
                                                     Ok(()) => {
                                                         nwc_modal_open.set(false);
-                                                        scanned_nwc_uri.set(None);
+                                                        clear_scanned_nwc_uri();
                                                         navigate_hub(
                                                             WalletAssetTab::Bitcoin,
                                                             Some(BitcoinSubWallet::Nwc),

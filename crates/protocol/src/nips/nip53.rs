@@ -640,7 +640,7 @@ pub struct ParsedLiveStream {
     pub title: Option<String>,
     pub summary: Option<String>,
     pub image: Option<String>,
-    /// All playable HTTP/HTTPS streaming URLs ordered by preference (HTTPS HLS `.m3u8` first).
+    /// All playable streaming URLs ordered by preference (HTTPS HLS `.m3u8` first, then other HTTPS, HTTP HLS, `moq://`, and other HTTP).
     pub streaming_urls: Vec<String>,
     /// Primary playable streaming URL (`streaming_urls.first()`).
     pub streaming_url: Option<String>,
@@ -811,15 +811,37 @@ fn is_safe_http_media_url(raw: &str) -> bool {
     crate::validation::validate_public_media_download_url(trimmed, false).is_ok()
 }
 
+fn is_safe_moq_streaming_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed
+        .get(..6)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("moq://"))
+        .and_then(|_| trimmed.get(6..))
+    else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    let as_https = format!("https://{rest}");
+    crate::validation::validate_public_outbound_url(&as_https, false).is_ok()
+}
+
+fn is_safe_streaming_url(raw: &str) -> bool {
+    is_safe_http_media_url(raw) || is_safe_moq_streaming_url(raw)
+}
+
 fn streaming_url_priority(url: &str) -> u8 {
     let lower = url.to_ascii_lowercase();
     let is_https = lower.starts_with("https://");
     let is_hls = lower.contains(".m3u8");
-    match (is_https, is_hls) {
-        (true, true) => 0,
-        (true, false) => 1,
-        (false, true) => 2,
-        (false, false) => 3,
+    let is_moq = lower.starts_with("moq://");
+    match (is_https, is_hls, is_moq) {
+        (true, true, _) => 0,
+        (true, false, _) => 1,
+        (false, true, _) => 2,
+        (_, _, true) => 3,
+        _ => 4,
     }
 }
 
@@ -842,6 +864,7 @@ pub fn parse_live_stream(event: &Event) -> Option<ParsedLiveStream> {
     let mut title: Option<String> = None;
     let mut summary: Option<String> = None;
     let mut image: Option<String> = None;
+    let mut thumb: Option<String> = None;
     let mut streaming_urls: Vec<String> = Vec::new();
     let mut recording_urls: Vec<String> = Vec::new();
     let mut raw_status = LiveStatus::Planned;
@@ -870,7 +893,8 @@ pub fn parse_live_stream(event: &Event) -> Option<ParsedLiveStream> {
             "title" if !val1.is_empty() => title = Some(val1.to_string()),
             "summary" if !val1.is_empty() => summary = Some(val1.to_string()),
             "image" if is_safe_http_media_url(val1) => image = Some(val1.to_string()),
-            "streaming" if is_safe_http_media_url(val1) => {
+            "thumb" if is_safe_http_media_url(val1) => thumb = Some(val1.to_string()),
+            "streaming" if is_safe_streaming_url(val1) => {
                 if !streaming_urls.iter().any(|u| u == val1) {
                     streaming_urls.push(val1.to_string());
                 }
@@ -983,6 +1007,7 @@ pub fn parse_live_stream(event: &Event) -> Option<ParsedLiveStream> {
         }
     }
 
+    let image = image.or(thumb);
     streaming_urls.sort_compact_by_key(|u| streaming_url_priority(u));
     let streaming_url = streaming_urls.first().cloned();
     let recording_url = recording_urls.first().cloned();
@@ -2401,6 +2426,13 @@ mod tests {
             Some("https://stream.example.com/live/index.m3u8")
         );
         assert_eq!(
+            parsed.streaming_urls,
+            vec![
+                "https://stream.example.com/live/index.m3u8".to_string(),
+                "moq://relay.example.com/stream".to_string(),
+            ]
+        );
+        assert_eq!(
             parsed.recording_url.as_deref(),
             Some("https://vod.example.com/replay.mp4")
         );
@@ -2578,5 +2610,83 @@ mod tests {
             .finalize(&keys)
             .unwrap();
         assert!(parse_meeting_space(&ev_missing).is_err());
+    }
+
+    #[test]
+    fn test_parse_live_stream_thumb_fallback_and_moq_streaming() {
+        let keys = Keys::generate();
+
+        // 1. Falls back to `thumb` when `image` is absent, and accepts `moq://` as sole streaming tag.
+        let thumb_and_moq = EventBuilder::new(Kind::LiveEvent, "")
+            .tags(vec![
+                Tag::identifier("moq-only"),
+                Tag::custom("status", ["live"]),
+                Tag::custom("thumb", ["https://cdn.example.com/fallback-thumb.jpg"]),
+                Tag::custom("streaming", ["moq://moq.example.com:4443/live/room1"]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let parsed = parse_live_stream(&thumb_and_moq).expect("moq stream parses");
+        assert_eq!(
+            parsed.image.as_deref(),
+            Some("https://cdn.example.com/fallback-thumb.jpg")
+        );
+        assert_eq!(
+            parsed.streaming_url.as_deref(),
+            Some("moq://moq.example.com:4443/live/room1")
+        );
+        assert_eq!(
+            parsed.streaming_urls,
+            vec!["moq://moq.example.com:4443/live/room1".to_string()]
+        );
+
+        // 2. Explicit `image` takes precedence over `thumb` regardless of tag ordering.
+        let image_after_thumb = EventBuilder::new(Kind::LiveEvent, "")
+            .tags(vec![
+                Tag::identifier("both-images"),
+                Tag::custom("status", ["live"]),
+                Tag::custom("thumb", ["https://cdn.example.com/thumb.jpg"]),
+                Tag::custom("image", ["https://cdn.example.com/cover.jpg"]),
+                Tag::custom("streaming", ["moq://relay.example.com/live"]),
+                Tag::custom("streaming", ["https://cdn.example.com/live.m3u8"]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let parsed_both = parse_live_stream(&image_after_thumb).expect("both parses");
+        assert_eq!(
+            parsed_both.image.as_deref(),
+            Some("https://cdn.example.com/cover.jpg")
+        );
+        assert_eq!(
+            parsed_both.streaming_url.as_deref(),
+            Some("https://cdn.example.com/live.m3u8")
+        );
+        assert_eq!(
+            parsed_both.streaming_urls,
+            vec![
+                "https://cdn.example.com/live.m3u8".to_string(),
+                "moq://relay.example.com/live".to_string(),
+            ]
+        );
+
+        // 3. Rejects SSRF / loopback / credentialed `moq://` and unsafe `thumb` URLs.
+        let unsafe_ev = EventBuilder::new(Kind::LiveEvent, "")
+            .tags(vec![
+                Tag::identifier("unsafe-urls"),
+                Tag::custom("status", ["live"]),
+                Tag::custom("thumb", ["http://127.0.0.1/internal.jpg"]),
+                Tag::custom("streaming", ["moq://127.0.0.1:4443/live"]),
+                Tag::custom("streaming", ["moq://172.16.0.1/live"]),
+                Tag::custom("streaming", ["moq://[::1]/live"]),
+                Tag::custom("streaming", ["moq://localhost/live"]),
+                Tag::custom("streaming", ["moq://user:pass@relay.example.com/live"]),
+                Tag::custom("streaming", ["moq://"]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let parsed_unsafe = parse_live_stream(&unsafe_ev).expect("unsafe event parses");
+        assert!(parsed_unsafe.image.is_none());
+        assert!(parsed_unsafe.streaming_url.is_none());
+        assert!(parsed_unsafe.streaming_urls.is_empty());
     }
 }

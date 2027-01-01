@@ -29,7 +29,17 @@ import kotlinx.coroutines.launch
 object AutoMediaBridge {
     private const val TAG = "nostr.blue.AutoMedia"
     private const val REWIND_AFTER_PAUSE_MS = 3_000L
+    private const val MAX_PAGE_SIZE = 100
     const val CLEAR_ALL_CACHE_KEY = "__clear_all__"
+
+    internal fun <T> paginate(items: List<T>, page: Int, pageSize: Int): List<T> {
+        val safePage = page.coerceAtLeast(0)
+        val safePageSize = pageSize.coerceIn(1, MAX_PAGE_SIZE)
+        val offset = (safePage.toLong() * safePageSize.toLong())
+            .coerceAtMost(items.size.toLong())
+            .toInt()
+        return items.drop(offset).take(safePageSize)
+    }
 
     val extraTrustedMediaPackages: Set<String> = setOf(
         "com.google.android.googlequicksearchbox",
@@ -276,7 +286,6 @@ object AutoMediaBridge {
                 pageSize: Int,
                 params: MediaLibraryService.LibraryParams?,
             ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
-                val safePageSize = minOf(pageSize.coerceAtLeast(1), 100)
                 val ctx = getAppContext()
                 val children: List<MediaItem> = if (ctx != null) {
                     when (parentId) {
@@ -306,7 +315,7 @@ object AutoMediaBridge {
                 } else {
                     emptyList()
                 }
-                val paged = children.drop(page * safePageSize).take(safePageSize)
+                val paged = paginate(children, page, pageSize)
                 return Futures.immediateFuture(LibraryResult.ofItemList(paged, params))
             }
 
@@ -442,9 +451,7 @@ object AutoMediaBridge {
                 val context = getAppContext() ?: return Futures.immediateFuture(
                     LibraryResult.ofItemList(ImmutableList.of(), params)
                 )
-                val safePageSize = pageSize.coerceAtLeast(1)
-                val results = BrowseCache.getSearchResults(context, query)
-                    .drop(page * safePageSize).take(safePageSize)
+                val results = paginate(BrowseCache.getSearchResults(context, query), page, pageSize)
                 return Futures.immediateFuture(LibraryResult.ofItemList(results, params))
             }
         }

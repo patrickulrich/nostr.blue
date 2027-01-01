@@ -18,10 +18,14 @@ use super::{
 };
 use crate::components::copy_button::CopyButton;
 use crate::components::icons::{
-    AlertTriangleIcon, CheckCircleIcon, ClockIcon, DownloadIcon, LockIcon, QrCodeIcon, SendIcon,
+    AlertTriangleIcon, CheckCircleIcon, ClockIcon, DownloadIcon, LockIcon, QrCodeIcon, RefreshIcon,
+    SendIcon,
 };
 use crate::components::QrCodeSvg;
-use crate::stores::scruple::{self, ScrupleDisplayUnit, ScrupleWalletStoreStoreExt, SCRUPLE_WALLET};
+use crate::stores::scruple::signals::OutgoingTokenSummary;
+use crate::stores::scruple::{
+    self, ScrupleDisplayUnit, ScrupleWalletStoreStoreExt, SCRUPLE_WALLET,
+};
 use crate::utils::format::format_relative_time_or;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +47,99 @@ struct ReadyOutgoingView {
     amount_grains: u64,
     fee_grains: u64,
     outgoing_id: Option<String>,
+}
+
+/// Strictly attested BFT epoch clock status for a timelocked HTLC/P2PK output (`P1-29`, `P2-30`).
+///
+/// NEVER falls back to local wall-clock time: `Unknown` forces an explicit attested mint sync
+/// before disabling Claim or Refund controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HtlcClockStatus {
+    NoExpiry,
+    Unknown,
+    Expired,
+    Active { remaining_mins: u64 },
+}
+
+/// Receiver-side HTLC Claim gate derived strictly from attested BFT mint time (`P2-30`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HtlcClaimClockState {
+    Open,
+    NeedsClockSync,
+    Expired,
+}
+
+/// Sender-side HTLC/P2PK Refund gate derived strictly from attested BFT mint time (`P2-30`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HtlcRefundClockState {
+    NoExpiry,
+    NeedsClockSync,
+    Locked { remaining_mins: u64 },
+    Open,
+}
+
+/// Classification of an outgoing token snapshot for Waiting / In-Flight actions (`P0-12`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OutgoingTokenActionKind {
+    Bearer,
+    Htlc,
+    P2pkRefundable,
+    P2pkIrrevocable,
+}
+
+pub(super) fn evaluate_htlc_attested_clock(
+    synced_epoch_ts: Option<u64>,
+    locktime: u64,
+) -> HtlcClockStatus {
+    if locktime == 0 {
+        return HtlcClockStatus::NoExpiry;
+    }
+    match synced_epoch_ts.filter(|&ts| ts > 0) {
+        None => HtlcClockStatus::Unknown,
+        Some(attested_ts) if attested_ts >= locktime => HtlcClockStatus::Expired,
+        Some(attested_ts) => HtlcClockStatus::Active {
+            remaining_mins: locktime.saturating_sub(attested_ts).div_ceil(60),
+        },
+    }
+}
+
+pub(super) fn evaluate_htlc_claim_clock(
+    synced_epoch_ts: Option<u64>,
+    locktime: u64,
+) -> HtlcClaimClockState {
+    match evaluate_htlc_attested_clock(synced_epoch_ts, locktime) {
+        HtlcClockStatus::NoExpiry | HtlcClockStatus::Active { .. } => HtlcClaimClockState::Open,
+        HtlcClockStatus::Unknown => HtlcClaimClockState::NeedsClockSync,
+        HtlcClockStatus::Expired => HtlcClaimClockState::Expired,
+    }
+}
+
+pub(super) fn evaluate_htlc_refund_clock(
+    synced_epoch_ts: Option<u64>,
+    locktime: u64,
+) -> HtlcRefundClockState {
+    match evaluate_htlc_attested_clock(synced_epoch_ts, locktime) {
+        HtlcClockStatus::NoExpiry => HtlcRefundClockState::NoExpiry,
+        HtlcClockStatus::Unknown => HtlcRefundClockState::NeedsClockSync,
+        HtlcClockStatus::Active { remaining_mins } => {
+            HtlcRefundClockState::Locked { remaining_mins }
+        }
+        HtlcClockStatus::Expired => HtlcRefundClockState::Open,
+    }
+}
+
+pub(super) fn classify_outgoing_token(tok: &OutgoingTokenSummary) -> OutgoingTokenActionKind {
+    if !tok.has_lock_descriptor {
+        return OutgoingTokenActionKind::Bearer;
+    }
+    if tok.htlc_hash_alg.is_some() || tok.htlc_digest_hex.is_some() {
+        return OutgoingTokenActionKind::Htlc;
+    }
+    if tok.locktime.unwrap_or(0) > 0 {
+        OutgoingTokenActionKind::P2pkRefundable
+    } else {
+        OutgoingTokenActionKind::P2pkIrrevocable
+    }
 }
 
 #[component]
@@ -94,6 +191,7 @@ pub fn ScrupleSpendingTab(
     let mut inspect_amount = use_signal(|| 0u64);
     let mut waiting_busy_id = use_signal(|| Option::<String>::None);
     let mut waiting_msg = use_signal(|| Option::<Result<String, String>>::None);
+    let mut clock_syncing = use_signal(|| false);
 
     use_drop(move || {
         if let Ok(mut g) = rx_htlc_preimage.try_write() {
@@ -797,32 +895,91 @@ pub fn ScrupleSpendingTab(
                                             }
                                             if let Some((ref digest_hex, ref rx_pk, lt, ref ref_pk)) = htlc_info {
                                                 {
-                                                    let now_s = synced_epoch_ts.unwrap_or_else(
-                                                        crate::platform::timestamp::now_secs,
-                                                    );
-                                                    let expired = lt > 0 && now_s >= lt;
+                                                    let clock_status = evaluate_htlc_attested_clock(synced_epoch_ts, lt);
+                                                    let claim_clock = evaluate_htlc_claim_clock(synced_epoch_ts, lt);
+                                                    let refund_clock = evaluate_htlc_refund_clock(synced_epoch_ts, lt);
+                                                    let clock_status_label = match clock_status {
+                                                        HtlcClockStatus::NoExpiry => "No expiry".to_string(),
+                                                        HtlcClockStatus::Unknown => {
+                                                            "Mint clock unknown — sync to check".to_string()
+                                                        }
+                                                        HtlcClockStatus::Expired => {
+                                                            "Expired (refund path open)".to_string()
+                                                        }
+                                                        HtlcClockStatus::Active { remaining_mins } => {
+                                                            format!(
+                                                                "Expires in ~{remaining_mins}m (attested mint clock)"
+                                                            )
+                                                        }
+                                                    };
+                                                    let rx_refund_btn_label = if *rx_busy.read() {
+                                                        "Refunding Expired HTLC…".to_string()
+                                                    } else if !fed_joined {
+                                                        "Join Mint & Refund HTLC".to_string()
+                                                    } else {
+                                                        match refund_clock {
+                                                            HtlcRefundClockState::Open => {
+                                                                "Refund Expired HTLC".to_string()
+                                                            }
+                                                            HtlcRefundClockState::NeedsClockSync => {
+                                                                "Mint clock unknown — sync to check".to_string()
+                                                            }
+                                                            HtlcRefundClockState::Locked { remaining_mins } => {
+                                                                format!("Locked (~{remaining_mins}m)")
+                                                            }
+                                                            HtlcRefundClockState::NoExpiry => {
+                                                                "No expiry".to_string()
+                                                            }
+                                                        }
+                                                    };
                                                     let can_claim = owned_tip_pks
                                                         .iter()
                                                         .any(|p| p.eq_ignore_ascii_case(rx_pk));
                                                     let can_refund = owned_tip_pks
                                                         .iter()
                                                         .any(|p| p.eq_ignore_ascii_case(ref_pk));
-                                                    let exp_mins = lt.saturating_sub(now_s).div_ceil(60);
+                                                    let needs_sync_cta = fed_joined
+                                                        && (clock_status == HtlcClockStatus::Unknown
+                                                            || (can_refund
+                                                                && matches!(
+                                                                    refund_clock,
+                                                                    HtlcRefundClockState::Locked { .. }
+                                                                )));
                                                     rsx! {
                                                         div { class: "rounded-lg border border-teal-500/30 bg-background/70 p-3 space-y-2 text-[11px]",
-                                                            div { class: "flex items-center justify-between gap-2 font-mono text-muted-foreground",
+                                                            div { class: "flex items-center justify-between gap-2 font-mono text-muted-foreground flex-wrap",
                                                                 span { "Hashlock: {truncate_mid(digest_hex, 12, 8)}" }
-                                                                span {
-                                                                    if lt == 0 {
-                                                                        "No expiry"
-                                                                    } else if expired {
-                                                                        "Expired (refund path open)"
-                                                                    } else {
-                                                                        "Expires in {exp_mins}m"
+                                                                span { "{clock_status_label}" }
+                                                            }
+                                                            if needs_sync_cta {
+                                                                div { class: "flex items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5",
+                                                                    span { class: "text-[11px] text-amber-800 dark:text-amber-200",
+                                                                        if clock_status == HtlcClockStatus::Unknown {
+                                                                            "Mint clock unknown — sync to check before claiming or refunding."
+                                                                        } else {
+                                                                            "Refresh the attested BFT mint clock to check if refund locktime has elapsed."
+                                                                        }
+                                                                    }
+                                                                    button {
+                                                                        r#type: "button",
+                                                                        disabled: *clock_syncing.read(),
+                                                                        class: "inline-flex items-center gap-1 px-2 py-1 rounded-md border border-border bg-background hover:bg-accent text-[11px] font-semibold text-foreground shrink-0 cursor-pointer disabled:opacity-50",
+                                                                        onclick: move |_| {
+                                                                            clock_syncing.set(true);
+                                                                            rx_error.set(None);
+                                                                            spawn(async move {
+                                                                                if let Err(e) = scruple::sync_all().await {
+                                                                                    rx_error.set(Some(e));
+                                                                                }
+                                                                                clock_syncing.set(false);
+                                                                            });
+                                                                        },
+                                                                        RefreshIcon { class: "w-3 h-3".to_string() }
+                                                                        if *clock_syncing.read() { "Syncing…" } else { "Sync Mint Clock" }
                                                                     }
                                                                 }
                                                             }
-                                                            if can_claim && !expired {
+                                                            if can_claim && claim_clock != HtlcClaimClockState::Expired {
                                                                 div { class: "space-y-1.5",
                                                                     label { class: "text-foreground font-medium block",
                                                                         "HTLC Preimage (64-hex, leave blank if generated locally)"
@@ -838,7 +995,9 @@ pub fn ScrupleSpendingTab(
                                                                     }
                                                                     button {
                                                                         r#type: "button",
-                                                                        disabled: *rx_busy.read() || (!fed_joined && !*rx_trust_unknown.read()),
+                                                                        disabled: *rx_busy.read()
+                                                                            || (!fed_joined && !*rx_trust_unknown.read())
+                                                                            || (fed_joined && claim_clock == HtlcClaimClockState::NeedsClockSync),
                                                                         class: "w-full py-2 rounded-lg bg-teal-600 hover:bg-teal-700 text-white font-semibold disabled:opacity-50 cursor-pointer",
                                                                         onclick: {
                                                                             let gw = gw_url.clone();
@@ -875,14 +1034,24 @@ pub fn ScrupleSpendingTab(
                                                                                 });
                                                                             }
                                                                         },
-                                                                        if *rx_busy.read() { "Verifying C8 Gates & Claiming HTLC…" } else { "Claim HTLC to Spending" }
+                                                                        if *rx_busy.read() {
+                                                                            "Verifying C8 Gates & Claiming HTLC…"
+                                                                        } else if fed_joined && claim_clock == HtlcClaimClockState::NeedsClockSync {
+                                                                            "Sync Mint Clock to Claim"
+                                                                        } else if !fed_joined {
+                                                                            "Join Mint & Claim HTLC"
+                                                                        } else {
+                                                                            "Claim HTLC to Spending"
+                                                                        }
                                                                     }
                                                                 }
                                                             }
-                                                            if can_refund && expired {
+                                                            if can_refund && refund_clock != HtlcRefundClockState::NoExpiry {
                                                                 button {
                                                                     r#type: "button",
-                                                                    disabled: *rx_busy.read() || (!fed_joined && !*rx_trust_unknown.read()),
+                                                                    disabled: *rx_busy.read()
+                                                                        || (!fed_joined && !*rx_trust_unknown.read())
+                                                                        || (fed_joined && refund_clock != HtlcRefundClockState::Open),
                                                                     class: "w-full py-2 rounded-lg border border-amber-500/45 bg-amber-500/10 hover:bg-amber-500/20 text-amber-800 dark:text-amber-200 font-semibold disabled:opacity-50 cursor-pointer",
                                                                     onclick: {
                                                                         let gw = gw_url.clone();
@@ -914,7 +1083,7 @@ pub fn ScrupleSpendingTab(
                                                                             });
                                                                         }
                                                                     },
-                                                                    if *rx_busy.read() { "Refunding Expired HTLC…" } else { "Refund Expired HTLC" }
+                                                                    "{rx_refund_btn_label}"
                                                                 }
                                                             }
                                                         }
@@ -1017,19 +1186,62 @@ pub fn ScrupleSpendingTab(
                                         let tid_dismiss = tok.id.clone();
                                         let amt = tok.amount_grains;
                                         let is_busy = waiting_busy_id.read().as_deref() == Some(tid.as_str());
-                                        let is_htlc_out = tok.has_lock_descriptor;
+                                        let action_kind = classify_outgoing_token(tok);
                                         let fed_epoch_ts = feds
                                             .iter()
                                             .find(|f| f.federation_id.eq_ignore_ascii_case(&tok.fed_id))
                                             .map(|f| f.synced_epoch_timestamp)
                                             .filter(|&ts| ts > 0);
-                                        let now_ref = fed_epoch_ts
-                                            .unwrap_or_else(crate::platform::timestamp::now_secs);
-                                        let htlc_locktime = tok.locktime.unwrap_or(0);
-                                        let htlc_expired =
-                                            is_htlc_out && htlc_locktime > 0 && now_ref >= htlc_locktime;
-                                        let htlc_rem_mins =
-                                            htlc_locktime.saturating_sub(now_ref).div_ceil(60);
+                                        let locktime = tok.locktime.unwrap_or(0);
+                                        let refund_clock = evaluate_htlc_refund_clock(fed_epoch_ts, locktime);
+                                        let refund_status_text = match refund_clock {
+                                            HtlcRefundClockState::Open => {
+                                                "Expired · Refund path open".to_string()
+                                            }
+                                            HtlcRefundClockState::NeedsClockSync => {
+                                                "Mint clock unknown — sync to check".to_string()
+                                            }
+                                            HtlcRefundClockState::Locked { remaining_mins } => {
+                                                format!("Locked · Refund opens in ~{remaining_mins}m")
+                                            }
+                                            HtlcRefundClockState::NoExpiry => "No expiry".to_string(),
+                                        };
+                                        let htlc_btn_label = if is_busy {
+                                            "Refunding…".to_string()
+                                        } else {
+                                            match refund_clock {
+                                                HtlcRefundClockState::Open => {
+                                                    "Refund Expired HTLC".to_string()
+                                                }
+                                                HtlcRefundClockState::NeedsClockSync => {
+                                                    "Clock Unknown".to_string()
+                                                }
+                                                HtlcRefundClockState::Locked { remaining_mins } => {
+                                                    format!("Locked ({remaining_mins}m)")
+                                                }
+                                                HtlcRefundClockState::NoExpiry => {
+                                                    "No Expiry".to_string()
+                                                }
+                                            }
+                                        };
+                                        let p2pk_btn_label = if is_busy {
+                                            "Reclaiming…".to_string()
+                                        } else {
+                                            match refund_clock {
+                                                HtlcRefundClockState::Open => {
+                                                    "Reclaim Expired P2PK".to_string()
+                                                }
+                                                HtlcRefundClockState::NeedsClockSync => {
+                                                    "Clock Unknown".to_string()
+                                                }
+                                                HtlcRefundClockState::Locked { remaining_mins } => {
+                                                    format!("Locked ({remaining_mins}m)")
+                                                }
+                                                HtlcRefundClockState::NoExpiry => {
+                                                    "No Expiry".to_string()
+                                                }
+                                            }
+                                        };
                                         let (st_label, st_cls) = match tok.status {
                                             OutgoingTokenStatus::Unclaimed => (
                                                 "Waiting",
@@ -1053,14 +1265,23 @@ pub fn ScrupleSpendingTab(
                                                         span { class: "font-mono font-semibold text-foreground tabular-nums",
                                                             "{format_scruple_unit(amt, unit)}"
                                                         }
-                                                        if is_htlc_out {
-                                                            span { class: "px-2 py-0.5 rounded-full bg-teal-500/12 text-teal-700 dark:text-teal-300 text-[10px] font-semibold",
-                                                                if let Some(alg) = tok.htlc_hash_alg {
-                                                                    "HTLC ({alg.short_label()})"
-                                                                } else {
-                                                                    "HTLC"
+                                                        match action_kind {
+                                                            OutgoingTokenActionKind::Htlc => rsx! {
+                                                                span { class: "px-2 py-0.5 rounded-full bg-teal-500/12 text-teal-700 dark:text-teal-300 text-[10px] font-semibold",
+                                                                    if let Some(alg) = tok.htlc_hash_alg {
+                                                                        "HTLC ({alg.short_label()})"
+                                                                    } else {
+                                                                        "HTLC"
+                                                                    }
                                                                 }
-                                                            }
+                                                            },
+                                                            OutgoingTokenActionKind::P2pkRefundable
+                                                            | OutgoingTokenActionKind::P2pkIrrevocable => rsx! {
+                                                                span { class: "px-2 py-0.5 rounded-full bg-sky-500/12 text-sky-700 dark:text-sky-300 text-[10px] font-semibold",
+                                                                    "P2PK"
+                                                                }
+                                                            },
+                                                            OutgoingTokenActionKind::Bearer => rsx! {},
                                                         }
                                                         span { class: "px-2 py-0.5 rounded-full text-[10px] font-medium {st_cls}",
                                                             "{st_label}"
@@ -1069,16 +1290,25 @@ pub fn ScrupleSpendingTab(
                                                             "{format_relative_time_or(tok.created_at, \"just now\")}"
                                                         }
                                                     }
-                                                    if is_htlc_out && htlc_locktime > 0 && tok.status == OutgoingTokenStatus::Unclaimed {
+                                                    if tok.status == OutgoingTokenStatus::Unclaimed
+                                                        && matches!(
+                                                            action_kind,
+                                                            OutgoingTokenActionKind::Htlc
+                                                                | OutgoingTokenActionKind::P2pkRefundable
+                                                        )
+                                                        && locktime > 0
+                                                    {
                                                         p { class: "text-[11px] font-mono text-muted-foreground",
-                                                            if htlc_expired {
-                                                                "Expired · Refund path open"
-                                                            } else {
-                                                                "Locked · Refund opens in ~{htlc_rem_mins}m"
-                                                            }
+                                                            "{refund_status_text}"
                                                             if let Some(ref dig) = tok.htlc_digest_hex {
                                                                 " · hash {truncate_mid(dig, 10, 6)}"
                                                             }
+                                                        }
+                                                    } else if tok.status == OutgoingTokenStatus::Unclaimed
+                                                        && action_kind == OutgoingTokenActionKind::P2pkIrrevocable
+                                                    {
+                                                        p { class: "text-[11px] text-muted-foreground",
+                                                            "Locked to recipient SQIsign key (irrevocable)"
                                                         }
                                                     }
                                                     if !tok.memo.trim().is_empty() {
@@ -1086,7 +1316,7 @@ pub fn ScrupleSpendingTab(
                                                     }
                                                 }
                                                 if tok.status == OutgoingTokenStatus::Unclaimed {
-                                                    div { class: "flex items-center gap-1.5",
+                                                    div { class: "flex items-center gap-1.5 flex-wrap",
                                                         button {
                                                             r#type: "button",
                                                             class: "px-2.5 py-1 rounded-lg border border-border bg-background hover:bg-accent text-[11px] font-medium cursor-pointer",
@@ -1105,66 +1335,147 @@ pub fn ScrupleSpendingTab(
                                                             },
                                                             "QR / Copy"
                                                         }
-                                                        if is_htlc_out {
-                                                            button {
-                                                                r#type: "button",
-                                                                disabled: is_busy || !htlc_expired,
-                                                                title: if htlc_expired {
-                                                                    "Refund expired HTLC back to Spending"
-                                                                } else {
-                                                                    "Refund becomes available after locktime expires"
-                                                                },
-                                                                class: "px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold disabled:opacity-50 cursor-pointer",
-                                                                onclick: move |_| {
-                                                                    let id = tid_refund.clone();
-                                                                    waiting_busy_id.set(Some(id.clone()));
-                                                                    waiting_msg.set(None);
-                                                                    spawn(async move {
-                                                                        match scruple::get_outgoing_token_secret(&id).await {
-                                                                            Ok(raw_tok) => {
-                                                                                match scruple::refund_htlc_token(&raw_tok).await {
-                                                                                    Ok(note) => waiting_msg.set(Some(Ok(format!(
-                                                                                        "Refunded expired HTLC ({}) back to Spending!",
-                                                                                        format_scruple_unit(note.amount, unit)
-                                                                                    )))),
-                                                                                    Err(e) => waiting_msg.set(Some(Err(e))),
+                                                        match action_kind {
+                                                            OutgoingTokenActionKind::Htlc => rsx! {
+                                                                if matches!(
+                                                                    refund_clock,
+                                                                    HtlcRefundClockState::NeedsClockSync
+                                                                        | HtlcRefundClockState::Locked { .. }
+                                                                ) {
+                                                                    button {
+                                                                        r#type: "button",
+                                                                        disabled: *clock_syncing.read(),
+                                                                        class: "inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-border bg-background hover:bg-accent text-[11px] font-medium text-foreground cursor-pointer disabled:opacity-50",
+                                                                        onclick: move |_| {
+                                                                            clock_syncing.set(true);
+                                                                            waiting_msg.set(None);
+                                                                            spawn(async move {
+                                                                                if let Err(e) = scruple::sync_all().await {
+                                                                                    waiting_msg.set(Some(Err(e)));
                                                                                 }
-                                                                            }
-                                                                            Err(e) => waiting_msg.set(Some(Err(e))),
-                                                                        }
-                                                                        waiting_busy_id.set(None);
-                                                                    });
-                                                                },
-                                                                if is_busy {
-                                                                    "Refunding…"
-                                                                } else if htlc_expired {
-                                                                    "Refund Expired HTLC"
-                                                                } else {
-                                                                    "Locked ({htlc_rem_mins}m)"
+                                                                                clock_syncing.set(false);
+                                                                            });
+                                                                        },
+                                                                        RefreshIcon { class: "w-3 h-3".to_string() }
+                                                                        if *clock_syncing.read() { "Syncing…" } else { "Sync Mint Clock" }
+                                                                    }
                                                                 }
-                                                            }
-                                                        } else {
-                                                            button {
-                                                                r#type: "button",
-                                                                disabled: is_busy,
-                                                                class: "px-2.5 py-1 rounded-lg bg-primary text-primary-foreground text-[11px] font-semibold hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
-                                                                onclick: move |_| {
-                                                                    let id = tid.clone();
-                                                                    waiting_busy_id.set(Some(id.clone()));
-                                                                    waiting_msg.set(None);
-                                                                    spawn(async move {
-                                                                        match scruple::reclaim_outgoing_token(&id).await {
-                                                                            Ok(note) => waiting_msg.set(Some(Ok(format!(
-                                                                                "Reclaimed {} back to Spending!",
-                                                                                format_scruple_unit(note.amount, unit)
-                                                                            )))),
-                                                                            Err(e) => waiting_msg.set(Some(Err(e))),
+                                                                button {
+                                                                    r#type: "button",
+                                                                    disabled: is_busy || refund_clock != HtlcRefundClockState::Open,
+                                                                    title: match refund_clock {
+                                                                        HtlcRefundClockState::Open => "Refund expired HTLC back to Spending",
+                                                                        HtlcRefundClockState::NeedsClockSync => {
+                                                                            "Sync attested mint clock before checking refund eligibility"
                                                                         }
-                                                                        waiting_busy_id.set(None);
-                                                                    });
-                                                                },
-                                                                if is_busy { "Reclaiming…" } else { "Cancel & Reclaim" }
-                                                            }
+                                                                        HtlcRefundClockState::Locked { .. } => {
+                                                                            "Refund becomes available after attested mint clock passes locktime"
+                                                                        }
+                                                                        HtlcRefundClockState::NoExpiry => "No expiry configured",
+                                                                    },
+                                                                    class: "px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold disabled:opacity-50 cursor-pointer",
+                                                                    onclick: move |_| {
+                                                                        let id = tid_refund.clone();
+                                                                        waiting_busy_id.set(Some(id.clone()));
+                                                                        waiting_msg.set(None);
+                                                                        spawn(async move {
+                                                                            match scruple::get_outgoing_token_secret(&id).await {
+                                                                                Ok(raw_tok) => {
+                                                                                    match scruple::refund_htlc_token(&raw_tok).await {
+                                                                                        Ok(note) => waiting_msg.set(Some(Ok(format!(
+                                                                                            "Refunded expired HTLC ({}) back to Spending!",
+                                                                                            format_scruple_unit(note.amount, unit)
+                                                                                        )))),
+                                                                                        Err(e) => waiting_msg.set(Some(Err(e))),
+                                                                                    }
+                                                                                }
+                                                                                Err(e) => waiting_msg.set(Some(Err(e))),
+                                                                            }
+                                                                            waiting_busy_id.set(None);
+                                                                        });
+                                                                    },
+                                                                    "{htlc_btn_label}"
+                                                                }
+                                                            },
+                                                            OutgoingTokenActionKind::P2pkRefundable => rsx! {
+                                                                if matches!(
+                                                                    refund_clock,
+                                                                    HtlcRefundClockState::NeedsClockSync
+                                                                        | HtlcRefundClockState::Locked { .. }
+                                                                ) {
+                                                                    button {
+                                                                        r#type: "button",
+                                                                        disabled: *clock_syncing.read(),
+                                                                        class: "inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-border bg-background hover:bg-accent text-[11px] font-medium text-foreground cursor-pointer disabled:opacity-50",
+                                                                        onclick: move |_| {
+                                                                            clock_syncing.set(true);
+                                                                            waiting_msg.set(None);
+                                                                            spawn(async move {
+                                                                                if let Err(e) = scruple::sync_all().await {
+                                                                                    waiting_msg.set(Some(Err(e)));
+                                                                                }
+                                                                                clock_syncing.set(false);
+                                                                            });
+                                                                        },
+                                                                        RefreshIcon { class: "w-3 h-3".to_string() }
+                                                                        if *clock_syncing.read() { "Syncing…" } else { "Sync Mint Clock" }
+                                                                    }
+                                                                }
+                                                                button {
+                                                                    r#type: "button",
+                                                                    disabled: is_busy || refund_clock != HtlcRefundClockState::Open,
+                                                                    class: "px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold disabled:opacity-50 cursor-pointer",
+                                                                    onclick: move |_| {
+                                                                        let id = tid_refund.clone();
+                                                                        waiting_busy_id.set(Some(id.clone()));
+                                                                        waiting_msg.set(None);
+                                                                        spawn(async move {
+                                                                            match scruple::get_outgoing_token_secret(&id).await {
+                                                                                Ok(raw_tok) => {
+                                                                                    match scruple::reclaim_expired_p2pk_token(&raw_tok).await {
+                                                                                        Ok(note) => waiting_msg.set(Some(Ok(format!(
+                                                                                            "Reclaimed expired P2PK token ({}) back to Spending!",
+                                                                                            format_scruple_unit(note.amount, unit)
+                                                                                        )))),
+                                                                                        Err(e) => waiting_msg.set(Some(Err(e))),
+                                                                                    }
+                                                                                }
+                                                                                Err(e) => waiting_msg.set(Some(Err(e))),
+                                                                            }
+                                                                            waiting_busy_id.set(None);
+                                                                        });
+                                                                    },
+                                                                    "{p2pk_btn_label}"
+                                                                }
+                                                            },
+                                                            OutgoingTokenActionKind::P2pkIrrevocable => rsx! {
+                                                                span { class: "px-2 py-1 rounded-lg bg-muted text-muted-foreground text-[11px] font-medium",
+                                                                    "Awaiting recipient"
+                                                                }
+                                                            },
+                                                            OutgoingTokenActionKind::Bearer => rsx! {
+                                                                button {
+                                                                    r#type: "button",
+                                                                    disabled: is_busy,
+                                                                    class: "px-2.5 py-1 rounded-lg bg-primary text-primary-foreground text-[11px] font-semibold hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
+                                                                    onclick: move |_| {
+                                                                        let id = tid.clone();
+                                                                        waiting_busy_id.set(Some(id.clone()));
+                                                                        waiting_msg.set(None);
+                                                                        spawn(async move {
+                                                                            match scruple::reclaim_outgoing_token(&id).await {
+                                                                                Ok(note) => waiting_msg.set(Some(Ok(format!(
+                                                                                    "Reclaimed {} back to Spending!",
+                                                                                    format_scruple_unit(note.amount, unit)
+                                                                                )))),
+                                                                                Err(e) => waiting_msg.set(Some(Err(e))),
+                                                                            }
+                                                                            waiting_busy_id.set(None);
+                                                                        });
+                                                                    },
+                                                                    if is_busy { "Reclaiming…" } else { "Cancel & Reclaim" }
+                                                                }
+                                                            },
                                                         }
                                                     }
                                                 } else {
@@ -1245,5 +1556,100 @@ pub fn ScrupleSpendingTab(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostrblue_protocol::scruple_types::HtlcHashAlgorithm;
+
+    #[test]
+    fn p1_29_p2_30_htlc_clock_never_falls_back_to_local_time_and_splits_claim_vs_refund() {
+        // Missing or zero attested BFT epoch timestamp MUST report Unknown / NeedsClockSync.
+        assert_eq!(evaluate_htlc_attested_clock(None, 2_000_000_000), HtlcClockStatus::Unknown);
+        assert_eq!(evaluate_htlc_attested_clock(Some(0), 2_000_000_000), HtlcClockStatus::Unknown);
+        assert_eq!(
+            evaluate_htlc_claim_clock(None, 2_000_000_000),
+            HtlcClaimClockState::NeedsClockSync
+        );
+        assert_eq!(
+            evaluate_htlc_refund_clock(None, 2_000_000_000),
+            HtlcRefundClockState::NeedsClockSync
+        );
+
+        // Before locktime: Claim is Open, Refund is Locked.
+        assert_eq!(
+            evaluate_htlc_claim_clock(Some(1_999_999_400), 2_000_000_000),
+            HtlcClaimClockState::Open
+        );
+        assert_eq!(
+            evaluate_htlc_refund_clock(Some(1_999_999_400), 2_000_000_000),
+            HtlcRefundClockState::Locked { remaining_mins: 10 }
+        );
+
+        // At/after locktime: Claim is Expired, Refund is Open.
+        assert_eq!(
+            evaluate_htlc_claim_clock(Some(2_000_000_000), 2_000_000_000),
+            HtlcClaimClockState::Expired
+        );
+        assert_eq!(
+            evaluate_htlc_refund_clock(Some(2_000_000_000), 2_000_000_000),
+            HtlcRefundClockState::Open
+        );
+
+        // No expiry (`locktime == 0`).
+        assert_eq!(evaluate_htlc_claim_clock(None, 0), HtlcClaimClockState::Open);
+        assert_eq!(
+            evaluate_htlc_refund_clock(None, 0),
+            HtlcRefundClockState::NoExpiry
+        );
+    }
+
+    #[test]
+    fn p0_12_classifies_outgoing_bearer_htlc_and_p2pk_tokens_distinctly() {
+        let base = OutgoingTokenSummary {
+            id: "t1".into(),
+            fed_id: "aa".repeat(32),
+            amount_grains: 10_000,
+            fee_grains: 1,
+            memo: String::new(),
+            created_at: 1_796_500_000,
+            status: OutgoingTokenStatus::Unclaimed,
+            has_lock_descriptor: false,
+            htlc_hash_alg: None,
+            locktime: None,
+            htlc_digest_hex: None,
+        };
+        assert_eq!(classify_outgoing_token(&base), OutgoingTokenActionKind::Bearer);
+
+        let htlc = OutgoingTokenSummary {
+            has_lock_descriptor: true,
+            htlc_hash_alg: Some(HtlcHashAlgorithm::Sha256),
+            locktime: Some(1_796_600_000),
+            htlc_digest_hex: Some("bb".repeat(32)),
+            ..base.clone()
+        };
+        assert_eq!(classify_outgoing_token(&htlc), OutgoingTokenActionKind::Htlc);
+
+        let p2pk_ref = OutgoingTokenSummary {
+            has_lock_descriptor: true,
+            locktime: Some(1_796_600_000),
+            ..base.clone()
+        };
+        assert_eq!(
+            classify_outgoing_token(&p2pk_ref),
+            OutgoingTokenActionKind::P2pkRefundable
+        );
+
+        let p2pk_irrev = OutgoingTokenSummary {
+            has_lock_descriptor: true,
+            locktime: None,
+            ..base
+        };
+        assert_eq!(
+            classify_outgoing_token(&p2pk_irrev),
+            OutgoingTokenActionKind::P2pkIrrevocable
+        );
     }
 }

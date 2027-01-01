@@ -11,6 +11,7 @@ use dioxus::prelude::*;
 
 #[component]
 pub fn SettingsDownloads() -> Element {
+    downloads::maps::ensure_map_packs_initialized();
     let state = downloads::store::DOWNLOADS.read().clone();
     let podcasts_bytes: u64 = state
         .items
@@ -492,6 +493,7 @@ fn status_label(status: crate::stores::downloads::model::DownloadStatus) -> &'st
 
 #[component]
 fn OfflineMapsSection() -> Element {
+    downloads::maps::ensure_map_packs_initialized();
     let packs = downloads::maps::MAP_PACKS.read().clone();
     let progress = downloads::maps::MAP_DOWNLOAD_PROGRESS.read().clone();
     let active_basemap = settings_store::SETTINGS

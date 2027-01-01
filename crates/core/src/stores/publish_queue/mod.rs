@@ -615,7 +615,7 @@ pub fn pending_count() -> usize {
     let queue = PUBLISH_QUEUE.resolve();
     queue
         .events()
-        .read()
+        .peek()
         .iter()
         .filter(|e| matches!(e.status, QueueEventStatus::Pending | QueueEventStatus::Publishing))
         .count()
@@ -644,9 +644,17 @@ pub async fn drain_before_shutdown(deadline: std::time::Duration) -> usize {
             persistence::flush_pending_writes().await;
             return pending;
         }
-        // No-ops while another processing pass holds the guard; that pass
+        let remaining = deadline.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            persistence::flush_pending_writes().await;
+            return pending_count();
+        }
+        // Runs a drain pass that ignores `session_current` (safe even if
+        // `supersede_session()` already ran) and immediately recovers any
+        // orphaned `Publishing` rows once `PROCESSING_LOCK` is held.
+        // No-ops while an existing background pass holds the guard; that pass
         // signals `QUEUE_STATE_NOTIFY` on drop, waking us immediately.
-        if let Err(e) = processor::process_once_guarded().await {
+        if let Err(e) = processor::process_once_drain_guarded(remaining).await {
             log::warn!("Drain pass failed: {e}");
         }
         let elapsed = started.elapsed();

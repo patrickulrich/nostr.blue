@@ -22,6 +22,8 @@ pub use terms_acceptance_modal::Terms;
 pub mod animated_qr;
 #[cfg(feature = "bch")]
 pub mod bch;
+#[cfg(feature = "btc")]
+pub mod btc;
 #[cfg(feature = "cashu")]
 pub mod cashu;
 pub mod clink;

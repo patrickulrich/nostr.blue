@@ -2,6 +2,7 @@ package dev.dioxus.main
 
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.util.Log
 import androidx.activity.result.ActivityResult
 import androidx.activity.result.IntentSenderRequest
@@ -30,6 +31,20 @@ object CloudAuthBridge {
             current
         }
         deferred?.complete(result)
+    }
+
+    fun handleOAuthRedirectIntent(
+        @Suppress("UNUSED_PARAMETER") intent: Intent?,
+        @Suppress("UNUSED_PARAMETER") isLaunchFromHistory: Boolean = false,
+        @Suppress("UNUSED_PARAMETER") hasSavedState: Boolean = false,
+    ): Boolean = false
+
+    fun onActivityPaused() {
+        // Unused in Play Store CredentialManager flow.
+    }
+
+    fun onActivityResumed() {
+        // Unused in Play Store CredentialManager flow.
     }
 
     fun onDestroy() {

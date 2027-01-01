@@ -3,12 +3,14 @@
 //! media or link previews prior to acceptance).
 
 use dioxus::prelude::*;
-use nostrblue_core::lifecycle::{PendingMarmotWelcome, marmot_ui_port};
-use nostrblue_core::stores::{profiles, social::wot_store};
-use nostrblue_icons::{CheckIcon, ShieldIcon, SpinnerIcon, XIcon};
+use nostrblue_core::lifecycle::{MARMOT_GROUPS, PendingMarmotWelcome, marmot_ui_port};
+use nostrblue_core::stores::{media::blossom_store, profiles, social::wot_store};
+use nostrblue_icons::{AlertTriangleIcon, CheckIcon, ShieldIcon, SpinnerIcon, XIcon};
 use nostrblue_protocol::format::truncate_pubkey;
 use nostrblue_shared_ui::components::UserAvatar;
 use nostrblue_ui::toast::{ToastOptions, consume_toast};
+
+use super::message_index::untrusted_ratchet_tree_hosts;
 
 #[component]
 pub fn WelcomeInviteCard(
@@ -17,6 +19,48 @@ pub fn WelcomeInviteCard(
 ) -> Element {
     let toast = consume_toast();
     let mut busy = use_signal(|| false);
+    let mut consent_untrusted_hosts = use_signal(|| false);
+    let mut last_welcome_id = use_signal(|| welcome.wrap_event_id.clone());
+
+    let current_wid = welcome.wrap_event_id.clone();
+    use_effect(use_reactive(&current_wid, move |wid| {
+        if *last_welcome_id.peek() != wid {
+            last_welcome_id.set(wid);
+            consent_untrusted_hosts.set(false);
+        }
+    }));
+
+    let mut trusted_servers = blossom_store::get_servers();
+    if !trusted_servers
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(blossom_store::DEFAULT_SERVER))
+    {
+        trusted_servers.push(blossom_store::DEFAULT_SERVER.to_string());
+    }
+    if welcome.is_rejoin {
+        for g in MARMOT_GROUPS.read().iter() {
+            if g.mls_group_id_hex
+                .eq_ignore_ascii_case(&welcome.info.mls_group_id_hex)
+                && !g.pending_confirmation
+            {
+                for ep in &g.blossom_endpoints {
+                    if !trusted_servers.iter().any(|s| s.eq_ignore_ascii_case(ep)) {
+                        trusted_servers.push(ep.clone());
+                    }
+                }
+                break;
+            }
+        }
+    }
+    let untrusted_hosts = if welcome.requires_ratchet_tree_fetch {
+        untrusted_ratchet_tree_hosts(&welcome.info.ratchet_tree_urls, &trusted_servers)
+    } else {
+        Vec::new()
+    };
+    let needs_host_consent = !untrusted_hosts.is_empty();
+    let untrusted_hosts_label = untrusted_hosts.join(", ");
+    let has_host_consent = *consent_untrusted_hosts.read();
+    let accept_blocked_by_consent = needs_host_consent && !has_host_consent;
 
     let sender_pk = welcome.sender_pubkey_hex.clone();
     let inviter_profile = (!sender_pk.is_empty()).then(|| profiles::get_cached_profile_tracked(&sender_pk)).flatten();
@@ -86,13 +130,34 @@ pub fn WelcomeInviteCard(
                     }
                 }
             }
+            if needs_host_consent {
+                div { class: "rounded-xl border border-amber-500/35 bg-amber-500/10 p-2.5 space-y-2",
+                    div { class: "flex items-start gap-2 text-xs text-amber-700 dark:text-amber-300",
+                        AlertTriangleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                        p { class: "leading-snug",
+                            "Joining this group requires downloading its encrypted key tree from an untrusted server: "
+                            span { class: "font-mono font-semibold", "{untrusted_hosts_label}" }
+                            ". Connecting reveals your IP address to that host."
+                        }
+                    }
+                    label { class: "flex items-start gap-2 text-[11px] text-foreground cursor-pointer select-none",
+                        input {
+                            r#type: "checkbox",
+                            checked: has_host_consent,
+                            class: "mt-0.5 rounded border-border accent-primary cursor-pointer",
+                            onchange: move |e| consent_untrusted_hosts.set(e.checked()),
+                        }
+                        span { "I trust fetching the external key tree from the server(s) above" }
+                    }
+                }
+            }
             div { class: "flex items-center gap-2 pt-0.5",
                 button {
                     r#type: "button",
-                    disabled: is_busy,
+                    disabled: is_busy || accept_blocked_by_consent,
                     class: "flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-primary text-primary-foreground text-xs font-semibold hover:opacity-90 disabled:opacity-50 transition cursor-pointer",
                     onclick: move |_| {
-                        if *busy.peek() {
+                        if *busy.peek() || (needs_host_consent && !*consent_untrusted_hosts.peek()) {
                             return;
                         }
                         let wid = wid_accept.clone();

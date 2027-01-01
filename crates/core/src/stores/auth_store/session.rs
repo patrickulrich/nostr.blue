@@ -156,7 +156,7 @@ fn teardown_cancelled_session() {
     crate::platform::spawn::spawn_forever_catch_unwind("cancel_password_prompt_teardown", async move {
         let _ = nostr_client::set_read_only().await;
         let _ = crate::platform::secure_storage::delete_secret_async(STORAGE_KEY_APP_KEYS).await;
-        crate::stores::nwc_store::disconnect_nwc_async(false).await;
+        crate::stores::nwc_store::disconnect_nwc_async(true).await;
         crate::lifecycle::run_pre_clear_auth_hooks().await;
         let _ = crate::lifecycle::run_post_logout_async_hooks(teardown_account).await;
         // Clear & zeroize secure-storage memory cache AFTER async logout hooks
@@ -434,6 +434,11 @@ pub(super) fn supersede_session() {
     SESSION_GENERATION.fetch_add(1, Ordering::SeqCst);
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn supersede_session_for_tests() {
+    supersede_session();
+}
+
 #[cfg(test)]
 mod session_generation_tests {
     use super::*;
@@ -458,12 +463,20 @@ mod session_generation_tests {
 }
 
 
-/// Stop live session subscriptions and flush pending preference blobs within a
-/// bounded timeout while the outgoing session is still current (and its signer
-/// is still attached), then discard any stragglers and advance `SESSION_GENERATION`.
+/// Stop live session subscriptions, flush pending preference blobs, and drain
+/// the publish queue within a bounded timeout while the outgoing session is
+/// still current (and its signer + write relays are still attached), then
+/// advance `SESSION_GENERATION`.
 pub(super) async fn stop_and_flush_session_before_supersede() {
     crate::stores::relay::stop_relay_list_subscription().await;
     crate::lifecycle::run_pre_supersede_hooks().await;
+    // Drain the publish queue BEFORE bumping `SESSION_GENERATION` so in-flight
+    // sends (including the NIP-78 preference flush just enqueued above) finish
+    // cleanly without racing `supersede_session()`.
+    let _ = crate::stores::publish_queue::drain_before_shutdown(
+        std::time::Duration::from_secs(8),
+    )
+    .await;
     // Invalidate any in-flight post-login pipeline or background tasks.
     supersede_session();
 }
@@ -521,7 +534,7 @@ pub async fn logout() -> Result<(), String> {
     let _ = crate::platform::secure_storage::delete_secret_async(STORAGE_KEY_APP_KEYS).await;
     set_bunker_reconnect_error(None);
     clear_nip46_auth_url();
-    crate::stores::nwc_store::disconnect_nwc_async(false).await;
+    crate::stores::nwc_store::disconnect_nwc_async(true).await;
     crate::lifecycle::run_pre_clear_auth_hooks().await;
     clear_auth();
     // Every account-scoped in-memory reset and the per-pubkey cache deletes,
@@ -540,6 +553,7 @@ pub async fn logout() -> Result<(), String> {
 pub fn clear_auth() {
     write_auth_state(AuthState::default());
     *KEYS.write() = None;
+    crate::stores::nwc_store::on_auth_cleared();
     crate::lifecycle::run_session_clear_hooks();
 }
 /// Restore session by decrypting stored ncryptsec with password

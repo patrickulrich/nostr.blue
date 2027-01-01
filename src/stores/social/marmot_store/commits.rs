@@ -492,9 +492,14 @@ pub(super) async fn apply_drained_effects(
             if !auth_store::session_current(session_gen) {
                 return;
             }
-            let blob_b64 = match download_ratchet_tree_blob(
+            // Background automatic sibling `0xF2E1` fetches strictly contact
+            // trusted Blossom servers only (`allow_untrusted_hosts = false`).
+            let trusted_servers = trusted_blossom_servers_for_group(None);
+            let blob_b64 = match download_ratchet_tree_blob_with_policy(
                 &sib.ratchet_tree_urls,
                 Some(&sib.ratchet_tree_sha256_hex),
+                &trusted_servers,
+                false,
             )
             .await
             {
@@ -1490,6 +1495,10 @@ pub async fn create_group_with_options(
                     }
                 }
             }
+            Err(e) if e.contains("0x8011") => {
+                spawn_refresh_peer_pq_key_alerts(session_gen);
+                return Err(e);
+            }
             // If invitees don't advertise `0xF2E1`, fall back to inline create.
             _ => match call_marmot_engine(MarmotWorkerRequest::CreateGroup {
                 name: trimmed,
@@ -1503,10 +1512,16 @@ pub async fn create_group_with_options(
                 blossom_endpoints,
                 now_secs: now,
             })
-            .await?
+            .await
             {
-                MarmotWorkerResponse::GroupMutation(r) => *r,
-                _ => return Err("Unexpected response from Marmot CreateGroup".to_string()),
+                Ok(MarmotWorkerResponse::GroupMutation(r)) => *r,
+                Ok(_) => return Err("Unexpected response from Marmot CreateGroup".to_string()),
+                Err(e) => {
+                    if e.contains("0x8011") {
+                        spawn_refresh_peer_pq_key_alerts(session_gen);
+                    }
+                    return Err(e);
+                }
             },
         }
     } else {
@@ -1522,10 +1537,16 @@ pub async fn create_group_with_options(
             blossom_endpoints,
             now_secs: now,
         })
-        .await?
+        .await
         {
-            MarmotWorkerResponse::GroupMutation(r) => *r,
-            _ => return Err("Unexpected response from Marmot CreateGroup".to_string()),
+            Ok(MarmotWorkerResponse::GroupMutation(r)) => *r,
+            Ok(_) => return Err("Unexpected response from Marmot CreateGroup".to_string()),
+            Err(e) => {
+                if e.contains("0x8011") {
+                    spawn_refresh_peer_pq_key_alerts(session_gen);
+                }
+                return Err(e);
+            }
         }
     };
     if !auth_store::session_current(session_gen) {
@@ -1777,15 +1798,21 @@ pub async fn invite_member(mls_group_id_hex: &str, peer_input: &str) -> Result<S
             now_secs: now,
         },
     )
-    .await?
+    .await
     {
-        MarmotWorkerResponse::StagedAddMember {
+        Ok(MarmotWorkerResponse::StagedAddMember {
             bundle,
             group_relays,
             partition_ops,
             effects,
-        } => (*bundle, group_relays, partition_ops, *effects),
-        _ => return Err("Unexpected response from Marmot StageAddMember".to_string()),
+        }) => (*bundle, group_relays, partition_ops, *effects),
+        Ok(_) => return Err("Unexpected response from Marmot StageAddMember".to_string()),
+        Err(e) => {
+            if e.contains("0x8011") {
+                spawn_refresh_peer_pq_key_alerts(session_gen);
+            }
+            return Err(e);
+        }
     };
     commit_partition_ops(&pubkey_hex, &stage_ops).await?;
     apply_drained_effects(&pubkey_hex, stage_effects, false, session_gen).await;
@@ -1961,6 +1988,9 @@ pub(super) async fn send_app_event_pinned(
             seen.insert(send_id.clone());
             seen.insert(local_msg.event_id.clone());
         }
+        if let Ok(mut authed) = authenticated_events_lock().lock() {
+            authed.insert(send_id.clone());
+        }
         let preview = if local_msg.content.chars().count() > 64 {
             let s: String = local_msg.content.chars().take(64).collect();
             format!("{s}…")
@@ -2065,12 +2095,16 @@ pub async fn send_message(
 // Staged commits: SelfUpdate, RemoveMember, UpdateMetadata/Settings, Leave, Upgrade
 // ---------------------------------------------------------------------------
 
-pub(super) async fn finish_staged_commit_flow(
+/// Persist, apply drained effects, and publish a staged MLS commit or
+/// standalone proposal, propagating ALL persistence, relay rejection/rollback,
+/// and enqueue errors (`P2-41`). Returns `Ok(None)` only when the group is no
+/// longer present in `MARMOT_GROUPS` after a valid leave/forget.
+pub(super) async fn finish_staged_commit_delivery(
     pubkey_hex: &str,
     mls_group_id_hex: &str,
     staged: nostrblue_protocol::marmot_types::MarmotStagedCommitResult,
     session_gen: u64,
-) -> Result<MarmotGroupSummary, String> {
+) -> Result<Option<MarmotGroupSummary>, String> {
     commit_partition_ops(pubkey_hex, &staged.partition_ops).await?;
     apply_drained_effects(pubkey_hex, staged.effects, false, session_gen).await;
 
@@ -2093,7 +2127,7 @@ pub(super) async fn finish_staged_commit_flow(
             )
             .await?
             {
-                return Ok(summary);
+                return Ok(Some(summary));
             }
         } else {
             // Standalone proposal (e.g. SelfRemove).
@@ -2113,11 +2147,21 @@ pub(super) async fn finish_staged_commit_flow(
         );
     }
 
-    MARMOT_GROUPS
+    Ok(MARMOT_GROUPS
         .peek()
         .iter()
         .find(|g| g.mls_group_id_hex == mls_group_id_hex)
-        .cloned()
+        .cloned())
+}
+
+pub(super) async fn finish_staged_commit_flow(
+    pubkey_hex: &str,
+    mls_group_id_hex: &str,
+    staged: nostrblue_protocol::marmot_types::MarmotStagedCommitResult,
+    session_gen: u64,
+) -> Result<MarmotGroupSummary, String> {
+    finish_staged_commit_delivery(pubkey_hex, mls_group_id_hex, staged, session_gen)
+        .await?
         .ok_or_else(|| "MLS group summary unavailable after update".to_string())
 }
 
@@ -2274,7 +2318,7 @@ pub async fn leave_group(mls_group_id_hex: &str) -> Result<(), String> {
         MarmotWorkerResponse::StagedCommit(s) => *s,
         _ => return Err("Unexpected response from Marmot LeaveGroup".to_string()),
     };
-    let _ = finish_staged_commit_flow(&pubkey_hex, mls_group_id_hex, staged, session_gen).await;
+    finish_staged_commit_delivery(&pubkey_hex, mls_group_id_hex, staged, session_gen).await?;
     Ok(())
 }
 

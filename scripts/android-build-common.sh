@@ -292,13 +292,20 @@ stage_android_flavor() {
     STAGED_MANIFEST="$FLAVOR_STAGE_DIR/AndroidManifest.xml"
     STAGED_MAIN_ACTIVITY="$FLAVOR_STAGE_DIR/MainActivity.kt"
 
-    python3 - "$PROJECT_ROOT/android/AndroidManifest.xml" "$flavor_dir" "$STAGED_MANIFEST" <<'PY'
+    python3 - "$PROJECT_ROOT/android/AndroidManifest.xml" "$flavor_dir" "$STAGED_MANIFEST" "$ANDROID_FLAVOR" <<'PY'
 from pathlib import Path
+import os
+import re
 import sys
+import xml.etree.ElementTree as ET
 
 base_path = Path(sys.argv[1])
 flavor_dir = Path(sys.argv[2])
 out_path = Path(sys.argv[3])
+flavor = sys.argv[4]
+
+WEB_CLIENT_ID = "665414552910-b0b9mu4guac4bk9hdoc751uqqmd6irum.apps.googleusercontent.com"
+ANDROID_CLIENT_ID_RE = re.compile(r"^([0-9]+-[A-Za-z0-9_-]+)\.apps\.googleusercontent\.com$")
 
 text = base_path.read_text(encoding="utf-8")
 replacements = {
@@ -312,6 +319,55 @@ for marker, snippet_path in replacements.items():
     snippet = snippet_path.read_text(encoding="utf-8").rstrip("\n") if snippet_path.is_file() else ""
     text = text.replace(marker, snippet)
 
+oauth_marker = "<!-- FLAVOR_OAUTH_REDIRECT_FILTER -->"
+if oauth_marker not in text:
+    raise SystemExit(f"missing manifest merge marker {oauth_marker} in {base_path}")
+
+oauth_filter = ""
+if flavor == "mobile":
+    env_client_id = os.environ.get("ANDROID_GOOGLE_OAUTH_CLIENT_ID", "").strip()
+    file_client_id = ""
+    oauth_xml_path = flavor_dir / "res" / "values" / "oauth.xml"
+    if oauth_xml_path.is_file():
+        root = ET.fromstring(oauth_xml_path.read_text(encoding="utf-8"))
+        for el in root.findall("string"):
+            if el.attrib.get("name") == "google_android_oauth_client_id":
+                file_client_id = (el.text or "").strip()
+                break
+
+    client_id = env_client_id or file_client_id
+    if client_id:
+        if client_id.lower() == WEB_CLIENT_ID.lower():
+            raise SystemExit(
+                "Refusing to inject Google Web Client ID into FOSS mobile AndroidManifest.xml; "
+                "provide a dedicated Android OAuth 2.0 client ID instead."
+            )
+        if "YOUR_SUFFIX" in client_id.upper():
+            if env_client_id:
+                raise SystemExit(f"ANDROID_GOOGLE_OAUTH_CLIENT_ID contains placeholder value: {client_id!r}")
+            client_id = ""
+        else:
+            m = ANDROID_CLIENT_ID_RE.match(client_id)
+            if not m:
+                raise SystemExit(
+                    f"Invalid FOSS Android Google OAuth client ID {client_id!r}; "
+                    "expected '<project>-<suffix>.apps.googleusercontent.com'."
+                )
+            scheme = f"com.googleusercontent.apps.{m.group(1)}"
+            oauth_filter = (
+                "            <!-- FOSS-flavor Google Android OAuth 2.0 custom URI scheme redirect (single-slash URI, no host/path) -->\n"
+                "            <intent-filter>\n"
+                '                <action android:name="android.intent.action.VIEW" />\n'
+                '                <category android:name="android.intent.category.DEFAULT" />\n'
+                '                <category android:name="android.intent.category.BROWSABLE" />\n'
+                f'                <data android:scheme="{scheme}" />\n'
+                "            </intent-filter>"
+            )
+            print(f"Injected FOSS Google OAuth redirect filter for scheme '{scheme}'")
+    else:
+        print("INFO: FOSS Google Android OAuth client ID not configured; omitting OAuth redirect intent-filter")
+
+text = text.replace(oauth_marker, oauth_filter)
 out_path.write_text(text, encoding="utf-8")
 PY
 
@@ -804,13 +860,43 @@ else
     echo "ERROR: Failed to pre-copy file_paths.xml into $DX_ANDROID/app/src/main/res/xml/" >&2
     exit 1
 fi
+apply_flavor_oauth_res_override() {
+    local oauth_xml="$DX_ANDROID/app/src/main/res/values/oauth.xml"
+    if [ "$ANDROID_FLAVOR" != "mobile" ]; then
+        rm -f "$oauth_xml"
+        return
+    fi
+    if [ -n "${ANDROID_GOOGLE_OAUTH_CLIENT_ID:-}" ]; then
+        mkdir -p "$(dirname "$oauth_xml")"
+        python3 - "$oauth_xml" "$ANDROID_GOOGLE_OAUTH_CLIENT_ID" <<'PY'
+from pathlib import Path
+from xml.sax.saxutils import escape
+import sys
+
+out = Path(sys.argv[1])
+client_id = sys.argv[2].strip()
+out.write_text(
+    '<?xml version="1.0" encoding="utf-8"?>\n'
+    '<resources>\n'
+    f'    <string name="google_android_oauth_client_id" translatable="false">{escape(client_id)}</string>\n'
+    '</resources>\n',
+    encoding="utf-8",
+)
+PY
+        echo "Applied ANDROID_GOOGLE_OAUTH_CLIENT_ID override to $oauth_xml"
+    fi
+}
+
 # Clean stale flavor-only XML resources before copying active flavor resources
-# so switching between playstore -> mobile never leaves Android Auto metadata behind.
+# so switching between playstore <-> mobile never leaves Android Auto metadata
+# or FOSS OAuth resources behind.
 rm -f "$DX_ANDROID/app/src/main/res/xml/automotive_app_desc.xml"
+rm -f "$DX_ANDROID/app/src/main/res/values/oauth.xml"
 if [ -d "$ANDROID_FLAVOR_RES_SRC" ]; then
     copy_overlay_dir "$ANDROID_FLAVOR_RES_SRC" "$DX_ANDROID/app/src/main/res"
     echo "Pre-copied flavor resources from $ANDROID_FLAVOR_RES_SRC"
 fi
+apply_flavor_oauth_res_override
 if [ -f "$PROJECT_ROOT/android/res/xml/data_extraction_rules.xml" ]; then
     cp "$PROJECT_ROOT/android/res/xml/data_extraction_rules.xml" "$DX_ANDROID/app/src/main/res/xml/"
     echo "Pre-copied data_extraction_rules.xml"
@@ -845,7 +931,13 @@ rm -f \
     "$kotlin_out/AutoMediaBridge.kt" \
     "$kotlin_out/BrowseCache.kt" \
     "$kotlin_out/MediaBrowseTree.kt" \
-    "$kotlin_out/WavlakeClient.kt"
+    "$kotlin_out/WavlakeClient.kt" \
+    "$kotlin_out/UnifiedPushBridge.kt" \
+    "$kotlin_out/FcmPushBridge.kt"
+for stale_flavor_kt in "$PROJECT_ROOT"/android/flavors/*/kotlin/dev/dioxus/main/*.kt; do
+    [ -f "$stale_flavor_kt" ] || continue
+    rm -f "$kotlin_out/$(basename "$stale_flavor_kt")"
+done
 copy_overlay_dir \
     "$ANDROID_KOTLIN_SRC/dev/dioxus/main" \
     "$kotlin_out"
@@ -1030,6 +1122,7 @@ fi
 echo ""
 echo "--- Step 4: Overlay Android resources ---"
 rm -f "$DX_ANDROID/app/src/main/res/xml/automotive_app_desc.xml"
+rm -f "$DX_ANDROID/app/src/main/res/values/oauth.xml"
 if [ -d "$ANDROID_RES_SRC" ]; then
     copy_overlay_dir \
         "$ANDROID_RES_SRC" \
@@ -1044,6 +1137,7 @@ if [ -d "$ANDROID_FLAVOR_RES_SRC" ]; then
         "$DX_ANDROID/app/src/main/res"
     echo "Copied flavor Android resources from $ANDROID_FLAVOR_RES_SRC"
 fi
+apply_flavor_oauth_res_override
 
 echo ""
 echo "--- Step 4b: Copy runtime WebView JS/media assets from public/ ---"
@@ -1052,6 +1146,7 @@ mkdir -p "$ANDROID_ASSETS_OUT/vendor"
 for rel_file in \
     "moq-nest.js" \
     "voice-recorder.js" \
+    "webrtc-call.js" \
     "vendor/moq-net.esm.js" \
     "vendor/hls.min.js" \
     "vendor/mermaid.min.js"; do
@@ -1069,7 +1164,7 @@ for rel_dir in "vendor/map" "pieces/chess" "docs"; do
         copy_overlay_dir "$PROJECT_ROOT/public/$rel_dir" "$ANDROID_ASSETS_OUT/$rel_dir"
     fi
 done
-echo "Copied runtime WebView assets (moq-nest, voice-recorder, hls, mermaid, map, chess, docs) to Android assets"
+echo "Copied runtime WebView assets (moq-nest, voice-recorder, webrtc-call, hls, mermaid, map, chess, docs) to Android assets"
 
 echo ""
 echo "--- Step 4c: Copy Android Kotlin sources ---"
@@ -1078,7 +1173,13 @@ rm -f \
     "$DX_ANDROID/app/src/main/kotlin/dev/dioxus/main/AutoMediaBridge.kt" \
     "$DX_ANDROID/app/src/main/kotlin/dev/dioxus/main/BrowseCache.kt" \
     "$DX_ANDROID/app/src/main/kotlin/dev/dioxus/main/MediaBrowseTree.kt" \
-    "$DX_ANDROID/app/src/main/kotlin/dev/dioxus/main/WavlakeClient.kt"
+    "$DX_ANDROID/app/src/main/kotlin/dev/dioxus/main/WavlakeClient.kt" \
+    "$DX_ANDROID/app/src/main/kotlin/dev/dioxus/main/UnifiedPushBridge.kt" \
+    "$DX_ANDROID/app/src/main/kotlin/dev/dioxus/main/FcmPushBridge.kt"
+for stale_flavor_kt in "$PROJECT_ROOT"/android/flavors/*/kotlin/dev/dioxus/main/*.kt; do
+    [ -f "$stale_flavor_kt" ] || continue
+    rm -f "$DX_ANDROID/app/src/main/kotlin/dev/dioxus/main/$(basename "$stale_flavor_kt")"
+done
 copy_overlay_dir \
     "$ANDROID_KOTLIN_SRC/dev/dioxus/main" \
     "$DX_ANDROID/app/src/main/kotlin/dev/dioxus/main"
@@ -1105,6 +1206,7 @@ require_files \
     "$DX_ANDROID/app/src/main/assets/moq-nest.js" "bundled Nests MoQ audio runtime" \
     "$DX_ANDROID/app/src/main/assets/vendor/moq-net.esm.js" "bundled @moq/net ESM module" \
     "$DX_ANDROID/app/src/main/assets/voice-recorder.js" "bundled voice recorder runtime" \
+    "$DX_ANDROID/app/src/main/assets/webrtc-call.js" "bundled WebRTC call runtime" \
     "$DX_ANDROID/app/src/main/assets/vendor/hls.min.js" "bundled HLS.js runtime" \
     "$DX_ANDROID/app/src/main/assets/vendor/map/engine.js" "bundled map engine runtime"
 

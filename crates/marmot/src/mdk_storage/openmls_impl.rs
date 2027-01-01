@@ -6,12 +6,12 @@ use super::InnerState;
 use cgka_traits::storage::{StorageError, StorageResult, StoredKeyPackageBundle};
 use openmls::prelude::KeyPackageRef;
 use openmls_traits::storage::{
-    CURRENT_VERSION, Entity, Key, StorageProvider as OpenMlsStorageProvider, traits,
+    CURRENT_VERSION, Entity, StorageProvider as OpenMlsStorageProvider, traits,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 pub const KEY_PACKAGE_LABEL: &[u8] = b"KeyPackage";
 pub const PSK_LABEL: &[u8] = b"Psk";
@@ -204,7 +204,10 @@ impl IsolatedOverlayState {
 
 #[derive(Clone)]
 enum StorageBacking {
-    Shared(Arc<Mutex<InnerState>>),
+    Shared {
+        inner: Arc<Mutex<InnerState>>,
+        unusable: Arc<Mutex<Option<String>>>,
+    },
     Isolated(Arc<Mutex<IsolatedOverlayState>>),
 }
 
@@ -216,10 +219,27 @@ pub struct PartitionedOpenMlsStorage {
 }
 
 impl PartitionedOpenMlsStorage {
-    pub(super) fn new_shared(inner: Arc<Mutex<InnerState>>) -> Self {
+    pub(super) fn new_shared(
+        inner: Arc<Mutex<InnerState>>,
+        unusable: Arc<Mutex<Option<String>>>,
+    ) -> Self {
         Self {
-            backing: StorageBacking::Shared(inner),
+            backing: StorageBacking::Shared { inner, unusable },
         }
+    }
+
+    fn lock_shared<'a>(
+        inner: &'a Arc<Mutex<InnerState>>,
+        unusable: &Arc<Mutex<Option<String>>>,
+    ) -> StorageResult<MutexGuard<'a, InnerState>> {
+        if let Some(reason) = unusable.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            return Err(StorageError::Backend(format!(
+                "marmot storage marked unusable: {reason}"
+            )));
+        }
+        inner
+            .lock()
+            .map_err(|_| StorageError::Backend("marmot storage mutex poisoned".into()))
     }
 
     pub(super) fn new_isolated(
@@ -239,8 +259,7 @@ impl PartitionedOpenMlsStorage {
 
     fn is_read_only(&self) -> bool {
         match &self.backing {
-            StorageBacking::Shared(inner) => inner
-                .lock()
+            StorageBacking::Shared { inner, unusable } => Self::lock_shared(inner, unusable)
                 .map(|state| state.read_only_depth > 0)
                 .unwrap_or(true),
             StorageBacking::Isolated(_) => false,
@@ -265,12 +284,8 @@ impl PartitionedOpenMlsStorage {
     ) -> Result<(), PartitionedOpenMlsError> {
         let storage_key = build_storage_key(label, &key);
         match &self.backing {
-            StorageBacking::Shared(inner) => {
-                let mut state = inner.lock().map_err(|_| {
-                    PartitionedOpenMlsError::Storage(StorageError::Backend(
-                        "marmot storage mutex poisoned".into(),
-                    ))
-                })?;
+            StorageBacking::Shared { inner, unusable } => {
+                let mut state = Self::lock_shared(inner, unusable)?;
                 state.ensure_writable()?;
                 state.save_account_for_tx();
                 state
@@ -300,12 +315,8 @@ impl PartitionedOpenMlsStorage {
     ) -> Result<Option<Vec<u8>>, PartitionedOpenMlsError> {
         let storage_key = build_storage_key(label, &key);
         match &self.backing {
-            StorageBacking::Shared(inner) => {
-                let state = inner.lock().map_err(|_| {
-                    PartitionedOpenMlsError::Storage(StorageError::Backend(
-                        "marmot storage mutex poisoned".into(),
-                    ))
-                })?;
+            StorageBacking::Shared { inner, unusable } => {
+                let state = Self::lock_shared(inner, unusable)?;
                 Ok(state
                     .account
                     .openmls_account_values
@@ -330,12 +341,8 @@ impl PartitionedOpenMlsStorage {
     ) -> Result<(), PartitionedOpenMlsError> {
         let storage_key = build_storage_key(label, &key);
         match &self.backing {
-            StorageBacking::Shared(inner) => {
-                let mut state = inner.lock().map_err(|_| {
-                    PartitionedOpenMlsError::Storage(StorageError::Backend(
-                        "marmot storage mutex poisoned".into(),
-                    ))
-                })?;
+            StorageBacking::Shared { inner, unusable } => {
+                let mut state = Self::lock_shared(inner, unusable)?;
                 state.ensure_writable()?;
                 state.save_account_for_tx();
                 let removed = state
@@ -370,12 +377,8 @@ impl PartitionedOpenMlsStorage {
     ) -> Result<(), PartitionedOpenMlsError> {
         let storage_key = build_storage_key(label, &key);
         match &self.backing {
-            StorageBacking::Shared(inner) => {
-                let mut state = inner.lock().map_err(|_| {
-                    PartitionedOpenMlsError::Storage(StorageError::Backend(
-                        "marmot storage mutex poisoned".into(),
-                    ))
-                })?;
+            StorageBacking::Shared { inner, unusable } => {
+                let mut state = Self::lock_shared(inner, unusable)?;
                 state.ensure_writable()?;
                 state.save_group_for_tx(raw_group_id);
                 let partition = state.groups.entry(raw_group_id.to_vec()).or_default();
@@ -406,12 +409,8 @@ impl PartitionedOpenMlsStorage {
     ) -> Result<Option<Vec<u8>>, PartitionedOpenMlsError> {
         let storage_key = build_storage_key(label, &key);
         match &self.backing {
-            StorageBacking::Shared(inner) => {
-                let state = inner.lock().map_err(|_| {
-                    PartitionedOpenMlsError::Storage(StorageError::Backend(
-                        "marmot storage mutex poisoned".into(),
-                    ))
-                })?;
+            StorageBacking::Shared { inner, unusable } => {
+                let state = Self::lock_shared(inner, unusable)?;
                 Ok(state
                     .groups
                     .get(raw_group_id)
@@ -441,12 +440,8 @@ impl PartitionedOpenMlsStorage {
     ) -> Result<(), PartitionedOpenMlsError> {
         let storage_key = build_storage_key(label, &key);
         match &self.backing {
-            StorageBacking::Shared(inner) => {
-                let mut state = inner.lock().map_err(|_| {
-                    PartitionedOpenMlsError::Storage(StorageError::Backend(
-                        "marmot storage mutex poisoned".into(),
-                    ))
-                })?;
+            StorageBacking::Shared { inner, unusable } => {
+                let mut state = Self::lock_shared(inner, unusable)?;
                 state.ensure_writable()?;
                 state.save_group_for_tx(raw_group_id);
                 let removed = state
@@ -480,12 +475,8 @@ impl PartitionedOpenMlsStorage {
         labels: &[&[u8]],
     ) -> Result<(), PartitionedOpenMlsError> {
         match &self.backing {
-            StorageBacking::Shared(inner) => {
-                let mut state = inner.lock().map_err(|_| {
-                    PartitionedOpenMlsError::Storage(StorageError::Backend(
-                        "marmot storage mutex poisoned".into(),
-                    ))
-                })?;
+            StorageBacking::Shared { inner, unusable } => {
+                let mut state = Self::lock_shared(inner, unusable)?;
                 state.ensure_writable()?;
                 state.save_group_for_tx(raw_group_id);
                 let mut removed_any = false;
@@ -569,29 +560,6 @@ impl PartitionedOpenMlsStorage {
         self.write_group_raw(&raw_gid, label, key_json, encoded)
     }
 
-    fn remove_from_group_list<
-        GroupId: traits::GroupId<CURRENT_VERSION>,
-        V: Key<CURRENT_VERSION>,
-    >(
-        &self,
-        label: &[u8],
-        group_id: &GroupId,
-        item: &V,
-    ) -> Result<(), PartitionedOpenMlsError> {
-        let (raw_gid, key_json) = canonical_group_id_bytes(group_id)?;
-        let Some(raw) = self.read_group_raw(&raw_gid, label, key_json.clone())? else {
-            return Ok(());
-        };
-        let mut items: Vec<Vec<u8>> = serde_json::from_slice(&raw)?;
-        let target = serde_json::to_vec(item)?;
-        if let Some(pos) = items.iter().position(|existing| existing == &target) {
-            items.remove(pos);
-            let encoded = serde_json::to_vec(&items)?;
-            self.write_group_raw(&raw_gid, label, key_json, encoded)?;
-        }
-        Ok(())
-    }
-
     fn read_group_list<GroupId: traits::GroupId<CURRENT_VERSION>, V: Entity<CURRENT_VERSION>>(
         &self,
         label: &[u8],
@@ -612,10 +580,8 @@ impl PartitionedOpenMlsStorage {
         &self,
     ) -> StorageResult<Vec<StoredKeyPackageBundle<B>>> {
         let rows: Vec<(Vec<u8>, Vec<u8>)> = match &self.backing {
-            StorageBacking::Shared(inner) => {
-                let state = inner
-                    .lock()
-                    .map_err(|_| StorageError::Backend("marmot storage mutex poisoned".into()))?;
+            StorageBacking::Shared { inner, unusable } => {
+                let state = Self::lock_shared(inner, unusable)?;
                 state
                     .account
                     .openmls_account_values
@@ -650,10 +616,8 @@ impl PartitionedOpenMlsStorage {
 
     pub(super) fn has_stored_key_package_bundles(&self) -> StorageResult<bool> {
         match &self.backing {
-            StorageBacking::Shared(inner) => {
-                let state = inner
-                    .lock()
-                    .map_err(|_| StorageError::Backend("marmot storage mutex poisoned".into()))?;
+            StorageBacking::Shared { inner, unusable } => {
+                let state = Self::lock_shared(inner, unusable)?;
                 Ok(state.account.openmls_account_values.keys().any(|k| {
                     split_storage_key(k).is_some_and(|(lbl, _)| lbl == KEY_PACKAGE_LABEL)
                 }))
@@ -672,10 +636,8 @@ impl PartitionedOpenMlsStorage {
             .filter(|(lbl, _)| *lbl == KEY_PACKAGE_LABEL)
             .and_then(|(_, key_json)| extract_raw_hash_ref_from_json(key_json));
         match &self.backing {
-            StorageBacking::Shared(inner) => {
-                let mut state = inner
-                    .lock()
-                    .map_err(|_| StorageError::Backend("marmot storage mutex poisoned".into()))?;
+            StorageBacking::Shared { inner, unusable } => {
+                let mut state = Self::lock_shared(inner, unusable)?;
                 state.ensure_writable()?;
                 state.save_account_for_tx();
                 let removed_kp = state
@@ -818,11 +780,62 @@ impl OpenMlsStorageProvider<CURRENT_VERSION> for PartitionedOpenMlsStorage {
         proposal_ref: &ProposalRef,
         proposal: &QueuedProposal,
     ) -> Result<(), Self::Error> {
-        let (raw_gid, _) = canonical_group_id_bytes(group_id)?;
-        let proposal_key = serde_json::to_vec(&(group_id, proposal_ref))?;
-        let encoded = serde_json::to_vec(proposal)?;
-        self.write_group_raw(&raw_gid, QUEUED_PROPOSAL_LABEL, proposal_key, encoded)?;
-        self.append_group_list(PROPOSAL_QUEUE_REFS_LABEL, group_id, proposal_ref)
+        let (raw_gid, key_json) = canonical_group_id_bytes(group_id)?;
+        let proposal_storage_key = build_storage_key(
+            QUEUED_PROPOSAL_LABEL,
+            &serde_json::to_vec(&(group_id, proposal_ref))?,
+        );
+        let refs_storage_key = build_storage_key(PROPOSAL_QUEUE_REFS_LABEL, &key_json);
+        let encoded_proposal = serde_json::to_vec(proposal)?;
+        let encoded_ref = serde_json::to_vec(proposal_ref)?;
+
+        match &self.backing {
+            StorageBacking::Shared { inner, unusable } => {
+                let mut state = Self::lock_shared(inner, unusable)?;
+                state.ensure_writable()?;
+                let mut items: Vec<Vec<u8>> = match state
+                    .groups
+                    .get(&raw_gid)
+                    .and_then(|p| p.openmls_group_values.get(&refs_storage_key))
+                {
+                    Some(raw) => serde_json::from_slice(raw)?,
+                    None => Vec::new(),
+                };
+                items.push(encoded_ref);
+                let encoded_refs = serde_json::to_vec(&items)?;
+                state.save_group_for_tx(&raw_gid);
+                let partition = state.groups.entry(raw_gid.clone()).or_default();
+                partition
+                    .openmls_group_values
+                    .insert(proposal_storage_key, encoded_proposal);
+                partition
+                    .openmls_group_values
+                    .insert(refs_storage_key, encoded_refs);
+                state.mark_group_dirty(&raw_gid);
+                state.bump_mls_group_write(&raw_gid, true);
+                Ok(())
+            }
+            StorageBacking::Isolated(overlay) => {
+                let mut state = overlay.lock().map_err(|_| {
+                    PartitionedOpenMlsError::Storage(StorageError::Backend(
+                        "marmot overlay mutex poisoned".into(),
+                    ))
+                })?;
+                if state.group_id.as_slice() == raw_gid.as_slice() {
+                    let mut items: Vec<Vec<u8>> = match state.group_values.get(&refs_storage_key) {
+                        Some(raw) => serde_json::from_slice(raw)?,
+                        None => Vec::new(),
+                    };
+                    items.push(encoded_ref);
+                    let encoded_refs = serde_json::to_vec(&items)?;
+                    state
+                        .group_values
+                        .insert(proposal_storage_key, encoded_proposal);
+                    state.group_values.insert(refs_storage_key, encoded_refs);
+                }
+                Ok(())
+            }
+        }
     }
 
     fn write_group_state<
@@ -1061,10 +1074,78 @@ impl OpenMlsStorageProvider<CURRENT_VERSION> for PartitionedOpenMlsStorage {
         group_id: &GroupId,
         proposal_ref: &ProposalRef,
     ) -> Result<(), Self::Error> {
-        let (raw_gid, _) = canonical_group_id_bytes(group_id)?;
-        let proposal_key = serde_json::to_vec(&(group_id, proposal_ref))?;
-        self.remove_from_group_list(PROPOSAL_QUEUE_REFS_LABEL, group_id, proposal_ref)?;
-        self.delete_group_raw(&raw_gid, QUEUED_PROPOSAL_LABEL, proposal_key)
+        let (raw_gid, key_json) = canonical_group_id_bytes(group_id)?;
+        let proposal_storage_key = build_storage_key(
+            QUEUED_PROPOSAL_LABEL,
+            &serde_json::to_vec(&(group_id, proposal_ref))?,
+        );
+        let refs_storage_key = build_storage_key(PROPOSAL_QUEUE_REFS_LABEL, &key_json);
+        let target_ref = serde_json::to_vec(proposal_ref)?;
+
+        match &self.backing {
+            StorageBacking::Shared { inner, unusable } => {
+                let mut state = Self::lock_shared(inner, unusable)?;
+                state.ensure_writable()?;
+                let updated_refs = match state
+                    .groups
+                    .get(&raw_gid)
+                    .and_then(|p| p.openmls_group_values.get(&refs_storage_key))
+                {
+                    Some(raw) => {
+                        let mut items: Vec<Vec<u8>> = serde_json::from_slice(raw)?;
+                        if let Some(pos) = items.iter().position(|existing| existing == &target_ref)
+                        {
+                            items.remove(pos);
+                            Some(serde_json::to_vec(&items)?)
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                };
+                let has_proposal = state
+                    .groups
+                    .get(&raw_gid)
+                    .is_some_and(|p| p.openmls_group_values.contains_key(&proposal_storage_key));
+                if updated_refs.is_none() && !has_proposal {
+                    return Ok(());
+                }
+                state.save_group_for_tx(&raw_gid);
+                if let Some(partition) = state.groups.get_mut(&raw_gid) {
+                    if let Some(encoded_refs) = updated_refs {
+                        partition
+                            .openmls_group_values
+                            .insert(refs_storage_key, encoded_refs);
+                    }
+                    partition
+                        .openmls_group_values
+                        .remove(&proposal_storage_key);
+                }
+                state.mark_group_dirty(&raw_gid);
+                state.bump_mls_group_write(&raw_gid, true);
+                Ok(())
+            }
+            StorageBacking::Isolated(overlay) => {
+                let mut state = overlay.lock().map_err(|_| {
+                    PartitionedOpenMlsError::Storage(StorageError::Backend(
+                        "marmot overlay mutex poisoned".into(),
+                    ))
+                })?;
+                if state.group_id.as_slice() == raw_gid.as_slice() {
+                    if let Some(raw) = state.group_values.get(&refs_storage_key) {
+                        let mut items: Vec<Vec<u8>> = serde_json::from_slice(raw)?;
+                        if let Some(pos) = items.iter().position(|existing| existing == &target_ref)
+                        {
+                            items.remove(pos);
+                            let encoded_refs = serde_json::to_vec(&items)?;
+                            state.group_values.insert(refs_storage_key, encoded_refs);
+                        }
+                    }
+                    state.group_values.remove(&proposal_storage_key);
+                }
+                Ok(())
+            }
+        }
     }
 
     fn delete_own_leaf_nodes<GroupId: traits::GroupId<CURRENT_VERSION>>(
@@ -1130,12 +1211,8 @@ impl OpenMlsStorageProvider<CURRENT_VERSION> for PartitionedOpenMlsStorage {
         let raw_ref = extract_raw_hash_ref_from_json(&key_json);
         let storage_key = build_storage_key(KEY_PACKAGE_LABEL, &key_json);
         match &self.backing {
-            StorageBacking::Shared(inner) => {
-                let mut state = inner.lock().map_err(|_| {
-                    PartitionedOpenMlsError::Storage(StorageError::Backend(
-                        "marmot storage mutex poisoned".into(),
-                    ))
-                })?;
+            StorageBacking::Shared { inner, unusable } => {
+                let mut state = Self::lock_shared(inner, unusable)?;
                 state.ensure_writable()?;
                 state.save_account_for_tx();
                 let removed_kp = state

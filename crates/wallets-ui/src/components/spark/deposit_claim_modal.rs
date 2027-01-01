@@ -8,8 +8,8 @@
 use dioxus::prelude::*;
 use nostrblue_protocol::nip99_commerce::format_sats_exact;
 use nostrblue_spark::{
-    SparkClaimDepositQuote, SparkClaimDepositQuoteOption, SparkDepositMaxFee,
-    SparkUnclaimedDeposit,
+    resolve_maturity_cap_claim_result, SparkClaimDepositQuote, SparkClaimDepositQuoteOption,
+    SparkDepositMaxFee, SparkUnclaimedDeposit,
 };
 use nostrblue_ui::{Modal, ModalAnchor, ModalBody, ModalFooter, ModalSize, StaleGuard};
 
@@ -22,6 +22,62 @@ use crate::stores::spark;
 enum ClaimPath {
     Instant,
     Mature,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DepositClaimAction {
+    /// Execute claim immediately (either deposit is already mature or user chose Early Claim).
+    ClaimNow,
+    /// Deposit is not yet mature and user selected Standard Claim with a ceiling below any
+    /// Early Claim fee: persist the ceiling for automatic claim once mature.
+    SaveMaturityCap { confirmations_required: u32 },
+}
+
+fn validate_claim_submission(
+    quote: &SparkClaimDepositQuote,
+    deposit_amount_sats: u64,
+    active_path: ClaimPath,
+    parsed_max_fee: Option<u64>,
+) -> Result<(u64, DepositClaimAction), String> {
+    let opt = match active_path {
+        ClaimPath::Instant => quote.instant.as_ref().unwrap_or(&quote.mature),
+        ClaimPath::Mature => &quote.mature,
+    };
+    let Some(cap) = parsed_max_fee else {
+        return Err("Enter a valid non-negative satoshi fee cap.".to_string());
+    };
+    if cap < opt.fee_sats {
+        return Err(format!(
+            "Approved maximum fee ({cap} sats) is below the quoted claim fee ({} sats).",
+            opt.fee_sats
+        ));
+    }
+    if cap >= deposit_amount_sats {
+        return Err(format!(
+            "Approved maximum fee must be less than the deposit amount ({}).",
+            format_sats_exact(deposit_amount_sats)
+        ));
+    }
+
+    let is_immature = quote.confirmations < quote.mature.confirmations_required;
+    if active_path == ClaimPath::Mature && is_immature {
+        if let Some(ref inst) = quote.instant
+            && cap >= inst.fee_sats
+        {
+            return Err(format!(
+                "Standard Claim fee cap ({cap} sats) must stay below the Early Claim fee ({} sats) to wait for {} confirmations without triggering an immediate Early Claim. Lower the cap below {} sats or choose Early Claim.",
+                inst.fee_sats, quote.mature.confirmations_required, inst.fee_sats
+            ));
+        }
+        return Ok((
+            cap,
+            DepositClaimAction::SaveMaturityCap {
+                confirmations_required: quote.mature.confirmations_required,
+            },
+        ));
+    }
+
+    Ok((cap, DepositClaimAction::ClaimNow))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -126,29 +182,29 @@ pub fn SparkDepositClaimModal(
         .parse::<u64>()
         .ok();
 
-    let fee_validation_error: Option<String> = match (&active_option, parsed_max_fee) {
-        (Some(opt), Some(cap)) if cap < opt.fee_sats => Some(format!(
-            "Approved maximum fee ({cap} sats) is below the quoted claim fee ({} sats).",
-            opt.fee_sats
-        )),
-        (Some(_), Some(cap)) if cap >= dep.amount_sats => Some(format!(
-            "Approved maximum fee must be less than the deposit amount ({}).",
-            format_sats_exact(dep.amount_sats)
-        )),
-        (Some(_), None) => Some("Enter a valid non-negative satoshi fee cap.".to_string()),
+    let submission_eval: Option<Result<(u64, DepositClaimAction), String>> = current_quote
+        .as_ref()
+        .map(|q| validate_claim_submission(q, dep.amount_sats, active_path, parsed_max_fee));
+
+    let fee_validation_error: Option<String> = match &submission_eval {
+        Some(Err(err)) => Some(err.clone()),
         _ => None,
+    };
+
+    let planned_action: DepositClaimAction = match &submission_eval {
+        Some(Ok((_, action))) => *action,
+        _ => DepositClaimAction::ClaimNow,
     };
 
     let can_submit = !is_loading
         && !is_claiming
-        && active_option.is_some()
-        && parsed_max_fee.is_some()
-        && fee_validation_error.is_none();
+        && matches!(submission_eval, Some(Ok(_)));
 
     let txid_refresh = dep.txid.clone();
     let vout_refresh = dep.vout;
     let txid_claim = dep.txid.clone();
     let vout_claim = dep.vout;
+    let dep_amount_for_submit = dep.amount_sats;
 
     rsx! {
         Modal {
@@ -340,7 +396,11 @@ pub fn SparkDepositClaimModal(
                                 },
                             }
                             p { class: "text-[11px] text-muted-foreground leading-relaxed",
-                                "Manual claim approval uses your exact satoshi ceiling without the automatic 0.1% proportional fee cap."
+                                if let DepositClaimAction::SaveMaturityCap { confirmations_required } = planned_action {
+                                    "Standard Claim saves your fee ceiling and waits for {confirmations_required} confirmations before auto-claiming (without paying Early Claim fees)."
+                                } else {
+                                    "Manual claim approval uses your exact satoshi ceiling without the automatic 0.1% proportional fee cap."
+                                }
                             }
                             if let Some(ref verr) = fee_validation_error {
                                 p { class: "text-[11px] text-destructive", "{verr}" }
@@ -395,22 +455,51 @@ pub fn SparkDepositClaimModal(
                             disabled: !can_submit,
                             class: "px-4 py-2 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs font-semibold transition cursor-pointer disabled:opacity-50",
                             onclick: move |_| {
-                                let Some(approved_cap) = parsed_max_fee else {
+                                let Some(q_now) = quote.peek().clone() else {
                                     return;
+                                };
+                                let path_now = *selected_path.peek();
+                                let cap_now = max_fee_input
+                                    .peek()
+                                    .trim()
+                                    .replace(',', "")
+                                    .parse::<u64>()
+                                    .ok();
+                                let (approved_cap, action) = match validate_claim_submission(
+                                    &q_now,
+                                    dep_amount_for_submit,
+                                    path_now,
+                                    cap_now,
+                                ) {
+                                    Ok(valid) => valid,
+                                    Err(err) => {
+                                        claim_err.set(Some(err));
+                                        return;
+                                    }
                                 };
                                 let tx = txid_claim.clone();
                                 claiming.set(true);
                                 claim_err.set(None);
                                 spawn(async move {
-                                    match spark::claim_deposit(
+                                    let raw_res = spark::claim_deposit(
                                         &tx,
                                         vout_claim,
                                         SparkDepositMaxFee::FixedSats {
                                             amount: approved_cap,
                                         },
                                     )
-                                    .await
-                                    {
+                                    .await;
+                                    let final_res = match action {
+                                        DepositClaimAction::ClaimNow => raw_res,
+                                        DepositClaimAction::SaveMaturityCap {
+                                            confirmations_required,
+                                        } => resolve_maturity_cap_claim_result(
+                                            raw_res,
+                                            approved_cap,
+                                            confirmations_required,
+                                        ),
+                                    };
+                                    match final_res {
                                         Ok(msg) => {
                                             claiming.set(false);
                                             on_claimed.call(msg);
@@ -422,11 +511,95 @@ pub fn SparkDepositClaimModal(
                                     }
                                 });
                             },
-                            if is_claiming { "Claiming…" } else { "Approve & Claim" }
+                            if is_claiming {
+                                if matches!(planned_action, DepositClaimAction::SaveMaturityCap { .. }) {
+                                    "Saving…"
+                                } else {
+                                    "Claiming…"
+                                }
+                            } else if matches!(planned_action, DepositClaimAction::SaveMaturityCap { .. }) {
+                                "Save Maturity Cap"
+                            } else {
+                                "Approve & Claim"
+                            }
                         }
                     }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nostrblue_spark::format_claim_deferred_max_fee;
+
+    use super::*;
+
+    fn sample_immature_quote() -> SparkClaimDepositQuote {
+        SparkClaimDepositQuote {
+            txid: "aa".repeat(32),
+            vout: 0,
+            amount_sats: 100_000,
+            confirmations: 1,
+            instant: Some(SparkClaimDepositQuoteOption {
+                confirmations_required: 1,
+                credit_amount_sats: 97_500,
+                fee_sats: 2_500,
+                max_fee_sats: None,
+                is_estimate: false,
+            }),
+            mature: SparkClaimDepositQuoteOption {
+                confirmations_required: 3,
+                credit_amount_sats: 99_400,
+                fee_sats: 600,
+                max_fee_sats: None,
+                is_estimate: true,
+            },
+        }
+    }
+
+    #[test]
+    fn mature_path_on_immature_deposit_blocks_early_claim_overpayment_and_maps_deferral_to_ok() {
+        let q = sample_immature_quote();
+
+        // 1. Selecting Standard Claim with cap >= instant.fee_sats MUST be rejected so the SDK
+        //    cannot unexpectedly fire the costlier Early Claim.
+        let err_eq = validate_claim_submission(&q, 100_000, ClaimPath::Mature, Some(2_500))
+            .expect_err("cap == instant.fee_sats must be blocked on Standard Claim");
+        assert!(err_eq.contains("Early Claim"));
+        assert!(validate_claim_submission(&q, 100_000, ClaimPath::Mature, Some(3_000)).is_err());
+
+        // 2. Selecting Standard Claim with mature.fee_sats <= cap < instant.fee_sats succeeds
+        //    with SaveMaturityCap, and SDK MaxFeeExceeded deferral maps to an Ok notice.
+        let (cap, action) = validate_claim_submission(&q, 100_000, ClaimPath::Mature, Some(600))
+            .expect("valid maturity cap below instant fee should pass");
+        assert_eq!(cap, 600);
+        assert_eq!(
+            action,
+            DepositClaimAction::SaveMaturityCap {
+                confirmations_required: 3
+            }
+        );
+        let sdk_err = format!("Spark SDK error: {}", format_claim_deferred_max_fee(2_500, 600));
+        let notice = resolve_maturity_cap_claim_result(Err(sdk_err), cap, 3)
+            .expect("expected maturity deferral must become Ok confirmation");
+        assert!(notice.contains("Saved 600 sats fee ceiling"));
+        assert!(notice.contains("3 confirmations"));
+
+        // 3. Selecting Early Claim explicitly allows cap >= instant.fee_sats as ClaimNow.
+        assert_eq!(
+            validate_claim_submission(&q, 100_000, ClaimPath::Instant, Some(2_500)),
+            Ok((2_500, DepositClaimAction::ClaimNow))
+        );
+
+        // 4. Once mature (confirmations >= mature.confirmations_required), Standard Claim is ClaimNow.
+        let mut mature_q = sample_immature_quote();
+        mature_q.confirmations = 3;
+        mature_q.instant = None;
+        assert_eq!(
+            validate_claim_submission(&mature_q, 100_000, ClaimPath::Mature, Some(600)),
+            Ok((600, DepositClaimAction::ClaimNow))
+        );
     }
 }

@@ -105,6 +105,12 @@ pub fn persist_public_relay_lists() {
     if super::nip65::is_search_relays_user_configured() {
         let search = SEARCH_RELAYS.peek().clone();
         let _ = storage::set(&list_key(&pubkey, "search"), &search);
+    } else {
+        // Persist an explicit empty list (overwriting any stale custom mirror)
+        // so `load_list` returns `Some(vec![])` on reload — suppressing Tier-2
+        // DB resurrection while keeping `is_search_relays_user_configured() == false`.
+        let empty: Vec<String> = Vec::new();
+        let _ = storage::set(&list_key(&pubkey, "search"), &empty);
     }
     let blocked = BLOCKED_RELAYS.peek().clone();
     let _ = storage::set(&list_key(&pubkey, "blocked"), &blocked);
@@ -113,6 +119,12 @@ pub fn persist_public_relay_lists() {
     if super::nip65::is_favorite_relays_user_configured() {
         let favorites = FAVORITE_RELAYS.peek().clone();
         let _ = storage::set(&list_key(&pubkey, "favorites"), &favorites);
+    } else {
+        // Persist an explicit empty list (overwriting any stale custom mirror)
+        // so `load_list` returns `Some(vec![])` on reload — suppressing Tier-2
+        // DB resurrection while keeping `is_favorite_relays_user_configured() == false`.
+        let empty: Vec<String> = Vec::new();
+        let _ = storage::set(&list_key(&pubkey, "favorites"), &empty);
     }
     let indexer = INDEXER_RELAYS.peek().clone();
     let _ = storage::set(&list_key(&pubkey, "indexer"), &indexer);
@@ -138,10 +150,12 @@ fn load_metadata(pk: &PublicKey) -> Option<RelayListMetadata> {
     storage::get::<RelayListMetadata>(&metadata_key(pk)).ok()
 }
 
-fn load_list(pk: &PublicKey, name: &str) -> Vec<String> {
-    storage::get::<Vec<String>>(&list_key(pk, name))
-        .ok()
-        .unwrap_or_default()
+/// Load a persisted relay list mirror, distinguishing:
+/// - `None`: key has never been saved (or was deleted) → caller may fall back to Tier-2 SDK DB.
+/// - `Some(vec![])`: list was explicitly cleared → suppresses Tier-2 SDK DB resurrection.
+/// - `Some(non_empty)`: mirrored list wins over Tier-2 SDK DB.
+fn load_list(pk: &PublicKey, name: &str) -> Option<Vec<String>> {
+    storage::get::<Vec<String>>(&list_key(pk, name)).ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -278,11 +292,47 @@ pub struct SeededRelays {
     /// Nostr kind-10088 portion of the broadcast set (unions with the local
     /// list at seed time).
     pub broadcast: Vec<String>,
+    /// `true` when `search` came from an actual signed kind-10007 event in
+    /// Tier-2 SDK DB rather than a localStorage mirror (so an explicitly
+    /// published kind-10007 matching defaults is still honored).
+    pub search_from_db: bool,
+    /// `true` when `favorites` came from an actual signed kind-10012 event in
+    /// Tier-2 SDK DB rather than a localStorage mirror.
+    pub favorites_from_db: bool,
+}
+
+/// Resolve a Tier-1 mirror (`Option<Vec<String>>`) against a Tier-2 DB list:
+/// - `Some(vec![])` (explicitly cleared) suppresses Tier-2 DB resurrection.
+/// - `Some(urls)` matching a stale pre-upgrade hardcoded default deletes the
+///   stale mirror key and falls back to Tier-2 DB (if any explicit event exists).
+/// - `Some(urls)` (custom user list) wins over Tier-2 DB.
+/// - `None` (never saved) falls back to Tier-2 DB.
+fn resolve_mirror_or_db_with_default_scrub(
+    pk: &PublicKey,
+    list_name: &str,
+    mirror: Option<Vec<String>>,
+    db: Vec<String>,
+    is_stale_default: impl Fn(&[String]) -> bool,
+) -> (Vec<String>, bool) {
+    match mirror {
+        Some(urls) if urls.is_empty() => (Vec::new(), false),
+        Some(urls) if is_stale_default(&urls) => {
+            let _ = storage::delete(&list_key(pk, list_name));
+            let from_db = !db.is_empty();
+            (db, from_db)
+        }
+        Some(urls) => (urls, false),
+        None => {
+            let from_db = !db.is_empty();
+            (db, from_db)
+        }
+    }
 }
 
 /// Collect relay lists from the localStorage mirror (tier 1) and SDK local DB
 /// (tier 2). Prefers the mirror (durable against the 50k-cap DB eviction);
-/// falls back to the DB for any empty list.
+/// falls back to the DB ONLY when the mirror key has never been saved (`None`),
+/// never when explicitly cleared (`Some(vec![])`).
 ///
 /// **All `await`s live here.** Callers must not hold a `GlobalSignal::write()`
 /// guard across this call.
@@ -305,33 +355,37 @@ pub async fn collect_relay_lists_from_disk(client: &Client, pubkey: PublicKey) -
     let db_outbox = collect_list_from_db(client, &pubkey, Kind::Custom(10013)).await;
     let db_favorites = collect_list_from_db(client, &pubkey, Kind::Custom(10012)).await;
 
-    // Prefer mirror (durable), fall back to DB
+    let (search, search_from_db) = resolve_mirror_or_db_with_default_scrub(
+        &pubkey,
+        "search",
+        mirror_search,
+        db_search,
+        |urls| {
+            super::nip65::is_legacy_default_search_relays(urls)
+                || super::nip65::is_default_search_relays(urls)
+        },
+    );
+    let (favorites, favorites_from_db) = resolve_mirror_or_db_with_default_scrub(
+        &pubkey,
+        "favorites",
+        mirror_favorites,
+        db_favorites,
+        super::nip65::is_default_favorite_relays,
+    );
+
+    // Prefer mirror (durable — including explicit empty `Some(vec![])`), fall back to DB only on `None`.
     SeededRelays {
         metadata: mirror_metadata.or(db_metadata),
-        search: if !mirror_search.is_empty() {
-            mirror_search
-        } else {
-            db_search
-        },
-        blocked: if !mirror_blocked.is_empty() {
-            mirror_blocked
-        } else {
-            db_blocked
-        },
-        outbox: if !mirror_outbox.is_empty() {
-            mirror_outbox
-        } else {
-            db_outbox
-        },
-        favorites: if !mirror_favorites.is_empty() {
-            mirror_favorites
-        } else {
-            db_favorites
-        },
-        indexer: mirror_indexer,
-        proxy: mirror_proxy,
-        trusted: mirror_trusted,
-        broadcast: mirror_broadcast,
+        search,
+        blocked: mirror_blocked.unwrap_or(db_blocked),
+        outbox: mirror_outbox.unwrap_or(db_outbox),
+        favorites,
+        indexer: mirror_indexer.unwrap_or_default(),
+        proxy: mirror_proxy.unwrap_or_default(),
+        trusted: mirror_trusted.unwrap_or_default(),
+        broadcast: mirror_broadcast.unwrap_or_default(),
+        search_from_db,
+        favorites_from_db,
     }
 }
 
@@ -409,15 +463,23 @@ pub fn write_seeded_relay_lists_to_signals(seeded: &SeededRelays) -> bool {
         metadata_seeded = true;
     }
     if !seeded.search.is_empty() {
-        if super::nip65::is_legacy_default_search_relays(&seeded.search) {
-            // Upgrade uncustomized legacy defaults (which led with dead
-            // relay.nostr.band) without touching custom user lists.
+        if !seeded.search_from_db
+            && (super::nip65::is_legacy_default_search_relays(&seeded.search)
+                || super::nip65::is_default_search_relays(&seeded.search))
+        {
+            // Upgrade uncustomized legacy/default mirrors without granting
+            // Tier-1 NIP-42 AUTH auto-approval, and remove the stale mirror key.
             *SEARCH_RELAYS.write() = super::nip65::default_search_relays();
             super::nip65::set_search_relays_user_configured(false);
+            if let Ok(pk) = crate::stores::nostr_client::get_cached_pubkey() {
+                let _ = storage::delete(&list_key(&pk, "search"));
+            }
         } else {
             *SEARCH_RELAYS.write() = seeded.search.clone();
             super::nip65::set_search_relays_user_configured(true);
         }
+    } else {
+        super::nip65::set_search_relays_user_configured(false);
     }
     if !seeded.blocked.is_empty() {
         *BLOCKED_RELAYS.write() = seeded.blocked.clone();
@@ -426,8 +488,21 @@ pub fn write_seeded_relay_lists_to_signals(seeded: &SeededRelays) -> bool {
         *OUTBOX_RELAYS.write() = seeded.outbox.clone();
     }
     if !seeded.favorites.is_empty() {
-        super::nip65::set_favorite_relays_user_configured(true);
-        *FAVORITE_RELAYS.write() = seeded.favorites.clone();
+        if !seeded.favorites_from_db && super::nip65::is_default_favorite_relays(&seeded.favorites) {
+            // Treat pre-gating persisted default favorite mirrors as fallback
+            // defaults (not user-configured) so they never bypass NIP-42 AUTH
+            // gating on reload, and delete the stale default mirror key.
+            super::nip65::set_favorite_relays_user_configured(false);
+            *FAVORITE_RELAYS.write() = super::nip65::default_favorite_relays();
+            if let Ok(pk) = crate::stores::nostr_client::get_cached_pubkey() {
+                let _ = storage::delete(&list_key(&pk, "favorites"));
+            }
+        } else {
+            super::nip65::set_favorite_relays_user_configured(true);
+            *FAVORITE_RELAYS.write() = seeded.favorites.clone();
+        }
+    } else {
+        super::nip65::set_favorite_relays_user_configured(false);
     }
     if !seeded.indexer.is_empty() {
         *INDEXER_RELAYS.write() = seeded.indexer.clone();
@@ -569,5 +644,202 @@ mod tests {
         };
         assert!(should_persist_metadata(&dm_only, Some(&defaults)));
         assert!(!should_persist_metadata(&defaults, Some(&dm_only)));
+    }
+
+    #[test]
+    fn test_resolve_mirror_or_db_with_default_scrub_pure() {
+        let keys = nostr::key::Keys::generate();
+        let pk = keys.public_key();
+
+        // Never saved (None) falls back to Tier-2 DB.
+        let (resolved, from_db) = resolve_mirror_or_db_with_default_scrub(
+            &pk,
+            "search",
+            None,
+            vec!["wss://db.search".to_string()],
+            |_| false,
+        );
+        assert_eq!(resolved, vec!["wss://db.search".to_string()]);
+        assert!(from_db);
+
+        // Explicitly cleared (Some([])) suppresses Tier-2 DB resurrection.
+        let (resolved, from_db) = resolve_mirror_or_db_with_default_scrub(
+            &pk,
+            "search",
+            Some(Vec::new()),
+            vec!["wss://db.search".to_string()],
+            |_| false,
+        );
+        assert!(resolved.is_empty());
+        assert!(!from_db);
+
+        // Stale pre-gating default mirror scrubs to DB fallback.
+        let stale_favs: Vec<String> = super::super::nip65::DEFAULT_FAVORITE_RELAYS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (resolved, from_db) = resolve_mirror_or_db_with_default_scrub(
+            &pk,
+            "favorites",
+            Some(stale_favs),
+            Vec::new(),
+            super::super::nip65::is_default_favorite_relays,
+        );
+        assert!(resolved.is_empty());
+        assert!(!from_db);
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn test_load_list_distinguishes_never_saved_from_explicitly_cleared() {
+        let keys = nostr::key::Keys::generate();
+        let pk = keys.public_key();
+        let _ = storage::delete(&list_key(&pk, "search"));
+        let _ = storage::delete(&list_key(&pk, "favorites"));
+
+        // Never saved -> None (allows Tier-2 DB fallback).
+        assert_eq!(load_list(&pk, "search"), None);
+        let (resolved, from_db) = resolve_mirror_or_db_with_default_scrub(
+            &pk,
+            "search",
+            load_list(&pk, "search"),
+            vec!["wss://db.search".to_string()],
+            |_| false,
+        );
+        assert_eq!(resolved, vec!["wss://db.search".to_string()]);
+        assert!(from_db);
+
+        // Explicitly cleared (`[]`) -> Some(vec![]) suppresses Tier-2 DB resurrection.
+        let empty: Vec<String> = Vec::new();
+        storage::set(&list_key(&pk, "search"), &empty).expect("set empty mirror");
+        assert_eq!(load_list(&pk, "search"), Some(Vec::new()));
+        let (resolved, from_db) = resolve_mirror_or_db_with_default_scrub(
+            &pk,
+            "search",
+            load_list(&pk, "search"),
+            vec!["wss://db.search".to_string()],
+            |_| false,
+        );
+        assert!(
+            resolved.is_empty(),
+            "explicitly cleared mirror must suppress Tier-2 DB resurrection"
+        );
+        assert!(!from_db);
+
+        // Stale pre-gating default mirror is deleted on load and falls back to DB.
+        let stale_favs: Vec<String> = super::super::nip65::DEFAULT_FAVORITE_RELAYS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        storage::set(&list_key(&pk, "favorites"), &stale_favs).expect("set stale default favs");
+        let (resolved, from_db) = resolve_mirror_or_db_with_default_scrub(
+            &pk,
+            "favorites",
+            load_list(&pk, "favorites"),
+            Vec::new(),
+            super::super::nip65::is_default_favorite_relays,
+        );
+        assert!(resolved.is_empty());
+        assert!(!from_db);
+        assert_eq!(
+            load_list(&pk, "favorites"),
+            None,
+            "stale default favorite mirror must be deleted from storage"
+        );
+
+        let _ = storage::delete(&list_key(&pk, "search"));
+        let _ = storage::delete(&list_key(&pk, "favorites"));
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn test_cleared_search_and_favorites_and_default_mirrors_never_enable_user_configured_auth() {
+        use dioxus::prelude::*;
+        let _lock = crate::stores::nostr_client::proxy_test_lock();
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
+            let keys = nostr::key::Keys::generate();
+            let pk = keys.public_key();
+            *crate::stores::auth_store::AUTH_STATE.write() = crate::stores::auth_store::AuthState {
+                pubkey: Some(pk.to_hex()),
+                is_authenticated: true,
+                login_method: Some(crate::stores::auth_store::LoginMethod::PrivateKey),
+            };
+            *crate::stores::nostr_client::HAS_SIGNER.write() = true;
+
+            // 1. Persist custom search + favorites, then clear them -> storage holds empty
+            //    lists (no stale custom relays) and reload keeps user_configured == false.
+            *SEARCH_RELAYS.write() = vec!["wss://custom.search".to_string()];
+            super::super::nip65::set_search_relays_user_configured(true);
+            *FAVORITE_RELAYS.write() = vec!["wss://custom.fav".to_string()];
+            super::super::nip65::set_favorite_relays_user_configured(true);
+            persist_public_relay_lists();
+            assert_eq!(
+                load_list(&pk, "search"),
+                Some(vec!["wss://custom.search".to_string()])
+            );
+            assert_eq!(
+                load_list(&pk, "favorites"),
+                Some(vec!["wss://custom.fav".to_string()])
+            );
+
+            *SEARCH_RELAYS.write() = Vec::new();
+            super::super::nip65::set_search_relays_user_configured(false);
+            *FAVORITE_RELAYS.write() = Vec::new();
+            super::super::nip65::set_favorite_relays_user_configured(false);
+            persist_public_relay_lists();
+            assert_eq!(load_list(&pk, "search"), Some(Vec::new()));
+            assert_eq!(load_list(&pk, "favorites"), Some(Vec::new()));
+
+            // 2. Pre-gating persisted default favorite & search mirrors must NOT set
+            //    user_configured == true or Tier-1 auto-approve NIP-42 AUTH on reload.
+            let seeded_defaults = SeededRelays {
+                search: super::super::nip65::DEFAULT_SEARCH_RELAYS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                favorites: super::super::nip65::DEFAULT_FAVORITE_RELAYS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                ..Default::default()
+            };
+            write_seeded_relay_lists_to_signals(&seeded_defaults);
+            assert!(
+                !super::super::nip65::is_search_relays_user_configured(),
+                "default search mirror must not mark search relays user-configured"
+            );
+            assert!(
+                !super::super::nip65::is_favorite_relays_user_configured(),
+                "default favorite mirror must not mark favorite relays user-configured"
+            );
+            for fav in super::super::nip65::DEFAULT_FAVORITE_RELAYS {
+                let parsed = RelayUrl::parse(fav).unwrap();
+                assert!(
+                    !crate::services::admission_policy::is_tier1_auto_approved(&parsed),
+                    "default favorite relay {fav} must NOT bypass NIP-42 AUTH gating"
+                );
+            }
+
+            // Cleanup storage & signals.
+            for name in [
+                "search",
+                "blocked",
+                "outbox",
+                "favorites",
+                "indexer",
+                "proxy",
+                "trusted",
+            ] {
+                let _ = storage::delete(&list_key(&pk, name));
+            }
+            *SEARCH_RELAYS.write() = Vec::new();
+            *FAVORITE_RELAYS.write() = Vec::new();
+            *crate::stores::nostr_client::HAS_SIGNER.write() = false;
+            *crate::stores::auth_store::AUTH_STATE.write() = Default::default();
+            crate::services::admission_policy::refresh_relay_mirrors();
+        });
     }
 }

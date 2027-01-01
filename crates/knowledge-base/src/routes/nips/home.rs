@@ -724,6 +724,35 @@ fn parse_nip_cloud_draft(d_tag: &str, json: &str, updated_at: u64) -> Option<Nip
 
 const NIP_DRAFT_STORE: LocalDraftStore<NipLocalDraft> = LocalDraftStore::new("nip_draft");
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NipComposerSession {
+    pubkey: Option<String>,
+    has_signer: bool,
+    session_gen: u64,
+}
+
+fn nip_draft_account_key(pubkey: Option<&str>) -> String {
+    pubkey
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "anon".to_string())
+}
+
+fn should_reset_nip_composer_on_session_change(
+    prev: &NipComposerSession,
+    next: &NipComposerSession,
+) -> bool {
+    let pubkey_changed = match (&prev.pubkey, &next.pubkey) {
+        (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
+        (None, None) => false,
+        _ => true,
+    };
+    let signer_detached = prev.has_signer && !next.has_signer;
+    let session_bumped = prev.session_gen != next.session_gen;
+    pubkey_changed || signer_detached || session_bumped
+}
+
 /// Create or edit a custom NIP (`kind 30817`).
 #[component]
 pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
@@ -734,7 +763,6 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("new")
         .to_string();
-    let account_key = auth_store::get_pubkey().unwrap_or_else(|| "anon".to_string());
 
     let mut title = use_signal(String::new);
     let mut identifier = use_signal(String::new);
@@ -749,11 +777,49 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
     let mut pending_local_draft = use_signal(|| None::<NipLocalDraft>);
     let mut remote_baseline_hash = use_signal(|| None::<u64>);
     let mut cloud_drafts = use_signal(Vec::<NipCloudDraft>::new);
-    let loading_cloud_drafts = use_signal(|| false);
+    let mut loading_cloud_drafts = use_signal(|| false);
     let mut show_cloud_drafts = use_signal(|| false);
     let mut active_cloud_draft_id = use_signal(|| None::<String>);
     let cloud_drafts_guard = use_stale_guard();
     let edit_stale = use_stale_guard();
+    let mut last_session = use_signal(|| NipComposerSession {
+        pubkey: auth_store::AUTH_STATE.peek().pubkey.clone(),
+        has_signer: *nostr_client::HAS_SIGNER.peek(),
+        session_gen: auth_store::session_generation(),
+    });
+
+    // Reset all decrypted NIP-37 drafts, local draft prompts, and editor fields on
+    // logout, signer detach, or in-place account switch so Account A's drafts never
+    // leak into Account B or overwrite Account A's LocalDraftStore slot.
+    use_effect(move || {
+        let next = NipComposerSession {
+            pubkey: auth_store::AUTH_STATE.read().pubkey.clone(),
+            has_signer: *nostr_client::HAS_SIGNER.read(),
+            session_gen: auth_store::session_generation(),
+        };
+        let prev = last_session.peek().clone();
+        if prev == next {
+            return;
+        }
+        last_session.set(next.clone());
+        if should_reset_nip_composer_on_session_change(&prev, &next) {
+            cloud_drafts_guard.bump();
+            edit_stale.bump();
+            cloud_drafts.set(Vec::new());
+            loading_cloud_drafts.set(false);
+            show_cloud_drafts.set(false);
+            active_cloud_draft_id.set(None);
+            pending_local_draft.set(None);
+            remote_baseline_hash.set(None);
+            draft_badge.set(None);
+            error.set(None);
+            title.set(String::new());
+            identifier.set(String::new());
+            content.set(String::new());
+            related_kinds.set(Vec::new());
+            hydrated.set(false);
+        }
+    });
 
     // Load NIP-37 custom NIP cloud drafts (`kind 31234`, `k = "30817"`) once signer & relays are ready.
     let refresh_cloud_drafts = move || {
@@ -762,12 +828,16 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
         }
         let mut loading_cloud_drafts = loading_cloud_drafts;
         let mut cloud_drafts = cloud_drafts;
+        let session_gen = auth_store::session_generation();
         let token = cloud_drafts_guard.bump();
         loading_cloud_drafts.set(true);
         spawn(async move {
             match draft_store::load_generic_drafts(nostr_client::KIND_CUSTOM_NIP).await {
                 Ok(raw) => {
-                    if cloud_drafts_guard.is_stale(token) {
+                    if cloud_drafts_guard.is_stale(token)
+                        || !auth_store::session_current(session_gen)
+                        || !*nostr_client::HAS_SIGNER.peek()
+                    {
                         return;
                     }
                     let mut parsed: Vec<NipCloudDraft> = raw
@@ -781,16 +851,25 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
                     log::warn!("Failed to load custom NIP cloud drafts: {e}");
                 }
             }
-            if !cloud_drafts_guard.is_stale(token) {
+            if !cloud_drafts_guard.is_stale(token) && auth_store::session_current(session_gen) {
                 loading_cloud_drafts.set(false);
             }
         });
     };
 
     use_effect(move || {
+        let _pubkey = auth_store::AUTH_STATE.read().pubkey.clone();
         let has_signer = *nostr_client::HAS_SIGNER.read();
         let relays_ready = *USER_RELAYS_APPLIED.read();
-        if !has_signer || !relays_ready {
+        if !has_signer {
+            cloud_drafts_guard.bump();
+            cloud_drafts.set(Vec::new());
+            active_cloud_draft_id.set(None);
+            show_cloud_drafts.set(false);
+            loading_cloud_drafts.set(false);
+            return;
+        }
+        if !relays_ready {
             return;
         }
         refresh_cloud_drafts();
@@ -798,10 +877,10 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
 
     // Restore local autosave draft (for new NIPs) or hydrate an existing kind 30817 event (`?edit=<naddr>`).
     let edit_for_effect = edit.clone();
-    let account_for_restore = account_key.clone();
     let scope_for_restore = draft_scope.clone();
     use_effect(move || {
-        if *hydrated.peek() {
+        let current_acc = nip_draft_account_key(auth_store::AUTH_STATE.read().pubkey.as_deref());
+        if *hydrated.read() {
             return;
         }
         if let Some(ref edit_naddr) = edit_for_effect
@@ -811,8 +890,9 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
                 return;
             }
             let addr = edit_naddr.clone();
-            let acc = account_for_restore.clone();
+            let acc = current_acc;
             let scope = scope_for_restore.clone();
+            let session_gen = auth_store::session_generation();
             let token = edit_stale.bump();
             spawn(async move {
                 // Read any crash-saved local draft BEFORE hydration finishes so autosave
@@ -820,7 +900,7 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
                 let saved_local = NIP_DRAFT_STORE.read(&[&acc, &scope]);
                 match nostr_client::fetch_custom_nip_by_naddr(&addr).await {
                     Ok(Some(ev)) => {
-                        if edit_stale.is_stale(token) {
+                        if edit_stale.is_stale(token) || !auth_store::session_current(session_gen) {
                             return;
                         }
                         let remote_title = ev
@@ -865,7 +945,7 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
                         hydrated.set(true);
                     }
                     Ok(None) => {
-                        if !edit_stale.is_stale(token) {
+                        if !edit_stale.is_stale(token) && auth_store::session_current(session_gen) {
                             error.set(Some("Could not find the existing NIP to edit.".to_string()));
                             if let Some(saved) = saved_local {
                                 pending_local_draft.set(Some(saved));
@@ -874,7 +954,7 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
                         }
                     }
                     Err(e) => {
-                        if !edit_stale.is_stale(token) {
+                        if !edit_stale.is_stale(token) && auth_store::session_current(session_gen) {
                             error.set(Some(format!("Failed to load existing NIP: {e}")));
                             if let Some(saved) = saved_local {
                                 pending_local_draft.set(Some(saved));
@@ -887,7 +967,7 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
             return;
         }
 
-        if let Some(saved) = NIP_DRAFT_STORE.read(&[&account_for_restore, &scope_for_restore]) {
+        if let Some(saved) = NIP_DRAFT_STORE.read(&[&current_acc, &scope_for_restore]) {
             title.set(saved.title);
             identifier.set(saved.identifier);
             content.set(saved.content);
@@ -898,9 +978,9 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
     });
 
     // Crash-safe local autosave whenever form fields change (after initial hydration & no pending restore prompt).
-    let account_for_autosave = account_key.clone();
     let scope_for_autosave = draft_scope.clone();
     use_effect(move || {
+        let current_acc = nip_draft_account_key(auth_store::AUTH_STATE.read().pubkey.as_deref());
         let is_hydrated = *hydrated.read();
         let has_pending_prompt = pending_local_draft.read().is_some();
         let t = title.read().clone();
@@ -912,7 +992,7 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
             return;
         }
         if t.trim().is_empty() && id.trim().is_empty() && c.trim().is_empty() && rk.is_empty() {
-            NIP_DRAFT_STORE.clear(&[&account_for_autosave, &scope_for_autosave]);
+            NIP_DRAFT_STORE.clear(&[&current_acc, &scope_for_autosave]);
             return;
         }
         let snapshot = NipLocalDraft {
@@ -925,7 +1005,7 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
         if baseline.is_some_and(|h| h == snapshot.fingerprint()) {
             return;
         }
-        NIP_DRAFT_STORE.save(&[&account_for_autosave, &scope_for_autosave], &snapshot);
+        NIP_DRAFT_STORE.save(&[&current_acc, &scope_for_autosave], &snapshot);
     });
 
     let content_hash = use_memo(move || {
@@ -980,6 +1060,7 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
         if t.is_empty() && c.trim().is_empty() {
             return;
         }
+        let session_gen = auth_store::session_generation();
         is_saving_draft.set(true);
         draft_badge.set(Some(ComposerDraftBadge::Saving));
         spawn(async move {
@@ -1009,6 +1090,10 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
             .await
             {
                 Ok(_) => {
+                    if !auth_store::session_current(session_gen) {
+                        is_saving_draft.set(false);
+                        return;
+                    }
                     active_cloud_draft_id.set(Some(id.clone()));
                     let saved_entry = NipCloudDraft {
                         identifier: id.clone(),
@@ -1024,15 +1109,16 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
                     draft_badge.set(Some(ComposerDraftBadge::Saved("NIP-37 synced".to_string())));
                 }
                 Err(e) => {
-                    error.set(Some(format!("Could not sync NIP-37 draft: {e}")));
-                    draft_badge.set(Some(ComposerDraftBadge::Dirty));
+                    if auth_store::session_current(session_gen) {
+                        error.set(Some(format!("Could not sync NIP-37 draft: {e}")));
+                        draft_badge.set(Some(ComposerDraftBadge::Dirty));
+                    }
                 }
             }
             is_saving_draft.set(false);
         });
     };
 
-    let account_for_publish = account_key.clone();
     let scope_for_publish = draft_scope.clone();
     let handle_publish = use_callback(move |_: ()| {
         if !*can_publish.peek() {
@@ -1047,7 +1133,8 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
             .filter_map(|s| s.trim().trim_start_matches('#').parse::<u32>().ok())
             .collect();
         let publish_opts = options.read().to_publish_options();
-        let acc = account_for_publish.clone();
+        let acc = nip_draft_account_key(auth_store::get_pubkey().as_deref());
+        let session_gen = auth_store::session_generation();
         let scope = scope_for_publish.clone();
 
         is_publishing.set(true);
@@ -1064,29 +1151,33 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
             {
                 Ok((_result, event)) => {
                     NIP_DRAFT_STORE.clear(&[&acc, &scope]);
-                    let cloud_id_opt = active_cloud_draft_id.peek().clone();
-                    if let Some(cloud_id) = cloud_id_opt {
-                        let _ = draft_store::delete_generic_draft(
-                            nostr_client::KIND_CUSTOM_NIP,
-                            &cloud_id,
-                        )
-                        .await;
+                    if auth_store::session_current(session_gen) {
+                        let cloud_id_opt = active_cloud_draft_id.peek().clone();
+                        if let Some(cloud_id) = cloud_id_opt {
+                            let _ = draft_store::delete_generic_draft(
+                                nostr_client::KIND_CUSTOM_NIP,
+                                &cloud_id,
+                            )
+                            .await;
+                        }
+                        unsaved.mark_saved(*content_hash.peek());
+                        is_publishing.set(false);
+                        let write_relays: Vec<String> = relay::nip65::get_write_relays()
+                            .into_iter()
+                            .take(3)
+                            .collect();
+                        if let Ok(naddr) = nostr_client::generate_custom_nip_naddr(
+                            &event.pubkey,
+                            &identifier_val,
+                            write_relays,
+                        ) {
+                            navigator.push(crate::route_paths::address(&(naddr)));
+                            return;
+                        }
+                        navigator.push(crate::route_paths::nips_home());
+                    } else {
+                        is_publishing.set(false);
                     }
-                    unsaved.mark_saved(*content_hash.peek());
-                    is_publishing.set(false);
-                    let write_relays: Vec<String> = relay::nip65::get_write_relays()
-                        .into_iter()
-                        .take(3)
-                        .collect();
-                    if let Ok(naddr) = nostr_client::generate_custom_nip_naddr(
-                        &event.pubkey,
-                        &identifier_val,
-                        write_relays,
-                    ) {
-                        navigator.push(crate::route_paths::address(&(naddr)));
-                        return;
-                    }
-                    navigator.push(crate::route_paths::nips_home());
                 }
                 Err(e) => {
                     log::error!("Failed to publish custom NIP: {}", e);
@@ -1169,7 +1260,6 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
 
             if let Some(saved_draft) = pending_local_draft.read().clone() {
                 {
-                    let acc_discard = account_key.clone();
                     let scope_discard = draft_scope.clone();
                     let draft_to_apply = saved_draft.clone();
                     rsx! {
@@ -1198,6 +1288,8 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
                                     r#type: "button",
                                     class: "px-3 py-1.5 rounded-lg text-xs font-medium border border-border hover:bg-accent transition cursor-pointer",
                                     onclick: move |_| {
+                                        let acc_discard =
+                                            nip_draft_account_key(auth_store::get_pubkey().as_deref());
                                         NIP_DRAFT_STORE.clear(&[&acc_discard, &scope_discard]);
                                         pending_local_draft.set(None);
                                         draft_badge.set(None);
@@ -1359,6 +1451,7 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
                                                         class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
                                                         onclick: move |_| {
                                                             let id_to_delete = del_id.clone();
+                                                            let session_gen = auth_store::session_generation();
                                                             spawn(async move {
                                                                 match draft_store::delete_generic_draft(
                                                                     nostr_client::KIND_CUSTOM_NIP,
@@ -1367,12 +1460,19 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
                                                                 .await
                                                                 {
                                                                     Ok(()) => {
+                                                                        if !auth_store::session_current(session_gen) {
+                                                                            return;
+                                                                        }
                                                                         cloud_drafts.write().retain(|d| d.identifier != id_to_delete);
                                                                         if active_cloud_draft_id.peek().as_deref() == Some(id_to_delete.as_str()) {
                                                                             active_cloud_draft_id.set(None);
                                                                         }
                                                                     }
-                                                                    Err(e) => error.set(Some(format!("Failed to delete cloud draft: {e}"))),
+                                                                    Err(e) => {
+                                                                        if auth_store::session_current(session_gen) {
+                                                                            error.set(Some(format!("Failed to delete cloud draft: {e}")));
+                                                                        }
+                                                                    }
                                                                 }
                                                             });
                                                         },
@@ -1389,5 +1489,44 @@ pub fn NipNew(#[props(default)] edit: Option<String>) -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nip_composer_session_reset_on_logout_and_account_switch() {
+        let acct_a = NipComposerSession {
+            pubkey: Some("cccc".repeat(16)),
+            has_signer: true,
+            session_gen: 1,
+        };
+        let acct_a_cold = NipComposerSession {
+            pubkey: Some("cccc".repeat(16)),
+            has_signer: false,
+            session_gen: 1,
+        };
+        let logged_out = NipComposerSession {
+            pubkey: None,
+            has_signer: false,
+            session_gen: 2,
+        };
+        let acct_b = NipComposerSession {
+            pubkey: Some("dddd".repeat(16)),
+            has_signer: true,
+            session_gen: 2,
+        };
+
+        assert!(!should_reset_nip_composer_on_session_change(&acct_a_cold, &acct_a));
+        assert!(should_reset_nip_composer_on_session_change(&acct_a, &logged_out));
+        assert!(should_reset_nip_composer_on_session_change(&acct_a, &acct_a_cold));
+        assert!(should_reset_nip_composer_on_session_change(&acct_a, &acct_b));
+        assert_eq!(nip_draft_account_key(None), "anon");
+        assert_ne!(
+            nip_draft_account_key(acct_a.pubkey.as_deref()),
+            nip_draft_account_key(acct_b.pubkey.as_deref())
+        );
     }
 }

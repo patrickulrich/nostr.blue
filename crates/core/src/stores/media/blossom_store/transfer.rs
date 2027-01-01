@@ -21,7 +21,7 @@ use super::auth::{
 use super::inventory::{set_presence_in_place, BlobPresenceState, MEDIA_ITEMS};
 use super::local_cache::{build_local_cache_url, is_local_cache_available};
 use super::servers::{
-    get_primary_server, get_server_health, get_servers, is_server_known_offline, DEFAULT_SERVER,
+    get_primary_server, get_servers, is_server_known_offline, peek_server_health, DEFAULT_SERVER,
 };
 use super::{
     calculate_sha256, extension_for_mime, get_url_origin, is_valid_sha256,
@@ -727,10 +727,69 @@ fn is_definitive_rejection(message: &str) -> bool {
         .any(|code| message.contains(code))
 }
 
+/// Extract the HTTP status code from a `nostr_blossom::Error` message formatted
+/// as `"<prefix>: <status_code> <reason> - <X-Reason>"`.
+fn extract_blossom_http_status(message: &str) -> Option<u16> {
+    if let Some((_, after_colon)) = message.split_once(": ") {
+        let token = after_colon.split_whitespace().next()?;
+        if token.len() == 3
+            && token.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(code) = token.parse::<u16>()
+            && (100..=599).contains(&code)
+        {
+            return Some(code);
+        }
+    }
+    for token in message.split_whitespace() {
+        let trimmed = token.trim_matches(|c: char| !c.is_ascii_digit());
+        if trimmed.len() == 3
+            && let Ok(code) = trimmed.parse::<u16>()
+            && (400..=599).contains(&code)
+        {
+            return Some(code);
+        }
+    }
+    None
+}
+
+/// Whether a BUD-13 `PUT /<sha256>` failure indicates the endpoint itself is
+/// unimplemented (`404`, `405`, or `501`) and it is therefore safe to carry an
+/// unused preflight `upload_proof` over to legacy BUD-02 `PUT /upload`.
+///
+/// A `400 Bad Request` (or any other rejection such as `401`/`403`/`413`/`415`/`500`)
+/// means the server DID handle the BUD-13 endpoint and rejected the request or
+/// proof: the proof MUST NOT be carried into `PUT /upload` — reclaim Cashu and
+/// surface `X-Reason` directly.
+fn is_bud13_endpoint_unsupported(error_msg: &str) -> bool {
+    matches!(extract_blossom_http_status(error_msg), Some(404 | 405 | 501))
+}
+
+/// Build BUD-11 single-server scoped authorization options for `DELETE /<sha256>`
+/// attaching `["server", "<host>"]` so delete tokens cannot be replayed across
+/// mirror servers.
+fn build_delete_auth_options(server_url: &str) -> BlossomAuthorizationOptions {
+    BlossomAuthorizationOptions {
+        content: Some("Delete file via nostr.blue".to_string()),
+        expiration: Some(expiration_after_secs(300)),
+        server_domains: super::auth::bud11_server_domain(server_url).map(|d| vec![d]),
+        ..Default::default()
+    }
+}
+
 async fn payment_flow(
     server: &Url,
     sha256: &Sha256Hash,
     requests: Vec<BlossomPaymentRequest>,
+    operation: PaymentOperation,
+) -> Result<Option<BlossomPaymentProof>, String> {
+    payment_flow_with_reason(server, sha256, requests, None, operation).await
+}
+
+async fn payment_flow_with_reason(
+    server: &Url,
+    sha256: &Sha256Hash,
+    requests: Vec<BlossomPaymentRequest>,
+    reason: Option<String>,
     operation: PaymentOperation,
 ) -> Result<Option<BlossomPaymentProof>, String> {
     let origin = blossom_payment::canonical_origin(server);
@@ -739,7 +798,10 @@ async fn payment_flow(
         server: origin.clone(),
         sha256: sha_hex.clone(),
         requests,
-        reason: None,
+        reason: reason
+            .as_deref()
+            .map(crate::stores::media::blossom_uri::sanitize_server_text)
+            .filter(|r| !r.is_empty()),
         operation,
         cursor: None,
     };
@@ -811,6 +873,7 @@ fn spawn_auto_mirror_to_backups(
                 size,
                 &backup,
                 pre_signed_auth.clone(),
+                false,
                 false,
             )
             .await
@@ -1045,20 +1108,21 @@ where
     let sha256 = Sha256Hash::hash(&data);
     let size = data.len() as u64;
     let ct = content_type.clone();
-    let cached_caps = get_server_health(server.as_str()).map(|h| h.capabilities);
+    let cached_caps = peek_server_health(server.as_str()).map(|h| h.capabilities);
 
     // 1. Owned BUD-01 dedupe: skip upload when already owned on this exact server
     //    AND `HEAD /<sha256>` confirms matching Content-Length.
     let sha_hex = sha256.to_string();
     let server_prefix = server.as_str().trim_end_matches('/');
-    let already_owned_on_server = MEDIA_ITEMS.peek().iter().any(|item| {
-        item.sha256.eq_ignore_ascii_case(&sha_hex)
-            && (item.url.trim_end_matches('/').starts_with(server_prefix)
-                || item
-                    .mirrors
-                    .iter()
-                    .any(|m| m.trim_end_matches('/').starts_with(server_prefix)))
-    });
+    let already_owned_on_server = dioxus::core::Runtime::try_current().is_some()
+        && MEDIA_ITEMS.peek().iter().any(|item| {
+            item.sha256.eq_ignore_ascii_case(&sha_hex)
+                && (item.url.trim_end_matches('/').starts_with(server_prefix)
+                    || item
+                        .mirrors
+                        .iter()
+                        .any(|m| m.trim_end_matches('/').starts_with(server_prefix)))
+        });
     if already_owned_on_server
         && let Ok(Some(remote_len)) = client
             .has_blob_with_size(sha256, None, None::<&nostr::key::Keys>)
@@ -1131,6 +1195,12 @@ where
             }
             Ok(BlossomTransferOutcome::PaymentRequired(requests)) => {
                 if let Some(prev) = media_proof.take() {
+                    if !blossom_payment::is_refundable_proof(&prev) {
+                        return Err(
+                            "Server requested payment again on /media after non-refundable payment settled"
+                                .to_string(),
+                        );
+                    }
                     blossom_payment::reclaim_unspent_cashu_proof(&prev).await;
                 }
                 match payment_flow(server, &sha256, requests, PaymentOperation::Media).await? {
@@ -1149,8 +1219,13 @@ where
                             return Ok((descriptor, UploadPath::Media));
                         }
                         Err(e) => {
+                            if !blossom_payment::is_refundable_proof(&proof) {
+                                return Err(format!(
+                                    "BUD-05 /media upload failed after non-refundable payment: {e}"
+                                ));
+                            }
                             log::info!(
-                                "BUD-05 /media paid retry failed ({e}); reclaiming proof before /upload fallback"
+                                "BUD-05 /media paid retry failed ({e}); reclaiming Cashu proof before /upload fallback"
                             );
                             blossom_payment::reclaim_unspent_cashu_proof(&proof).await;
                         }
@@ -1160,6 +1235,11 @@ where
             }
             Err(e) => {
                 if let Some(prev) = media_proof.take() {
+                    if !blossom_payment::is_refundable_proof(&prev) {
+                        return Err(format!(
+                            "BUD-05 /media upload failed after non-refundable payment: {e}"
+                        ));
+                    }
                     blossom_payment::reclaim_unspent_cashu_proof(&prev).await;
                 }
                 log::info!("BUD-05 /media unavailable ({e}); falling back to upload");
@@ -1231,6 +1311,12 @@ where
             }
             Ok(BlossomUploadOutcome::PaymentRequired(requests)) => {
                 if let Some(prev) = upload_proof.take() {
+                    if !blossom_payment::is_refundable_proof(&prev) {
+                        return Err(
+                            "Server requested payment again on BUD-13 upload after non-refundable payment settled"
+                                .to_string(),
+                        );
+                    }
                     blossom_payment::reclaim_unspent_cashu_proof(&prev).await;
                 }
                 match payment_flow(server, &sha256, requests, PaymentOperation::Upload).await? {
@@ -1262,7 +1348,19 @@ where
                 }
             }
             Err(e) => {
-                log::info!("BUD-13 PUT /<sha256> failed ({e}); falling back to BUD-02 PUT /upload");
+                let err_msg = e.to_string();
+                if is_bud13_endpoint_unsupported(&err_msg) {
+                    log::info!(
+                        "BUD-13 PUT /<sha256> unsupported ({err_msg}); falling back to BUD-02 PUT /upload"
+                    );
+                } else {
+                    // Never carry a 400/4xx/5xx-rejected proof from BUD-13 `PUT /<sha256>`
+                    // into `PUT /upload`: reclaim any Cashu proof and surface `X-Reason`.
+                    if let Some(prev) = upload_proof.take() {
+                        blossom_payment::reclaim_unspent_cashu_proof(&prev).await;
+                    }
+                    return Err(err_msg);
+                }
             }
         }
     }
@@ -1286,6 +1384,12 @@ where
         }
         Ok(BlossomUploadOutcome::PaymentRequired(requests)) => {
             if let Some(prev) = upload_proof.take() {
+                if !blossom_payment::is_refundable_proof(&prev) {
+                    return Err(
+                        "Server requested payment again on /upload after non-refundable payment settled"
+                            .to_string(),
+                    );
+                }
                 blossom_payment::reclaim_unspent_cashu_proof(&prev).await;
             }
             match payment_flow(server, &sha256, requests, PaymentOperation::Upload).await? {
@@ -1489,6 +1593,37 @@ pub async fn download_blob(url: &str) -> Result<Vec<u8>, String> {
     download_blob_checked(url, None).await
 }
 
+/// Extract a trailing 64-hex SHA-256 hash from the final segment of a URL path
+/// (`/<sha256>` or `/<sha256>.<ext>`). Unlike a full-path scan, this ignores
+/// 64-hex directory prefixes (such as `/<pubkey>/avatar.png`).
+fn extract_trailing_sha256_from_path(path: &str) -> Option<String> {
+    let segment = path.trim_end_matches('/').rsplit('/').next()?;
+    let stem = segment.split('.').next()?;
+    if is_valid_sha256(stem) {
+        Some(stem.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn extract_trailing_sha256_from_url(url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    extract_trailing_sha256_from_path(parsed.path())
+}
+
+fn normalize_download_server_origin(server_or_blob_url: &str) -> Result<String, String> {
+    if let Ok(valid) = crate::utils::validation::validate_blossom_server_url(server_or_blob_url) {
+        return Ok(valid);
+    }
+    if !crate::utils::validation::is_public_media_url(server_or_blob_url) {
+        return Err("Refusing to download from a non-public URL".to_string());
+    }
+    let parsed =
+        Url::parse(server_or_blob_url).map_err(|e| format!("Invalid server URL: {e}"))?;
+    let origin = blossom_payment::canonical_origin(&parsed);
+    crate::utils::validation::validate_blossom_server_url(&origin)
+}
+
 async fn send_public_blob_get(
     client: &reqwest::Client,
     url: &str,
@@ -1499,7 +1634,10 @@ async fn send_public_blob_get(
         let parsed_url = Url::parse(url).map_err(|e| format!("invalid download URL: {e}"))?;
         let redirect_sha = expected_sha256
             .and_then(|s| s.parse::<Sha256Hash>().ok())
-            .or_else(|| nostr_blossom::bud03::extract_sha256(parsed_url.path()));
+            .or_else(|| {
+                extract_trailing_sha256_from_path(parsed_url.path())
+                    .and_then(|s| s.parse::<Sha256Hash>().ok())
+            });
         if let Some(sha) = redirect_sha {
             return nostr_blossom::client::send_following_same_hash_redirects(
                 client,
@@ -1542,9 +1680,10 @@ fn enforce_checked_blob_size_cap(bytes: Vec<u8>, max_bytes: usize) -> Result<Vec
 ///
 /// Enforces public-media URL validation, bounded response reading, optional
 /// Local Blossom Cache (`http://127.0.0.1:24242`) lookup, and SHA-256
-/// verification when `expected_sha256` is supplied. Non-2xx responses
-/// (including `402 Payment Required`) return an error immediately without
-/// prompting or exposing the user's Nostr identity to untrusted Blossom hosts.
+/// verification when `expected_sha256` is supplied or inferred from a trailing
+/// 64-hex URL path segment. Non-2xx responses (including `402 Payment Required`)
+/// return an error immediately without prompting or exposing the user's Nostr
+/// identity to untrusted Blossom hosts.
 pub async fn download_public_blob_unauthenticated(
     url: &str,
     expected_sha256: Option<&str>,
@@ -1552,11 +1691,17 @@ pub async fn download_public_blob_unauthenticated(
     if !crate::utils::validation::is_public_media_url(url) {
         return Err("Refusing to download from a non-public URL".to_string());
     }
+    let inferred_sha256 = if expected_sha256.is_none() {
+        extract_trailing_sha256_from_url(url)
+    } else {
+        None
+    };
+    let effective_sha256 = expected_sha256.or(inferred_sha256.as_deref());
     let client = crate::platform::http::http_client().map_err(|e| format!("http client: {e}"))?;
     let max_bytes: usize = MAX_CHECKED_BLOB_BYTES;
 
     // Try Local Blossom Cache (`http://127.0.0.1:24242`) first when available.
-    if let Some(expected) = expected_sha256
+    if let Some(expected) = effective_sha256
         && is_local_cache_available()
         && let Some(local_url) = build_local_cache_url(expected, None, &[], &[])
         && let Ok(resp) = client.get(&local_url).send().await
@@ -1568,12 +1713,12 @@ pub async fn download_public_blob_unauthenticated(
         return Ok(bytes);
     }
 
-    let resp = send_public_blob_get(&client, url, expected_sha256).await?;
+    let resp = send_public_blob_get(&client, url, effective_sha256).await?;
     if !resp.status().is_success() {
         return Err(format!("download HTTP {}", resp.status()));
     }
     let bytes = crate::platform::http::read_response_bytes_bounded(resp, max_bytes).await?;
-    if let Some(expected) = expected_sha256 {
+    if let Some(expected) = effective_sha256 {
         let actual = calculate_sha256(&bytes);
         if !actual.eq_ignore_ascii_case(expected) {
             return Err(format!(
@@ -1593,11 +1738,17 @@ pub async fn download_blob_checked(
     if !crate::utils::validation::is_public_media_url(url) {
         return Err("Refusing to download from a non-public URL".to_string());
     }
+    let inferred_sha256 = if expected_sha256.is_none() {
+        extract_trailing_sha256_from_url(url)
+    } else {
+        None
+    };
+    let effective_sha256 = expected_sha256.or(inferred_sha256.as_deref());
     let client = crate::platform::http::http_client().map_err(|e| format!("http client: {e}"))?;
     let max_bytes: usize = MAX_CHECKED_BLOB_BYTES;
 
     // Try Local Blossom Cache (`http://127.0.0.1:24242`) first when available.
-    if let Some(expected) = expected_sha256
+    if let Some(expected) = effective_sha256
         && is_local_cache_available()
         && let Some(local_url) = build_local_cache_url(expected, None, &[], &[])
         && let Ok(resp) = client.get(&local_url).send().await
@@ -1609,19 +1760,36 @@ pub async fn download_blob_checked(
         return Ok(bytes);
     }
 
-    let resp = send_public_blob_get(&client, url, expected_sha256).await?;
-    if resp.status() == reqwest::StatusCode::PAYMENT_REQUIRED
-        && let Some(expected) = expected_sha256
-        && let Ok(parsed) = Url::parse(url)
-    {
-        let origin = blossom_payment::canonical_origin(&parsed);
-        return download_blob_with_payment_bounded(&origin, expected, max_bytes).await;
+    let resp = send_public_blob_get(&client, url, effective_sha256).await?;
+    if resp.status() == reqwest::StatusCode::PAYMENT_REQUIRED {
+        // Parse BUD-07 `X-Cashu` / `X-Lightning` challenges directly from the
+        // initial unauthenticated 402 response without retrying with
+        // `active_blossom_signer()` (which would leak the user's Nostr pubkey
+        // and prompt external signers for arbitrary untrusted 402 hosts).
+        let (requests, reason) =
+            nostr_blossom::client::parse_payment_request_headers(resp.headers());
+        if !requests.is_empty()
+            && let Some(sha) = effective_sha256.and_then(|s| s.parse::<Sha256Hash>().ok())
+            && let Ok(parsed) = Url::parse(url)
+        {
+            let origin = blossom_payment::canonical_origin(&parsed);
+            return complete_paid_blob_download_bounded(&origin, sha, requests, reason, max_bytes)
+                .await;
+        }
+        let detail = reason
+            .as_deref()
+            .map(crate::stores::media::blossom_uri::sanitize_server_text)
+            .filter(|r| !r.is_empty());
+        return match detail {
+            Some(msg) => Err(format!("download HTTP 402 Payment Required: {msg}")),
+            None => Err(format!("download HTTP {}", resp.status())),
+        };
     }
     if !resp.status().is_success() {
         return Err(format!("download HTTP {}", resp.status()));
     }
     let bytes = crate::platform::http::read_response_bytes_bounded(resp, max_bytes).await?;
-    if let Some(expected) = expected_sha256 {
+    if let Some(expected) = effective_sha256 {
         let actual = calculate_sha256(&bytes);
         if !actual.eq_ignore_ascii_case(expected) {
             return Err(format!(
@@ -1630,6 +1798,39 @@ pub async fn download_blob_checked(
         }
     }
     Ok(bytes)
+}
+
+/// Complete an already-parsed BUD-07 `402 Payment Required` download challenge
+/// without attaching BUD-11 `Authorization: Nostr` headers or calling
+/// `active_blossom_signer()`.
+async fn complete_paid_blob_download_bounded(
+    server_url: &str,
+    sha: Sha256Hash,
+    requests: Vec<BlossomPaymentRequest>,
+    reason: Option<String>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let validated = normalize_download_server_origin(server_url)?;
+    let url = Url::parse(&validated).map_err(|e| format!("Invalid server URL: {e}"))?;
+    let http = crate::platform::http::http_client_cloned()?;
+    let client = BlossomClient::with_client(url.clone(), http);
+    match payment_flow_with_reason(&url, &sha, requests, reason, PaymentOperation::Download).await?
+    {
+        Some(proof) => match client
+            .get_blob_with_payment(sha, None, None, None::<&nostr::key::Keys>, Some(&proof))
+            .await
+        {
+            Ok(bytes) => {
+                clear_paid_operation(&url, &sha, PaymentOperation::Download);
+                enforce_checked_blob_size_cap(bytes, max_bytes)
+            }
+            Err(e) => {
+                blossom_payment::reclaim_unspent_cashu_proof(&proof).await;
+                Err(e.to_string())
+            }
+        },
+        None => Err("Payment required — download cancelled".to_string()),
+    }
 }
 
 /// Download a blob via `BlossomClient::get_blob_with_payment_or_402`,
@@ -1646,44 +1847,24 @@ async fn download_blob_with_payment_bounded(
     sha256_hex: &str,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
-    let validated = crate::utils::validation::validate_blossom_server_url(server_url)?;
+    let validated = normalize_download_server_origin(server_url)?;
     let url = Url::parse(&validated).map_err(|e| format!("Invalid server URL: {e}"))?;
     let sha: Sha256Hash = sha256_hex
         .parse()
         .map_err(|_| "Invalid SHA-256 hash".to_string())?;
     let http = crate::platform::http::http_client_cloned()?;
     let client = BlossomClient::with_client(url.clone(), http);
-    let signer = active_blossom_signer().ok();
-    let opts = BlossomAuthorizationOptions {
-        content: Some("Download blob via nostr.blue".to_string()),
-        expiration: Some(expiration_after_secs(300)),
-        server_domains: super::auth::bud11_server_domain(&validated).map(|d| vec![d]),
-        ..Default::default()
-    };
 
+    // Issue the initial GET unauthenticated so arbitrary 402 servers never
+    // receive a signed BUD-11 `Authorization: Nostr` header or trigger a signer prompt.
     match client
-        .get_blob_with_payment_or_402(sha, None, Some(opts.clone()), signer.as_ref(), None)
+        .get_blob_with_payment_or_402(sha, None, None, None::<&nostr::key::Keys>, None)
         .await
         .map_err(|e| e.to_string())?
     {
         BlossomTransferOutcome::Ok(bytes) => enforce_checked_blob_size_cap(bytes, max_bytes),
         BlossomTransferOutcome::PaymentRequired(requests) => {
-            match payment_flow(&url, &sha, requests, PaymentOperation::Download).await? {
-                Some(proof) => match client
-                    .get_blob_with_payment(sha, None, Some(opts), signer.as_ref(), Some(&proof))
-                    .await
-                {
-                    Ok(bytes) => {
-                        clear_paid_operation(&url, &sha, PaymentOperation::Download);
-                        enforce_checked_blob_size_cap(bytes, max_bytes)
-                    }
-                    Err(e) => {
-                        blossom_payment::reclaim_unspent_cashu_proof(&proof).await;
-                        Err(e.to_string())
-                    }
-                },
-                None => Err("Payment required — download cancelled".to_string()),
-            }
+            complete_paid_blob_download_bounded(&validated, sha, requests, None, max_bytes).await
         }
     }
 }
@@ -1726,11 +1907,7 @@ pub async fn delete_file_from_server(sha256: &str, server_url: &str) -> Result<(
     let http = crate::platform::http::http_client_cloned()?;
     let client = BlossomClient::with_client(url.clone(), http);
     let signer = active_blossom_signer()?;
-    let opts = BlossomAuthorizationOptions {
-        content: Some("Delete file via nostr.blue".to_string()),
-        expiration: Some(expiration_after_secs(300)),
-        ..Default::default()
-    };
+    let opts = build_delete_auth_options(&validated);
 
     set_presence_in_place(sha256, &validated, BlobPresenceState::Pending, None);
     let res = match client
@@ -1867,6 +2044,7 @@ pub async fn mirror_file_to_server(item: &MediaItem, target_server: &str) -> Res
         target_server,
         None,
         true,
+        true,
     )
     .await
     {
@@ -1901,21 +2079,55 @@ async fn mirror_to_single_server_inner(
     target_server: &str,
     pre_signed_auth: Option<reqwest::header::HeaderValue>,
     allow_upload_fallback: bool,
+    allow_payment_prompt: bool,
 ) -> Result<String, String> {
     let validated = crate::utils::validation::validate_blossom_server_url(target_server)?;
     let url = Url::parse(&validated).map_err(|e| format!("Invalid target server URL: {e}"))?;
+    let signer = active_blossom_signer()?;
+    mirror_to_single_server_with_client(
+        &signer,
+        &url,
+        &validated,
+        sha,
+        sources,
+        primary_source_url,
+        mime_type,
+        size,
+        pre_signed_auth,
+        allow_upload_fallback,
+        allow_payment_prompt,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn mirror_to_single_server_with_client<T>(
+    signer: &T,
+    url: &Url,
+    validated: &str,
+    sha: Sha256Hash,
+    sources: &[String],
+    primary_source_url: &str,
+    mime_type: &str,
+    size: u64,
+    pre_signed_auth: Option<reqwest::header::HeaderValue>,
+    allow_upload_fallback: bool,
+    allow_payment_prompt: bool,
+) -> Result<String, String>
+where
+    T: nostr::key::AsyncGetPublicKey + nostr::event::AsyncSignEvent,
+{
     let http = crate::platform::http::http_client_cloned()?;
     let client = BlossomClient::with_client(url.clone(), http);
-    let signer = active_blossom_signer()?;
     let auth_opts = BlossomAuthorizationOptions {
         content: Some("Mirror file via nostr.blue".to_string()),
         expiration: Some(expiration_after_secs(600)),
-        server_domains: super::auth::bud11_server_domain(&validated).map(|d| vec![d]),
+        server_domains: super::auth::bud11_server_domain(validated).map(|d| vec![d]),
         pre_signed_auth,
         ..Default::default()
     };
 
-    let caps = get_server_health(&validated).map(|h| h.capabilities);
+    let caps = peek_server_health(validated).map(|h| h.capabilities);
 
     // Tier 1: BUD-13 `POST /<sha256>` multi-source mirror (HTTPS + blossom: URI).
     let try_bud13 = caps
@@ -1923,24 +2135,29 @@ async fn mirror_to_single_server_inner(
         .is_none_or(|c| !c.probed_options || c.bud13_post_mirror);
     if try_bud13 {
         match client
-            .mirror_blob_at_hash_or_402(sha, sources, Some(auth_opts.clone()), Some(&signer), None)
+            .mirror_blob_at_hash_or_402(sha, sources, Some(auth_opts.clone()), Some(signer), None)
             .await
         {
             Ok(BlossomTransferOutcome::Ok(desc)) => return Ok(desc.url.to_string()),
             Ok(BlossomTransferOutcome::PaymentRequired(requests)) => {
-                match payment_flow(&url, &sha, requests, PaymentOperation::Mirror).await? {
+                if !allow_payment_prompt {
+                    return Err(format!(
+                        "Payment required for background mirror on {validated} (prompt suppressed)"
+                    ));
+                }
+                match payment_flow(url, &sha, requests, PaymentOperation::Mirror).await? {
                     Some(proof) => match client
                         .mirror_blob_at_hash_or_402(
                             sha,
                             sources,
                             Some(auth_opts.clone()),
-                            Some(&signer),
+                            Some(signer),
                             Some(&proof),
                         )
                         .await
                     {
                         Ok(BlossomTransferOutcome::Ok(desc)) => {
-                            clear_paid_operation(&url, &sha, PaymentOperation::Mirror);
+                            clear_paid_operation(url, &sha, PaymentOperation::Mirror);
                             return Ok(desc.url.to_string());
                         }
                         Ok(BlossomTransferOutcome::PaymentRequired(_)) => {
@@ -1948,6 +2165,11 @@ async fn mirror_to_single_server_inner(
                             return Err("Server requested payment twice".to_string());
                         }
                         Err(e) => {
+                            if !blossom_payment::is_refundable_proof(&proof) {
+                                return Err(format!(
+                                    "BUD-13 mirror failed after non-refundable payment on {validated}: {e}"
+                                ));
+                            }
                             blossom_payment::reclaim_unspent_cashu_proof(&proof).await;
                             log::debug!("BUD-13 paid mirror failed on {validated}: {e}");
                         }
@@ -1980,21 +2202,31 @@ async fn mirror_to_single_server_inner(
             ipfs: None,
         };
         match client
-            .mirror_blob_or_402(&stub, Some(auth_opts.clone()), Some(&signer), None)
+            .mirror_blob_or_402(&stub, Some(auth_opts.clone()), Some(signer), None)
             .await
         {
             Ok(BlossomTransferOutcome::Ok(desc)) => return Ok(desc.url.to_string()),
             Ok(BlossomTransferOutcome::PaymentRequired(requests)) => {
-                match payment_flow(&url, &sha, requests, PaymentOperation::Mirror).await? {
+                if !allow_payment_prompt {
+                    return Err(format!(
+                        "Payment required for background mirror on {validated} (prompt suppressed)"
+                    ));
+                }
+                match payment_flow(url, &sha, requests, PaymentOperation::Mirror).await? {
                     Some(proof) => match client
-                        .mirror_blob(&stub, Some(auth_opts.clone()), Some(&signer), Some(&proof))
+                        .mirror_blob(&stub, Some(auth_opts.clone()), Some(signer), Some(&proof))
                         .await
                     {
                         Ok(desc) => {
-                            clear_paid_operation(&url, &sha, PaymentOperation::Mirror);
+                            clear_paid_operation(url, &sha, PaymentOperation::Mirror);
                             return Ok(desc.url.to_string());
                         }
                         Err(e) => {
+                            if !blossom_payment::is_refundable_proof(&proof) {
+                                return Err(format!(
+                                    "BUD-04 mirror failed after non-refundable payment on {validated}: {e}"
+                                ));
+                            }
                             blossom_payment::reclaim_unspent_cashu_proof(&proof).await;
                             log::debug!("BUD-04 paid mirror failed on {validated}: {e}");
                         }
@@ -2013,11 +2245,11 @@ async fn mirror_to_single_server_inner(
         let sha_hex = sha.to_string();
         let bytes = download_blob_checked(primary_source_url, Some(&sha_hex)).await?;
         let (desc, _) = upload_pipeline(
-            &signer,
+            signer,
             bytes.into(),
             Some(mime_type.to_string()),
             auth_opts,
-            &url,
+            url,
             BlossomOptimizationMode::RawOriginal,
         )
         .await?;
@@ -2146,6 +2378,7 @@ pub async fn import_blossom_uri(raw_input: &str) -> Result<String, String> {
             target,
             pre_signed.clone(),
             true,
+            true,
         )
         .await
         {
@@ -2236,6 +2469,7 @@ pub async fn import_from_external_server(
                 target,
                 None,
                 true,
+                true,
             )
             .await
             .is_ok()
@@ -2282,5 +2516,635 @@ mod transfer_tests {
             blossom_payment::canonical_origin(&default_port),
             "https://blossom.example"
         );
+    }
+
+    #[test]
+    fn extract_trailing_sha256_matches_final_segment_only() {
+        let hash = "b1674191a88ec5cdd733e4240a81803105dc412d6c6708d53ab94fc248f4f553";
+        let upper = hash.to_ascii_uppercase();
+        assert_eq!(
+            extract_trailing_sha256_from_url(&format!("https://cdn.example/{hash}")).as_deref(),
+            Some(hash)
+        );
+        assert_eq!(
+            extract_trailing_sha256_from_url(&format!(
+                "https://cdn.example/blobs/{upper}.bin?v=1#frag"
+            ))
+            .as_deref(),
+            Some(hash)
+        );
+        assert_eq!(
+            extract_trailing_sha256_from_url(&format!("https://cdn.example/{hash}/avatar.png")),
+            None
+        );
+        assert_eq!(
+            extract_trailing_sha256_from_url(&format!("https://cdn.example/{hash}0.bin")),
+            None
+        );
+        assert_eq!(
+            extract_trailing_sha256_from_url("https://cdn.example/not-a-hash.png"),
+            None
+        );
+    }
+
+    #[test]
+    fn normalize_download_server_origin_accepts_origin_and_blob_url_rejects_private() {
+        let hash = "b1674191a88ec5cdd733e4240a81803105dc412d6c6708d53ab94fc248f4f553";
+        assert_eq!(
+            normalize_download_server_origin("https://blossom.example").unwrap(),
+            "https://blossom.example"
+        );
+        assert_eq!(
+            normalize_download_server_origin(&format!("https://blossom.example:8443/{hash}.bin"))
+                .unwrap(),
+            "https://blossom.example:8443"
+        );
+        assert!(normalize_download_server_origin(&format!("http://127.0.0.1:8080/{hash}")).is_err());
+        assert!(
+            normalize_download_server_origin(&format!(
+                "https://user:pass@blossom.example/{hash}"
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn bud13_unsupported_status_distinguishes_404_405_501_from_400_rejection() {
+        assert!(is_bud13_endpoint_unsupported(
+            "Failed to upload blob: 404 Not Found - not supported"
+        ));
+        assert!(is_bud13_endpoint_unsupported(
+            "Failed to upload blob: 405 Method Not Allowed - No reason provided"
+        ));
+        assert!(is_bud13_endpoint_unsupported(
+            "Failed to upload blob: 501 Not Implemented - No reason provided"
+        ));
+        assert!(!is_bud13_endpoint_unsupported(
+            "Failed to upload blob: 400 Bad Request - invalid proof"
+        ));
+        assert!(!is_bud13_endpoint_unsupported(
+            "Failed to upload blob: 413 Payload Too Large - too big"
+        ));
+        assert!(!is_bud13_endpoint_unsupported(
+            "Failed to upload blob: 500 Internal Server Error - boom"
+        ));
+    }
+
+    #[test]
+    fn delete_auth_options_attach_bud11_server_domain() {
+        let opts = build_delete_auth_options("https://blossom.example:8443");
+        assert_eq!(opts.server_domains, Some(vec!["blossom.example".to_string()]));
+        let default_port = build_delete_auth_options("https://cdn.example");
+        assert_eq!(
+            default_port.server_domains,
+            Some(vec!["cdn.example".to_string()])
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn spawn_mock_blossom_server<F>(
+        handler: F,
+    ) -> (Url, std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>)
+    where
+        F: Fn(&str, &str, &str) -> String + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let seen_clone = seen.clone();
+        let handler = std::sync::Arc::new(handler);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let seen_req = seen_clone.clone();
+                let handler_req = handler.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut header_end: Option<usize> = None;
+                    let mut content_len: usize = 0;
+                    loop {
+                        let read_res = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            stream.read(&mut tmp),
+                        )
+                        .await;
+                        let n = match read_res {
+                            Ok(Ok(n)) if n > 0 => n,
+                            _ => break,
+                        };
+                        raw.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let headers_str = String::from_utf8_lossy(&raw[..end]);
+                            for line in headers_str.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end
+                            && raw.len() >= end.saturating_add(content_len)
+                        {
+                            break;
+                        }
+                        if raw.len() >= 256 * 1024 {
+                            break;
+                        }
+                    }
+                    if raw.is_empty() {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&raw).to_string();
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let path = parts.next().unwrap_or("").to_string();
+                    seen_req
+                        .lock()
+                        .unwrap()
+                        .push((method.clone(), path.clone()));
+                    let resp = handler_req(&method, &path, &req);
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        let url = Url::parse(&format!("http://127.0.0.1:{}", addr.port())).unwrap();
+        (url, seen)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn lightning_paid_media_failure_aborts_without_upload_fallthrough() {
+        let _lock = blossom_payment::PAYMENT_QUEUE_TEST_LOCK.lock().await;
+        blossom_payment::reset();
+
+        let (server_url, seen) = spawn_mock_blossom_server(|method, path, raw| {
+            let has_ln_proof = raw.to_ascii_lowercase().contains("x-lightning:");
+            match (method, path) {
+                ("HEAD", "/media") => {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                }
+                ("PUT", "/media") if !has_ln_proof => {
+                    "HTTP/1.1 402 Payment Required\r\nX-Lightning: lnbc10n1mock\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                }
+                ("PUT", "/media") => {
+                    "HTTP/1.1 500 Internal Server Error\r\nX-Reason: transcode failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                }
+                _ => {
+                    "HTTP/1.1 402 Payment Required\r\nX-Lightning: lnbc10n1second\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                }
+            }
+        })
+        .await;
+
+        let keys = nostr::key::Keys::generate();
+        let data = b"fake-video-payload".to_vec();
+        let sha_hex = Sha256Hash::hash(&data).to_string();
+        let origin = blossom_payment::canonical_origin(&server_url);
+
+        // Background task answers the first /media 402 with a non-refundable Lightning proof.
+        let origin_bg = origin.clone();
+        let sha_bg = sha_hex.clone();
+        let responder = tokio::spawn(async move {
+            for _ in 0..100 {
+                if let Some(p) = blossom_payment::active_prompt_snapshot()
+                    && p.operation == PaymentOperation::Media
+                {
+                    blossom_payment::submit_proof(
+                        &origin_bg,
+                        &sha_bg,
+                        PaymentOperation::Media,
+                        None,
+                        BlossomPaymentProof {
+                            method: "lightning".to_string(),
+                            proof: "22".repeat(32),
+                        },
+                    );
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+
+        let res = upload_pipeline(
+            &keys,
+            data.into(),
+            Some("video/mp4".to_string()),
+            BlossomAuthorizationOptions::default(),
+            &server_url,
+            BlossomOptimizationMode::ServerBud05,
+        )
+        .await;
+        let _ = responder.await;
+
+        let err = res.expect_err("failed Lightning-paid /media retry must abort");
+        assert!(
+            err.contains("non-refundable payment"),
+            "unexpected error: {err}"
+        );
+        let calls = seen.lock().unwrap().clone();
+        assert!(
+            !calls.iter().any(|(_, p)| p == "/upload"),
+            "must NEVER fall through to /upload after non-refundable Lightning /media failure; calls={calls:?}"
+        );
+        blossom_payment::reset();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn bud13_400_rejection_reclaims_cashu_and_never_carries_proof_to_put_upload() {
+        use super::super::servers::{ServerHealth, ServerHealthInfo, SERVER_HEALTH};
+        use crate::stores::entity_store::EntityStoreExt;
+
+        let _lock = blossom_payment::PAYMENT_QUEUE_TEST_LOCK.lock().await;
+        blossom_payment::reset();
+        blossom_payment::reset_test_cashu_reclaimed_count();
+
+        let (server_url, seen) = spawn_mock_blossom_server(|method, path, _raw| match (method, path) {
+            ("HEAD", "/upload") => {
+                "HTTP/1.1 402 Payment Required\r\nX-Cashu: creqAmock\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            }
+            ("PUT", p) if p.len() == 65 && p.starts_with('/') => {
+                "HTTP/1.1 400 Bad Request\r\nX-Reason: bad bud13 proof format\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            }
+            _ => "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+        })
+        .await;
+
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
+        let health_key = server_url.as_str().trim_end_matches('/').to_ascii_lowercase();
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
+            let caps = nostr_blossom::client::BlossomServerCapabilities {
+                probed_options: true,
+                bud06_head_upload: true,
+                bud13_put_hash: true,
+                ..Default::default()
+            };
+            SERVER_HEALTH.resolve().insert_entry(
+                health_key.clone(),
+                ServerHealthInfo {
+                    url: server_url.to_string(),
+                    health: ServerHealth::Online { rtt_ms: 1 },
+                    capabilities: caps,
+                    checked_at: 1,
+                },
+            );
+        });
+
+        let keys = nostr::key::Keys::generate();
+        let data = b"bud13-400-test".to_vec();
+        let sha_hex = Sha256Hash::hash(&data).to_string();
+        let origin = blossom_payment::canonical_origin(&server_url);
+
+        let responder = tokio::spawn(async move {
+            for _ in 0..100 {
+                if let Some(p) = blossom_payment::active_prompt_snapshot()
+                    && p.operation == PaymentOperation::Upload
+                {
+                    blossom_payment::submit_proof(
+                        &origin,
+                        &sha_hex,
+                        PaymentOperation::Upload,
+                        None,
+                        BlossomPaymentProof {
+                            method: "cashu".to_string(),
+                            proof: "cashuBbud13test".to_string(),
+                        },
+                    );
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+
+        let res = upload_pipeline(
+            &keys,
+            data.into(),
+            Some("application/octet-stream".to_string()),
+            BlossomAuthorizationOptions::default(),
+            &server_url,
+            BlossomOptimizationMode::RawOriginal,
+        )
+        .await;
+        let _ = responder.await;
+
+        let err = res.expect_err("BUD-13 400 Bad Request must fail without falling through");
+        assert!(
+            err.contains("bad bud13 proof format"),
+            "must surface X-Reason from 400 Bad Request; got {err}"
+        );
+        assert_eq!(
+            blossom_payment::test_cashu_reclaimed_count(),
+            1,
+            "Cashu proof must be reclaimed on BUD-13 400 Bad Request"
+        );
+        let calls = seen.lock().unwrap().clone();
+        assert!(
+            !calls.iter().any(|(m, p)| m == "PUT" && p == "/upload"),
+            "must NEVER carry 400-rejected proof into PUT /upload; calls={calls:?}"
+        );
+
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
+            SERVER_HEALTH.resolve().remove_entry(&health_key);
+        });
+        blossom_payment::reset();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn background_auto_mirror_suppresses_402_payment_prompt_and_delete_sends_server_tag() {
+        use base64::Engine as _;
+
+        let _lock = blossom_payment::PAYMENT_QUEUE_TEST_LOCK.lock().await;
+        blossom_payment::reset();
+
+        // 1. Background mirror with `allow_payment_prompt == false` must NOT open a prompt on 402.
+        let (mirror_url, _mirror_seen) = spawn_mock_blossom_server(|_m, _p, _r| {
+            "HTTP/1.1 402 Payment Required\r\nX-Lightning: lnbc10n1mirror\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_string()
+        })
+        .await;
+        let keys = nostr::key::Keys::generate();
+        let sha = Sha256Hash::hash(b"mirror-blob");
+        let res = mirror_to_single_server_with_client(
+            &keys,
+            &mirror_url,
+            mirror_url.as_str().trim_end_matches('/'),
+            sha,
+            &["https://origin.example/blob".to_string()],
+            "https://origin.example/blob",
+            "application/octet-stream",
+            11,
+            None,
+            false,
+            false,
+        )
+        .await;
+        assert!(res.is_err());
+        assert!(
+            blossom_payment::active_prompt_snapshot().is_none(),
+            "background auto-mirror must never enqueue a payment prompt"
+        );
+
+        // 2. Delete authorization built via `build_delete_auth_options` embeds `["server", "<host>"]`.
+        let captured_auth = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let captured_clone = captured_auth.clone();
+        let (del_url, _del_seen) = spawn_mock_blossom_server(move |_m, _p, raw| {
+            for line in raw.lines() {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("authorization")
+                {
+                    *captured_clone.lock().unwrap() = Some(v.trim().to_string());
+                }
+            }
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+        })
+        .await;
+
+        let http = crate::platform::http::http_client_cloned().unwrap();
+        let client = BlossomClient::with_client(del_url.clone(), http);
+        let opts = build_delete_auth_options(del_url.as_str());
+        let outcome = client
+            .delete_blob_with_payment_or_402(sha, Some(opts), &keys, None)
+            .await
+            .expect("delete should succeed");
+        assert!(matches!(outcome, BlossomTransferOutcome::Ok(())));
+
+        let header = captured_auth
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("Authorization header captured");
+        let b64 = header
+            .strip_prefix("Nostr ")
+            .expect("Nostr auth scheme");
+        let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(b64)
+            .or_else(|_| base64::engine::general_purpose::STANDARD.decode(b64))
+            .expect("valid base64 auth event");
+        let ev: nostr::event::Event = serde_json::from_slice(&decoded).expect("valid event json");
+        let expected_host = "127.0.0.1";
+        assert!(
+            ev.tags
+                .iter()
+                .any(|t| t.as_slice() == ["server", expected_host]),
+            "delete token must carry [\"server\", \"{expected_host}\"] tag; tags={:?}",
+            ev.tags
+        );
+
+        blossom_payment::reset();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn bud13_404_carries_upload_proof_to_put_upload_without_reclaiming() {
+        use super::super::servers::{ServerHealth, ServerHealthInfo, SERVER_HEALTH};
+        use crate::stores::entity_store::EntityStoreExt;
+
+        let _lock = blossom_payment::PAYMENT_QUEUE_TEST_LOCK.lock().await;
+        blossom_payment::reset();
+        blossom_payment::reset_test_cashu_reclaimed_count();
+
+        let data = b"bud13-404-fallback".to_vec();
+        let sha_hex = Sha256Hash::hash(&data).to_string();
+        let sha_for_server = sha_hex.clone();
+        let data_len = data.len();
+        let (server_url, seen) = spawn_mock_blossom_server(move |method, path, raw| {
+            let has_cashu = raw.to_ascii_lowercase().contains("x-cashu: cashubbud13ok");
+            match (method, path) {
+                ("HEAD", "/upload") => {
+                    "HTTP/1.1 402 Payment Required\r\nX-Cashu: creqAmock\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                }
+                ("PUT", p) if p.len() == 65 && p.starts_with('/') => {
+                    "HTTP/1.1 404 Not Found\r\nX-Reason: bud13 endpoint not supported\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                }
+                ("PUT", "/upload") if has_cashu => {
+                    let body = format!(
+                        r#"{{"url":"https://cdn.example/{sha_for_server}","sha256":"{sha_for_server}","size":{data_len},"type":"application/octet-stream","uploaded":1700000000}}"#
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                }
+                _ => {
+                    "HTTP/1.1 402 Payment Required\r\nX-Cashu: creqAmissing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                }
+            }
+        })
+        .await;
+
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
+        let health_key = server_url.as_str().trim_end_matches('/').to_ascii_lowercase();
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
+            let caps = nostr_blossom::client::BlossomServerCapabilities {
+                probed_options: true,
+                bud06_head_upload: true,
+                bud13_put_hash: true,
+                ..Default::default()
+            };
+            SERVER_HEALTH.resolve().insert_entry(
+                health_key.clone(),
+                ServerHealthInfo {
+                    url: server_url.to_string(),
+                    health: ServerHealth::Online { rtt_ms: 1 },
+                    capabilities: caps,
+                    checked_at: 1,
+                },
+            );
+        });
+
+        let keys = nostr::key::Keys::generate();
+        let origin = blossom_payment::canonical_origin(&server_url);
+        let sha_bg = sha_hex.clone();
+        let responder = tokio::spawn(async move {
+            for _ in 0..100 {
+                if let Some(p) = blossom_payment::active_prompt_snapshot()
+                    && p.operation == PaymentOperation::Upload
+                {
+                    blossom_payment::submit_proof(
+                        &origin,
+                        &sha_bg,
+                        PaymentOperation::Upload,
+                        None,
+                        BlossomPaymentProof {
+                            method: "cashu".to_string(),
+                            proof: "cashuBbud13ok".to_string(),
+                        },
+                    );
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+
+        let (desc, path) = upload_pipeline(
+            &keys,
+            data.into(),
+            Some("application/octet-stream".to_string()),
+            BlossomAuthorizationOptions::default(),
+            &server_url,
+            BlossomOptimizationMode::RawOriginal,
+        )
+        .await
+        .expect("BUD-13 404 must carry upload_proof cleanly to PUT /upload");
+        let _ = responder.await;
+
+        assert_eq!(path, UploadPath::Upload);
+        assert_eq!(desc.sha256.to_string(), sha_hex);
+        assert_eq!(
+            blossom_payment::test_cashu_reclaimed_count(),
+            0,
+            "Cashu proof spent on PUT /upload must not be reclaimed"
+        );
+        let calls = seen.lock().unwrap().clone();
+        assert!(
+            calls.iter().any(|(m, p)| m == "PUT" && p == "/upload"),
+            "expected PUT /upload fallback after BUD-13 404; calls={calls:?}"
+        );
+
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
+            SERVER_HEALTH.resolve().remove_entry(&health_key);
+        });
+        blossom_payment::reset();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn lightning_paid_mirror_failure_aborts_without_tier_fallthrough() {
+        let _lock = blossom_payment::PAYMENT_QUEUE_TEST_LOCK.lock().await;
+        blossom_payment::reset();
+
+        let (mirror_url, seen) = spawn_mock_blossom_server(|method, path, raw| {
+            let has_ln_proof = raw.to_ascii_lowercase().contains("x-lightning:");
+            match (method, path) {
+                ("POST", p) if p.len() == 65 && p.starts_with('/') && !has_ln_proof => {
+                    "HTTP/1.1 402 Payment Required\r\nX-Lightning: lnbc10n1mirror\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                }
+                ("POST", p) if p.len() == 65 && p.starts_with('/') => {
+                    "HTTP/1.1 500 Internal Server Error\r\nX-Reason: upstream mirror failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                }
+                _ => {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                }
+            }
+        })
+        .await;
+
+        let keys = nostr::key::Keys::generate();
+        let sha = Sha256Hash::hash(b"mirror-lightning-abort");
+        let sha_bg = sha.to_string();
+        let origin_bg = blossom_payment::canonical_origin(&mirror_url);
+
+        let responder = tokio::spawn(async move {
+            for _ in 0..100 {
+                if let Some(p) = blossom_payment::active_prompt_snapshot()
+                    && p.operation == PaymentOperation::Mirror
+                {
+                    blossom_payment::submit_proof(
+                        &origin_bg,
+                        &sha_bg,
+                        PaymentOperation::Mirror,
+                        None,
+                        BlossomPaymentProof {
+                            method: "lightning".to_string(),
+                            proof: "33".repeat(32),
+                        },
+                    );
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+
+        let res = mirror_to_single_server_with_client(
+            &keys,
+            &mirror_url,
+            mirror_url.as_str().trim_end_matches('/'),
+            sha,
+            &["https://origin.example/blob".to_string()],
+            "https://origin.example/blob",
+            "application/octet-stream",
+            22,
+            None,
+            true,
+            true,
+        )
+        .await;
+        let _ = responder.await;
+
+        let err = res.expect_err("failed Lightning-paid mirror must abort");
+        assert!(
+            err.contains("non-refundable payment"),
+            "unexpected error: {err}"
+        );
+        let calls = seen.lock().unwrap().clone();
+        assert!(
+            !calls.iter().any(|(_, p)| p == "/mirror" || p == "/upload"),
+            "must NEVER fall through to BUD-04 /mirror or Tier 3 /upload after non-refundable Lightning failure; calls={calls:?}"
+        );
+        blossom_payment::reset();
     }
 }

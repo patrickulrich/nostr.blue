@@ -1,4 +1,5 @@
 pub mod types;
+pub(crate) mod dvm_loader;
 mod engagement;
 mod feed_epoch;
 mod feed_header;

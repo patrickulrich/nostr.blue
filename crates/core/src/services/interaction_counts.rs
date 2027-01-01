@@ -9,6 +9,10 @@ pub struct InteractionCounts {
     pub reposts: usize,
     pub zaps: usize,
     pub zap_amount_sats: u64,
+    /// Verified NIP-B1 (`kind:9736`) BOLT12 zap breakdown in satoshis (subset of `zap_amount_sats`)
+    pub bolt12_zap_sats: u64,
+    /// Confirmed NIP-BC (`kind:8333`) on-chain BTC zap breakdown in satoshis (subset of `zap_amount_sats`)
+    pub onchain_zap_sats: u64,
     /// Verified Scruple (`kind:9322`) tip count for this event
     pub scruple_tips: usize,
     /// Verified Scruple (`kind:9322`) tip total in exact grains
@@ -43,6 +47,8 @@ impl InteractionCounts {
         self.reposts = self.reposts.max(other.reposts);
         self.zaps = self.zaps.max(other.zaps);
         self.zap_amount_sats = self.zap_amount_sats.max(other.zap_amount_sats);
+        self.bolt12_zap_sats = self.bolt12_zap_sats.max(other.bolt12_zap_sats);
+        self.onchain_zap_sats = self.onchain_zap_sats.max(other.onchain_zap_sats);
         self.scruple_tips = self.scruple_tips.max(other.scruple_tips);
         self.scruple_tip_grains = self.scruple_tip_grains.max(other.scruple_tip_grains);
         self.bch_tips = self.bch_tips.max(other.bch_tips);
@@ -79,7 +85,9 @@ impl InteractionCounts {
         self.likes += other.likes;
         self.reposts += other.reposts;
         self.zaps += other.zaps;
-        self.zap_amount_sats += other.zap_amount_sats;
+        self.zap_amount_sats = self.zap_amount_sats.saturating_add(other.zap_amount_sats);
+        self.bolt12_zap_sats = self.bolt12_zap_sats.saturating_add(other.bolt12_zap_sats);
+        self.onchain_zap_sats = self.onchain_zap_sats.saturating_add(other.onchain_zap_sats);
         self.scruple_tips += other.scruple_tips;
         self.scruple_tip_grains = self
             .scruple_tip_grains

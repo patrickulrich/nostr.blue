@@ -17,12 +17,10 @@ use dioxus::prelude::*;
 use nostrblue_ui::toast::{consume_toast, ToastOptions, Toasts};
 use nostr::prelude::{EventId, PublicKey, RelayUrl, Tag};
 use std::time::Duration;
-#[cfg(any(feature = "cashu", feature = "scruple", feature = "bch"))]
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::components::modal::{DialogDescription, DialogTitle};
 use crate::components::{ZapVisibilitySelector, Modal};
 use crate::components::modal::ModalSize;
-const PRESET_AMOUNTS: [u64; 6] = [21, 100, 500, 1000, 5000, 10000];
 
 const MAX_RELAYS: usize = 10;
 
@@ -60,18 +58,32 @@ fn split_leg_eligible_for_retry(status: &SplitLegStatus) -> bool {
 }
 
 /// Whether the zap split / forwarding disclosure banner should be displayed.
-/// Surfaces both multi-recipient splits (`len >= 2`) AND single-recipient zap
-/// forwarding where the sole `zap` tag targets a different pubkey than the note author.
+/// Surfaces both multi-recipient splits (`len >= 2`), LN-address-only splits,
+/// AND single-recipient zap forwarding where the sole `zap` tag targets a
+/// different pubkey than the note author.
+fn should_show_zap_split_recipients_banner(
+    recipients: &[nostrblue_protocol::zap_splits::ZapSplitRecipient],
+    author_pubkey: &str,
+) -> bool {
+    if recipients.len() >= 2 {
+        return true;
+    }
+    recipients.first().is_some_and(|r| match r.pubkey_hex.as_deref() {
+        Some(pk) => !pk.eq_ignore_ascii_case(author_pubkey.trim()),
+        None => true,
+    })
+}
+
+#[cfg(test)]
 fn should_show_zap_split_banner(
     splits: &[nostrblue_protocol::zap_splits::ZapSplit],
     author_pubkey: &str,
 ) -> bool {
-    if splits.len() >= 2 {
-        return true;
-    }
-    splits
-        .first()
-        .is_some_and(|s| !s.pubkey_hex.eq_ignore_ascii_case(author_pubkey.trim()))
+    let lifted: Vec<nostrblue_protocol::zap_splits::ZapSplitRecipient> = splits
+        .iter()
+        .map(nostrblue_protocol::zap_splits::ZapSplitRecipient::from_zap_split)
+        .collect();
+    should_show_zap_split_recipients_banner(&lifted, author_pubkey)
 }
 
 /// Execute a single split-leg BOLT11 payment honoring an optional explicit
@@ -165,17 +177,20 @@ async fn collect_zap_relays(relay_hints: Option<&Vec<String>>) -> Vec<RelayUrl> 
 }
 
 /// Re-check the zap invoice against what the user approved right before any
-/// money moves: mainnet, unexpired, exactly `amount_msats`, and bound by its
-/// description hash to the zap request the signer produced. The LNURL
-/// service validates the `pr` it returns, but the modal also hands the
-/// invoice to a WebLN extension and a QR code, and an NWC attempt can follow
-/// a prompt that took minutes — so the check is repeated at each pay site.
-fn check_zap_invoice(pr: &str, amount_msats: u64, zap_request_json: &str) -> Result<(), String> {
-    crate::utils::bolt11::validate_invoice(
-        pr,
-        crate::utils::bolt11::InvoiceExpectation::for_zap(amount_msats, zap_request_json),
-    )
-    .map(|_| ())
+/// money moves: mainnet, unexpired, exactly `amount_msats`, and — for NIP-57
+/// zaps — bound by its description hash to the zap request the signer produced.
+/// For `ZapVisibility::NonZap` (`zap_request_json: None`), verifies exact msats,
+/// mainnet currency, and expiry without requiring a NIP-57 description hash.
+fn check_zap_invoice(
+    pr: &str,
+    amount_msats: u64,
+    zap_request_json: Option<&str>,
+) -> Result<(), String> {
+    let expectation = match zap_request_json {
+        Some(json) => crate::utils::bolt11::InvoiceExpectation::for_zap(amount_msats, json),
+        None => crate::utils::bolt11::InvoiceExpectation::for_msats(amount_msats)?,
+    };
+    crate::utils::bolt11::validate_invoice(pr, expectation).map(|_| ())
 }
 
 /// The toast for a zap that went through `via`.
@@ -196,7 +211,7 @@ fn zap_sent(toast: &Toasts, via: &str) {
 async fn zap_with_nwc(
     invoice: &str,
     amount_msats: u64,
-    zap_request_json: &str,
+    zap_request_json: Option<&str>,
     toast: Toasts,
     mut loading: Signal<bool>,
 ) -> Result<bool, String> {
@@ -229,6 +244,101 @@ pub(crate) fn clamp_zap_amount(requested: u64, min: Option<u64>, max: Option<u64
             amt = amt.min(ceiling);
         }
     amt
+}
+
+/// Conservative dust floor for multi-recipient NIP-BC on-chain BTC zap splits (sats).
+pub(crate) const ONCHAIN_SPLIT_DUST_FLOOR_SATS: u64 = 546;
+/// Minimum single-output P2TR dust floor (330 sats per Bitcoin Core Taproot policy).
+pub(crate) const ONCHAIN_SINGLE_DUST_FLOOR_SATS: u64 =
+    nostrblue_protocol::nips::nip_bc::DUST_P2TR_SATS;
+
+/// Deterministic NIP-BC on-chain Taproot output for a single recipient or split leg.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OnchainSplitOutput {
+    pub recipient_pubkey: String,
+    pub taproot_address: String,
+    pub amount_sats: u64,
+}
+
+#[cfg(feature = "btc")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnchainFeeTierChoice {
+    Slow,
+    Normal,
+    Fast,
+    Custom,
+}
+
+/// Compute validated `(recipient_pubkey, bc1p_taproot_address, amount_sats)` outputs
+/// for an on-chain BTC NIP-BC zap.
+///
+/// - When `split_recipients` contains pubkey-bearing zap split entries, computes
+///   largest-remainder satoshi allocations across those pubkey recipients, derives
+///   each recipient's deterministic `bc1p…` Taproot address, and enforces the
+///   conservative [`ONCHAIN_SPLIT_DUST_FLOOR_SATS`] (`546` sat) dust floor on
+///   every split leg.
+/// - Otherwise emits a single output to `fallback_recipient_pubkey` enforcing
+///   [`ONCHAIN_SINGLE_DUST_FLOOR_SATS`] (`330` sats).
+#[allow(dead_code)]
+pub(crate) fn compute_onchain_zap_outputs(
+    split_recipients: &[nostrblue_protocol::zap_splits::ZapSplitRecipient],
+    fallback_recipient_pubkey: &str,
+    total_amount_sats: u64,
+) -> Result<Vec<OnchainSplitOutput>, String> {
+    let pubkey_splits: Vec<nostrblue_protocol::zap_splits::ZapSplitRecipient> = split_recipients
+        .iter()
+        .filter(|r| r.pubkey_hex.is_some())
+        .cloned()
+        .collect();
+
+    if !pubkey_splits.is_empty() {
+        let allocs = nostrblue_protocol::zap_splits::compute_zap_split_recipient_allocations(
+            &pubkey_splits,
+            total_amount_sats,
+        );
+        let mut outputs = Vec::with_capacity(allocs.len());
+        let mut below_dust = 0usize;
+        for alloc in allocs {
+            let Some(pk) = alloc.recipient.pubkey_hex else {
+                continue;
+            };
+            if alloc.amount_sats < ONCHAIN_SPLIT_DUST_FLOOR_SATS {
+                below_dust += 1;
+                continue;
+            }
+            let addr = nostrblue_protocol::nips::nip_bc::derive_nostr_taproot_address(&pk)
+                .map_err(|e| format!("Invalid split recipient pubkey: {e}"))?;
+            outputs.push(OnchainSplitOutput {
+                recipient_pubkey: pk.to_ascii_lowercase(),
+                taproot_address: addr,
+                amount_sats: alloc.amount_sats,
+            });
+        }
+        if below_dust > 0 {
+            return Err(format!(
+                "Every on-chain zap split output must be at least {ONCHAIN_SPLIT_DUST_FLOOR_SATS} sats ({below_dust} recipient(s) below dust floor). Increase total amount."
+            ));
+        }
+        if outputs.is_empty() {
+            return Err(format!(
+                "Total amount must allocate at least {ONCHAIN_SPLIT_DUST_FLOOR_SATS} sats per split recipient"
+            ));
+        }
+        return Ok(outputs);
+    }
+
+    if total_amount_sats < ONCHAIN_SINGLE_DUST_FLOOR_SATS {
+        return Err(format!(
+            "On-chain Taproot zap must be at least {ONCHAIN_SINGLE_DUST_FLOOR_SATS} sats"
+        ));
+    }
+    let addr = nostrblue_protocol::nips::nip_bc::derive_nostr_taproot_address(fallback_recipient_pubkey)
+        .map_err(|e| format!("Cannot derive recipient NIP-BC Taproot address: {e}"))?;
+    Ok(vec![OnchainSplitOutput {
+        recipient_pubkey: fallback_recipient_pubkey.trim().to_ascii_lowercase(),
+        taproot_address: addr,
+        amount_sats: total_amount_sats,
+    }])
 }
 
 /// Validate a zap amount in satoshis against optional `[min, max]` bounds.
@@ -283,6 +393,10 @@ pub struct ZapModalProps {
     /// Optional NIP-57 zap splits parsed from the target event's `zap` tags.
     #[props(default)]
     pub zap_splits: Vec<nostrblue_protocol::zap_splits::ZapSplit>,
+    /// Optional extended zap split recipients (including LN-address-only and
+    /// NIP-A3 Lightning fallback splits). When empty, falls back to `zap_splits`.
+    #[props(default)]
+    pub zap_split_recipients: Vec<nostrblue_protocol::zap_splits::ZapSplitRecipient>,
     /// Optional ZapRaiser goal in satoshis parsed from the target event's `zapraiser` tag.
     #[props(default)]
     pub zapraiser_target_sats: Option<u64>,
@@ -298,6 +412,10 @@ pub struct ZapModalProps {
     /// Optional asset tab to focus immediately on open (e.g. clicking an emerald BCH chip).
     #[props(default)]
     pub initial_asset: Option<PaymentAsset>,
+    /// Optional initial zap visibility mode (e.g. `Some(ZapVisibility::NonZap)` for DM tips).
+    /// When `None`, defaults to `SETTINGS.peek().payments.default_zap_visibility`.
+    #[props(default)]
+    pub initial_visibility: Option<ZapVisibility>,
     /// Optional callback invoked after payment completes (before closing).
     #[props(default)]
     pub on_success: Option<EventHandler<()>>,
@@ -327,12 +445,14 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
 
 pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
     let open = use_signal(|| true);
+    let initial_presets = crate::services::payments::quick_zap::current_zap_presets();
+    let default_first_preset = crate::services::payments::quick_zap::default_quick_zap_amount();
     let initial_amount = clamp_zap_amount(
-        props.initial_amount.unwrap_or(21),
+        props.initial_amount.unwrap_or(default_first_preset),
         props.min_amount,
         props.max_amount,
     );
-    let initial_custom_amount = if PRESET_AMOUNTS.contains(&initial_amount) {
+    let initial_custom_amount = if initial_presets.contains(&initial_amount) {
         String::new()
     } else {
         initial_amount.to_string()
@@ -344,7 +464,15 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
     let payto_targets = crate::hooks::use_payto_targets(&props.recipient_pubkey);
     let mut selected_payto = use_signal(|| None::<crate::utils::nips::nipa3::PayToTarget>);
     let mut zap_message = use_signal(String::new);
-    let zap_visibility = use_signal(|| ZapVisibility::Public);
+    let default_visibility = props.initial_visibility.unwrap_or_else(|| {
+        let pref = crate::services::payments::quick_zap::default_zap_visibility();
+        if props.lightning_only && pref == ZapVisibility::NonZap {
+            ZapVisibility::Public
+        } else {
+            pref
+        }
+    });
+    let zap_visibility = use_signal(|| default_visibility);
     let mut loading = use_signal(|| false);
     let mut error_msg = use_signal(|| None::<String>);
     let mut invoice = use_signal(|| None::<String>);
@@ -415,6 +543,113 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
     #[cfg(feature = "bch")]
     let bch_fee_guard = use_stale_guard();
 
+    // NIP-B1 BOLT12 (`kind:10058` / `kind:9736`) offer state (works across all builds incl. playstore).
+    let initial_cached_bolt12: Vec<String> = crate::stores::bolt12_store::peek_cached_bolt12_offers(
+        &props.recipient_pubkey,
+    )
+    .unwrap_or_default()
+    .into_iter()
+    .filter(|o| nostrblue_protocol::nips::bolt12::decode_mainnet_bolt12_offer(o).is_ok())
+    .collect();
+    let initial_bolt12_active = !props.lightning_only
+        && props.initial_asset.is_none()
+        && props.lud16.is_none()
+        && props.lud06.is_none()
+        && props.zap_splits.is_empty()
+        && props.zap_split_recipients.is_empty()
+        && !initial_cached_bolt12.is_empty();
+    let mut bolt12_offers = use_signal(move || initial_cached_bolt12);
+    let mut selected_bolt12_idx = use_signal(|| 0usize);
+    let mut bolt12_mode = use_signal(move || initial_bolt12_active);
+    let mut bolt12_anonymous = use_signal(|| false);
+    let mut bolt12_sending = use_signal(|| false);
+    let mut bolt12_error = use_signal(|| None::<String>);
+    let mut bolt12_notice = use_signal(|| None::<String>);
+    let bolt12_fetch_guard = use_stale_guard();
+
+    // NIP-BC On-Chain BTC (`kind:8333`) state.
+    let mut onchain_btc_mode = use_signal(|| false);
+    let recipient_taproot_addr =
+        nostrblue_protocol::nips::nip_bc::derive_nostr_taproot_address(&props.recipient_pubkey).ok();
+    #[cfg(feature = "btc")]
+    let mut onchain_wallet_mode = use_signal(|| settings_store::OnchainBtcWalletMode::FundingKey);
+    #[cfg(feature = "btc")]
+    let mut onchain_amount_sats = use_signal(|| {
+        clamp_zap_amount(
+            props.initial_amount.unwrap_or(5_000),
+            Some(ONCHAIN_SINGLE_DUST_FLOOR_SATS),
+            props.max_amount,
+        )
+    });
+    #[cfg(feature = "btc")]
+    let mut onchain_custom_amount = use_signal(String::new);
+    #[cfg(feature = "btc")]
+    let mut onchain_fee_tiers = use_signal(nostrblue_core::lifecycle::BtcFeeTiers::default);
+    #[cfg(feature = "btc")]
+    let mut onchain_fee_choice = use_signal(|| OnchainFeeTierChoice::Normal);
+    #[cfg(feature = "btc")]
+    let mut onchain_custom_fee_rate = use_signal(|| "6.0".to_string());
+    #[cfg(feature = "btc")]
+    let onchain_fee_guard = use_stale_guard();
+    #[cfg(feature = "btc")]
+    let mut onchain_preview =
+        use_signal(|| None::<nostrblue_core::lifecycle::BtcOnChainSendPreview>);
+    #[cfg(feature = "btc")]
+    let mut onchain_previewing = use_signal(|| false);
+    #[cfg(feature = "btc")]
+    let mut onchain_sending = use_signal(|| false);
+    #[cfg(feature = "btc")]
+    let mut onchain_error = use_signal(|| None::<String>);
+
+    // Fetch recipient's NIP-B1 `kind:10058` mainnet BOLT12 offers on modal open.
+    {
+        let recipient_pubkey = props.recipient_pubkey.clone();
+        let lightning_only = props.lightning_only;
+        use_effect(use_reactive!(|recipient_pubkey, lightning_only| {
+            let ver = bolt12_fetch_guard.bump();
+            if lightning_only {
+                bolt12_offers.set(Vec::new());
+                bolt12_mode.set(false);
+                return;
+            }
+            let pk = recipient_pubkey.clone();
+            spawn(async move {
+                let fetched: Vec<String> =
+                    crate::stores::bolt12_store::fetch_recipient_bolt12_offers(&pk)
+                        .await
+                        .into_iter()
+                        .filter(|o| {
+                            nostrblue_protocol::nips::bolt12::decode_mainnet_bolt12_offer(o).is_ok()
+                        })
+                        .collect();
+                if bolt12_fetch_guard.current() != ver {
+                    return;
+                }
+                bolt12_offers.set(fetched);
+                selected_bolt12_idx.set(0);
+            });
+        }));
+    }
+
+    // Fetch live Esplora sat/vB fee tiers when entering the On-Chain BTC tab.
+    #[cfg(feature = "btc")]
+    use_effect(move || {
+        if !*onchain_btc_mode.read() {
+            return;
+        }
+        let Some(port) = nostrblue_core::lifecycle::btc_onchain_port() else {
+            return;
+        };
+        let ver = onchain_fee_guard.bump();
+        spawn(async move {
+            if let Ok(tiers) = port.fetch_fee_tiers().await
+                && onchain_fee_guard.current() == ver
+            {
+                onchain_fee_tiers.set(tiers);
+            }
+        });
+    });
+
     // Hydrate live BCH/fiat exchange rates when ZapModal mounts or switches into BCH mode.
     use_effect(move || {
         let _in_bch = *bch_mode.read();
@@ -427,12 +662,14 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
         let min_amount_prop = props.min_amount;
         let max_amount_prop = props.max_amount;
         use_effect(use_reactive!(|initial_amount_prop, min_amount_prop, max_amount_prop| {
+            let presets = crate::services::payments::quick_zap::current_zap_presets();
+            let fallback = presets.first().copied().unwrap_or(21);
             let initial_amount = clamp_zap_amount(
-                initial_amount_prop.unwrap_or(21),
+                initial_amount_prop.unwrap_or(fallback),
                 min_amount_prop,
                 max_amount_prop,
             );
-            let initial_custom_amount = if PRESET_AMOUNTS.contains(&initial_amount) {
+            let initial_custom_amount = if presets.contains(&initial_amount) {
                 String::new()
             } else {
                 initial_amount.to_string()
@@ -609,8 +846,34 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
         }
         props.on_close.call(());
     };
-    let zap_splits_for_view = props.zap_splits.clone();
+    let effective_split_recipients: Vec<nostrblue_protocol::zap_splits::ZapSplitRecipient> =
+        if !props.zap_split_recipients.is_empty() {
+            props.zap_split_recipients.clone()
+        } else {
+            props
+                .zap_splits
+                .iter()
+                .map(nostrblue_protocol::zap_splits::ZapSplitRecipient::from_zap_split)
+                .collect()
+        };
+    let split_recipients_for_view = effective_split_recipients.clone();
+    #[cfg(feature = "btc")]
+    let split_recipients_for_onchain = effective_split_recipients.clone();
+    let split_recipients_for_zap = effective_split_recipients;
     let recipient_pubkey_for_view = props.recipient_pubkey.clone();
+    let recipient_pubkey_for_bolt12 = props.recipient_pubkey.clone();
+    let event_id_for_bolt12 = props.event_id.clone();
+    let target_coordinate_for_bolt12 = props.target_coordinate.clone();
+    let target_kind_for_bolt12 = props.target_kind;
+    let relay_hints_for_bolt12 = props.relay_hints.clone();
+    #[cfg(feature = "btc")]
+    let recipient_pubkey_for_onchain = props.recipient_pubkey.clone();
+    #[cfg(feature = "btc")]
+    let event_id_for_onchain = props.event_id.clone();
+    #[cfg(feature = "btc")]
+    let target_coordinate_for_onchain = props.target_coordinate.clone();
+    #[cfg(feature = "btc")]
+    let relay_hints_for_onchain = props.relay_hints.clone();
     #[cfg(feature = "scruple")]
     let recipient_pubkey_for_scruple = props.recipient_pubkey.clone();
     #[cfg(feature = "scruple")]
@@ -629,35 +892,44 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
     let handle_zap = move |_| {
         let recipient_pubkey_str = props.recipient_pubkey.clone();
         let mut lud16 = props.lud16.clone();
-        let lud06 = props.lud06.clone();
+        let mut lud06 = props.lud06.clone();
         let extra_tags = props.extra_tags.clone();
         let min_amount = props.min_amount;
         let max_amount = props.max_amount;
         #[cfg(feature = "cashu")]
         let lightning_only = props.lightning_only;
         // NIP-A3: when the profile declares a lightning payment target and
-        // no kind-0 lightning address exists, zap the declared target.
+        // no kind-0 lightning address exists, zap the declared target (supports
+        // both `lud16` addresses and bech32 `lnurl1...` targets).
         if lud16.is_none() && lud06.is_none()
             && let Some(target) = payto_targets
-                .read()
+                .peek()
                 .iter()
                 .find(|t| crate::utils::nips::nipa3::render_kind_for(t)
                     == crate::utils::nips::nipa3::RenderKind::NativeLightning)
+        {
+            if let Some(parsed) =
+                nostrblue_protocol::zap_splits::LightningSplitTarget::parse(&target.address)
             {
+                let (l16, l06) = parsed.to_lud_pair();
+                lud16 = l16;
+                lud06 = l06;
+            } else {
                 lud16 = Some(target.address.clone());
             }
-        let amount = *zap_amount.read();
+        }
+        let amount = *zap_amount.peek();
         if let Err(err) = validate_zap_amount(amount, min_amount, max_amount) {
             error_msg.set(Some(err));
             return;
         }
-        let message = zap_message.read().clone();
-        let visibility = *zap_visibility.read();
+        let message = zap_message.peek().clone();
+        let visibility = *zap_visibility.peek();
         let event_id_str = props.event_id.clone();
         let target_coordinate_str = props.target_coordinate.clone();
         let target_kind_prop = props.target_kind;
         let relay_hints = props.relay_hints.clone();
-        let zap_splits = props.zap_splits.clone();
+        let split_recipients = split_recipients_for_zap.clone();
         let toast_api = toast;
         loading.set(true);
         error_msg.set(None);
@@ -683,15 +955,18 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                 }
                 tags
             };
-            let signer_type = match signer::get_signer() {
-                Some(s) => s,
-                None => {
-                    error_msg.set(Some(
-                        "No signer available. Please connect a signer first.".to_string(),
-                    ));
-                    loading.set(false);
-                    return;
-                }
+            let signer_type = match visibility {
+                ZapVisibility::Public | ZapVisibility::Private => match signer::get_signer() {
+                    Some(s) => Some(s),
+                    None => {
+                        error_msg.set(Some(
+                            "No signer available. Please connect a signer first.".to_string(),
+                        ));
+                        loading.set(false);
+                        return;
+                    }
+                },
+                ZapVisibility::Anonymous | ZapVisibility::NonZap => signer::get_signer(),
             };
             let event_id = if let Some(eid_str) = event_id_str {
                 match EventId::parse(&eid_str) {
@@ -705,17 +980,25 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
             } else {
                 None
             };
-            let relays = collect_zap_relays(relay_hints.as_ref()).await;
-            if relays.is_empty() {
-                error_msg.set(Some("No relays available".to_string()));
-                loading.set(false);
-                return;
-            }
-            // General NIP-57 zap split / single-recipient zap forwarding flow
-            // (largest-remainder exact sat allocation).
-            if !zap_splits.is_empty() {
+            let relays = if visibility == ZapVisibility::NonZap {
+                Vec::new()
+            } else {
+                let collected = collect_zap_relays(relay_hints.as_ref()).await;
+                if collected.is_empty() {
+                    error_msg.set(Some("No relays available".to_string()));
+                    loading.set(false);
+                    return;
+                }
+                collected
+            };
+            // General NIP-57 / NIP-A3 zap split & forwarding flow
+            // (largest-remainder exact sat allocation with NIP-A3 & LN-address fallbacks).
+            if !split_recipients.is_empty() {
                 let allocations =
-                    nostrblue_protocol::zap_splits::compute_zap_split_allocations(&zap_splits, amount);
+                    nostrblue_protocol::zap_splits::compute_zap_split_recipient_allocations(
+                        &split_recipients,
+                        amount,
+                    );
                 let msg_opt = (!message.is_empty()).then(|| message.clone());
                 let futs = allocations.into_iter().filter(|a| a.amount_sats > 0).map(|alloc| {
                     let relays_base = relays.clone();
@@ -724,30 +1007,98 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                     let msg_clone = msg_opt.clone();
                     let split_coord = target_coordinate.clone();
                     async move {
-                        let pk = PublicKey::parse(&alloc.split.pubkey_hex)
-                            .map_err(|e| format!("Invalid split pubkey: {e}"))?;
-                        let profile = crate::stores::profiles::fetch_profile(alloc.split.pubkey_hex.clone())
-                            .await
-                            .ok();
-                        let meta = profile
-                            .as_ref()
-                            .map(crate::stores::profiles::profile_to_metadata);
-                        let label = profile
-                            .as_ref()
-                            .map(|p| p.get_display_name())
-                            .unwrap_or_else(|| crate::utils::format::truncate_pubkey(&alloc.split.pubkey_hex));
-                        let s_lud16 = meta.as_ref().and_then(|m| m.lud16.clone());
-                        let s_lud06 = meta.as_ref().and_then(|m| m.lud06.clone());
-                        if s_lud16.is_none() && s_lud06.is_none() {
-                            return Err(format!("{label}: no Lightning address"));
+                        let (pk_opt, label, s_lud16, s_lud06) = if let Some(ref pk_hex) =
+                            alloc.recipient.pubkey_hex
+                        {
+                            let pk = PublicKey::parse(pk_hex)
+                                .map_err(|e| format!("Invalid split pubkey: {e}"))?;
+                            let profile =
+                                crate::stores::profiles::fetch_profile(pk_hex.clone())
+                                    .await
+                                    .ok();
+                            let meta = profile
+                                .as_ref()
+                                .map(crate::stores::profiles::profile_to_metadata);
+                            let label = profile
+                                .as_ref()
+                                .map(|p| p.get_display_name())
+                                .unwrap_or_else(|| {
+                                    crate::utils::format::truncate_pubkey(pk_hex)
+                                });
+                            let p_lud16 = meta.as_ref().and_then(|m| m.lud16.clone());
+                            let p_lud06 = meta.as_ref().and_then(|m| m.lud06.clone());
+                            // NIP-A3 fallback when split recipient lacks profile lud16/lud06.
+                            let nipa3_ln = if p_lud16.is_none() && p_lud06.is_none() {
+                                let targets = match crate::stores::payto_targets_cache::cached_targets(pk_hex) {
+                                    Some(t) => t,
+                                    None => {
+                                        crate::stores::payto_targets_cache::fetch_targets(pk_hex.clone()).await;
+                                        crate::stores::payto_targets_cache::peek_targets(pk_hex)
+                                            .unwrap_or_default()
+                                    }
+                                };
+                                targets
+                                    .iter()
+                                    .filter(|t| {
+                                        crate::utils::nips::nipa3::render_kind_for(t)
+                                            == crate::utils::nips::nipa3::RenderKind::NativeLightning
+                                    })
+                                    .find_map(|t| {
+                                        nostrblue_protocol::zap_splits::LightningSplitTarget::parse(
+                                            &t.address,
+                                        )
+                                    })
+                            } else {
+                                None
+                            };
+                            let resolved = alloc.recipient.resolve_lightning_target(
+                                p_lud16.as_deref(),
+                                p_lud06.as_deref(),
+                                nipa3_ln.as_ref(),
+                            );
+                            let (l16, l06) = match resolved {
+                                Some(lt) => lt.to_lud_pair(),
+                                None if p_lud16.is_some() || p_lud06.is_some() => (p_lud16, p_lud06),
+                                None => return Err(format!("{label}: no Lightning address")),
+                            };
+                            (Some(pk), label, l16, l06)
+                        } else {
+                            let Some(ref lt) = alloc.recipient.lightning_target else {
+                                return Err("Split recipient missing Lightning address".to_string());
+                            };
+                            let label = lt.display_address().to_string();
+                            let (l16, l06) = lt.to_lud_pair();
+                            (None, label, l16, l06)
+                        };
+
+                        // Plain LNURL invoice (zero kind-9734 / zero `nostr=` param) for
+                        // `ZapVisibility::NonZap` and LN-address-only split recipients.
+                        if visibility == ZapVisibility::NonZap || pk_opt.is_none() {
+                            let (pr, _) =
+                                crate::services::payments::quick_zap::fetch_non_zap_invoice(
+                                    s_lud16.as_deref(),
+                                    s_lud06.as_deref(),
+                                    alloc.amount_sats,
+                                    msg_clone.as_deref(),
+                                )
+                                .await
+                                .map_err(|e| format!("{label}: {e}"))?;
+                            return Ok::<(String, u64, String), String>((
+                                label,
+                                alloc.amount_sats,
+                                pr,
+                            ));
                         }
+
+                        let pk = pk_opt.ok_or_else(|| format!("{label}: missing pubkey"))?;
                         let mut target_relays = relays_base;
-                        if let Some(ref hint) = alloc.split.relay_hint
+                        if let Some(ref hint) = alloc.recipient.relay_hint
                             && let Ok(r) = RelayUrl::parse(hint)
-                                && !target_relays.contains(&r) {
-                                    target_relays.insert(0, r);
-                                    target_relays.truncate(MAX_RELAYS);
-                                }
+                            && !target_relays.contains(&r)
+                        {
+                            target_relays.insert(0, r);
+                            target_relays.truncate(MAX_RELAYS);
+                        }
                         let (pay_info, amount_msats) = lnurl::prepare_zap(
                             s_lud16.as_deref(),
                             s_lud06.as_deref(),
@@ -762,6 +1113,8 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                         let split_extra_tags = augment_zap_tags(&extra_tags, split_lnurl);
                         let zap_req = match visibility {
                             ZapVisibility::Public => {
+                                let s = signer_clone
+                                    .ok_or_else(|| format!("{label}: no signer available"))?;
                                 let builder = lnurl::create_zap_request_unsigned(
                                     pk,
                                     target_relays,
@@ -771,7 +1124,7 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                     split_coord.clone(),
                                     &split_extra_tags,
                                 );
-                                sign_event_builder_with_signer(builder, signer_clone)
+                                sign_event_builder_with_signer(builder, s)
                                     .await
                                     .map_err(|e| format!("{label}: {e}"))?
                             }
@@ -796,6 +1149,9 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                             )
                             .await
                             .map_err(|e| format!("{label}: {e}"))?,
+                            ZapVisibility::NonZap => {
+                                return Err(format!("{label}: unexpected NonZap branch"));
+                            }
                         };
                         let lnurl_param = if s_lud16.is_some() { None } else { s_lud06.as_deref() };
                         let inv_resp = lnurl::request_zap_invoice(
@@ -807,7 +1163,7 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                         .await
                         .map_err(|e| format!("{label}: {e}"))?;
                         let req_json = zap_req.as_json();
-                        check_zap_invoice(&inv_resp.pr, amount_msats, &req_json)
+                        check_zap_invoice(&inv_resp.pr, amount_msats, Some(&req_json))
                             .map_err(|e| format!("{label}: {e}"))?;
                         Ok::<(String, u64, String), String>((label, alloc.amount_sats, inv_resp.pr))
                     }
@@ -921,127 +1277,257 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                     return;
                 }
             };
-            let (pay_info, amount_msats) =
-                match lnurl::prepare_zap(lud16.as_deref(), lud06.as_deref(), amount).await {
-                    Ok(info) => info,
-                    Err(e) => {
-                        error_msg.set(Some(format!("Failed to prepare zap: {}", e)));
-                        loading.set(false);
-                        return;
-                    }
-                };
-            let msg_opt = if message.is_empty() {
-                None
-            } else {
-                Some(message.clone())
-            };
-            let single_lnurl = lnurl::encode_lnurl_bech32(lud16.as_deref(), lud06.as_deref());
-            let single_extra_tags = augment_zap_tags(&extra_tags, single_lnurl);
-            let zap_request = match visibility {
-                ZapVisibility::Public => {
-                    let builder = lnurl::create_zap_request_unsigned(
-                        recipient_pubkey,
-                        relays,
-                        amount_msats,
-                        msg_opt,
-                        event_id,
-                        target_coordinate.clone(),
-                        &single_extra_tags,
-                    );
-                    match sign_event_builder_with_signer(builder, signer_type.clone()).await {
-                        Ok(event) => event,
-                        Err(e) => {
-                            error_msg.set(Some(format!("Failed to sign zap request: {}", e)));
-                            loading.set(false);
-                            return;
-                        }
-                    }
-                }
-                ZapVisibility::Anonymous => {
-                    match dip03::build_anonymous_zap_request(
-                        recipient_pubkey,
-                        relays,
-                        amount_msats,
-                        msg_opt,
-                        event_id,
-                        target_coordinate.clone(),
-                        &single_extra_tags,
-                    ) {
-                        Ok(event) => event,
-                        Err(e) => {
-                            error_msg.set(Some(format!("Failed to create anonymous zap: {}", e)));
-                            loading.set(false);
-                            return;
-                        }
-                    }
-                }
-                ZapVisibility::Private => {
-                    match dip03::build_private_zap_request(
-                        recipient_pubkey,
-                        relays,
-                        amount_msats,
-                        msg_opt,
-                        event_id,
-                        target_coordinate.clone(),
-                        &single_extra_tags,
-                    )
-                    .await
-                    {
-                        Ok(event) => event,
-                        Err(e) => {
-                            error_msg.set(Some(format!("Failed to create private zap: {}", e)));
-                            loading.set(false);
-                            return;
-                        }
-                    }
-                }
-            };
-            let lnurl_param = if lud16.is_some() {
-                None
-            } else {
-                lud06.as_deref()
-            };
-            let inv = match lnurl::request_zap_invoice(
-                &pay_info.callback,
-                amount_msats,
-                &zap_request,
-                lnurl_param,
-            )
-            .await
-            {
-                Ok(response) => response.pr,
-                Err(e) => {
-                    error_msg.set(Some(format!("Failed to get invoice: {}", e)));
-                    loading.set(false);
-                    return;
-                }
-            };
-            let inv_clone = inv.clone();
-            // Never show or pay an invoice that is not exactly what was
-            // approved. This guards the WebLN and QR paths below as well.
-            let zap_request_json = zap_request.as_json();
-            if let Err(e) = check_zap_invoice(&inv_clone, amount_msats, &zap_request_json) {
-                error_msg.set(Some(format!("Refusing to pay: {}", e)));
-                loading.set(false);
-                return;
-            }
             let chosen_override = selected_wallet_override.read().clone();
             let settings_snap = settings_store::SETTINGS.read().clone();
             let ordered_btc_rails = settings_snap.payments.effective_ordered_rails_for_asset(
                 nostrblue_protocol::wallet_keys::PaymentAssetKind::BtcSats,
                 &settings_snap,
             );
-            let nwc_available = nwc_store::is_connected();
-
-            // Helper closure-style list of rails to attempt in priority order:
-            // explicit per-zap override executes ONLY that rail; Auto traverses
-            // the user's ranked Bitcoin rails in exact `spend_priority` order.
             let candidate_rails: Vec<String> = if let Some(ref forced_rail) = chosen_override {
                 vec![forced_rail.clone()]
             } else {
                 ordered_btc_rails
             };
             let is_forced = chosen_override.is_some();
+
+            // Dispatch NIP-61 Cashu Nutzap BEFORE `lnurl::prepare_zap` whenever
+            // `CASHU_DIRECT` is forced/first-priority OR the recipient has no
+            // Lightning address (`lud16`/`lud06`), so Nutzap-only recipients work.
+            #[cfg(feature = "cashu")]
+            let mut attempted_early_nutzap = false;
+            #[cfg(feature = "cashu")]
+            {
+                use nostrblue_protocol::wallet_keys::rail_ids;
+                let has_ln_addr = lud16.is_some() || lud06.is_some();
+                let should_try_early_nutzap = !lightning_only
+                    && visibility == ZapVisibility::Public
+                    && (candidate_rails.first().map(|r| r.as_str())
+                        == Some(rail_ids::CASHU_DIRECT)
+                        || (!has_ln_addr
+                            && candidate_rails.iter().any(|r| r == rail_ids::CASHU_DIRECT)));
+                if should_try_early_nutzap {
+                    attempted_early_nutzap = true;
+                    use futures::future::{select, Either};
+                    let timeout = async {
+                        crate::platform::timer::sleep_ms(5000).await;
+                    };
+                    let check_done = async {
+                        while *checking_nutzap.peek() {
+                            crate::platform::timer::sleep_ms(100).await;
+                        }
+                    };
+                    if matches!(
+                        select(Box::pin(timeout), Box::pin(check_done)).await,
+                        Either::Left(_)
+                    ) {
+                        log::warn!(
+                            "Nutzap eligibility check timed out before LNURL fallback"
+                        );
+                    }
+                    let selected_nutzap_mint = nutzap_mint.read().clone();
+                    if let Some(mint) = selected_nutzap_mint.as_ref()
+                        && mint.unit == "sat"
+                    {
+                        let normalized_mint_url = cashu::normalize_mint_url(&mint.url);
+                        let balance = cashu::get_mint_unit_spendable_balance(
+                            &normalized_mint_url,
+                            &mint.unit,
+                        );
+                        if balance >= amount {
+                            let nutzap_event_id = event_id.as_ref().map(|e| e.to_hex());
+                            let nutzap_comment_opt = if message.is_empty() {
+                                None
+                            } else {
+                                Some(message.clone())
+                            };
+                            match cashu::send_nutzap(
+                                &recipient_pubkey_str,
+                                amount,
+                                nutzap_event_id.as_deref(),
+                                None,
+                                nutzap_comment_opt.as_deref(),
+                            )
+                            .await
+                            {
+                                Ok(result) => {
+                                    loading.set(false);
+                                    toast_api.success(
+                                        "Nutzap sent!".to_string(),
+                                        ToastOptions::new()
+                                            .description(format!(
+                                                "Sent {} sats via ecash (fee: {} sats)",
+                                                result.amount, result.fee,
+                                            ))
+                                            .duration(Duration::from_secs(3))
+                                            .permanent(false),
+                                    );
+                                    notify_success();
+                                    return;
+                                }
+                                Err(e) => {
+                                    log::warn!("Early Nutzap attempt failed: {e}");
+                                    if !has_ln_addr || is_forced {
+                                        error_msg.set(Some(format!("Nutzap failed: {e}")));
+                                        loading.set(false);
+                                        return;
+                                    }
+                                }
+                            }
+                        } else if !has_ln_addr {
+                            error_msg.set(Some(format!(
+                                "Insufficient Cashu balance on shared Nutzap mint ({balance} sats available, {amount} sats needed)."
+                            )));
+                            loading.set(false);
+                            return;
+                        }
+                    } else if !has_ln_addr {
+                        error_msg.set(Some(
+                            "Recipient has no Lightning address and no shared satoshi Nutzap mint was found."
+                                .to_string(),
+                        ));
+                        loading.set(false);
+                        return;
+                    }
+                }
+            }
+
+            let msg_opt = if message.is_empty() {
+                None
+            } else {
+                Some(message.clone())
+            };
+            let (inv, amount_msats, zap_request_json) = if visibility == ZapVisibility::NonZap {
+                match crate::services::payments::quick_zap::fetch_non_zap_invoice(
+                    lud16.as_deref(),
+                    lud06.as_deref(),
+                    amount,
+                    msg_opt.as_deref(),
+                )
+                .await
+                {
+                    Ok((pr, msats)) => (pr, msats, None::<String>),
+                    Err(e) => {
+                        error_msg.set(Some(e));
+                        loading.set(false);
+                        return;
+                    }
+                }
+            } else {
+                let (pay_info, amount_msats) =
+                    match lnurl::prepare_zap(lud16.as_deref(), lud06.as_deref(), amount).await {
+                        Ok(info) => info,
+                        Err(e) => {
+                            error_msg.set(Some(format!("Failed to prepare zap: {}", e)));
+                            loading.set(false);
+                            return;
+                        }
+                    };
+                let single_lnurl = lnurl::encode_lnurl_bech32(lud16.as_deref(), lud06.as_deref());
+                let single_extra_tags = augment_zap_tags(&extra_tags, single_lnurl);
+                let zap_request = match visibility {
+                    ZapVisibility::Public => {
+                        let Some(s) = signer_type.clone() else {
+                            error_msg.set(Some(
+                                "No signer available. Please connect a signer first.".to_string(),
+                            ));
+                            loading.set(false);
+                            return;
+                        };
+                        let builder = lnurl::create_zap_request_unsigned(
+                            recipient_pubkey,
+                            relays,
+                            amount_msats,
+                            msg_opt,
+                            event_id,
+                            target_coordinate.clone(),
+                            &single_extra_tags,
+                        );
+                        match sign_event_builder_with_signer(builder, s).await {
+                            Ok(event) => event,
+                            Err(e) => {
+                                error_msg.set(Some(format!("Failed to sign zap request: {}", e)));
+                                loading.set(false);
+                                return;
+                            }
+                        }
+                    }
+                    ZapVisibility::Anonymous => {
+                        match dip03::build_anonymous_zap_request(
+                            recipient_pubkey,
+                            relays,
+                            amount_msats,
+                            msg_opt,
+                            event_id,
+                            target_coordinate.clone(),
+                            &single_extra_tags,
+                        ) {
+                            Ok(event) => event,
+                            Err(e) => {
+                                error_msg.set(Some(format!("Failed to create anonymous zap: {}", e)));
+                                loading.set(false);
+                                return;
+                            }
+                        }
+                    }
+                    ZapVisibility::Private => {
+                        match dip03::build_private_zap_request(
+                            recipient_pubkey,
+                            relays,
+                            amount_msats,
+                            msg_opt,
+                            event_id,
+                            target_coordinate.clone(),
+                            &single_extra_tags,
+                        )
+                        .await
+                        {
+                            Ok(event) => event,
+                            Err(e) => {
+                                error_msg.set(Some(format!("Failed to create private zap: {}", e)));
+                                loading.set(false);
+                                return;
+                            }
+                        }
+                    }
+                    ZapVisibility::NonZap => {
+                        error_msg.set(Some("Unexpected NonZap branch".to_string()));
+                        loading.set(false);
+                        return;
+                    }
+                };
+                let lnurl_param = if lud16.is_some() {
+                    None
+                } else {
+                    lud06.as_deref()
+                };
+                let inv = match lnurl::request_zap_invoice(
+                    &pay_info.callback,
+                    amount_msats,
+                    &zap_request,
+                    lnurl_param,
+                )
+                .await
+                {
+                    Ok(response) => response.pr,
+                    Err(e) => {
+                        error_msg.set(Some(format!("Failed to get invoice: {}", e)));
+                        loading.set(false);
+                        return;
+                    }
+                };
+                (inv, amount_msats, Some(zap_request.as_json()))
+            };
+            let inv_clone = inv.clone();
+            // Never show or pay an invoice that is not exactly what was
+            // approved. This guards the WebLN and QR paths below as well.
+            if let Err(e) =
+                check_zap_invoice(&inv_clone, amount_msats, zap_request_json.as_deref())
+            {
+                error_msg.set(Some(format!("Refusing to pay: {}", e)));
+                loading.set(false);
+                return;
+            }
+            let nwc_available = nwc_store::is_connected();
 
             {
                 #[cfg(any(
@@ -1064,7 +1550,9 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                         }
                         #[cfg(feature = "cashu")]
                         rail_ids::CASHU_DIRECT
-                            if !lightning_only && visibility == ZapVisibility::Public =>
+                            if !attempted_early_nutzap
+                                && !lightning_only
+                                && visibility == ZapVisibility::Public =>
                         {
                             use futures::future::{select, Either};
                             let timeout = async {
@@ -1150,7 +1638,7 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                 continue;
                             }
                             if let Err(e) =
-                                check_zap_invoice(&inv_clone, amount_msats, &zap_request_json)
+                                check_zap_invoice(&inv_clone, amount_msats, zap_request_json.as_deref())
                             {
                                 error_msg.set(Some(format!("Refusing to pay: {e}")));
                                 loading.set(false);
@@ -1194,7 +1682,7 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                 continue;
                             }
                             if let Err(e) =
-                                check_zap_invoice(&inv_clone, amount_msats, &zap_request_json)
+                                check_zap_invoice(&inv_clone, amount_msats, zap_request_json.as_deref())
                             {
                                 error_msg.set(Some(format!("Refusing to pay: {e}")));
                                 loading.set(false);
@@ -1238,7 +1726,7 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                             match zap_with_nwc(
                                 &inv_clone,
                                 amount_msats,
-                                &zap_request_json,
+                                zap_request_json.as_deref(),
                                 toast_api,
                                 loading,
                             )
@@ -1278,7 +1766,7 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                 continue;
                             }
                             if let Err(e) =
-                                check_zap_invoice(&inv_clone, amount_msats, &zap_request_json)
+                                check_zap_invoice(&inv_clone, amount_msats, zap_request_json.as_deref())
                             {
                                 error_msg.set(Some(format!("Refusing to pay: {e}")));
                                 loading.set(false);
@@ -1316,7 +1804,7 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                         }
                         rail_ids::WEBLN if webln_available => {
                             if let Err(e) =
-                                check_zap_invoice(&inv_clone, amount_msats, &zap_request_json)
+                                check_zap_invoice(&inv_clone, amount_msats, zap_request_json.as_deref())
                             {
                                 error_msg.set(Some(format!("Refusing to pay: {e}")));
                                 loading.set(false);
@@ -1363,7 +1851,7 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                 }
                 DialogDescription {
                     class: "sr-only",
-                    "Send sats to {props.recipient_name}, publicly, anonymously or privately"
+                    "Send sats to {props.recipient_name}, publicly, anonymously, privately, or as a plain Lightning payment"
                 }
                 button {
                     r#type: "button",
@@ -1587,10 +2075,10 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                         on_paid: move |_| notify_success(),
                     }
                 } else {
-                    if should_show_zap_split_banner(&zap_splits_for_view, &recipient_pubkey_for_view) {
+                    if should_show_zap_split_recipients_banner(&split_recipients_for_view, &recipient_pubkey_for_view) {
                         {
-                            let allocs = nostrblue_protocol::zap_splits::compute_zap_split_allocations(
-                                &zap_splits_for_view,
+                            let allocs = nostrblue_protocol::zap_splits::compute_zap_split_recipient_allocations(
+                                &split_recipients_for_view,
                                 *zap_amount.read(),
                             );
                             let is_single_forward = allocs.len() == 1;
@@ -1610,14 +2098,23 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                     }
                                     for alloc in allocs {
                                         {
-                                            let pk = alloc.split.pubkey_hex.clone();
-                                            let name = crate::stores::profiles::get_profile_tracked(&pk)
-                                                .and_then(|m| m.display_name.or(m.name))
-                                                .filter(|s| !s.trim().is_empty())
-                                                .unwrap_or_else(|| crate::utils::format::truncate_pubkey(&pk));
+                                            let key = alloc.recipient.dedup_key();
+                                            let name = if let Some(ref pk) = alloc.recipient.pubkey_hex {
+                                                crate::stores::profiles::get_profile_tracked(pk)
+                                                    .and_then(|m| m.display_name.or(m.name))
+                                                    .filter(|s| !s.trim().is_empty())
+                                                    .unwrap_or_else(|| crate::utils::format::truncate_pubkey(pk))
+                                            } else {
+                                                alloc
+                                                    .recipient
+                                                    .lightning_target
+                                                    .as_ref()
+                                                    .map(|lt| lt.display_address().to_string())
+                                                    .unwrap_or_else(|| "Lightning recipient".to_string())
+                                            };
                                             rsx! {
                                                 div {
-                                                    key: "split-{pk}",
+                                                    key: "split-{key}",
                                                     class: "flex items-center justify-between text-xs text-muted-foreground",
                                                     span { class: "truncate", "{name} ({alloc.percentage:.0}%)" }
                                                     span { class: "font-mono text-foreground shrink-0", "{alloc.amount_sats} sats" }
@@ -1692,6 +2189,8 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                             let show_bch_chip = discovered_bch_addr.is_some()
                                 || props.initial_asset == Some(PaymentAsset::BchSats)
                                 || (cfg!(feature = "bch") && user_bch_enabled);
+                            let has_bolt12_offer = !bolt12_offers.read().is_empty();
+                            let show_onchain_btc_chip = recipient_taproot_addr.is_some();
                             let other_generic_targets: Vec<_> = generic_targets
                                 .iter()
                                 .filter(|t| {
@@ -1700,7 +2199,12 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                 })
                                 .cloned()
                                 .collect();
-                            if other_generic_targets.is_empty() && !show_scruple_chip && !show_bch_chip {
+                            if other_generic_targets.is_empty()
+                                && !show_scruple_chip
+                                && !show_bch_chip
+                                && !has_bolt12_offer
+                                && !show_onchain_btc_chip
+                            {
                                 rsx! {}
                             } else {
                                 #[cfg(feature = "scruple")]
@@ -1708,13 +2212,20 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                 #[cfg(not(feature = "scruple"))]
                                 let is_scruple_active = false;
                                 let is_bch_active = *bch_mode.read();
+                                let is_bolt12_active = *bolt12_mode.read();
+                                let is_onchain_btc_active = *onchain_btc_mode.read();
                                 rsx! {
                                     div { class: "flex flex-wrap gap-2 mb-2",
                                         button {
-                                            class: if selected_payto.read().is_none() && !is_scruple_active && !is_bch_active {
-                                                "px-3 py-1.5 rounded-full bg-primary text-primary-foreground text-sm font-medium"
+                                            class: if selected_payto.read().is_none()
+                                                && !is_scruple_active
+                                                && !is_bch_active
+                                                && !is_bolt12_active
+                                                && !is_onchain_btc_active
+                                            {
+                                                "px-3 py-1.5 rounded-full bg-primary text-primary-foreground text-sm font-medium cursor-pointer"
                                             } else {
-                                                "px-3 py-1.5 rounded-full border border-border text-sm hover:bg-accent"
+                                                "px-3 py-1.5 rounded-full border border-border text-sm hover:bg-accent cursor-pointer"
                                             },
                                             r#type: "button",
                                             onclick: move |_| {
@@ -1722,20 +2233,70 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                                 #[cfg(feature = "scruple")]
                                                 scruple_mode.set(false);
                                                 bch_mode.set(false);
+                                                bolt12_mode.set(false);
+                                                onchain_btc_mode.set(false);
                                             },
                                             "₿ Bitcoin"
+                                        }
+                                        if has_bolt12_offer {
+                                            button {
+                                                class: if is_bolt12_active {
+                                                    "px-3 py-1.5 rounded-full bg-amber-600 text-white text-sm font-medium cursor-pointer"
+                                                } else {
+                                                    "px-3 py-1.5 rounded-full border border-amber-500/40 text-amber-700 dark:text-amber-300 text-sm hover:bg-amber-500/10 cursor-pointer"
+                                                },
+                                                r#type: "button",
+                                                onclick: move |_| {
+                                                    selected_payto.set(None);
+                                                    #[cfg(feature = "scruple")]
+                                                    scruple_mode.set(false);
+                                                    bch_mode.set(false);
+                                                    onchain_btc_mode.set(false);
+                                                    bolt12_mode.set(true);
+                                                    bolt12_error.set(None);
+                                                    bolt12_notice.set(None);
+                                                },
+                                                "⚡ BOLT12 Offer"
+                                            }
+                                        }
+                                        if show_onchain_btc_chip {
+                                            button {
+                                                class: if is_onchain_btc_active {
+                                                    "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-orange-600 text-white text-sm font-medium cursor-pointer"
+                                                } else {
+                                                    "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-orange-500/40 text-orange-700 dark:text-orange-300 text-sm hover:bg-orange-500/10 cursor-pointer"
+                                                },
+                                                r#type: "button",
+                                                onclick: move |_| {
+                                                    selected_payto.set(None);
+                                                    #[cfg(feature = "scruple")]
+                                                    scruple_mode.set(false);
+                                                    bch_mode.set(false);
+                                                    bolt12_mode.set(false);
+                                                    onchain_btc_mode.set(true);
+                                                    #[cfg(feature = "btc")]
+                                                    {
+                                                        onchain_error.set(None);
+                                                        onchain_preview.set(None);
+                                                    }
+                                                },
+                                                crate::components::icons::BitcoinIcon { class: "w-3.5 h-3.5".to_string() }
+                                                "On-Chain BTC"
+                                            }
                                         }
                                         if show_scruple_chip {
                                             button {
                                                 class: if is_scruple_active {
-                                                    "px-3 py-1.5 rounded-full bg-teal-600 text-white text-sm font-medium"
+                                                    "px-3 py-1.5 rounded-full bg-teal-600 text-white text-sm font-medium cursor-pointer"
                                                 } else {
-                                                    "px-3 py-1.5 rounded-full border border-teal-500/40 text-teal-700 dark:text-teal-300 text-sm hover:bg-teal-500/10"
+                                                    "px-3 py-1.5 rounded-full border border-teal-500/40 text-teal-700 dark:text-teal-300 text-sm hover:bg-teal-500/10 cursor-pointer"
                                                 },
                                                 r#type: "button",
                                                 onclick: move |_| {
                                                     selected_payto.set(None);
                                                     bch_mode.set(false);
+                                                    bolt12_mode.set(false);
+                                                    onchain_btc_mode.set(false);
                                                     #[cfg(feature = "scruple")]
                                                     {
                                                         scruple_mode.set(true);
@@ -1748,15 +2309,17 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                         if show_bch_chip {
                                             button {
                                                 class: if is_bch_active {
-                                                    "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-emerald-600 text-white text-sm font-medium"
+                                                    "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-emerald-600 text-white text-sm font-medium cursor-pointer"
                                                 } else {
-                                                    "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 text-sm hover:bg-emerald-500/10"
+                                                    "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 text-sm hover:bg-emerald-500/10 cursor-pointer"
                                                 },
                                                 r#type: "button",
                                                 onclick: move |_| {
                                                     selected_payto.set(None);
                                                     #[cfg(feature = "scruple")]
                                                     scruple_mode.set(false);
+                                                    bolt12_mode.set(false);
+                                                    onchain_btc_mode.set(false);
                                                     bch_mode.set(true);
                                                     #[cfg(feature = "bch")]
                                                     bch_error.set(None);
@@ -1776,15 +2339,17 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                                     button {
                                                         key: "{target.payto_type}:{target.address}",
                                                         class: if selected {
-                                                            "px-3 py-1.5 rounded-full bg-primary text-primary-foreground text-sm font-medium"
+                                                            "px-3 py-1.5 rounded-full bg-primary text-primary-foreground text-sm font-medium cursor-pointer"
                                                         } else {
-                                                            "px-3 py-1.5 rounded-full border border-border text-sm hover:bg-accent"
+                                                            "px-3 py-1.5 rounded-full border border-border text-sm hover:bg-accent cursor-pointer"
                                                         },
                                                         r#type: "button",
                                                         onclick: move |_| {
                                                             #[cfg(feature = "scruple")]
                                                             scruple_mode.set(false);
                                                             bch_mode.set(false);
+                                                            bolt12_mode.set(false);
+                                                            onchain_btc_mode.set(false);
                                                             selected_payto.set(Some(target.clone()));
                                                         },
                                                         "{crate::utils::nips::nipa3::label_for(&target)}"
@@ -1804,8 +2369,1030 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                         let scruple_tab_open = false;
 
                         let bch_tab_open = !props.lightning_only && *bch_mode.read();
+                        let bolt12_tab_open = !props.lightning_only && *bolt12_mode.read();
+                        let onchain_btc_tab_open = !props.lightning_only && *onchain_btc_mode.read();
 
-                        if bch_tab_open {
+                        if bolt12_tab_open {
+                            let offers_list = bolt12_offers.read().clone();
+                            let active_idx = (*selected_bolt12_idx.read())
+                                .min(offers_list.len().saturating_sub(1));
+                            let active_offer = offers_list.get(active_idx).cloned();
+                            if let Some(offer_str) = active_offer {
+                                let decoded_summary =
+                                    nostrblue_protocol::nips::bolt12::decode_mainnet_bolt12_offer(
+                                        &offer_str,
+                                    )
+                                    .ok();
+                                let fixed_offer_msat =
+                                    decoded_summary.as_ref().and_then(|s| s.amount_msat);
+                                let offer_desc = decoded_summary
+                                    .as_ref()
+                                    .and_then(|s| s.description.clone());
+                                let effective_sats = fixed_offer_msat
+                                    .map(|m| (m / 1_000).max(1))
+                                    .unwrap_or_else(|| *zap_amount.read());
+                                let nwc_bolt12_ready = nwc_store::supports_bolt12_pay_tracked();
+                                #[cfg(feature = "cashu")]
+                                let cashu_bolt12_port =
+                                    nostrblue_core::lifecycle::cashu_bolt12_pay_port();
+                                #[cfg(feature = "cashu")]
+                                let cashu_bolt12_ready = cashu_bolt12_port
+                                    .as_ref()
+                                    .is_some_and(|p| p.has_spendable_balance());
+                                let offer_for_nwc = offer_str.clone();
+                                #[cfg(feature = "cashu")]
+                                let offer_for_cashu = offer_str.clone();
+                                let rpk_b12 = recipient_pubkey_for_bolt12.clone();
+                                let eid_b12 = event_id_for_bolt12.clone();
+                                let coord_b12 = target_coordinate_for_bolt12.clone();
+                                let kind_b12 = target_kind_for_bolt12;
+                                let relays_b12 = relay_hints_for_bolt12.clone();
+                                let toast_b12 = toast;
+                                #[cfg(feature = "cashu")]
+                                let toast_b12_cashu = toast;
+
+                                rsx! {
+                                    div { class: "space-y-4",
+                                        div { class: "rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 space-y-1",
+                                            div { class: "flex items-center justify-between gap-2",
+                                                span { class: "text-xs font-semibold text-amber-700 dark:text-amber-300",
+                                                    "⚡ NIP-B1 BOLT12 Offer"
+                                                }
+                                                span { class: "text-[11px] text-muted-foreground",
+                                                    "Static Lightning offer (kind:10058)"
+                                                }
+                                            }
+                                            if let Some(ref desc) = offer_desc {
+                                                p { class: "text-xs text-foreground/90 break-words", "{desc}" }
+                                            }
+                                            if offers_list.len() > 1 {
+                                                div { class: "flex flex-wrap gap-1.5 pt-1",
+                                                    for idx in 0..offers_list.len() {
+                                                        button {
+                                                            key: "b12-offer-opt-{idx}",
+                                                            r#type: "button",
+                                                            class: if idx == active_idx {
+                                                                "px-2 py-0.5 rounded-md bg-amber-600 text-white text-[11px] font-semibold cursor-pointer"
+                                                            } else {
+                                                                "px-2 py-0.5 rounded-md border border-border text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
+                                                            },
+                                                            onclick: move |_| {
+                                                                selected_bolt12_idx.set(idx);
+                                                                bolt12_error.set(None);
+                                                                bolt12_notice.set(None);
+                                                            },
+                                                            "Offer #{idx + 1}"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if let Some(ref err) = *bolt12_error.read() {
+                                            div { class: "bg-destructive/10 border border-destructive/25 text-destructive p-3 rounded text-xs break-words",
+                                                "{err}"
+                                            }
+                                        }
+                                        if let Some(ref notice) = *bolt12_notice.read() {
+                                            div { class: "rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 space-y-2 text-xs text-emerald-800 dark:text-emerald-200",
+                                                p { "{notice}" }
+                                                button {
+                                                    r#type: "button",
+                                                    class: "px-3 py-1 rounded bg-emerald-600 text-white font-medium hover:bg-emerald-700 cursor-pointer",
+                                                    onclick: move |_| notify_success(),
+                                                    "Done"
+                                                }
+                                            }
+                                        }
+
+                                        if fixed_offer_msat.is_some() {
+                                            div { class: "rounded-lg border border-border bg-muted/40 px-3 py-2 flex items-center justify-between text-xs",
+                                                span { class: "text-muted-foreground", "Fixed offer amount" }
+                                                span { class: "font-mono font-semibold text-foreground",
+                                                    "{effective_sats} sats"
+                                                }
+                                            }
+                                        } else {
+                                            div { class: "space-y-2",
+                                                label { class: "block text-sm font-medium", "Select Amount (sats)" }
+                                                div { class: "grid grid-cols-3 gap-2",
+                                                    for amount in crate::services::payments::quick_zap::current_zap_presets_tracked() {
+                                                        {
+                                                            let out_of_range = validate_zap_amount(amount, props.min_amount, props.max_amount).is_err();
+                                                            rsx! {
+                                                                button {
+                                                                    key: "b12-preset-{amount}",
+                                                                    r#type: "button",
+                                                                    disabled: out_of_range,
+                                                                    class: if out_of_range {
+                                                                        "px-3 py-2 rounded bg-muted text-muted-foreground/50 cursor-not-allowed text-sm"
+                                                                    } else if *zap_amount.read() == amount {
+                                                                        "px-3 py-2 rounded bg-amber-600 text-white font-medium text-sm cursor-pointer"
+                                                                    } else {
+                                                                        "px-3 py-2 rounded bg-secondary text-secondary-foreground hover:bg-secondary/80 text-sm cursor-pointer"
+                                                                    },
+                                                                    onclick: move |_| {
+                                                                        if !out_of_range {
+                                                                            custom_amount.set(String::new());
+                                                                            zap_amount.set(amount);
+                                                                            bolt12_error.set(None);
+                                                                        }
+                                                                    },
+                                                                    "{amount}"
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                div { class: "flex items-center gap-2",
+                                                    input {
+                                                        class: "flex-1 px-3 py-2 bg-background border border-border rounded text-sm",
+                                                        r#type: "number",
+                                                        min: props.min_amount.unwrap_or(1).max(1).to_string(),
+                                                        max: props.max_amount.map(|m| m.to_string()).unwrap_or_default(),
+                                                        placeholder: "Custom amount",
+                                                        value: "{custom_amount}",
+                                                        oninput: move |e| {
+                                                            custom_amount.set(e.value());
+                                                            if let Ok(amt) = e.value().parse::<u64>() {
+                                                                zap_amount.set(amt);
+                                                                bolt12_error.set(validate_zap_amount(amt, props.min_amount, props.max_amount).err());
+                                                            }
+                                                        },
+                                                    }
+                                                    span { class: "text-sm text-muted-foreground", "sats" }
+                                                }
+                                            }
+                                        }
+
+                                        if nwc_bolt12_ready {
+                                            div { class: "space-y-2.5",
+                                                div { class: "flex items-center gap-2",
+                                                    button {
+                                                        r#type: "button",
+                                                        class: if !*bolt12_anonymous.read() {
+                                                            "flex-1 px-3 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-medium cursor-pointer"
+                                                        } else {
+                                                            "flex-1 px-3 py-1.5 rounded-lg border border-border text-xs text-muted-foreground hover:bg-accent cursor-pointer"
+                                                        },
+                                                        onclick: move |_| bolt12_anonymous.set(false),
+                                                        "Public BOLT12 Zap"
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        class: if *bolt12_anonymous.read() {
+                                                            "flex-1 px-3 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-medium cursor-pointer"
+                                                        } else {
+                                                            "flex-1 px-3 py-1.5 rounded-lg border border-border text-xs text-muted-foreground hover:bg-accent cursor-pointer"
+                                                        },
+                                                        onclick: move |_| bolt12_anonymous.set(true),
+                                                        "Anonymous Zap"
+                                                    }
+                                                }
+                                                textarea {
+                                                    class: "w-full px-3 py-2 bg-background border border-border rounded resize-none text-sm",
+                                                    rows: 2,
+                                                    placeholder: "Add a message with your BOLT12 zap (optional)...",
+                                                    value: "{zap_message}",
+                                                    oninput: move |e| zap_message.set(e.value()),
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    disabled: *bolt12_sending.read() || effective_sats == 0,
+                                                    class: "w-full bg-amber-600 hover:bg-amber-700 text-white px-4 py-2.5 rounded-lg font-medium text-sm transition disabled:opacity-50 cursor-pointer",
+                                                    onclick: move |_| {
+                                                        if *bolt12_sending.peek() {
+                                                            return;
+                                                        }
+                                                        let offer_val = offer_for_nwc.clone();
+                                                        let rpk_str = rpk_b12.clone();
+                                                        let eid_opt = eid_b12.clone();
+                                                        let coord_opt = coord_b12.clone();
+                                                        let hints_opt = relays_b12.clone();
+                                                        let comment_str = zap_message.peek().clone();
+                                                        let anon = *bolt12_anonymous.peek();
+                                                        let amount_msats = fixed_offer_msat
+                                                            .unwrap_or_else(|| {
+                                                                zap_amount.peek().saturating_mul(1_000)
+                                                            });
+                                                        if amount_msats == 0 {
+                                                            bolt12_error.set(Some("Amount must be greater than zero".to_string()));
+                                                            return;
+                                                        }
+                                                        bolt12_sending.set(true);
+                                                        bolt12_error.set(None);
+                                                        bolt12_notice.set(None);
+                                                        spawn(async move {
+                                                            let Ok(recipient_pk) = PublicKey::parse(&rpk_str) else {
+                                                                bolt12_error.set(Some("Invalid recipient public key".to_string()));
+                                                                bolt12_sending.set(false);
+                                                                return;
+                                                            };
+                                                            // NIP-B1 requires `e` XOR `a` target binding.
+                                                            let parsed_coord = coord_opt
+                                                                .as_deref()
+                                                                .and_then(|c| nostr::nips::nip01::Coordinate::parse(c).ok());
+                                                            let parsed_eid = if parsed_coord.is_some() {
+                                                                None
+                                                            } else {
+                                                                eid_opt.as_deref().and_then(|e| EventId::parse(e).ok())
+                                                            };
+                                                            let relays: Vec<String> =
+                                                                collect_zap_relays(hints_opt.as_ref())
+                                                                    .await
+                                                                    .into_iter()
+                                                                    .map(|r| r.to_string())
+                                                                    .collect();
+                                                            let params = nwc_store::Bolt12ZapRequestParams {
+                                                                recipient_pubkey: recipient_pk,
+                                                                offer: offer_val,
+                                                                amount_msats,
+                                                                target_event_id: parsed_eid,
+                                                                target_coordinate: parsed_coord,
+                                                                target_kind: kind_b12,
+                                                                comment: comment_str,
+                                                                anonymous: anon,
+                                                                relays,
+                                                            };
+                                                            match nwc_store::execute_bolt12_zap_via_nwc(params).await {
+                                                                Ok(nwc_store::Bolt12ZapExecutionOutcome::VerifiedZapPublished { .. }) => {
+                                                                    bolt12_sending.set(false);
+                                                                    zap_sent(&toast_b12, "NWC BOLT12");
+                                                                    notify_success();
+                                                                }
+                                                                Ok(nwc_store::Bolt12ZapExecutionOutcome::SettledWithoutVerifiedProof { degraded_reason, .. }) => {
+                                                                    bolt12_sending.set(false);
+                                                                    bolt12_notice.set(Some(format!(
+                                                                        "Payment settled via NWC BOLT12, but no public kind:9736 zap receipt was published ({degraded_reason})."
+                                                                    )));
+                                                                    toast_b12.success(
+                                                                        "BOLT12 payment sent".to_string(),
+                                                                        ToastOptions::new()
+                                                                            .description("Settled without public zap receipt proof.")
+                                                                            .duration(Duration::from_secs(3))
+                                                                            .permanent(false),
+                                                                    );
+                                                                }
+                                                                Ok(nwc_store::Bolt12ZapExecutionOutcome::Ambiguous { reason }) => {
+                                                                    bolt12_sending.set(false);
+                                                                    bolt12_error.set(Some(format!(
+                                                                        "Payment status uncertain — do NOT retry before checking your NWC wallet: {reason}"
+                                                                    )));
+                                                                }
+                                                                Err(e) => {
+                                                                    bolt12_sending.set(false);
+                                                                    bolt12_error.set(Some(e));
+                                                                }
+                                                            }
+                                                        });
+                                                    },
+                                                    if *bolt12_sending.read() {
+                                                        "⚡ Paying BOLT12 via NWC…"
+                                                    } else {
+                                                        "⚡ Zap {effective_sats} sats via NWC BOLT12"
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        {
+                                            #[cfg(feature = "cashu")]
+                                            {
+                                                if let Some(port) = cashu_bolt12_port
+                                                    && cashu_bolt12_ready
+                                                {
+                                                    let offer_c = offer_for_cashu.clone();
+                                                    let amount_msat_c = if fixed_offer_msat.is_some() {
+                                                        None
+                                                    } else {
+                                                        Some(effective_sats.saturating_mul(1_000))
+                                                    };
+                                                    rsx! {
+                                                        div { class: "rounded-lg border border-border bg-muted/30 p-3 space-y-2",
+                                                            button {
+                                                                r#type: "button",
+                                                                disabled: *bolt12_sending.read() || effective_sats == 0,
+                                                                class: "w-full bg-secondary hover:bg-secondary/80 text-secondary-foreground px-4 py-2 rounded-lg font-medium text-xs transition disabled:opacity-50 cursor-pointer",
+                                                                onclick: move |_| {
+                                                                    if *bolt12_sending.peek() {
+                                                                        return;
+                                                                    }
+                                                                    let port_c = port.clone();
+                                                                    let off = offer_c.clone();
+                                                                    bolt12_sending.set(true);
+                                                                    bolt12_error.set(None);
+                                                                    bolt12_notice.set(None);
+                                                                    spawn(async move {
+                                                                        match port_c.pay_bolt12_non_zap(off, amount_msat_c).await {
+                                                                            Ok((_, paid_sats)) => {
+                                                                                bolt12_sending.set(false);
+                                                                                toast_b12_cashu.success(
+                                                                                    format!("Paid {paid_sats} sats via Cashu BOLT12"),
+                                                                                    ToastOptions::new()
+                                                                                        .description("Private BOLT12 payment — no public zap receipt")
+                                                                                        .duration(Duration::from_secs(3))
+                                                                                        .permanent(false),
+                                                                                );
+                                                                                notify_success();
+                                                                            }
+                                                                            Err(e) => {
+                                                                                bolt12_sending.set(false);
+                                                                                bolt12_error.set(Some(e));
+                                                                            }
+                                                                        }
+                                                                    });
+                                                                },
+                                                                if *bolt12_sending.read() {
+                                                                    "Paying via Cashu…"
+                                                                } else {
+                                                                    "Pay {effective_sats} sats via Cashu (NUT-25)"
+                                                                }
+                                                            }
+                                                            p { class: "text-[11px] text-muted-foreground text-center",
+                                                                "Private BOLT12 payment — no public zap receipt"
+                                                            }
+                                                        }
+                                                    }
+                                                } else {
+                                                    rsx! {}
+                                                }
+                                            }
+                                            #[cfg(not(feature = "cashu"))]
+                                            {
+                                                rsx! {}
+                                            }
+                                        }
+
+                                        div { class: "pt-3 border-t border-border/60 flex flex-col items-center gap-2.5",
+                                            p { class: "text-xs text-muted-foreground text-center",
+                                                "Scan or copy this BOLT12 offer with any BOLT12-compatible wallet"
+                                            }
+                                            div { class: "p-2.5 bg-white rounded-xl border border-border",
+                                                crate::components::qr_code::QrCodeSvg {
+                                                    value: offer_str.clone(),
+                                                    label: Some("BOLT12 Offer QR".to_string()),
+                                                    class: Some("w-40 h-40".to_string()),
+                                                }
+                                            }
+                                            div { class: "flex flex-wrap items-center justify-center gap-2",
+                                                crate::components::copy_button::CopyButton {
+                                                    value: offer_str.clone(),
+                                                    label: Some("Copy BOLT12 Offer".to_string()),
+                                                    icon: true,
+                                                }
+                                                {
+                                                    #[cfg(feature = "external_payment_uris")]
+                                                    {
+                                                        let bip321_lno = format!("bitcoin:?lno={offer_str}");
+                                                        rsx! {
+                                                            a {
+                                                                href: "{bip321_lno}",
+                                                                class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-secondary text-secondary-foreground hover:bg-secondary/80 text-xs font-medium transition",
+                                                                "Open in Wallet App"
+                                                            }
+                                                        }
+                                                    }
+                                                    #[cfg(not(feature = "external_payment_uris"))]
+                                                    {
+                                                        rsx! {}
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                rsx! {
+                                    p { class: "text-xs text-muted-foreground",
+                                        "No mainnet BOLT12 offer found for this recipient."
+                                    }
+                                }
+                            }
+                        } else if onchain_btc_tab_open {
+                            let taproot_addr = recipient_taproot_addr.clone().unwrap_or_default();
+                            #[cfg(feature = "btc")]
+                            {
+                                let btc_port = nostrblue_core::lifecycle::btc_onchain_port();
+                                let (funding_bal, nipbc_bal) = btc_port
+                                    .as_ref()
+                                    .map(|p| p.balances())
+                                    .unwrap_or((None, None));
+                                let current_mode = *onchain_wallet_mode.read();
+                                let tiers = *onchain_fee_tiers.read();
+                                let fee_choice = *onchain_fee_choice.read();
+                                let active_fee_rate = match fee_choice {
+                                    OnchainFeeTierChoice::Slow => tiers.slow_sat_vb,
+                                    OnchainFeeTierChoice::Normal => tiers.normal_sat_vb,
+                                    OnchainFeeTierChoice::Fast => tiers.fast_sat_vb,
+                                    OnchainFeeTierChoice::Custom => onchain_custom_fee_rate
+                                        .read()
+                                        .trim()
+                                        .parse::<f64>()
+                                        .ok()
+                                        .filter(|v| v.is_finite() && *v >= 1.0)
+                                        .unwrap_or(tiers.normal_sat_vb),
+                                };
+                                let cur_amt = *onchain_amount_sats.read();
+                                let planned_outputs_res = compute_onchain_zap_outputs(
+                                    &split_recipients_for_onchain,
+                                    &recipient_pubkey_for_onchain,
+                                    cur_amt,
+                                );
+                                let wallet_has_any_balance =
+                                    funding_bal.is_some() || nipbc_bal.is_some();
+                                let preview_snapshot = onchain_preview.read().clone();
+                                let port_for_preview = btc_port.clone();
+                                let port_for_send = btc_port.clone();
+                                let splits_for_preview = split_recipients_for_onchain.clone();
+                                let splits_for_send = split_recipients_for_onchain.clone();
+                                let rpk_for_preview = recipient_pubkey_for_onchain.clone();
+                                let rpk_for_send = recipient_pubkey_for_onchain.clone();
+                                let eid_for_send = event_id_for_onchain.clone();
+                                let coord_for_send = target_coordinate_for_onchain.clone();
+                                let hints_for_send = relay_hints_for_onchain.clone();
+                                let toast_onchain = toast;
+
+                                rsx! {
+                                    div { class: "space-y-4",
+                                        div { class: "rounded-lg border border-orange-500/30 bg-orange-500/10 p-3 space-y-1",
+                                            div { class: "flex items-center justify-between gap-2",
+                                                span { class: "text-xs font-semibold text-orange-700 dark:text-orange-300",
+                                                    "₿ NIP-BC On-Chain Bitcoin Zap"
+                                                }
+                                                span { class: "text-[11px] text-muted-foreground",
+                                                    "Deterministic P2TR (kind:8333)"
+                                                }
+                                            }
+                                            p { class: "text-[11px] text-muted-foreground break-all font-mono",
+                                                "{taproot_addr}"
+                                            }
+                                        }
+
+                                        if let Some(ref err) = *onchain_error.read() {
+                                            div { class: "bg-destructive/10 border border-destructive/25 text-destructive p-3 rounded text-xs break-words",
+                                                "{err}"
+                                            }
+                                        }
+
+                                        if btc_port.is_none() || !wallet_has_any_balance {
+                                            div { class: "rounded-lg border border-border bg-muted/40 p-3 space-y-2",
+                                                p { class: "text-xs text-muted-foreground",
+                                                    "Enable or fund your self-custodial On-Chain BTC wallet to send directly from nostr.blue, or scan the recipient's Taproot QR below."
+                                                }
+                                                {
+                                                    #[cfg(all(
+                                                        feature = "btc",
+                                                        any(
+                                                            feature = "cashu",
+                                                            feature = "scruple",
+                                                            feature = "bch",
+                                                            feature = "spark"
+                                                        )
+                                                    ))]
+                                                    {
+                                                        rsx! {
+                                                            Link {
+                                                                to: crate::routes::Route::WalletHub {
+                                                                    asset: Some("btc".to_string()),
+                                                                    wallet: Some("onchain".to_string()),
+                                                                    tab: None,
+                                                                    uri: None,
+                                                                },
+                                                                onclick: move |_| props.on_close.call(()),
+                                                                class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-orange-600 hover:bg-orange-700 text-white text-xs font-medium transition",
+                                                                "Open On-Chain BTC Wallet"
+                                                            }
+                                                        }
+                                                    }
+                                                    #[cfg(not(all(
+                                                        feature = "btc",
+                                                        any(
+                                                            feature = "cashu",
+                                                            feature = "scruple",
+                                                            feature = "bch",
+                                                            feature = "spark"
+                                                        )
+                                                    )))]
+                                                    {
+                                                        rsx! {}
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if btc_port.is_some() {
+                                            // Segmented source switcher: Funding Key (SegWit bc1q..., default) ↔ NIP-BC (Taproot bc1p...)
+                                            div { class: "space-y-1.5",
+                                                label { class: "block text-xs font-medium text-muted-foreground",
+                                                    "Source wallet"
+                                                }
+                                                div { class: "grid grid-cols-2 gap-1.5 p-1 rounded-lg bg-muted border border-border",
+                                                    button {
+                                                        r#type: "button",
+                                                        class: if current_mode == settings_store::OnchainBtcWalletMode::FundingKey {
+                                                            "px-2.5 py-1.5 rounded-md bg-background text-foreground shadow-2xs text-xs font-semibold cursor-pointer text-left"
+                                                        } else {
+                                                            "px-2.5 py-1.5 rounded-md text-muted-foreground hover:text-foreground text-xs font-medium cursor-pointer text-left"
+                                                        },
+                                                        onclick: move |_| {
+                                                            onchain_wallet_mode.set(settings_store::OnchainBtcWalletMode::FundingKey);
+                                                            onchain_preview.set(None);
+                                                            onchain_error.set(None);
+                                                        },
+                                                        div { "Funding Key · SegWit" }
+                                                        div { class: "text-[11px] font-mono text-muted-foreground tabular-nums",
+                                                            match funding_bal {
+                                                                Some(s) => format!("{s} sats"),
+                                                                None => "Not initialized".to_string(),
+                                                            }
+                                                        }
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        class: if current_mode == settings_store::OnchainBtcWalletMode::NipBc {
+                                                            "px-2.5 py-1.5 rounded-md bg-background text-foreground shadow-2xs text-xs font-semibold cursor-pointer text-left"
+                                                        } else {
+                                                            "px-2.5 py-1.5 rounded-md text-muted-foreground hover:text-foreground text-xs font-medium cursor-pointer text-left"
+                                                        },
+                                                        onclick: move |_| {
+                                                            onchain_wallet_mode.set(settings_store::OnchainBtcWalletMode::NipBc);
+                                                            onchain_preview.set(None);
+                                                            onchain_error.set(None);
+                                                        },
+                                                        div { "NIP-BC · Taproot" }
+                                                        div { class: "text-[11px] font-mono text-muted-foreground tabular-nums",
+                                                            match nipbc_bal {
+                                                                Some(s) => format!("{s} sats"),
+                                                                None => "Not initialized".to_string(),
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            // Amount presets & custom satoshi input
+                                            div { class: "space-y-2",
+                                                label { class: "block text-sm font-medium", "Amount (sats)" }
+                                                div { class: "grid grid-cols-5 gap-1.5",
+                                                    for preset in [1_000u64, 5_000, 21_000, 50_000, 100_000] {
+                                                        button {
+                                                            key: "onchain-preset-{preset}",
+                                                            r#type: "button",
+                                                            class: if cur_amt == preset {
+                                                                "px-2 py-1.5 rounded bg-orange-600 text-white text-xs font-semibold cursor-pointer tabular-nums"
+                                                            } else {
+                                                                "px-2 py-1.5 rounded bg-secondary text-secondary-foreground hover:bg-secondary/80 text-xs cursor-pointer tabular-nums"
+                                                            },
+                                                            onclick: move |_| {
+                                                                onchain_custom_amount.set(String::new());
+                                                                onchain_amount_sats.set(preset);
+                                                                onchain_preview.set(None);
+                                                                onchain_error.set(None);
+                                                            },
+                                                            "{crate::utils::format_sats_compact(preset)}"
+                                                        }
+                                                    }
+                                                }
+                                                div { class: "flex items-center gap-2",
+                                                    input {
+                                                        class: "flex-1 px-3 py-2 bg-background border border-border rounded text-sm",
+                                                        r#type: "number",
+                                                        min: ONCHAIN_SINGLE_DUST_FLOOR_SATS.to_string(),
+                                                        placeholder: "Custom sats (min 330)",
+                                                        value: "{onchain_custom_amount}",
+                                                        oninput: move |e| {
+                                                            onchain_custom_amount.set(e.value());
+                                                            if let Ok(amt) = e.value().parse::<u64>() {
+                                                                onchain_amount_sats.set(amt);
+                                                                onchain_preview.set(None);
+                                                                onchain_error.set(None);
+                                                            }
+                                                        },
+                                                    }
+                                                    span { class: "text-sm text-muted-foreground", "sats" }
+                                                }
+                                            }
+
+                                            // Multi-recipient split output breakdown or dust floor error
+                                            match &planned_outputs_res {
+                                                Ok(outs) if outs.len() > 1 => rsx! {
+                                                    div { class: "rounded-lg border border-border bg-muted/40 p-2.5 space-y-1 text-xs",
+                                                        div { class: "font-semibold text-foreground",
+                                                            "On-Chain Split Outputs ({outs.len()} Taproot recipients · min {ONCHAIN_SPLIT_DUST_FLOOR_SATS} sats each)"
+                                                        }
+                                                        for (idx, out) in outs.iter().enumerate() {
+                                                            div {
+                                                                key: "onchain-split-{idx}",
+                                                                class: "flex items-center justify-between gap-2 text-muted-foreground",
+                                                                span { class: "font-mono truncate", "{out.taproot_address}" }
+                                                                span { class: "font-mono text-foreground shrink-0 tabular-nums",
+                                                                    "{out.amount_sats} sats"
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                Err(dust_err) => rsx! {
+                                                    div { class: "rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-800 dark:text-amber-200",
+                                                        "{dust_err}"
+                                                    }
+                                                },
+                                                _ => rsx! {},
+                                            }
+
+                                            // Fee tier selector (Slow / Normal / Fast / Custom sat/vB)
+                                            div { class: "space-y-1.5",
+                                                label { class: "block text-xs font-medium text-muted-foreground",
+                                                    "Network fee rate (sat/vB)"
+                                                }
+                                                div { class: "grid grid-cols-4 gap-1.5",
+                                                    button {
+                                                        r#type: "button",
+                                                        class: if fee_choice == OnchainFeeTierChoice::Slow {
+                                                            "px-2 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-semibold cursor-pointer"
+                                                        } else {
+                                                            "px-2 py-1.5 rounded-lg border border-border text-xs text-muted-foreground hover:bg-accent cursor-pointer"
+                                                        },
+                                                        onclick: move |_| {
+                                                            onchain_fee_choice.set(OnchainFeeTierChoice::Slow);
+                                                            onchain_preview.set(None);
+                                                        },
+                                                        "Slow · {tiers.slow_sat_vb:.1}"
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        class: if fee_choice == OnchainFeeTierChoice::Normal {
+                                                            "px-2 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-semibold cursor-pointer"
+                                                        } else {
+                                                            "px-2 py-1.5 rounded-lg border border-border text-xs text-muted-foreground hover:bg-accent cursor-pointer"
+                                                        },
+                                                        onclick: move |_| {
+                                                            onchain_fee_choice.set(OnchainFeeTierChoice::Normal);
+                                                            onchain_preview.set(None);
+                                                        },
+                                                        "Normal · {tiers.normal_sat_vb:.1}"
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        class: if fee_choice == OnchainFeeTierChoice::Fast {
+                                                            "px-2 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-semibold cursor-pointer"
+                                                        } else {
+                                                            "px-2 py-1.5 rounded-lg border border-border text-xs text-muted-foreground hover:bg-accent cursor-pointer"
+                                                        },
+                                                        onclick: move |_| {
+                                                            onchain_fee_choice.set(OnchainFeeTierChoice::Fast);
+                                                            onchain_preview.set(None);
+                                                        },
+                                                        "Fast · {tiers.fast_sat_vb:.1}"
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        class: if fee_choice == OnchainFeeTierChoice::Custom {
+                                                            "px-2 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-semibold cursor-pointer"
+                                                        } else {
+                                                            "px-2 py-1.5 rounded-lg border border-border text-xs text-muted-foreground hover:bg-accent cursor-pointer"
+                                                        },
+                                                        onclick: move |_| {
+                                                            onchain_fee_choice.set(OnchainFeeTierChoice::Custom);
+                                                            onchain_preview.set(None);
+                                                        },
+                                                        "Custom"
+                                                    }
+                                                }
+                                                if fee_choice == OnchainFeeTierChoice::Custom {
+                                                    div { class: "flex items-center gap-2 pt-1",
+                                                        input {
+                                                            class: "w-28 px-2.5 py-1.5 bg-background border border-border rounded text-xs font-mono",
+                                                            r#type: "number",
+                                                            step: "0.5",
+                                                            min: "1",
+                                                            value: "{onchain_custom_fee_rate}",
+                                                            oninput: move |e| {
+                                                                onchain_custom_fee_rate.set(e.value());
+                                                                onchain_preview.set(None);
+                                                            },
+                                                        }
+                                                        span { class: "text-xs text-muted-foreground", "sat/vB" }
+                                                    }
+                                                }
+                                            }
+
+                                            textarea {
+                                                class: "w-full px-3 py-2 bg-background border border-border rounded resize-none text-sm",
+                                                rows: 2,
+                                                placeholder: "Add a public comment for kind:8333 on-chain zap (optional)...",
+                                                value: "{zap_message}",
+                                                oninput: move |e| zap_message.set(e.value()),
+                                            }
+
+                                            if let Some(preview) = preview_snapshot {
+                                                {
+                                                    let preview_fee_sats = preview.fee_sats;
+                                                    let preview_mode = preview.mode;
+                                                    let preview_recipient_total = preview.recipient_total_sats;
+                                                    let preview_vbytes = preview.vbytes;
+                                                    let preview_eff_rate = preview.effective_fee_rate;
+                                                    let preview_change_sats = preview.change_sats;
+                                                    let preview_absorbed_dust = preview.absorbed_dust_sats;
+                                                    rsx! {
+                                                        div { class: "rounded-xl border border-orange-500/40 bg-card p-3.5 space-y-2.5",
+                                                            div { class: "text-xs font-semibold text-foreground",
+                                                                "Review On-Chain Transaction"
+                                                            }
+                                                            div { class: "space-y-1 text-xs",
+                                                                div { class: "flex justify-between",
+                                                                    span { class: "text-muted-foreground", "Recipient total" }
+                                                                    span { class: "font-mono font-semibold tabular-nums",
+                                                                        "{preview_recipient_total} sats"
+                                                                    }
+                                                                }
+                                                                div { class: "flex justify-between",
+                                                                    span { class: "text-muted-foreground", "Network fee" }
+                                                                    span { class: "font-mono tabular-nums",
+                                                                        "{preview_fee_sats} sats ({preview_vbytes} vB · {preview_eff_rate:.1} sat/vB)"
+                                                                    }
+                                                                }
+                                                                div { class: "flex justify-between",
+                                                                    span { class: "text-muted-foreground", "Change" }
+                                                                    span { class: "font-mono tabular-nums",
+                                                                        "{preview_change_sats} sats"
+                                                                    }
+                                                                }
+                                                                if preview_absorbed_dust > 0 {
+                                                                    div { class: "flex justify-between text-amber-700 dark:text-amber-300",
+                                                                        span { "Absorbed dust (added to fee)" }
+                                                                        span { class: "font-mono tabular-nums",
+                                                                            "{preview_absorbed_dust} sats"
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                            div { class: "flex gap-2 pt-1",
+                                                                button {
+                                                                    r#type: "button",
+                                                                    disabled: *onchain_sending.read(),
+                                                                    class: "px-3 py-2 rounded-lg bg-secondary text-secondary-foreground hover:bg-secondary/80 text-xs font-medium cursor-pointer",
+                                                                    onclick: move |_| onchain_preview.set(None),
+                                                                    "Edit"
+                                                                }
+                                                                button {
+                                                                    r#type: "button",
+                                                                    disabled: *onchain_sending.read(),
+                                                                    class: "flex-1 px-4 py-2 rounded-lg bg-orange-600 hover:bg-orange-700 text-white text-xs font-semibold transition disabled:opacity-50 cursor-pointer",
+                                                                    onclick: move |_| {
+                                                                        if *onchain_sending.peek() {
+                                                                            return;
+                                                                        }
+                                                                        let Some(port) = port_for_send.clone() else {
+                                                                            return;
+                                                                        };
+                                                                        let approved_max_fee_sats = preview_fee_sats;
+                                                                        let mode = preview_mode;
+                                                                let fee_rate = active_fee_rate;
+                                                                let amt = *onchain_amount_sats.peek();
+                                                                let planned = match compute_onchain_zap_outputs(
+                                                                    &splits_for_send,
+                                                                    &rpk_for_send,
+                                                                    amt,
+                                                                ) {
+                                                                    Ok(o) => o,
+                                                                    Err(e) => {
+                                                                        onchain_error.set(Some(e));
+                                                                        return;
+                                                                    }
+                                                                };
+                                                                let port_outputs: Vec<(String, u64)> = planned
+                                                                    .iter()
+                                                                    .map(|o| (o.taproot_address.clone(), o.amount_sats))
+                                                                    .collect();
+                                                                let comment = zap_message.peek().clone();
+                                                                let eid_opt = eid_for_send.clone();
+                                                                let coord_opt = coord_for_send.clone();
+                                                                let relay_hint = hints_for_send
+                                                                    .as_ref()
+                                                                    .and_then(|r| r.first())
+                                                                    .cloned();
+                                                                onchain_sending.set(true);
+                                                                onchain_error.set(None);
+                                                                spawn(async move {
+                                                                    match port
+                                                                        .execute_onchain_send(
+                                                                            mode,
+                                                                            port_outputs,
+                                                                            fee_rate,
+                                                                            approved_max_fee_sats,
+                                                                        )
+                                                                        .await
+                                                                    {
+                                                                        Ok(outcome) => {
+                                                                            if outcome.ambiguous {
+                                                                                onchain_sending.set(false);
+                                                                                onchain_error.set(Some(format!(
+                                                                                    "Broadcast outcome ambiguous for tx {}. Check your wallet/mempool before retrying.",
+                                                                                    outcome.txid
+                                                                                )));
+                                                                                return;
+                                                                            }
+                                                                            // Publish NIP-BC kind:8333 announcement(s) when not using Silent Payments.
+                                                                            if !outcome.uses_silent_payment
+                                                                                && signer::get_signer().is_some()
+                                                                            {
+                                                                                for out in &planned {
+                                                                                    let params = nostrblue_protocol::nips::nip_bc::OnchainZapParams {
+                                                                                        txid: &outcome.txid,
+                                                                                        recipient_pubkey: &out.recipient_pubkey,
+                                                                                        amount_sats: out.amount_sats,
+                                                                                        target_event_id: eid_opt.as_deref(),
+                                                                                        target_relay_hint: relay_hint.as_deref(),
+                                                                                        target_coordinate: coord_opt.as_deref(),
+                                                                                        block_height: None,
+                                                                                        spv_block_hash: None,
+                                                                                        spv_proof_hex: None,
+                                                                                        comment: &comment,
+                                                                                    };
+                                                                                    if let Ok(builder) = nostrblue_protocol::nips::nip_bc::build_onchain_zap_event_builder(&params) {
+                                                                                        let _ = crate::stores::publish_queue::enqueue_builder(
+                                                                                            builder,
+                                                                                            crate::stores::publish_queue::types::QueueEventType::Other(
+                                                                                                "On-Chain BTC Zap".to_string(),
+                                                                                            ),
+                                                                                        )
+                                                                                        .await;
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                            let short_tx = if outcome.txid.len() >= 16 {
+                                                                                format!(
+                                                                                    "{}…{}",
+                                                                                    &outcome.txid[..8],
+                                                                                    &outcome.txid[outcome.txid.len() - 8..]
+                                                                                )
+                                                                            } else {
+                                                                                outcome.txid.clone()
+                                                                            };
+                                                                            onchain_sending.set(false);
+                                                                            toast_onchain.success(
+                                                                                "On-Chain BTC Zap broadcast!".to_string(),
+                                                                                ToastOptions::new()
+                                                                                    .description(format!(
+                                                                                        "Sent {} sats (tx {short_tx})",
+                                                                                        outcome.recipient_total_sats
+                                                                                    ))
+                                                                                    .duration(Duration::from_secs(4))
+                                                                                    .permanent(false),
+                                                                            );
+                                                                            notify_success();
+                                                                        }
+                                                                        Err(e) => {
+                                                                            onchain_sending.set(false);
+                                                                            onchain_error.set(Some(e));
+                                                                        }
+                                                                    }
+                                                                });
+                                                            },
+                                                                    if *onchain_sending.read() {
+                                                                        "Signing & Broadcasting…"
+                                                                    } else {
+                                                                        "Broadcast & Zap"
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                button {
+                                                    r#type: "button",
+                                                    disabled: *onchain_previewing.read() || planned_outputs_res.is_err(),
+                                                    class: "w-full bg-orange-600 hover:bg-orange-700 text-white px-4 py-2.5 rounded-lg font-medium text-sm transition disabled:opacity-50 cursor-pointer",
+                                                    onclick: move |_| {
+                                                        if *onchain_previewing.peek() {
+                                                            return;
+                                                        }
+                                                        let Some(port) = port_for_preview.clone() else {
+                                                            return;
+                                                        };
+                                                        let mode = *onchain_wallet_mode.peek();
+                                                        let amt = *onchain_amount_sats.peek();
+                                                        let planned = match compute_onchain_zap_outputs(
+                                                            &splits_for_preview,
+                                                            &rpk_for_preview,
+                                                            amt,
+                                                        ) {
+                                                            Ok(o) => o,
+                                                            Err(e) => {
+                                                                onchain_error.set(Some(e));
+                                                                return;
+                                                            }
+                                                        };
+                                                        let port_outputs: Vec<(String, u64)> = planned
+                                                            .into_iter()
+                                                            .map(|o| (o.taproot_address, o.amount_sats))
+                                                            .collect();
+                                                        let fee_rate = active_fee_rate;
+                                                        onchain_previewing.set(true);
+                                                        onchain_error.set(None);
+                                                        spawn(async move {
+                                                            match port
+                                                                .preview_onchain_send(
+                                                                    mode,
+                                                                    port_outputs,
+                                                                    fee_rate,
+                                                                )
+                                                                .await
+                                                            {
+                                                                Ok(prev) => {
+                                                                    onchain_preview.set(Some(prev));
+                                                                    onchain_previewing.set(false);
+                                                                }
+                                                                Err(e) => {
+                                                                    onchain_error.set(Some(e));
+                                                                    onchain_previewing.set(false);
+                                                                }
+                                                            }
+                                                        });
+                                                    },
+                                                    if *onchain_previewing.read() {
+                                                        "Building Preview…"
+                                                    } else {
+                                                        "Review & Preview Transaction"
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        div { class: "pt-3 border-t border-border/60 flex flex-col items-center gap-2.5",
+                                            p { class: "text-xs text-muted-foreground text-center",
+                                                "Or scan recipient's deterministic NIP-BC Taproot address"
+                                            }
+                                            div { class: "p-2.5 bg-white rounded-xl border border-border",
+                                                crate::components::qr_code::QrCodeSvg {
+                                                    value: taproot_addr.clone(),
+                                                    label: Some("Recipient NIP-BC Taproot QR".to_string()),
+                                                    class: Some("w-40 h-40".to_string()),
+                                                }
+                                            }
+                                            div { class: "flex flex-wrap items-center justify-center gap-2",
+                                                crate::components::copy_button::CopyButton {
+                                                    value: taproot_addr.clone(),
+                                                    label: Some("Copy Taproot Address".to_string()),
+                                                    icon: true,
+                                                }
+                                                {
+                                                    #[cfg(feature = "external_payment_uris")]
+                                                    {
+                                                        let btc_uri = format!("bitcoin:{taproot_addr}");
+                                                        rsx! {
+                                                            a {
+                                                                href: "{btc_uri}",
+                                                                class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-secondary text-secondary-foreground hover:bg-secondary/80 text-xs font-medium transition",
+                                                                "Open in Bitcoin Wallet"
+                                                            }
+                                                        }
+                                                    }
+                                                    #[cfg(not(feature = "external_payment_uris"))]
+                                                    {
+                                                        rsx! {}
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            #[cfg(not(feature = "btc"))]
+                            {
+                                rsx! {
+                                    div { class: "space-y-4",
+                                        div { class: "rounded-lg border border-orange-500/30 bg-orange-500/10 p-3 space-y-1",
+                                            div { class: "text-xs font-semibold text-orange-700 dark:text-orange-300",
+                                                "₿ NIP-BC Taproot Address"
+                                            }
+                                            p { class: "text-[11px] text-muted-foreground",
+                                                "Scan or copy this deterministic Taproot address from any external Bitcoin wallet."
+                                            }
+                                        }
+                                        div { class: "flex flex-col items-center gap-3 py-2",
+                                            div { class: "p-2.5 bg-white rounded-xl border border-border",
+                                                crate::components::qr_code::QrCodeSvg {
+                                                    value: taproot_addr.clone(),
+                                                    label: Some("Recipient NIP-BC Taproot QR".to_string()),
+                                                    class: Some("w-44 h-44".to_string()),
+                                                }
+                                            }
+                                            p { class: "text-xs font-mono text-muted-foreground break-all text-center px-2",
+                                                "{taproot_addr}"
+                                            }
+                                            crate::components::copy_button::CopyButton {
+                                                value: taproot_addr.clone(),
+                                                label: Some("Copy Taproot Address".to_string()),
+                                                icon: true,
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if bch_tab_open {
                             use nostrblue_protocol::bch_tips::{
                                 format_bch_auto, format_bch_sats_exact, normalize_cashaddr,
                                 parse_bch_to_sats, BCH_DUST_FLOOR_SATS,
@@ -2807,7 +4394,7 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                             }
                         }
                         div { class: "grid grid-cols-3 gap-2",
-                            for amount in PRESET_AMOUNTS {
+                            for amount in crate::services::payments::quick_zap::current_zap_presets_tracked() {
                                 {
                                     let out_of_range = validate_zap_amount(amount, props.min_amount, props.max_amount).is_err();
                                     rsx! {
@@ -2930,19 +4517,19 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                     }
                     div { class: "space-y-2",
                         label { class: "block text-sm font-medium",
-                            if *zap_visibility.read() == ZapVisibility::Private {
-                                "Private message (optional)"
-                            } else {
-                                "Message (optional)"
+                            match *zap_visibility.read() {
+                                ZapVisibility::Private => "Private message (optional)",
+                                ZapVisibility::NonZap => "Comment (optional)",
+                                ZapVisibility::Public | ZapVisibility::Anonymous => "Message (optional)",
                             }
                         }
                         textarea {
                             class: "w-full px-3 py-2 bg-background border border-border rounded resize-none",
                             rows: 3,
-                            placeholder: if *zap_visibility.read() == ZapVisibility::Private {
-                                "Encrypted message only the recipient can read..."
-                            } else {
-                                "Add a message with your zap..."
+                            placeholder: match *zap_visibility.read() {
+                                ZapVisibility::Private => "Encrypted message only the recipient can read...",
+                                ZapVisibility::NonZap => "Optional LNURL comment (no Nostr receipt created)...",
+                                ZapVisibility::Public | ZapVisibility::Anonymous => "Add a message with your zap...",
                             },
                             value: "{zap_message}",
                             oninput: move |e| zap_message.set(e.value()),
@@ -2960,6 +4547,8 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                             onclick: handle_zap,
                             if *loading.read() {
                                 "⚡ Creating invoice..."
+                            } else if *zap_visibility.read() == ZapVisibility::NonZap {
+                                "⚡ Pay {zap_amount} sats"
                             } else {
                                 "⚡ Zap {zap_amount} sats"
                             }
@@ -3048,5 +4637,51 @@ mod tests {
         assert!(!should_show_zap_split_banner(&same_author_split, &author));
         assert!(should_show_zap_split_banner(&forwarded_split, &author));
         assert!(should_show_zap_split_banner(&multi_split, &author));
+    }
+
+    #[test]
+    fn onchain_zap_outputs_enforces_546_split_dust_floor_and_derives_taproot_addresses() {
+        use nostr::key::Keys;
+        use nostrblue_protocol::zap_splits::{ZapSplit, ZapSplitRecipient};
+
+        let k1 = Keys::generate();
+        let k2 = Keys::generate();
+        let pk1 = k1.public_key().to_hex();
+        let pk2 = k2.public_key().to_hex();
+        let splits = vec![
+            ZapSplitRecipient::from_zap_split(&ZapSplit {
+                pubkey_hex: pk1.clone(),
+                relay_hint: None,
+                weight: 1,
+            }),
+            ZapSplitRecipient::from_zap_split(&ZapSplit {
+                pubkey_hex: pk2.clone(),
+                relay_hint: None,
+                weight: 1,
+            }),
+        ];
+
+        // 1_000 sats split 50/50 = 500 sats each < 546 dust floor -> must reject!
+        assert!(compute_onchain_zap_outputs(&splits, &pk1, 1_000).is_err());
+
+        // 1_092 sats split 50/50 = 546 sats each >= 546 dust floor -> succeeds with deterministic bc1p addresses!
+        let outs = compute_onchain_zap_outputs(&splits, &pk1, 1_092).expect("valid split outputs");
+        assert_eq!(outs.len(), 2);
+        assert_eq!(outs[0].amount_sats, 546);
+        assert_eq!(outs[1].amount_sats, 546);
+        assert!(outs[0].taproot_address.starts_with("bc1p"));
+        assert!(outs[1].taproot_address.starts_with("bc1p"));
+        assert_ne!(outs[0].taproot_address, outs[1].taproot_address);
+    }
+
+    #[test]
+    fn onchain_zap_outputs_single_recipient_enforces_p2tr_330_dust_floor() {
+        use nostr::key::Keys;
+        let pk = Keys::generate().public_key().to_hex();
+        assert!(compute_onchain_zap_outputs(&[], &pk, 329).is_err());
+        let outs = compute_onchain_zap_outputs(&[], &pk, 330).expect("330 sat P2TR valid");
+        assert_eq!(outs.len(), 1);
+        assert_eq!(outs[0].amount_sats, 330);
+        assert!(outs[0].taproot_address.starts_with("bc1p"));
     }
 }

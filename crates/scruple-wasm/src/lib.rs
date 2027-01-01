@@ -225,16 +225,43 @@ impl WorkerScrupleTransport {
         TransportError::Network(format!("{url}: {msg}"))
     }
 
-    fn parse_retry_after_ms(header_val: Option<&str>) -> u32 {
-        const MAX_RETRY_AFTER_MS: u64 = 10_000;
-        const DEFAULT_RETRY_AFTER_MS: u64 = 1_000;
-        let Some(raw) = header_val.map(str::trim).filter(|s| !s.is_empty()) else {
-            return DEFAULT_RETRY_AFTER_MS as u32;
-        };
+    fn parse_retry_after_secs(header_val: Option<&str>) -> Option<u64> {
+        const MAX_REPORTED_RETRY_AFTER_SECS: u64 = 3_600;
+        let raw = header_val.map(str::trim).filter(|s| !s.is_empty())?;
         raw.parse::<u64>()
             .ok()
-            .map(|secs| secs.saturating_mul(1_000).clamp(250, MAX_RETRY_AFTER_MS) as u32)
-            .unwrap_or(DEFAULT_RETRY_AFTER_MS as u32)
+            .map(|secs| secs.clamp(1, MAX_REPORTED_RETRY_AFTER_SECS))
+    }
+
+    fn annotate_rate_limit_body(body: Vec<u8>, retry_after_secs: Option<u64>) -> Vec<u8> {
+        let Some(secs) = retry_after_secs else {
+            return body;
+        };
+        if let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(&body)
+            && let Some(obj) = val.as_object_mut()
+            && let Some(detail) = obj.get("detail").and_then(|v| v.as_str())
+        {
+            let lower = detail.to_ascii_lowercase();
+            if !lower.contains("retry after") && !lower.contains("retry_after") {
+                obj.insert(
+                    "detail".to_string(),
+                    serde_json::Value::String(format!("{detail}; retry after {secs}s")),
+                );
+                if let Ok(bytes) = serde_json::to_vec(&val) {
+                    return bytes;
+                }
+            }
+            return body;
+        }
+        let raw_text = String::from_utf8_lossy(&body).trim().to_string();
+        let detail = if raw_text.is_empty() {
+            format!("rate limited (HTTP 429); retry after {secs}s")
+        } else if raw_text.to_ascii_lowercase().contains("retry after") {
+            raw_text
+        } else {
+            format!("{raw_text}; retry after {secs}s")
+        };
+        serde_json::to_vec(&serde_json::json!({ "detail": detail })).unwrap_or(body)
     }
 
     async fn send_request(
@@ -243,6 +270,8 @@ impl WorkerScrupleTransport {
         url: &str,
         body_json: Option<&str>,
     ) -> Result<HttpResponse, TransportError> {
+        const MAX_AUTO_RETRY_AFTER_SECS: u64 = 10;
+        const DEFAULT_RETRY_AFTER_SECS: u64 = 1;
         let func = CALLBACKS
             .with(|c| c.borrow().as_ref().map(|h| h.worker_fetch.clone()))
             .ok_or_else(|| {
@@ -276,9 +305,19 @@ impl WorkerScrupleTransport {
                 .ok()
                 .and_then(|v| v.as_string());
 
-            if status == 429 && attempt == 0 {
-                sleep_ms(Self::parse_retry_after_ms(retry_after.as_deref())).await;
-                continue;
+            if status == 429 {
+                let retry_secs = Self::parse_retry_after_secs(retry_after.as_deref());
+                let effective_secs = retry_secs.unwrap_or(DEFAULT_RETRY_AFTER_SECS);
+                if attempt == 0 && effective_secs <= MAX_AUTO_RETRY_AFTER_SECS {
+                    let delay_ms = effective_secs.saturating_mul(1_000).clamp(250, 10_000) as u32;
+                    sleep_ms(delay_ms).await;
+                    continue;
+                }
+                let body_val = Reflect::get(&res, &JsValue::from_str("bodyBytes"))
+                    .map_err(|e| Self::map_transport_error(url, js_err_to_string(e)))?;
+                let body =
+                    Self::annotate_rate_limit_body(Uint8Array::new(&body_val).to_vec(), retry_secs);
+                return Ok(HttpResponse { status, body });
             }
 
             let body_val = Reflect::get(&res, &JsValue::from_str("bodyBytes"))

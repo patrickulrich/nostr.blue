@@ -133,6 +133,8 @@ pub fn notification_subscription_kinds() -> Vec<Kind> {
         Kind::Reaction,
         Kind::BadgeAward,
         Kind::ZapReceipt,
+        Kind::Custom(nostrblue_protocol::nips::nip_b1::KIND_BOLT12_ZAP),
+        Kind::Custom(nostrblue_protocol::nips::nip_bc::KIND_ONCHAIN_ZAP),
         Kind::Comment,
         Kind::Custom(9802), // NIP-84 Highlights
         Kind::Custom(818),  // NIP-54 Wiki Merge Requests
@@ -449,6 +451,73 @@ fn dispatch_os_alert_for_event(event: &nostr::event::Event) {
                 created_at,
                 Some(sats),
                 "Zap received",
+                &body,
+                Some("/notifications"),
+                false,
+                false,
+                zap_blocked_or_muted,
+            );
+        }
+        Kind::Custom(k) if k == nostrblue_protocol::nips::nip_b1::KIND_BOLT12_ZAP => {
+            let Some(my_pk_hex) = crate::stores::auth_store::get_pubkey() else {
+                return;
+            };
+            let Ok(verified) = nostrblue_protocol::nips::nip_b1::verify_bolt12_zap_event(event) else {
+                return;
+            };
+            if !verified.recipient_pubkey.eq_ignore_ascii_case(&my_pk_hex) {
+                return;
+            }
+            let sender_hex = verified.payer_pubkey.clone().unwrap_or_default();
+            let zap_blocked_or_muted = is_event_blocked_or_muted(event, &sender_hex);
+            let sats = verified.amount_msats / 1_000;
+            let body = if sats > 0 {
+                format!("You received {sats} sats via BOLT12")
+            } else {
+                "You received a BOLT12 zap".to_string()
+            };
+            dispatch_category_os_alert(
+                AlertCategory::Zap,
+                NotifyKind::Zap,
+                &event_id_hex,
+                (!sender_hex.is_empty()).then_some(sender_hex.as_str()),
+                target_e,
+                created_at,
+                Some(sats),
+                "BOLT12 Zap received",
+                &body,
+                Some("/notifications"),
+                false,
+                false,
+                zap_blocked_or_muted,
+            );
+        }
+        Kind::Custom(k) if k == nostrblue_protocol::nips::nip_bc::KIND_ONCHAIN_ZAP => {
+            let Some(my_pk_hex) = crate::stores::auth_store::get_pubkey() else {
+                return;
+            };
+            let Some(verified) =
+                crate::services::aggregation::OnchainZapVerifier::peek_verified(event)
+            else {
+                return;
+            };
+            let Some(sats) = verified.status.confirmed_sats() else {
+                return;
+            };
+            if !verified.recipient_pubkey.eq_ignore_ascii_case(&my_pk_hex) {
+                return;
+            }
+            let zap_blocked_or_muted = is_event_blocked_or_muted(event, &verified.sender_pubkey);
+            let body = format!("You received {sats} sats on-chain (BTC)");
+            dispatch_category_os_alert(
+                AlertCategory::Zap,
+                NotifyKind::Zap,
+                &event_id_hex,
+                Some(verified.sender_pubkey.as_str()),
+                target_e,
+                created_at,
+                Some(sats),
+                "On-Chain BTC Zap received",
                 &body,
                 Some("/notifications"),
                 false,
@@ -1033,6 +1102,41 @@ fn should_count_live_notification(
             let sender_hex = z.sender.map(|pk| pk.to_hex()).unwrap_or_default();
             !is_event_blocked_or_muted(event, &sender_hex)
         }
+        Kind::Custom(k) if k == nostrblue_protocol::nips::nip_b1::KIND_BOLT12_ZAP => {
+            let Ok(verified) = nostrblue_protocol::nips::nip_b1::verify_bolt12_zap_event(event) else {
+                return false;
+            };
+            let my_hex = my_pk.to_hex();
+            if !verified.recipient_pubkey.eq_ignore_ascii_case(&my_hex) {
+                return false;
+            }
+            if verified
+                .payer_pubkey
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(&my_hex))
+            {
+                return false;
+            }
+            let sender_hex = verified.payer_pubkey.unwrap_or_default();
+            !is_event_blocked_or_muted(event, &sender_hex)
+        }
+        Kind::Custom(k) if k == nostrblue_protocol::nips::nip_bc::KIND_ONCHAIN_ZAP => {
+            let Some(verified) =
+                crate::services::aggregation::OnchainZapVerifier::peek_verified(event)
+            else {
+                return false;
+            };
+            if !verified.status.is_confirmed() {
+                return false;
+            }
+            let my_hex = my_pk.to_hex();
+            if !verified.recipient_pubkey.eq_ignore_ascii_case(&my_hex)
+                || verified.sender_pubkey.eq_ignore_ascii_case(&my_hex)
+            {
+                return false;
+            }
+            !is_event_blocked_or_muted(event, &verified.sender_pubkey)
+        }
         Kind::BadgeAward => {
             event.pubkey != *my_pk
                 && crate::utils::nip58::badge_award_is_authentic(event)
@@ -1603,6 +1707,8 @@ mod tests {
             nostrblue_protocol::bch_tips::KIND_BCH_TIP,
         ));
         let has_cashu = kinds.contains(&Kind::Custom(9321));
+        assert!(kinds.contains(&Kind::Custom(nostrblue_protocol::nips::nip_b1::KIND_BOLT12_ZAP)));
+        assert!(kinds.contains(&Kind::Custom(nostrblue_protocol::nips::nip_bc::KIND_ONCHAIN_ZAP)));
         assert_eq!(has_scruple, cfg!(feature = "scruple"));
         assert_eq!(has_bch, cfg!(feature = "bch"));
         assert_eq!(has_cashu, cfg!(feature = "cashu"));
@@ -1691,6 +1797,39 @@ mod tests {
         .expect("sign unverified scruple tip");
         assert!(!should_count_live_notification(
             &unverified_scruple,
+            &recipient.public_key(),
+            checked_at
+        ));
+
+        // Forged BOLT12 zap and unverified On-Chain BTC zap must not inflate unread badges.
+        let forged_bolt12 = EventBuilder::new(
+            Kind::Custom(nostrblue_protocol::nips::nip_b1::KIND_BOLT12_ZAP),
+            "",
+        )
+        .tags([Tag::custom("p", [recipient.public_key().to_hex()])])
+        .custom_created_at(fresh_ts)
+        .finalize(&forger)
+        .expect("sign forged bolt12 zap");
+        assert!(!should_count_live_notification(
+            &forged_bolt12,
+            &recipient.public_key(),
+            checked_at
+        ));
+
+        let unverified_onchain = EventBuilder::new(
+            Kind::Custom(nostrblue_protocol::nips::nip_bc::KIND_ONCHAIN_ZAP),
+            "",
+        )
+        .tags([
+            Tag::custom("p", [recipient.public_key().to_hex()]),
+            Tag::custom("i", [format!("bitcoin:tx:{}", "a".repeat(64))]),
+            Tag::custom("amount", ["21000"]),
+        ])
+        .custom_created_at(fresh_ts)
+        .finalize(&forger)
+        .expect("sign unverified onchain zap");
+        assert!(!should_count_live_notification(
+            &unverified_onchain,
             &recipient.public_key(),
             checked_at
         ));

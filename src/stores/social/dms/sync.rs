@@ -14,9 +14,13 @@ enum ClassifiedGiftWrap {
         convo_key: String,
         participants: Vec<String>,
         target_id: EventId,
-        sender: PublicKey,
-        emoji: String,
-        created_at: u64,
+        reaction: DmReaction,
+    },
+    Deletion {
+        convo_key: Option<String>,
+        participants: Vec<String>,
+        deleter: PublicKey,
+        target_ids: Vec<EventId>,
     },
     Message {
         convo_key: String,
@@ -86,9 +90,7 @@ fn classify_unwrapped_gift_wrap(
         crate::stores::close_friends_store::ingest_unwrapped_post(&unwrapped);
         return ClassifiedGiftWrap::RoutedElsewhere;
     }
-    if nostrblue_protocol::close_friends::is_private_media_reaction_rumor(&unwrapped.rumor)
-        || nostrblue_protocol::close_friends::is_private_media_comment_rumor(&unwrapped.rumor)
-    {
+    if crate::stores::close_friends_store::is_known_close_friends_engagement(&unwrapped.rumor) {
         crate::stores::close_friends_store::ingest_unwrapped_interaction(&unwrapped);
         return ClassifiedGiftWrap::RoutedElsewhere;
     }
@@ -104,6 +106,40 @@ fn classify_unwrapped_gift_wrap(
     if nostrblue_protocol::nip99_commerce::is_commerce_rumor(&unwrapped.rumor) {
         nostrblue_core::lifecycle::ingest_commerce_rumor(event.id.to_hex(), &unwrapped);
         return ClassifiedGiftWrap::RoutedElsewhere;
+    }
+
+    // Private NIP-09 (`kind:5`) gift-wrapped deletion rumors for DM messages
+    // and DM reactions. Handled before requiring `p` tags so both standard
+    // `p`-tagged NIP-17 deletions (1:1 & groups) and `p`-tagless external
+    // deletions are honored (subject to strict author verification on apply).
+    if unwrapped.rumor.kind == Kind::EventDeletion {
+        let mut target_ids: Vec<EventId> = Vec::new();
+        for tag in unwrapped.rumor.tags.iter() {
+            if tag.kind() == "e"
+                && let Some(hex) = tag.content()
+                && let Ok(id) = EventId::from_hex(hex.trim())
+                && !target_ids.contains(&id)
+            {
+                target_ids.push(id);
+            }
+        }
+        if target_ids.is_empty() {
+            return ClassifiedGiftWrap::RoutedElsewhere;
+        }
+        let (convo_key, participants) = match classify_nip17_conversation(
+            &unwrapped.rumor,
+            unwrapped.sender,
+            our_pubkey,
+        ) {
+            Some((ck, parts, _)) => (Some(ck), parts),
+            None => (None, Vec::new()),
+        };
+        return ClassifiedGiftWrap::Deletion {
+            convo_key,
+            participants,
+            deleter: unwrapped.sender,
+            target_ids,
+        };
     }
 
     let Some((convo_key, participants, subject)) =
@@ -125,18 +161,24 @@ fn classify_unwrapped_gift_wrap(
             .and_then(|t| t.content())
             .and_then(|hex| EventId::from_hex(hex).ok())
         {
-            let emoji = if unwrapped.rumor.content.trim().is_empty() {
+            let raw_emoji = if unwrapped.rumor.content.trim().is_empty() {
                 "+".to_string()
             } else {
                 unwrapped.rumor.content.trim().to_string()
+            };
+            let emoji_url = extract_nip30_reaction_emoji_url(&raw_emoji, &unwrapped.rumor.tags);
+            let reaction = DmReaction {
+                rumor_id: unwrapped.rumor.id.unwrap_or(event.id),
+                sender: unwrapped.sender,
+                emoji: normalize_dm_reaction_emoji(&raw_emoji),
+                emoji_url,
+                created_at: unwrapped.rumor.created_at.as_secs(),
             };
             return ClassifiedGiftWrap::Reaction {
                 convo_key,
                 participants,
                 target_id,
-                sender: unwrapped.sender,
-                emoji,
-                created_at: unwrapped.rumor.created_at.as_secs(),
+                reaction,
             };
         }
         return ClassifiedGiftWrap::RoutedElsewhere;
@@ -185,15 +227,24 @@ pub async fn upsert_raw_event(
 
         match classify_unwrapped_gift_wrap(event, raw, our_pubkey) {
             ClassifiedGiftWrap::RoutedElsewhere => Ok(None),
+            ClassifiedGiftWrap::Deletion {
+                convo_key,
+                participants,
+                deleter,
+                target_ids,
+            } => {
+                persist_unwrap_index_for_owner(our_pubkey);
+                apply_dm_deletion_tombstones(convo_key, participants, deleter, &target_ids);
+                Ok(None)
+            }
             ClassifiedGiftWrap::Reaction {
                 convo_key,
                 participants,
                 target_id,
-                sender,
-                emoji,
-                created_at,
+                reaction,
             } => {
-                upsert_dm_reaction(convo_key, participants, target_id, sender, emoji, created_at);
+                persist_unwrap_index_for_owner(our_pubkey);
+                upsert_dm_reaction(convo_key, participants, target_id, reaction);
                 Ok(None)
             }
             ClassifiedGiftWrap::Message {
@@ -202,6 +253,7 @@ pub async fn upsert_raw_event(
                 subject,
                 msg,
             } => {
+                persist_unwrap_index_for_owner(our_pubkey);
                 let msg = *msg;
                 upsert_message_with_meta(msg.clone(), convo_key.clone(), participants, subject);
                 Ok(Some((convo_key, msg)))
@@ -324,15 +376,37 @@ pub async fn handle_live_dm_event(
     }
 }
 
-/// Append a decrypted message to `DECRYPTED_BY_PARTNER[partner]`.
-/// Dedups by event id and keeps the list sorted by timestamp, dirtying only `partner`.
+/// Append or update a decrypted plaintext message in `DECRYPTED_BY_PARTNER[partner]`.
+/// Dedups by event id (upgrading any prior `DecryptFailed` entry) and keeps the
+/// list sorted by timestamp, dirtying only `partner`.
 pub fn upsert_decrypted(partner: String, msg: ConversationMessage, content: String) {
-    let store = DECRYPTED_BY_PARTNER.resolve();
-    let mut list = store.peek_entry(&partner).unwrap_or_default();
-    if list.iter().any(|(m, _)| m.id() == msg.id()) {
+    upsert_decrypted_body(partner, msg, DecryptedMessageBody::Plaintext(content));
+}
+
+/// Append or update a typed [`DecryptedMessageBody`] in `DECRYPTED_BY_PARTNER[partner]`.
+pub fn upsert_decrypted_body(
+    partner: String,
+    msg: ConversationMessage,
+    body: DecryptedMessageBody,
+) {
+    if CONVERSATIONS
+        .resolve()
+        .peek_entry(&partner)
+        .is_some_and(|c| c.is_rumor_deleted_by(&msg.id(), &msg.sender()))
+    {
         return;
     }
-    list.push((msg, content));
+    let store = DECRYPTED_BY_PARTNER.resolve();
+    let mut list = store.peek_entry(&partner).unwrap_or_default();
+    if let Some(existing) = list.iter_mut().find(|(m, _)| m.id() == msg.id()) {
+        if existing.1.is_failed() || !body.is_failed() {
+            *existing = (msg, body);
+        } else {
+            return;
+        }
+    } else {
+        list.push((msg, body));
+    }
     list.sort_compact_by_key(|(m, _)| m.created_at());
     store.insert_entry(partner, list);
 }
@@ -413,6 +487,143 @@ pub static DM_OLDEST_WRAP_TS: GlobalSignal<Option<u64>> = Signal::global(|| None
 pub static DM_HAS_MORE_HISTORY: GlobalSignal<bool> = Signal::global(|| false);
 
 const DM_REMOTE_SIGNER_DB_UNWRAP_CAP: usize = 25;
+const MAX_DEFERRED_REMOTE_WRAPS: usize = 1000;
+
+/// Gift wraps deferred on remote signers (NIP-07/46/55) once a sync page
+/// reaches [`DM_REMOTE_SIGNER_DB_UNWRAP_CAP`] uncached unwraps, drained lazily
+/// when opening conversations or paging older history.
+static DEFERRED_REMOTE_WRAPS: std::sync::LazyLock<Mutex<Vec<Event>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Number of encrypted gift wraps currently queued for lazy on-demand unwrapping
+/// on remote signers.
+pub fn deferred_remote_wrap_count() -> usize {
+    DEFERRED_REMOTE_WRAPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .len()
+}
+
+fn queue_deferred_remote_wraps(wraps: Vec<Event>) {
+    if wraps.is_empty() {
+        return;
+    }
+    let mut queue = DEFERRED_REMOTE_WRAPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut seen_ids: std::collections::HashSet<EventId> = queue.iter().map(|e| e.id).collect();
+    for ev in wraps {
+        if seen_ids.insert(ev.id) {
+            queue.push(ev);
+        }
+    }
+    queue.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
+    queue.truncate(MAX_DEFERRED_REMOTE_WRAPS);
+}
+
+fn take_deferred_remote_wraps(limit: usize) -> Vec<Event> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut queue = DEFERRED_REMOTE_WRAPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let count = limit.min(queue.len());
+    queue.drain(..count).collect()
+}
+
+/// Split incoming DM events into `(immediate, deferred)` respecting
+/// `DM_REMOTE_SIGNER_DB_UNWRAP_CAP` on remote signers (`!is_local_signer`).
+///
+/// Always passes through NIP-04 events and already-cached/indexed gift wraps
+/// (zero signer prompts), capping only uncached `Kind::GiftWrap` events to the
+/// `cap` newest wraps so reloads and history pages never trigger approval storms.
+fn partition_wraps_for_signer_cap_with<F>(
+    events: Vec<Event>,
+    is_local_signer: bool,
+    cap: usize,
+    is_cached: F,
+) -> (Vec<Event>, Vec<Event>)
+where
+    F: Fn(&EventId) -> bool,
+{
+    if is_local_signer {
+        return (events, Vec::new());
+    }
+    let mut immediate: Vec<Event> = Vec::with_capacity(events.len());
+    let mut wraps: Vec<Event> = Vec::new();
+    for ev in events {
+        if ev.kind == Kind::GiftWrap {
+            wraps.push(ev);
+        } else {
+            immediate.push(ev);
+        }
+    }
+    wraps.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
+    let mut deferred: Vec<Event> = Vec::new();
+    let mut uncached_budget = cap;
+    for ev in wraps {
+        if is_cached(&ev.id) {
+            immediate.push(ev);
+        } else if uncached_budget > 0 {
+            uncached_budget -= 1;
+            immediate.push(ev);
+        } else {
+            deferred.push(ev);
+        }
+    }
+    (immediate, deferred)
+}
+
+fn partition_wraps_for_signer_cap(
+    events: Vec<Event>,
+    owner: &str,
+    is_local_signer: bool,
+    cap: usize,
+) -> (Vec<Event>, Vec<Event>) {
+    if is_local_signer {
+        return (events, Vec::new());
+    }
+    let owner_lower = owner.to_ascii_lowercase();
+    let cache = get_gift_wrap_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    partition_wraps_for_signer_cap_with(events, false, cap, |id| {
+        cache.peek(&(owner_lower.clone(), *id)).is_some()
+    })
+}
+
+/// Lazily unwrap up to `limit` (bounded by [`DM_REMOTE_SIGNER_DB_UNWRAP_CAP`])
+/// deferred remote-signer gift wraps on demand (e.g. when opening a thread or
+/// requesting the next decrypted batch).
+pub async fn unwrap_deferred_wraps_batch(limit: usize) -> usize {
+    let _guard = INIT_DMS_LOCK.lock().await;
+    let session_gen = auth_store::session_generation();
+    let Some(pubkey_str) = auth_store::get_pubkey() else {
+        return 0;
+    };
+    let Ok(pubkey) = PublicKey::parse(&pubkey_str) else {
+        return 0;
+    };
+    let our_hex = pubkey.to_hex();
+    hydrate_unwrap_index_for_owner(&our_hex);
+    let batch = take_deferred_remote_wraps(limit.clamp(1, DM_REMOTE_SIGNER_DB_UNWRAP_CAP));
+    if batch.is_empty() {
+        return 0;
+    }
+    let added = ingest_dm_events_batch(batch, &our_hex, session_gen).await;
+    if !auth_store::session_current(session_gen) {
+        return added;
+    }
+    let remaining_deferred = deferred_remote_wrap_count();
+    if remaining_deferred > 0 {
+        *DM_HAS_MORE_HISTORY.write() = true;
+    }
+    if added == 0 {
+        bump_conversations_revision();
+    }
+    added
+}
 
 const SEEN_DM_WRAP_IDS_CAPACITY: usize = 32_768;
 
@@ -451,6 +662,10 @@ pub(super) fn clear_seen_dm_wraps() {
         .unwrap_or_else(|e| e.into_inner())
         .clear();
     *OLDEST_NIP04_TS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    DEFERRED_REMOTE_WRAPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 const DM_OLDER_PAGE_LIMIT: usize = 200;
@@ -601,6 +816,7 @@ async fn hydrate_dms_from_local_db(
     our_hex: &str,
     session_gen: u64,
 ) {
+    hydrate_unwrap_index_for_owner(our_hex);
     let db_nip17 = Filter::new().kind(Kind::GiftWrap).pubkey(pubkey).limit(200);
     let db_nip04_in = Filter::new()
         .kind(Kind::EncryptedDirectMessage)
@@ -619,34 +835,30 @@ async fn hydrate_dms_from_local_db(
         return;
     }
 
-    let is_local_signer = crate::stores::signer::is_active_signer_local();
-    let mut wraps: Vec<Event> = r17.unwrap_or_default();
-    wraps.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
-    if !is_local_signer && wraps.len() > DM_REMOTE_SIGNER_DB_UNWRAP_CAP {
-        let owner = active_cache_owner();
-        let cache = get_gift_wrap_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut uncached_budget = DM_REMOTE_SIGNER_DB_UNWRAP_CAP;
-        wraps.retain(|ev| {
-            if cache.peek(&(owner.clone(), ev.id)).is_some() {
-                true
-            } else if uncached_budget > 0 {
-                uncached_budget -= 1;
-                true
-            } else {
-                false
-            }
-        });
-    }
-
-    let mut local_events = wraps;
+    let mut local_all: Vec<Event> = r17.unwrap_or_default();
     if let Ok(evs) = r04_in {
-        local_events.extend(evs);
+        local_all.extend(evs);
     }
     if let Ok(evs) = r04_out {
-        local_events.extend(evs);
+        local_all.extend(evs);
     }
+    let is_local_signer = crate::stores::signer::is_active_signer_local();
+    let (local_events, deferred_wraps) = partition_wraps_for_signer_cap(
+        local_all,
+        our_hex,
+        is_local_signer,
+        DM_REMOTE_SIGNER_DB_UNWRAP_CAP,
+    );
+    if !deferred_wraps.is_empty() {
+        {
+            let mut seen = SEEN_DM_WRAP_IDS.lock().unwrap_or_else(|e| e.into_inner());
+            for ev in &deferred_wraps {
+                seen.insert(ev.id);
+            }
+        }
+        queue_deferred_remote_wraps(deferred_wraps);
+    }
+
     if !local_events.is_empty() {
         {
             let mut seen = SEEN_DM_WRAP_IDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -664,6 +876,7 @@ async fn init_dms_inner() -> Result<(), String> {
     let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
     log::info!("Loading DMs for {}", pubkey_str);
     let our_hex = pubkey.to_hex();
+    hydrate_unwrap_index_for_owner(&our_hex);
 
     if read_state_is_empty() {
         load_read_state(&pubkey_str);
@@ -881,7 +1094,22 @@ async fn init_dms_inner() -> Result<(), String> {
     if !auth_store::session_current(session_gen) {
         return Ok(());
     }
-    let _added = ingest_dm_events_batch(all_messages, &our_hex, session_gen).await;
+    let is_local_signer = crate::stores::signer::is_active_signer_local();
+    let (immediate_messages, deferred_wraps) = partition_wraps_for_signer_cap(
+        all_messages,
+        &our_hex,
+        is_local_signer,
+        DM_REMOTE_SIGNER_DB_UNWRAP_CAP,
+    );
+    if !deferred_wraps.is_empty() {
+        log::info!(
+            "Deferred {} uncached NIP-17 wrap(s) on remote signer to prevent prompt storm",
+            deferred_wraps.len()
+        );
+        queue_deferred_remote_wraps(deferred_wraps);
+        *DM_HAS_MORE_HISTORY.write() = true;
+    }
+    let _added = ingest_dm_events_batch(immediate_messages, &our_hex, session_gen).await;
     if !auth_store::session_current(session_gen) {
         return Ok(());
     }
@@ -904,6 +1132,29 @@ pub async fn load_older_dms() -> Result<usize, String> {
     let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
     let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
     let our_hex = pubkey.to_hex();
+    hydrate_unwrap_index_for_owner(&our_hex);
+
+    // Drain any deferred remote-signer wraps first (bounded to
+    // `DM_REMOTE_SIGNER_DB_UNWRAP_CAP`) before querying relays for even older wraps.
+    let is_local_signer = crate::stores::signer::is_active_signer_local();
+    if !is_local_signer {
+        let deferred_batch = take_deferred_remote_wraps(DM_REMOTE_SIGNER_DB_UNWRAP_CAP);
+        if !deferred_batch.is_empty() {
+            let added = ingest_dm_events_batch(deferred_batch, &our_hex, session_gen).await;
+            if !auth_store::session_current(session_gen) {
+                return Ok(0);
+            }
+            let cursors = DM_RELAY_HISTORY.peek();
+            let relays_have_more = cursors
+                .iter()
+                .any(|c| !c.done && !c.stalled && c.reached_until.is_some_and(|t| t > 0));
+            *DM_HAS_MORE_HISTORY.write() = relays_have_more || deferred_remote_wrap_count() > 0;
+            if added == 0 {
+                bump_conversations_revision();
+            }
+            return Ok(added);
+        }
+    }
 
     let client = nostr_client::get_client().ok_or("Client not initialized")?;
     let dm_relays = relay::specialty::ensure_dm_relays_connected(&client).await;
@@ -1116,13 +1367,24 @@ pub async fn load_older_dms() -> Result<usize, String> {
     let has_more = cursors
         .iter()
         .any(|c| !c.done && !c.stalled && c.reached_until.is_some_and(|t| t > 0));
-    *DM_HAS_MORE_HISTORY.write() = has_more;
 
     if unseen_events.is_empty() {
+        *DM_HAS_MORE_HISTORY.write() = has_more || deferred_remote_wrap_count() > 0;
         return Ok(0);
     }
 
-    let added = ingest_dm_events_batch(unseen_events, &our_hex, session_gen).await;
+    let (immediate_events, deferred_wraps) = partition_wraps_for_signer_cap(
+        unseen_events,
+        &our_hex,
+        is_local_signer,
+        DM_REMOTE_SIGNER_DB_UNWRAP_CAP,
+    );
+    if !deferred_wraps.is_empty() {
+        queue_deferred_remote_wraps(deferred_wraps);
+    }
+    *DM_HAS_MORE_HISTORY.write() = has_more || deferred_remote_wrap_count() > 0;
+
+    let added = ingest_dm_events_batch(immediate_events, &our_hex, session_gen).await;
     Ok(added)
 }
 
@@ -1139,8 +1401,9 @@ async fn ingest_dm_events_batch(
     // arriving during async unwrapping are never overwritten.
     let mut batch_messages: Vec<(String, Vec<String>, Option<String>, ConversationMessage)> =
         Vec::new();
-    let mut batch_reactions: Vec<(String, Vec<String>, EventId, PublicKey, String, u64)> =
-        Vec::new();
+    let mut batch_reactions: Vec<(String, Vec<String>, EventId, DmReaction)> = Vec::new();
+    type BatchDeletion = (Option<String>, Vec<String>, PublicKey, Vec<EventId>);
+    let mut batch_deletions: Vec<BatchDeletion> = Vec::new();
 
     for msg in all_messages {
         if !auth_store::session_current(session_gen) {
@@ -1158,22 +1421,21 @@ async fn ingest_dm_events_batch(
                     }
                     match classify_unwrapped_gift_wrap(msg, raw, our_hex) {
                         ClassifiedGiftWrap::RoutedElsewhere => {}
+                        ClassifiedGiftWrap::Deletion {
+                            convo_key,
+                            participants,
+                            deleter,
+                            target_ids,
+                        } => {
+                            batch_deletions.push((convo_key, participants, deleter, target_ids));
+                        }
                         ClassifiedGiftWrap::Reaction {
                             convo_key,
                             participants,
                             target_id,
-                            sender,
-                            emoji,
-                            created_at,
+                            reaction,
                         } => {
-                            batch_reactions.push((
-                                convo_key,
-                                participants,
-                                target_id,
-                                sender,
-                                emoji,
-                                created_at,
-                            ));
+                            batch_reactions.push((convo_key, participants, target_id, reaction));
                         }
                         ClassifiedGiftWrap::Message {
                             convo_key,
@@ -1224,29 +1486,37 @@ async fn ingest_dm_events_batch(
     let mut newly_added = 0usize;
     let convo_store = CONVERSATIONS.resolve();
     let mut touched: HashMap<String, Conversation> = HashMap::new();
+    let mut removed_decrypted_by_convo: HashMap<String, Vec<EventId>> = HashMap::new();
 
-    for (convo_key, participants, target_id, sender, emoji, react_ts) in batch_reactions {
-        let clamped_ts = react_ts.min(max_ts);
+    // Apply deletion tombstones FIRST so out-of-order messages/reactions in
+    // this same batch are dropped cleanly and already-loaded targets are pruned.
+    let mut untagged_deletions: Vec<(PublicKey, Vec<EventId>)> = Vec::new();
+    for (convo_key_opt, participants, deleter, target_ids) in batch_deletions {
+        if let Some(convo_key) = convo_key_opt {
+            let convo = touched.entry(convo_key.clone()).or_insert_with(|| {
+                convo_store
+                    .peek_entry(&convo_key)
+                    .unwrap_or_else(|| Conversation::new_for_key(convo_key.clone(), participants, None))
+            });
+            let removed = convo.apply_deletions_in_place(deleter, &target_ids);
+            if !removed.is_empty() {
+                removed_decrypted_by_convo
+                    .entry(convo_key)
+                    .or_default()
+                    .extend(removed);
+            }
+        } else {
+            untagged_deletions.push((deleter, target_ids));
+        }
+    }
+
+    for (convo_key, participants, target_id, reaction) in batch_reactions {
         let convo = touched.entry(convo_key.clone()).or_insert_with(|| {
             convo_store
                 .peek_entry(&convo_key)
                 .unwrap_or_else(|| Conversation::new_for_key(convo_key, participants, None))
         });
-        let ts_key = (target_id, sender);
-        if convo
-            .reaction_timestamps
-            .get(&ts_key)
-            .is_some_and(|&prev| clamped_ts < prev)
-        {
-            continue;
-        }
-        convo.reaction_timestamps.insert(ts_key, clamped_ts);
-        let list = convo.reactions.entry(target_id).or_default();
-        if let Some(existing) = list.iter_mut().find(|(pk, _)| *pk == sender) {
-            existing.1 = emoji;
-        } else {
-            list.push((sender, emoji));
-        }
+        let _ = convo.apply_reaction_in_place(target_id, reaction, max_ts);
     }
     for (convo_key, participants, subject, msg) in batch_messages {
         let clamped_msg_ts = msg.created_at().as_secs().min(max_ts);
@@ -1255,6 +1525,9 @@ async fn ingest_dm_events_batch(
                 .peek_entry(&convo_key)
                 .unwrap_or_else(|| Conversation::new_for_key(convo_key, participants, subject.clone()))
         });
+        if convo.is_rumor_deleted_by(&msg.id(), &msg.sender()) {
+            continue;
+        }
         if subject.is_some() && clamped_msg_ts >= convo.subject_updated_at {
             convo.subject = subject;
             convo.subject_updated_at = clamped_msg_ts;
@@ -1264,6 +1537,82 @@ async fn ingest_dm_events_batch(
             newly_added += 1;
         }
     }
+
+    // Apply any `p`-tagless external `kind:5` deletions across both `touched`
+    // and previously loaded conversations.
+    if !untagged_deletions.is_empty() {
+        let existing_keys: Vec<String> = convo_store
+            .snapshot_entries()
+            .into_keys()
+            .filter(|k| !touched.contains_key(k))
+            .collect();
+        for (deleter, target_ids) in untagged_deletions {
+            let mut matched_any = false;
+            for (key, convo) in touched.iter_mut() {
+                let has_target = target_ids.iter().any(|tid| {
+                    convo
+                        .messages
+                        .iter()
+                        .any(|m| m.id() == *tid && m.sender() == deleter)
+                        || convo.reactions.values().any(|list| {
+                            list.iter()
+                                .any(|r| r.rumor_id == *tid && r.sender == deleter)
+                        })
+                });
+                if has_target {
+                    matched_any = true;
+                    let removed = convo.apply_deletions_in_place(deleter, &target_ids);
+                    if !removed.is_empty() {
+                        removed_decrypted_by_convo
+                            .entry(key.clone())
+                            .or_default()
+                            .extend(removed);
+                    }
+                }
+            }
+            for key in &existing_keys {
+                if let Some(mut convo) = convo_store.peek_entry(key) {
+                    let has_target = target_ids.iter().any(|tid| {
+                        convo
+                            .messages
+                            .iter()
+                            .any(|m| m.id() == *tid && m.sender() == deleter)
+                            || convo.reactions.values().any(|list| {
+                                list.iter()
+                                    .any(|r| r.rumor_id == *tid && r.sender == deleter)
+                            })
+                    });
+                    if has_target {
+                        matched_any = true;
+                        let removed = convo.apply_deletions_in_place(deleter, &target_ids);
+                        if !removed.is_empty() {
+                            removed_decrypted_by_convo
+                                .entry(key.clone())
+                                .or_default()
+                                .extend(removed);
+                        }
+                        touched.insert(key.clone(), convo);
+                    }
+                }
+            }
+            if !matched_any {
+                let deleter_hex = deleter.to_hex();
+                if !deleter_hex.eq_ignore_ascii_case(our_hex) {
+                    let convo = touched.entry(deleter_hex.clone()).or_insert_with(|| {
+                        convo_store.peek_entry(&deleter_hex).unwrap_or_else(|| {
+                            Conversation::new_for_key(
+                                deleter_hex.clone(),
+                                vec![deleter_hex.clone()],
+                                None,
+                            )
+                        })
+                    });
+                    let _ = convo.apply_deletions_in_place(deleter, &target_ids);
+                }
+            }
+        }
+    }
+
     let any_touched = !touched.is_empty();
     let mut read_state_changed = false;
     for (key, mut conversation) in touched {
@@ -1289,11 +1638,17 @@ async fn ingest_dm_events_batch(
         }
         convo_store.insert_entry(key, conversation);
     }
+    for (convo_key, removed_ids) in removed_decrypted_by_convo {
+        prune_decrypted_messages(&convo_key, &removed_ids);
+    }
     if read_state_changed {
         super::groups::persist_read_state(&read_store.snapshot_entries());
     }
     if any_touched {
         bump_conversations_revision();
+    }
+    if newly_added > 0 || any_touched {
+        persist_unwrap_index_for_owner(our_hex);
     }
     let total_conversations = convo_store.snapshot_entries().len();
     log::info!(
@@ -1376,18 +1731,48 @@ mod upsert_tests {
             upsert_message(msg.clone(), partner.clone());
             upsert_message(msg, partner.clone());
 
-            assert_eq!(
-                CONVERSATIONS
-                    .resolve()
-                    .peek_entry(&partner)
-                    .unwrap()
-                    .messages
-                    .len(),
-                1
-            );
+        assert_eq!(
+            CONVERSATIONS
+                .resolve()
+                .peek_entry(&partner)
+                .unwrap()
+                .messages
+                .len(),
+            1
+        );
 
-            CONVERSATIONS.resolve().clear_entries();
-        });
+        CONVERSATIONS.resolve().clear_entries();
+    });
+}
+
+    #[test]
+    fn partition_wraps_for_signer_cap_caps_uncached_remote_wraps_and_preserves_cached() {
+        let keys = nostr::key::Keys::generate();
+        let mut events = Vec::new();
+        for i in 0..8u64 {
+            let wrap = nostr::event::EventBuilder::new(Kind::GiftWrap, format!("cipher-{i}"))
+                .custom_created_at(Timestamp::from(1_700_000_000 + i))
+                .finalize(&keys)
+                .unwrap();
+            events.push(wrap);
+        }
+        // Mark the oldest wrap as already cached — it must pass through for free
+        // without touching the process-wide LRU (avoids parallel test clear races).
+        let cached_wrap_id = events[0].id;
+        // Also include a NIP-04 event which must never be deferred.
+        let nip04 = nostr::event::EventBuilder::new(Kind::EncryptedDirectMessage, "x?iv=AA==")
+            .finalize(&keys)
+            .unwrap();
+        let nip04_id = nip04.id;
+        events.push(nip04);
+
+        let (immediate, deferred) =
+            partition_wraps_for_signer_cap_with(events, false, 3, |id| *id == cached_wrap_id);
+        // Immediate = 1 NIP-04 + 1 cached wrap + 3 newest uncached wraps = 5; deferred = 4.
+        assert_eq!(immediate.len(), 5);
+        assert_eq!(deferred.len(), 4);
+        assert!(immediate.iter().any(|e| e.id == nip04_id));
+        assert!(immediate.iter().any(|e| e.id == cached_wrap_id));
     }
 }
 
@@ -1705,5 +2090,217 @@ mod inbox_and_id_tests {
             self_authored_read_cursor_advance(&self_convo, &me_hex, 5_000),
             None
         );
+    }
+
+    #[test]
+    fn private_nip09_deletion_verifies_authorship_and_honors_out_of_order_tombstones() {
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let alice_hex = alice.public_key().to_hex();
+        let bob_hex = bob.public_key().to_hex();
+
+        let make_msg = |sender: &Keys, text: &str, ts: u64| {
+            let mut rumor = EventBuilder::new(Kind::PrivateDirectMessage, text)
+                .tags([Tag::public_key(bob.public_key()), Tag::public_key(alice.public_key())])
+                .custom_created_at(Timestamp::from(ts))
+                .finalize_unsigned(sender.public_key());
+            rumor.ensure_id();
+            let wrap = EventBuilder::new(Kind::GiftWrap, "wrap")
+                .finalize(&Keys::generate())
+                .unwrap();
+            ConversationMessage::Nip17 {
+                gift_wrap: wrap,
+                rumor,
+                sender: sender.public_key(),
+            }
+        };
+
+        let alice_msg1 = make_msg(&alice, "first secret", 1_000);
+        let alice_msg2 = make_msg(&alice, "out of order secret", 1_100);
+        let bob_msg = make_msg(&bob, "bob message", 1_200);
+
+        let mut convo = Conversation::new_for_key(bob_hex.clone(), vec![bob_hex.clone()], None);
+        convo.messages.push(alice_msg1.clone());
+        convo.messages.push(bob_msg.clone());
+
+        // Forged deletion: Bob tries to delete Alice's message -> MUST NOT delete!
+        let removed_forged = convo.apply_deletions_in_place(bob.public_key(), &[alice_msg1.id()]);
+        assert!(removed_forged.is_empty());
+        assert_eq!(convo.messages.len(), 2);
+        assert!(
+            !convo.is_rumor_deleted_by(&alice_msg1.id(), &alice.public_key()),
+            "forged deletion by another pubkey must not tombstone author's rumor"
+        );
+
+        // Authentic deletion: Alice deletes her own message -> removed!
+        let removed_real = convo.apply_deletions_in_place(alice.public_key(), &[alice_msg1.id()]);
+        assert_eq!(removed_real, vec![alice_msg1.id()]);
+        assert_eq!(convo.messages.len(), 1);
+        assert_eq!(convo.messages[0].id(), bob_msg.id());
+        assert!(convo.is_rumor_deleted_by(&alice_msg1.id(), &alice.public_key()));
+
+        // Out-of-order deletion: Alice's kind:5 for `alice_msg2` arrives BEFORE `alice_msg2`
+        let _ = convo.apply_deletions_in_place(alice.public_key(), &[alice_msg2.id()]);
+        assert!(convo.is_rumor_deleted_by(&alice_msg2.id(), &alice.public_key()));
+        // Verify classify_unwrapped_gift_wrap routes kind:5 deletion rumors properly
+        let del_rumor = build_nip17_deletion_rumor(
+            alice.public_key(),
+            &[bob.public_key()],
+            &[alice_msg2.id()],
+            Some(Kind::PrivateDirectMessage),
+            None,
+        );
+        let dummy_wrap = EventBuilder::new(Kind::GiftWrap, "w")
+            .finalize(&Keys::generate())
+            .unwrap();
+        let raw = crate::stores::signer::UnwrappedGiftWithRaw {
+            unwrapped: nostr::nips::nip59::UnwrappedGift {
+                sender: alice.public_key(),
+                rumor: del_rumor,
+            },
+            seal_json: String::new(),
+            rumor_json: String::new(),
+        };
+        match classify_unwrapped_gift_wrap(dummy_wrap, raw, &bob_hex) {
+            ClassifiedGiftWrap::Deletion {
+                convo_key,
+                deleter,
+                target_ids,
+                ..
+            } => {
+                assert_eq!(convo_key.as_deref(), Some(alice_hex.as_str()));
+                assert_eq!(deleter, alice.public_key());
+                assert_eq!(target_ids, vec![alice_msg2.id()]);
+            }
+            _ => panic!("expected ClassifiedGiftWrap::Deletion"),
+        }
+    }
+
+    #[test]
+    fn multi_emoji_reactions_custom_nip30_and_selective_unreact_tombstones() {
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let msg_id = EventId::from_byte_array([0x10; 32]);
+        let r_heart = EventId::from_byte_array([0x11; 32]);
+        let r_fire = EventId::from_byte_array([0x12; 32]);
+        let r_custom = EventId::from_byte_array([0x13; 32]);
+        let r_fire_new = EventId::from_byte_array([0x14; 32]);
+        let r_bob_fire = EventId::from_byte_array([0x15; 32]);
+
+        let mut convo = Conversation::new_for_key(
+            bob.public_key().to_hex(),
+            vec![bob.public_key().to_hex()],
+            None,
+        );
+
+        // Alice reacts with THREE distinct emojis (including a NIP-30 custom emoji) on the same message
+        assert!(convo.apply_reaction_in_place(
+            msg_id,
+            DmReaction {
+                rumor_id: r_heart,
+                sender: alice.public_key(),
+                emoji: "+".to_string(),
+                emoji_url: None,
+                created_at: 100,
+            },
+            5_000,
+        ));
+        assert!(convo.apply_reaction_in_place(
+            msg_id,
+            DmReaction {
+                rumor_id: r_fire,
+                sender: alice.public_key(),
+                emoji: "🔥".to_string(),
+                emoji_url: None,
+                created_at: 101,
+            },
+            5_000,
+        ));
+        assert!(convo.apply_reaction_in_place(
+            msg_id,
+            DmReaction {
+                rumor_id: r_custom,
+                sender: alice.public_key(),
+                emoji: ":nostr:".to_string(),
+                emoji_url: Some("https://cdn.example.com/nostr.webp".to_string()),
+                created_at: 102,
+            },
+            5_000,
+        ));
+        // Bob also reacts with 🔥
+        assert!(convo.apply_reaction_in_place(
+            msg_id,
+            DmReaction {
+                rumor_id: r_bob_fire,
+                sender: bob.public_key(),
+                emoji: "🔥".to_string(),
+                emoji_url: None,
+                created_at: 103,
+            },
+            5_000,
+        ));
+
+        let agg = aggregate_dm_reactions(
+            convo.reactions.get(&msg_id).unwrap(),
+            &alice.public_key().to_hex(),
+        );
+        assert_eq!(agg.len(), 3, "all three distinct emojis must be preserved");
+        assert_eq!(agg[0].emoji, "🔥");
+        assert_eq!(agg[0].count, 2);
+        assert_eq!(agg[0].my_reaction_id, Some(r_fire));
+        let custom_pill = agg.iter().find(|r| r.emoji == ":nostr:").expect("custom pill");
+        assert_eq!(
+            custom_pill.emoji_url.as_deref(),
+            Some("https://cdn.example.com/nostr.webp")
+        );
+        assert_eq!(custom_pill.my_reaction_id, Some(r_custom));
+
+        // Forged unreact: Bob tries to delete Alice's 🔥 reaction -> rejected
+        let _ = convo.apply_deletions_in_place(bob.public_key(), &[r_fire]);
+        assert_eq!(convo.reactions.get(&msg_id).unwrap().len(), 4);
+
+        // Authentic unreact: Alice deletes ONLY her 🔥 reaction -> ❤️, :nostr:, and Bob's 🔥 remain!
+        let _ = convo.apply_deletions_in_place(alice.public_key(), &[r_fire]);
+        let agg_after = aggregate_dm_reactions(
+            convo.reactions.get(&msg_id).unwrap(),
+            &alice.public_key().to_hex(),
+        );
+        assert_eq!(agg_after.len(), 3);
+        let fire_pill = agg_after.iter().find(|r| r.emoji == "🔥").expect("Bob's fire remains");
+        assert_eq!(fire_pill.count, 1);
+        assert_eq!(fire_pill.my_reaction_id, None);
+
+        // Replaying the deleted reaction rumor `r_fire` MUST stay tombstoned
+        assert!(!convo.apply_reaction_in_place(
+            msg_id,
+            DmReaction {
+                rumor_id: r_fire,
+                sender: alice.public_key(),
+                emoji: "🔥".to_string(),
+                emoji_url: None,
+                created_at: 101,
+            },
+            5_000,
+        ));
+
+        // Re-reacting later with a brand new rumor ID `r_fire_new` succeeds!
+        assert!(convo.apply_reaction_in_place(
+            msg_id,
+            DmReaction {
+                rumor_id: r_fire_new,
+                sender: alice.public_key(),
+                emoji: "🔥".to_string(),
+                emoji_url: None,
+                created_at: 120,
+            },
+            5_000,
+        ));
+        let agg_re = aggregate_dm_reactions(
+            convo.reactions.get(&msg_id).unwrap(),
+            &alice.public_key().to_hex(),
+        );
+        let fire_re = agg_re.iter().find(|r| r.emoji == "🔥").unwrap();
+        assert_eq!(fire_re.count, 2);
+        assert_eq!(fire_re.my_reaction_id, Some(r_fire_new));
     }
 }

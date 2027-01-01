@@ -35,9 +35,13 @@ pub async fn ephemeral_client(
     if let Some(keys) = keys {
         builder = builder.authenticator(SignerAuthenticator::new(keys));
     }
-    let client = super::apply_proxy_to_client_builder(builder).build();
+    let client = super::apply_ephemeral_proxy_to_client_builder(builder).build();
     let mut added = 0usize;
     for url in relay_urls {
+        if !crate::stores::relay::coverage::is_connectable_public_relay_url(url.as_str()) {
+            log::warn!("ephemeral_client: skipping non-public or unconnectable relay URL '{url}'");
+            continue;
+        }
         let Ok(relay_url) = RelayUrl::parse(url.as_str()) else {
             log::warn!("ephemeral_client: skipping invalid relay URL '{url}'");
             continue;
@@ -94,15 +98,17 @@ impl std::error::Error for EphemeralRpcError {}
 
 /// Execute a listen-first ephemeral request/response round-trip over an already
 /// configured [`Client`], always closing the watcher and shutting down `client`.
-async fn ephemeral_request_response_with_client<F, Fut, T>(
+async fn ephemeral_request_response_with_client<P, F, Fut, T>(
     client: Client,
     request_event: &nostr::event::Event,
     response_filter: nostr::filter::Filter,
     timeout: std::time::Duration,
     context: &str,
+    on_published: P,
     on_event: F,
 ) -> Result<T, EphemeralRpcError>
 where
+    P: FnOnce(),
     F: FnMut(nostr::event::Event) -> Fut,
     Fut: std::future::Future<Output = Option<T>>,
 {
@@ -134,7 +140,9 @@ where
         .broadcast()
         .await
     {
-        Ok(output) if !output.success.is_empty() => {}
+        Ok(output) if !output.success.is_empty() => {
+            on_published();
+        }
         Ok(output) => {
             let detail = output
                 .failed
@@ -192,6 +200,37 @@ where
     F: FnMut(nostr::event::Event) -> Fut,
     Fut: std::future::Future<Output = Option<T>>,
 {
+    ephemeral_request_response_with_on_published(
+        relay_urls,
+        request_event,
+        response_filter,
+        timeout,
+        context,
+        || {},
+        on_event,
+    )
+    .await
+}
+
+/// Variant of [`ephemeral_request_response`] that invokes `on_published`
+/// immediately after at least one relay accepts `request_event`, before
+/// awaiting the response stream. Use this when replay-protection state (such
+/// as a single-use pointer) must be durably persisted prior to the reply wait
+/// so a crash or hard page reload mid-flight cannot allow reuse.
+pub async fn ephemeral_request_response_with_on_published<P, F, Fut, T>(
+    relay_urls: &[String],
+    request_event: &nostr::event::Event,
+    response_filter: nostr::filter::Filter,
+    timeout: std::time::Duration,
+    context: &str,
+    on_published: P,
+    on_event: F,
+) -> Result<T, EphemeralRpcError>
+where
+    P: FnOnce(),
+    F: FnMut(nostr::event::Event) -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
     if relay_urls.is_empty() {
         return Err(EphemeralRpcError::NoRelays);
     }
@@ -210,6 +249,7 @@ where
         response_filter,
         timeout,
         context,
+        on_published,
         on_event,
     )
     .await
@@ -311,6 +351,7 @@ mod tests {
             resp_filter,
             Duration::from_secs(5),
             "test_clink_rpc",
+            || {},
             move |ev| async move {
                 if ev.pubkey == expected_service && ev.verify().is_ok() {
                     Some(ev.content)
@@ -344,16 +385,22 @@ mod tests {
             .event(req_event.id);
 
         let rpc_client = mock_rpc_client(&relay_url).await;
+        let published = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let published_flag = published.clone();
         let result: Result<String, EphemeralRpcError> = ephemeral_request_response_with_client(
             rpc_client,
             &req_event,
             resp_filter,
             Duration::from_millis(200),
             "test_clink_timeout",
+            move || {
+                published_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            },
             |_ev| async { Some("unexpected".to_string()) },
         )
         .await;
 
+        assert!(published.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(result, Err(EphemeralRpcError::TimedOut));
     }
 
@@ -374,15 +421,36 @@ mod tests {
         .await;
         assert_eq!(empty_res, Err(EphemeralRpcError::NoRelays));
 
-        let loopback_res: Result<String, EphemeralRpcError> = ephemeral_request_response(
-            &["ws://127.0.0.1:8080".to_string()],
-            &req_event,
-            Filter::new(),
-            Duration::from_millis(100),
-            "test_clink_ssrf",
-            |_ev| async { Some("unexpected".to_string()) },
-        )
-        .await;
-        assert!(matches!(loopback_res, Err(EphemeralRpcError::Connect(_))));
+        let _lock = crate::stores::nostr_client::proxy_test_lock();
+        crate::services::admission_policy::seed_local_relays_for_tests(&["ws://127.0.0.1:7777"]);
+
+        for ssrf_url in [
+            "ws://127.0.0.1:8080",
+            "ws://127.0.0.1:7777",
+            "wss://127.0.0.1:8443",
+            "wss://[::1]:8443",
+            "wss://localhost:8443",
+            "wss://foo.localhost:8443",
+            "wss://169.254.169.254/",
+            "wss://192.168.1.1/",
+            "wss://[::ffff:127.0.0.1]:8443",
+            "ws://relay.damus.io",
+        ] {
+            let res: Result<String, EphemeralRpcError> = ephemeral_request_response(
+                &[ssrf_url.to_string()],
+                &req_event,
+                Filter::new(),
+                Duration::from_millis(100),
+                "test_clink_ssrf",
+                |_ev| async { Some("unexpected".to_string()) },
+            )
+            .await;
+            assert!(
+                matches!(res, Err(EphemeralRpcError::Connect(_))),
+                "ephemeral_request_response must reject SSRF/non-public relay {ssrf_url}, got {res:?}"
+            );
+        }
+
+        crate::services::admission_policy::seed_local_relays_for_tests(&[]);
     }
 }

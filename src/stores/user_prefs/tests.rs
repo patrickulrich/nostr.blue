@@ -73,6 +73,8 @@ fn mostro_prefs_blob_round_trip() {
         creation_ledger: vec![],
         notifications: vec![],
         identity_epoch: 0,
+        identity_epoch_seq: 0,
+        last_trade_index: 0,
         node_config_cleared: false,
     };
     let json = serde_json::to_string(&blob).expect("serialize");

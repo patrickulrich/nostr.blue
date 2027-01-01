@@ -2,7 +2,7 @@ use super::{ACTION, BUTTON, FIELD, Place};
 use crate::{
     components::{
         EntityRatingSummary, EntityRatingsList, MediaUploader, Modal, PinSaveButton,
-        PublishQueueIndicator, ZapModal,
+        PublishQueueIndicator, ResilientImage, ZapModal,
         icons::{
             ArrowLeftIcon, BitcoinIcon, CheckCircleIcon, MapPinIcon, SparklesIcon, XIcon,
         },
@@ -196,7 +196,8 @@ pub fn PlaceDetailView(
     let primary_photo = directory::photos(&place.photos)
         .next()
         .or(place.logo_url.as_deref())
-        .filter(|s| is_valid_http_url(s))
+        .map(str::trim)
+        .filter(|s| crate::utils::validation::is_public_media_url(s))
         .map(str::to_string);
     let rating_target = coord
         .clone()
@@ -285,13 +286,19 @@ pub fn PlaceDetailView(
             }
             if !crate::platform::http::is_full_proxy_active() {
                 div { class: "flex gap-2 overflow-x-auto empty:hidden",
-                    for src in directory::photos(&place.photos)
-                        .chain(place.logo_url.as_deref().filter(|s| is_valid_http_url(s)))
+                    for (idx, src) in directory::photos(&place.photos)
+                        .chain(place.logo_url.as_deref())
+                        .filter_map(|s| place_media_image_url(s, false))
+                        .enumerate()
                     {
-                        img {
-                            class: "rounded-xl h-48 object-cover",
-                            src,
+                        ResilientImage {
+                            key: "place-photo-{idx}-{src}",
+                            url: src.to_string(),
                             alt: place.name.clone(),
+                            class: "rounded-xl h-48 object-cover".to_string(),
+                            container_class: "shrink-0 rounded-xl".to_string(),
+                            reserve_aspect: false,
+                            loading: "lazy".to_string(),
                         }
                     }
                     if let Some(id) = merchant_id {
@@ -759,18 +766,41 @@ fn UpcomingEventsAtPlace(
     }
 }
 
+fn place_media_image_url(url: &str, full_proxy_active: bool) -> Option<&str> {
+    if full_proxy_active {
+        return None;
+    }
+    let trimmed = url.trim();
+    crate::utils::validation::is_public_media_url(trimmed).then_some(trimmed)
+}
+
 #[component]
 fn Storefront(id: u64) -> Element {
-    let images =
-        use_resource(move || async move { directory::client().ok()?.images(id).await.ok() });
+    let full_proxy_active = crate::platform::http::is_full_proxy_active();
+    let images = use_resource(move || async move {
+        if crate::platform::http::is_full_proxy_active() {
+            return None;
+        }
+        directory::client().ok()?.images(id).await.ok()
+    });
+    if full_proxy_active {
+        return rsx! {};
+    }
     rsx! {
         if let Some(Some(urls)) = &*images.read() {
-            for url in urls {
-                img {
-                    class: "h-48 rounded-xl object-cover",
-                    loading: "lazy",
-                    src: url.clone(),
-                    alt: "Storefront",
+            for (idx, url) in urls
+                .iter()
+                .filter_map(|u| place_media_image_url(u, full_proxy_active))
+                .enumerate()
+            {
+                ResilientImage {
+                    key: "storefront-{idx}-{url}",
+                    url: url.to_string(),
+                    alt: "Storefront".to_string(),
+                    class: "h-48 rounded-xl object-cover".to_string(),
+                    container_class: "shrink-0 rounded-xl".to_string(),
+                    reserve_aspect: false,
+                    loading: "lazy".to_string(),
                 }
             }
         }
@@ -922,12 +952,18 @@ fn Reviews(place: Place) -> Element {
                             p { class: "whitespace-pre-wrap", "{review.text}" }
                             if !crate::platform::http::is_full_proxy_active() {
                                 div { class: "flex gap-2 overflow-x-auto scrollbar-hide pb-0.5",
-                                    for src in directory::photos(&review.photos) {
-                                        img {
-                                            class: "rounded-xl h-32",
-                                            src,
-                                            loading: "lazy",
-                                            alt: "Review photo",
+                                    for (idx, src) in directory::photos(&review.photos)
+                                        .filter_map(|s| place_media_image_url(s, false))
+                                        .enumerate()
+                                    {
+                                        ResilientImage {
+                                            key: "review-photo-{idx}-{src}",
+                                            url: src.to_string(),
+                                            alt: "Review photo".to_string(),
+                                            class: "rounded-xl h-32".to_string(),
+                                            container_class: "shrink-0 rounded-xl".to_string(),
+                                            reserve_aspect: false,
+                                            loading: "lazy".to_string(),
                                         }
                                     }
                                 }
@@ -1215,6 +1251,40 @@ fn LocalCommunity(id: u64) -> Element {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::place_media_image_url;
+
+    #[test]
+    fn place_media_image_url_enforces_proxy_wall_and_public_https() {
+        assert_eq!(
+            place_media_image_url("https://api.btcmap.org/v4/places/1/images/2", false),
+            Some("https://api.btcmap.org/v4/places/1/images/2")
+        );
+        assert_eq!(
+            place_media_image_url("https://api.btcmap.org/v4/places/1/images/2", true),
+            None
+        );
+        for rejected in [
+            "http://api.btcmap.org/v4/places/1/images/2",
+            "file:///etc/passwd",
+            "data:image/png;base64,AAAA",
+            "javascript:alert(1)",
+            "blob:https://api.btcmap.org/abc",
+            "https://127.0.0.1/img.jpg",
+            "https://localhost/img.jpg",
+            "https://10.0.0.1/img.jpg",
+            "https://user:pw@api.btcmap.org/img.jpg",
+        ] {
+            assert_eq!(
+                place_media_image_url(rejected, false),
+                None,
+                "{rejected} must be rejected"
+            );
         }
     }
 }

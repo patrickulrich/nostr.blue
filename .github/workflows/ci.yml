@@ -50,6 +50,8 @@ jobs:
         run: npm ci
 
       - name: Build CSS and JS assets
+        env:
+          ALLOW_MISSING_WASM_SIDECARS: '1'
         run: npm run build:all
 
       - name: Cargo check
@@ -74,6 +76,9 @@ jobs:
 
       - name: Clippy (lazy Bitcoin Cash WASM)
         run: cargo clippy --manifest-path crates/bch-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Clippy (lazy Bitcoin L1 WASM)
+        run: cargo clippy --manifest-path crates/btc-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
 
       - name: Clippy (lazy Cashu CDK WASM)
         run: cargo clippy --manifest-path crates/cashu-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
@@ -310,6 +315,8 @@ jobs:
         run: npm ci
 
       - name: Build CSS and JS assets
+        env:
+          ALLOW_MISSING_WASM_SIDECARS: '1'
         run: npm run build:all
 
       # System Opus: audiopus_sys links via pkg-config when present and skips
@@ -358,6 +365,7 @@ jobs:
           cargo clippy -p nostrblue-services-api --no-default-features --features desktop,code_hosting,places --all-targets -- -D warnings
           cargo clippy -p nostrblue-scruple --features native-prover --all-targets -- -D warnings
           cargo clippy -p nostrblue-bch --all-targets -- -D warnings
+          cargo clippy -p nostrblue-btc --all-targets -- -D warnings
           cargo clippy -p nostrblue-mostro --all-targets -- -D warnings
           cargo clippy -p nostrblue-nests-audio --features native --all-targets -- -D warnings
           cargo clippy -p nostrblue-marmot --all-targets -- -D warnings
@@ -365,8 +373,8 @@ jobs:
           cargo clippy -p nostrblue-ui --all-targets -- -D warnings
           cargo clippy -p nostrblue-weather --no-default-features --features desktop --all-targets -- -D warnings
           cargo clippy -p nostrblue-spark --features native --all-targets -- -D warnings
-          cargo clippy -p nostrblue-core --no-default-features --features desktop,full,cashu,scruple,bch,spark --all-targets -- -D warnings
-          cargo clippy -p nostrblue-shared-ui --no-default-features --features desktop,full,cashu,scruple,bch,spark --all-targets -- -D warnings
+          cargo clippy -p nostrblue-core --no-default-features --features desktop,full,cashu,scruple,bch,btc,spark --all-targets -- -D warnings
+          cargo clippy -p nostrblue-shared-ui --no-default-features --features desktop,full,cashu,scruple,bch,btc,spark --all-targets -- -D warnings
           cargo clippy -p nostrblue-faith --no-default-features --features desktop,ai_chat,places --all-targets -- -D warnings
           cargo clippy -p nostrblue-ai-chat --no-default-features --features desktop,direct_digital_payments,external_payment_uris,cashu --all-targets -- -D warnings
           cargo clippy -p nostrblue-shop --no-default-features --features desktop,ai_chat,direct_digital_payments,external_payment_uris,cashu,bch,scruple,spark --all-targets -- -D warnings
@@ -378,7 +386,7 @@ jobs:
           cargo clippy -p nostrblue-social-spaces --no-default-features --features desktop,external_payment_uris --all-targets -- -D warnings
           cargo clippy -p nostrblue-events-places --no-default-features --features desktop,places,weather,scripture,cashu,marketplace,nests,external_payment_uris --all-targets -- -D warnings
           cargo clippy -p nostrblue-cashu-engine --no-default-features --features native --all-targets -- -D warnings
-          cargo clippy -p nostrblue-wallets-ui --no-default-features --features desktop,cashu,cashu_native,scruple,scruple_native,bch,bch_native,spark,spark_native,marketplace,mostro,external_payment_uris --all-targets -- -D warnings
+          cargo clippy -p nostrblue-wallets-ui --no-default-features --features desktop,cashu,cashu_native,scruple,scruple_native,bch,bch_native,btc,btc_native,spark,spark_native,marketplace,mostro,external_payment_uris --all-targets -- -D warnings
           cargo clippy -p nostrblue-marmot-ui --no-default-features --features desktop,external_payment_uris --all-targets -- -D warnings
           cargo clippy --no-default-features --features desktop --all-targets -- -D warnings
 
@@ -393,6 +401,7 @@ jobs:
           cargo test -p nostrblue-services-api --no-default-features --features desktop,code_hosting,places
           cargo test -p nostrblue-scruple --features native-prover
           cargo test -p nostrblue-bch
+          cargo test -p nostrblue-btc
           cargo test -p nostrblue-mostro
           cargo test -p nostrblue-nests-audio --features native
           cargo test -p nostrblue-marmot
@@ -400,8 +409,8 @@ jobs:
           cargo test -p nostrblue-ui
           cargo test -p nostrblue-weather --no-default-features --features desktop
           cargo test -p nostrblue-spark --features native
-          cargo test -p nostrblue-core --no-default-features --features desktop,full,cashu,scruple,bch,spark
-          cargo test -p nostrblue-shared-ui --no-default-features --features desktop,full,cashu,scruple,bch,spark
+          cargo test -p nostrblue-core --no-default-features --features desktop,full,cashu,scruple,bch,btc,spark
+          cargo test -p nostrblue-shared-ui --no-default-features --features desktop,full,cashu,scruple,bch,btc,spark
           cargo test -p nostrblue-faith --no-default-features --features desktop,ai_chat,places
           cargo test -p nostrblue-ai-chat --no-default-features --features desktop,direct_digital_payments,external_payment_uris,cashu
           cargo test -p nostrblue-shop --no-default-features --features desktop,ai_chat,direct_digital_payments,external_payment_uris,cashu,bch,scruple,spark
@@ -413,7 +422,7 @@ jobs:
           cargo test -p nostrblue-social-spaces --no-default-features --features desktop,external_payment_uris
           cargo test -p nostrblue-events-places --no-default-features --features desktop,places,weather,scripture,cashu,marketplace,nests,external_payment_uris
           cargo test -p nostrblue-cashu-engine --no-default-features --features native
-          cargo test -p nostrblue-wallets-ui --no-default-features --features desktop,cashu,cashu_native,scruple,scruple_native,bch,bch_native,spark,spark_native,marketplace,mostro,external_payment_uris
+          cargo test -p nostrblue-wallets-ui --no-default-features --features desktop,cashu,cashu_native,scruple,scruple_native,bch,bch_native,btc,btc_native,spark,spark_native,marketplace,mostro,external_payment_uris
           cargo test -p nostrblue-marmot-ui --no-default-features --features desktop,external_payment_uris
           # After Phase 1A/1B vertical extraction, single-process desktop test
           # peak RSS dropped from ~15.1 GiB to ~7.35 GiB (measured). Build the
@@ -518,12 +527,16 @@ jobs:
         run: npm ci
 
       - name: Build CSS and JS assets
+        env:
+          ALLOW_MISSING_WASM_SIDECARS: '1'
         run: npm run build:all
 
       - name: Install Dioxus CLI
         run: cargo install dioxus-cli --version 0.7.12 --locked --force
 
       - name: Build Android FOSS APK (mobile)
+        env:
+          ANDROID_GOOGLE_OAUTH_CLIENT_ID: ${{ vars.ANDROID_GOOGLE_OAUTH_CLIENT_ID }}
         run: |
           export GRADLE_USER_HOME="$GITHUB_WORKSPACE/.gradle-home"
           export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
@@ -603,6 +616,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y pkg-config cmake protobuf-compiler libglib2.0-dev libgtk-3-dev libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev libsoup-3.0-dev libayatana-appindicator3-dev libxdo-dev libasound2-dev libopus-dev libudev-dev libatk1.0-dev libcairo2-dev libpango1.0-dev libgdk-pixbuf-2.0-dev
 
+      # Prebuilt binary (matching the wasm-bindgen version in Cargo.lock) so
+      # `npm run e2e:build` builds all 6 lazy WASM worker sidecars required by
+      # Marmot, Cashu, and Scruple E2E specs.
+      - name: Install wasm-bindgen-cli
+        run: |
+          if ! wasm-bindgen --version 2>/dev/null | grep -q '0.2.128'; then
+            curl -fsSL https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.128/wasm-bindgen-0.2.128-x86_64-unknown-linux-musl.tar.gz | tar xz
+            sudo mv wasm-bindgen-0.2.128-x86_64-unknown-linux-musl/wasm-bindgen /usr/local/bin/
+            rm -rf wasm-bindgen-0.2.128-x86_64-unknown-linux-musl
+          fi
+
       - name: Build local E2E relay and web+e2e bundle
         run: |
           npm run e2e:relay
@@ -663,6 +687,16 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y pkg-config cmake protobuf-compiler libglib2.0-dev libgtk-3-dev libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev libsoup-3.0-dev libayatana-appindicator3-dev libxdo-dev libasound2-dev libopus-dev libudev-dev libatk1.0-dev libcairo2-dev libpango1.0-dev libgdk-pixbuf-2.0-dev
 
+      # Prebuilt binary (matching the wasm-bindgen version in Cargo.lock) so
+      # `npm run e2e:build:split` builds all 6 lazy WASM worker sidecars.
+      - name: Install wasm-bindgen-cli
+        run: |
+          if ! wasm-bindgen --version 2>/dev/null | grep -q '0.2.128'; then
+            curl -fsSL https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.128/wasm-bindgen-0.2.128-x86_64-unknown-linux-musl.tar.gz | tar xz
+            sudo mv wasm-bindgen-0.2.128-x86_64-unknown-linux-musl/wasm-bindgen /usr/local/bin/
+            rm -rf wasm-bindgen-0.2.128-x86_64-unknown-linux-musl
+          fi
+
       - name: Build local E2E relay and split web+e2e bundle
         run: |
           npm run e2e:relay
@@ -718,9 +752,6 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
-      - name: Build CSS and JS assets
-        run: npm run build:all
-
       - name: Install protobuf compiler (Spark gRPC codegen)
         run: |
           sudo apt-get update
@@ -728,16 +759,21 @@ jobs:
 
       - name: Build lazy WASM worker sidecars
         run: |
-          if ! command -v wasm-bindgen >/dev/null 2>&1; then
-            curl -sL https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.128/wasm-bindgen-0.2.128-x86_64-unknown-linux-musl.tar.gz | tar xz
+          if ! wasm-bindgen --version 2>/dev/null | grep -q '0.2.128'; then
+            curl -fsSL https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.128/wasm-bindgen-0.2.128-x86_64-unknown-linux-musl.tar.gz | tar xz
             sudo mv wasm-bindgen-0.2.128-x86_64-unknown-linux-musl/wasm-bindgen /usr/local/bin/
+            rm -rf wasm-bindgen-0.2.128-x86_64-unknown-linux-musl
           fi
           npm run scruple-wasm:build
           npm run spark-wasm:build
           npm run qr-wasm:build
           npm run marmot-wasm:build
           npm run bch-wasm:build
+          npm run btc-wasm:build
           npm run cashu-wasm:build
+
+      - name: Build CSS and JS assets
+        run: npm run build:all
 
       - name: Install Dioxus CLI
         run: cargo install dioxus-cli --version 0.7.12 --locked --force

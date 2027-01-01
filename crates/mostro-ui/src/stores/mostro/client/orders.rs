@@ -7,6 +7,116 @@ use nostr::prelude::*;
 use nostr_sdk::prelude::Kind as NostrKind;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex};
+
+/// Grace window (seconds) during which a maker's pre-rotation trade pubkey
+/// remains subscribed and backfilled after a confirmed `Action::TradePubkey`
+/// rotation, so an in-flight take that read the pre-rotation key before the
+/// daemon CAS committed can still deliver `PayInvoice`/`AddInvoice` DMs.
+pub const PRE_ROTATION_WATCH_GRACE_SECS: u64 = 120;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecentPreRotationRoute {
+    order_id: String,
+    pre_rotation_pubkey_hex: String,
+    pre_rotation_index: u32,
+    privacy_mode: bool,
+    last_request_id: Option<u64>,
+    expires_at_secs: u64,
+}
+
+static RECENT_PRE_ROTATION_KEYS: LazyLock<Mutex<Vec<RecentPreRotationRoute>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Register a maker's pre-rotation trade pubkey to keep watching briefly after
+/// confirmed `Action::TradePubkey` rotation (covering in-flight takes).
+pub fn register_recent_pre_rotation_key(
+    order_id: &str,
+    pre_rotation_pubkey_hex: &str,
+    pre_rotation_index: u32,
+    privacy_mode: bool,
+    last_request_id: Option<u64>,
+) {
+    register_recent_pre_rotation_key_at(
+        order_id,
+        pre_rotation_pubkey_hex,
+        pre_rotation_index,
+        privacy_mode,
+        last_request_id,
+        crate::platform::timestamp::now_secs(),
+    );
+}
+
+fn register_recent_pre_rotation_key_at(
+    order_id: &str,
+    pre_rotation_pubkey_hex: &str,
+    pre_rotation_index: u32,
+    privacy_mode: bool,
+    last_request_id: Option<u64>,
+    now_secs: u64,
+) {
+    let oid = order_id.trim();
+    let pk = pre_rotation_pubkey_hex.trim().to_ascii_lowercase();
+    if oid.is_empty() || pk.is_empty() {
+        return;
+    }
+    let expires_at_secs = now_secs.saturating_add(PRE_ROTATION_WATCH_GRACE_SECS);
+    let mut list = RECENT_PRE_ROTATION_KEYS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    list.retain(|entry| entry.expires_at_secs > now_secs);
+    if let Some(existing) = list
+        .iter_mut()
+        .find(|e| e.order_id == oid && e.pre_rotation_pubkey_hex == pk)
+    {
+        existing.pre_rotation_index = pre_rotation_index;
+        existing.privacy_mode = privacy_mode;
+        existing.last_request_id = last_request_id;
+        existing.expires_at_secs = existing.expires_at_secs.max(expires_at_secs);
+    } else {
+        list.push(RecentPreRotationRoute {
+            order_id: oid.to_string(),
+            pre_rotation_pubkey_hex: pk,
+            pre_rotation_index,
+            privacy_mode,
+            last_request_id,
+            expires_at_secs,
+        });
+    }
+}
+
+pub(super) fn active_pre_rotation_routes_for_order_at(
+    order_id: &str,
+    now_secs: u64,
+) -> Vec<(PublicKey, TradeRouteEntry)> {
+    let mut list = RECENT_PRE_ROTATION_KEYS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    list.retain(|entry| entry.expires_at_secs > now_secs);
+    list.iter()
+        .filter(|entry| entry.order_id == order_id)
+        .filter_map(|entry| {
+            let pk = PublicKey::from_hex(&entry.pre_rotation_pubkey_hex).ok()?;
+            Some((
+                pk,
+                TradeRouteEntry {
+                    trade_index: entry.pre_rotation_index,
+                    order_id: entry.order_id.clone(),
+                    privacy_mode: entry.privacy_mode,
+                    last_request_id: entry.last_request_id,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// Clear all tracked pre-rotation watch entries (logout, account switch, epoch switch).
+pub fn clear_recent_pre_rotation_keys() {
+    RECENT_PRE_ROTATION_KEYS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
 
 /// Clock-skew slack (seconds) for live/RPC `.since(...)` filters.
 ///
@@ -366,6 +476,16 @@ pub fn build_trade_route_map_all_daemons() -> HashMap<(PublicKey, PublicKey), Ve
                     last_request_id: trade.last_request_id,
                 });
         }
+        let now_secs = crate::platform::timestamp::now_secs();
+        for (pre_pk, pre_entry) in active_pre_rotation_routes_for_order_at(&trade.order_id, now_secs)
+        {
+            if pk_opt != Some(pre_pk) {
+                let entries = map.entry((daemon_pk, pre_pk)).or_default();
+                if !entries.iter().any(|e| e.order_id == pre_entry.order_id) {
+                    entries.push(pre_entry);
+                }
+            }
+        }
     }
     map
 }
@@ -451,6 +571,16 @@ pub async fn backfill_active_trades_with_force(force_lookback: bool) {
                     privacy_mode: trade.privacy_mode,
                     last_request_id: trade.last_request_id,
                 });
+        }
+        let now_secs = crate::platform::timestamp::now_secs();
+        for (pre_pk, pre_entry) in active_pre_rotation_routes_for_order_at(&trade.order_id, now_secs)
+        {
+            if pk_opt != Some(pre_pk) {
+                let entries = batch.routes.entry(pre_pk).or_default();
+                if !entries.iter().any(|e| e.order_id == pre_entry.order_id) {
+                    entries.push(pre_entry);
+                }
+            }
         }
     }
 

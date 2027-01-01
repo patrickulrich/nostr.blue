@@ -45,14 +45,18 @@ const REMOTE_SIGN_TIMEOUT_MS: u32 = 45_000;
 const REMOTE_DECRYPT_TIMEOUT_MS: u32 = 20_000;
 
 /// Zap visibility modes offered by the zap UIs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ZapVisibility {
     /// Standard NIP-57 zap: public sender and public message.
+    #[default]
     Public,
     /// DIP-03 anonymous zap: sender hidden from everyone (message stays public).
     Anonymous,
     /// DIP-03 private zap: sender and message visible only to the recipient.
     Private,
+    /// Plain LNURL payment with zero kind-9734/9735 Nostr trace (recommended for private DM tips).
+    NonZap,
 }
 
 /// How a kind-9734 zap request's `anon` tag classifies.
@@ -346,6 +350,19 @@ pub fn anon_payload_to_nip04(anon: &str) -> Result<String, PrivateZapError> {
         return Err(malformed(&format!("expected 'iv' HRP, found '{iv_hrp}'")));
     }
 
+    if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
+        return Err(malformed(&format!(
+            "private zap ciphertext must be non-empty and 16-byte aligned (got {} bytes)",
+            ciphertext.len()
+        )));
+    }
+    if iv.len() != 16 {
+        return Err(malformed(&format!(
+            "private zap iv must be 16 bytes (got {} bytes)",
+            iv.len()
+        )));
+    }
+
     Ok(format!(
         "{}?iv={}",
         BASE64.encode(ciphertext),
@@ -359,6 +376,49 @@ pub fn anon_payload_to_nip04(anon: &str) -> Result<String, PrivateZapError> {
 /// the retry so repeated renders don't re-prompt endlessly.
 const TRANSIENT_RETRY_COOLDOWN_MS: u64 = 60_000;
 
+/// Returns `true` when `zap_request` was signed by the deterministic DIP-03
+/// ephemeral key derived from `keys` (for either the event `e`-tag target or
+/// the legacy recipient `p`-tag target). Used to gate local-key sent-zap
+/// decryption on other users' profiles without attempting decryption on
+/// unrelated private zaps.
+pub fn is_sent_by_local_keys(keys: &Keys, zap_request: &Event) -> bool {
+    let Some(recipient_pk) = first_p_tag_pubkey(zap_request) else {
+        return false;
+    };
+    if let Some(target_event_id) = first_e_tag_id(zap_request)
+        && let Ok(enc_sk) = nip57_v::create_encryption_key_for_target(
+            keys.secret_key(),
+            &target_event_id.to_hex(),
+            zap_request.created_at,
+        )
+        && Keys::new(enc_sk).public_key() == zap_request.pubkey
+    {
+        return true;
+    }
+    nip57_v::create_encryption_key(keys.secret_key(), &recipient_pk, zap_request.created_at)
+        .is_ok_and(|enc_sk| Keys::new(enc_sk).public_key() == zap_request.pubkey)
+}
+
+fn active_signer_pubkey(signer: &crate::stores::signer::SignerType) -> Option<PublicKey> {
+    use dioxus::signals::ReadableExt;
+    match signer {
+        crate::stores::signer::SignerType::Keys(keys) => Some(keys.public_key()),
+        _ => crate::stores::signer::SIGNER_INFO
+            .peek()
+            .as_ref()
+            .and_then(|info| PublicKey::parse(&info.public_key).ok())
+            .or_else(|| {
+                crate::stores::auth_store::mirrored_pubkey()
+                    .and_then(|hex| PublicKey::from_hex(&hex).ok())
+            }),
+    }
+}
+
+enum DecryptBackend<'a> {
+    LocalKeys(&'a Keys),
+    Remote(&'a dyn crate::stores::signer::BlueSigner),
+}
+
 /// Decrypt a DIP-03 private zap.
 ///
 /// `zap_request` is the kind-9734 event parsed from the receipt's
@@ -366,27 +426,79 @@ const TRANSIENT_RETRY_COOLDOWN_MS: u64 = 60_000;
 /// - local keys: direct SDK decryption (no prompt)
 /// - remote signers: NIP-04 decrypt of the re-encoded payload (may prompt)
 ///
-/// Terminal outcomes are cached per payload so repeated renders never
-/// trigger repeated signer prompts; transient outcomes (dismissed prompt,
-/// timeout, no signer) stay retryable, rate-limited by
+/// Terminal outcomes are cached per composite `(signer_pk, zap_request.id,
+/// zap_request.pubkey, outer_p, outer_e, outer_a, payload)` key so repeated
+/// renders never trigger repeated signer prompts and replayed/forged zap
+/// requests can never poison another context or account; transient outcomes
+/// (dismissed prompt, timeout, no signer) stay retryable, rate-limited by
 /// [`TRANSIENT_RETRY_COOLDOWN_MS`].
 pub async fn decrypt_private_zap(
     zap_request: &Event,
 ) -> Result<DecryptedPrivateZap, PrivateZapError> {
+    let session_gen = crate::stores::auth_store::session_generation();
+    let signer = crate::stores::signer::get_signer().ok_or(PrivateZapError::NoSigner)?;
+    let signer_pk = active_signer_pubkey(&signer).ok_or(PrivateZapError::NoSigner)?;
+    match &signer {
+        crate::stores::signer::SignerType::Keys(keys) => {
+            decrypt_private_zap_with_backend(
+                zap_request,
+                DecryptBackend::LocalKeys(keys),
+                signer_pk,
+                || crate::stores::auth_store::session_current(session_gen),
+            )
+            .await
+        }
+        other => {
+            let nostr_signer = other.as_nostr_signer();
+            decrypt_private_zap_with_backend(
+                zap_request,
+                DecryptBackend::Remote(nostr_signer.as_ref()),
+                signer_pk,
+                || crate::stores::auth_store::session_current(session_gen),
+            )
+            .await
+        }
+    }
+}
+
+async fn decrypt_private_zap_with_backend(
+    zap_request: &Event,
+    backend: DecryptBackend<'_>,
+    signer_pk: PublicKey,
+    is_session_current: impl Fn() -> bool,
+) -> Result<DecryptedPrivateZap, PrivateZapError> {
+    if zap_request.kind != Kind::ZapRequest {
+        return Err(PrivateZapError::Malformed(format!(
+            "expected kind 9734 zap request, found {}",
+            zap_request.kind.as_u16()
+        )));
+    }
+    if zap_request.verify().is_err() {
+        return Err(PrivateZapError::Crypto(
+            "outer zap request signature invalid".to_string(),
+        ));
+    }
     let payload = match classify_anon(zap_request) {
         AnonKind::Private(payload) => payload,
         _ => {
             return Err(PrivateZapError::Malformed(
                 "no private zap payload in anon tag".to_string(),
-            ))
+            ));
         }
     };
+    let Some(outer_p) = first_p_tag_pubkey(zap_request) else {
+        return Err(PrivateZapError::Malformed(
+            "outer zap request missing recipient p-tag".to_string(),
+        ));
+    };
 
-    if let Some(cached) = cached_outcome(&payload) {
+    let cache_key = PrivateZapCacheKey::new(signer_pk, zap_request, payload.clone());
+
+    if let Some(cached) = cached_outcome(&cache_key) {
         return cached;
     }
 
-    if transient_attempt_pending(&payload) {
+    if transient_attempt_pending(&cache_key) {
         // A transient failure was recorded recently: surface the error
         // without re-prompting the user. Recovery stays possible once the
         // cooldown elapses (the outcome is not terminally cached).
@@ -395,34 +507,48 @@ pub async fn decrypt_private_zap(
         ));
     }
 
-    let signer =
-        crate::stores::signer::get_signer().ok_or(PrivateZapError::NoSigner)?;
-
-    let result = match &signer {
-        crate::stores::signer::SignerType::Keys(keys) => {
-            decrypt_with_keys(keys.secret_key(), zap_request)
-        }
-        other => {
-            let nip04_payload = anon_payload_to_nip04(&payload)?;
-            let nostr_signer = other.as_nostr_signer();
-            let ephemeral_pubkey = zap_request.pubkey;
-            let decrypted = with_timeout(
-                nostr_signer.nip04_decrypt(&ephemeral_pubkey, &nip04_payload),
-                REMOTE_DECRYPT_TIMEOUT_MS,
-            )
-            .await
-            .map_err(|_| PrivateZapError::Timeout)?
-            // The SDK's SignerError is an opaque string: a genuine decrypt
-            // failure and a dismissed/unavailable signer are
-            // indistinguishable, so classify as transient (retryable).
-            .map_err(|e| PrivateZapError::Signer(e.to_string()))?;
-            decode_inner_event(&decrypted, zap_request)
+    let result = match backend {
+        DecryptBackend::LocalKeys(keys) => match anon_payload_to_nip04(&payload) {
+            Ok(_) => decrypt_with_keys(keys.secret_key(), zap_request),
+            Err(e) => Err(e),
+        },
+        DecryptBackend::Remote(nostr_signer) => {
+            if outer_p != signer_pk {
+                return Err(PrivateZapError::Crypto(
+                    "private zap recipient does not match active signer".to_string(),
+                ));
+            }
+            match anon_payload_to_nip04(&payload) {
+                Err(e) => Err(e),
+                Ok(nip04_payload) => {
+                    let ephemeral_pubkey = zap_request.pubkey;
+                    match with_timeout(
+                        nostr_signer.nip04_decrypt(&ephemeral_pubkey, &nip04_payload),
+                        REMOTE_DECRYPT_TIMEOUT_MS,
+                    )
+                    .await
+                    {
+                        Err(_) => Err(PrivateZapError::Timeout),
+                        // The SDK's SignerError is an opaque string: a genuine decrypt
+                        // failure and a dismissed/unavailable signer are
+                        // indistinguishable, so classify as transient (retryable).
+                        Ok(Err(e)) => Err(PrivateZapError::Signer(e)),
+                        Ok(Ok(decrypted)) => decode_inner_event(&decrypted, zap_request),
+                    }
+                }
+            }
         }
     };
 
+    // Re-check session generation post-await so a logout or account switch
+    // during remote-signer decryption cannot cache or return stale results.
+    if !is_session_current() {
+        return Err(PrivateZapError::NoSigner);
+    }
+
     match result {
         Ok(decrypted) => {
-            cache_insert(&payload, Some(decrypted.clone()));
+            cache_insert(cache_key, Some(decrypted.clone()));
             Ok(decrypted)
         }
         Err(e) => {
@@ -430,9 +556,9 @@ pub async fn decrypt_private_zap(
             // transient ones are recorded with a timestamp so the cooldown
             // above suppresses prompt storms without blocking recovery.
             if is_terminal(&e) {
-                cache_insert(&payload, None);
+                cache_insert(cache_key, None);
             } else if !matches!(e, PrivateZapError::NoSigner) {
-                record_transient_attempt(&payload);
+                record_transient_attempt(cache_key);
             }
             Err(e)
         }
@@ -562,8 +688,39 @@ pub fn clear_private_zap_cache() {
     }
 }
 
-fn private_zap_cache() -> &'static Mutex<LruCache<String, Option<DecryptedPrivateZap>>> {
-    static CACHE: OnceLock<Mutex<LruCache<String, Option<DecryptedPrivateZap>>>> = OnceLock::new();
+/// Composite key binding private-zap cache outcomes and transient cooldowns
+/// to the active signer AND the full outer kind-9734 zap request context so a
+/// replayed `anon` payload on a different event/ephemeral key/account can
+/// neither forge a cached `Ok` nor poison another context with a cached `None`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PrivateZapCacheKey {
+    signer_pk: PublicKey,
+    zap_request_id: EventId,
+    zap_request_pubkey: PublicKey,
+    outer_p: Option<PublicKey>,
+    outer_e: Option<EventId>,
+    outer_a: Option<String>,
+    payload: String,
+}
+
+impl PrivateZapCacheKey {
+    fn new(signer_pk: PublicKey, zap_request: &Event, payload: String) -> Self {
+        Self {
+            signer_pk,
+            zap_request_id: zap_request.id,
+            zap_request_pubkey: zap_request.pubkey,
+            outer_p: first_p_tag_pubkey(zap_request),
+            outer_e: first_e_tag_id(zap_request),
+            outer_a: first_a_tag_value(zap_request).map(str::to_string),
+            payload,
+        }
+    }
+}
+
+fn private_zap_cache() -> &'static Mutex<LruCache<PrivateZapCacheKey, Option<DecryptedPrivateZap>>>
+{
+    static CACHE: OnceLock<Mutex<LruCache<PrivateZapCacheKey, Option<DecryptedPrivateZap>>>> =
+        OnceLock::new();
     CACHE.get_or_init(|| {
         Mutex::new(LruCache::new(
             NonZeroUsize::new(256).expect("non-zero cache capacity"),
@@ -571,11 +728,11 @@ fn private_zap_cache() -> &'static Mutex<LruCache<String, Option<DecryptedPrivat
     })
 }
 
-fn cached_outcome(payload: &str) -> Option<Result<DecryptedPrivateZap, PrivateZapError>> {
+fn cached_outcome(key: &PrivateZapCacheKey) -> Option<Result<DecryptedPrivateZap, PrivateZapError>> {
     private_zap_cache()
         .lock()
         .ok()?
-        .get(payload)
+        .get(key)
         .map(|opt| match opt.clone() {
             Some(decrypted) => Ok(decrypted),
             None => Err(PrivateZapError::Crypto(
@@ -584,16 +741,17 @@ fn cached_outcome(payload: &str) -> Option<Result<DecryptedPrivateZap, PrivateZa
         })
 }
 
-fn cache_insert(payload: &str, outcome: Option<DecryptedPrivateZap>) {
+fn cache_insert(key: PrivateZapCacheKey, outcome: Option<DecryptedPrivateZap>) {
     if let Ok(mut cache) = private_zap_cache().lock() {
-        cache.put(payload.to_string(), outcome);
+        cache.put(key, outcome);
     }
 }
 
 /// Last-attempt timestamps for transient (retryable) failures, keyed by
-/// payload — bounds re-prompt frequency without caching the outcome.
-fn transient_attempts() -> &'static Mutex<LruCache<String, u64>> {
-    static CACHE: OnceLock<Mutex<LruCache<String, u64>>> = OnceLock::new();
+/// composite [`PrivateZapCacheKey`] — bounds re-prompt frequency without
+/// caching the outcome or cross-contaminating contexts/accounts.
+fn transient_attempts() -> &'static Mutex<LruCache<PrivateZapCacheKey, u64>> {
+    static CACHE: OnceLock<Mutex<LruCache<PrivateZapCacheKey, u64>>> = OnceLock::new();
     CACHE.get_or_init(|| {
         Mutex::new(LruCache::new(
             NonZeroUsize::new(256).expect("non-zero cache capacity"),
@@ -601,9 +759,9 @@ fn transient_attempts() -> &'static Mutex<LruCache<String, u64>> {
     })
 }
 
-fn transient_attempt_pending_at(payload: &str, now: u64) -> bool {
+fn transient_attempt_pending_at(key: &PrivateZapCacheKey, now: u64) -> bool {
     match transient_attempts().lock() {
-        Ok(mut cache) => match cache.get(payload) {
+        Ok(mut cache) => match cache.get(key) {
             Some(last) => now.saturating_sub(*last) < TRANSIENT_RETRY_COOLDOWN_MS,
             None => false,
         },
@@ -611,16 +769,13 @@ fn transient_attempt_pending_at(payload: &str, now: u64) -> bool {
     }
 }
 
-fn transient_attempt_pending(payload: &str) -> bool {
-    transient_attempt_pending_at(payload, crate::platform::timestamp::now_millis())
+fn transient_attempt_pending(key: &PrivateZapCacheKey) -> bool {
+    transient_attempt_pending_at(key, crate::platform::timestamp::now_millis())
 }
 
-fn record_transient_attempt(payload: &str) {
+fn record_transient_attempt(key: PrivateZapCacheKey) {
     if let Ok(mut cache) = transient_attempts().lock() {
-        cache.put(
-            payload.to_string(),
-            crate::platform::timestamp::now_millis(),
-        );
+        cache.put(key, crate::platform::timestamp::now_millis());
     }
 }
 
@@ -823,20 +978,34 @@ mod tests {
 
     #[test]
     fn transient_cooldown_window_enforced() {
-        const PAYLOAD: &str = "transient-cooldown-test-payload";
+        let signer_pk = Keys::generate().public_key();
+        let eph_pk = Keys::generate().public_key();
+        let key = PrivateZapCacheKey {
+            signer_pk,
+            zap_request_id: EventId::from_byte_array([0x41; 32]),
+            zap_request_pubkey: eph_pk,
+            outer_p: Some(signer_pk),
+            outer_e: None,
+            outer_a: None,
+            payload: "transient-cooldown-test-payload".to_string(),
+        };
+        let other_key = PrivateZapCacheKey {
+            payload: "never-attempted".to_string(),
+            ..key.clone()
+        };
         transient_attempts()
             .lock()
             .unwrap()
-            .put(PAYLOAD.to_string(), 1_000_000);
+            .put(key.clone(), 1_000_000);
         assert!(transient_attempt_pending_at(
-            PAYLOAD,
+            &key,
             1_000_000 + TRANSIENT_RETRY_COOLDOWN_MS - 1
         ));
         assert!(!transient_attempt_pending_at(
-            PAYLOAD,
+            &key,
             1_000_000 + TRANSIENT_RETRY_COOLDOWN_MS
         ));
-        assert!(!transient_attempt_pending_at("never-attempted", 1_000_000));
+        assert!(!transient_attempt_pending_at(&other_key, 1_000_000));
     }
 
     #[test]
@@ -932,10 +1101,349 @@ mod tests {
 
     #[test]
     fn terminal_failures_cache_as_anonymous_dead_ends() {
-        const PAYLOAD: &str = "terminal-cache-test-payload";
-        cache_insert(PAYLOAD, None);
+        let signer_pk = Keys::generate().public_key();
+        let key = PrivateZapCacheKey {
+            signer_pk,
+            zap_request_id: EventId::from_byte_array([0x42; 32]),
+            zap_request_pubkey: Keys::generate().public_key(),
+            outer_p: Some(signer_pk),
+            outer_e: None,
+            outer_a: None,
+            payload: "terminal-cache-test-payload".to_string(),
+        };
+        cache_insert(key.clone(), None);
         // A cached None surfaces as an error (renders as anonymous), so
         // repeated renders never re-attempt decryption.
-        assert!(cached_outcome(PAYLOAD).is_some_and(|outcome| outcome.is_err()));
+        assert!(cached_outcome(&key).is_some_and(|outcome| outcome.is_err()));
+    }
+
+    #[test]
+    fn anon_payload_to_nip04_rejects_bad_iv_and_unaligned_or_empty_ciphertext() {
+        use bech32::Bech32;
+
+        let valid_ct = bech32::encode::<Bech32>(PZAP_HRP, &[0xAAu8; 32]).unwrap();
+        let valid_iv = bech32::encode::<Bech32>(IV_HRP, &[0xBBu8; 16]).unwrap();
+        assert!(anon_payload_to_nip04(&format!("{valid_ct}_{valid_iv}")).is_ok());
+
+        let empty_ct = bech32::encode::<Bech32>(PZAP_HRP, &[]).unwrap();
+        assert!(matches!(
+            anon_payload_to_nip04(&format!("{empty_ct}_{valid_iv}")),
+            Err(PrivateZapError::Malformed(_))
+        ));
+
+        let unaligned_ct = bech32::encode::<Bech32>(PZAP_HRP, &[0xAAu8; 17]).unwrap();
+        assert!(matches!(
+            anon_payload_to_nip04(&format!("{unaligned_ct}_{valid_iv}")),
+            Err(PrivateZapError::Malformed(_))
+        ));
+
+        let short_iv = bech32::encode::<Bech32>(IV_HRP, &[0xBBu8; 8]).unwrap();
+        assert!(matches!(
+            anon_payload_to_nip04(&format!("{valid_ct}_{short_iv}")),
+            Err(PrivateZapError::Malformed(_))
+        ));
+
+        let long_iv = bech32::encode::<Bech32>(IV_HRP, &[0xBBu8; 32]).unwrap();
+        assert!(matches!(
+            anon_payload_to_nip04(&format!("{valid_ct}_{long_iv}")),
+            Err(PrivateZapError::Malformed(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn replayed_anon_payload_cannot_bypass_tag_binding_or_poison_cache() {
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let ephemeral = Keys::generate();
+        let mallory_ephemeral = Keys::generate();
+        let note_x = EventId::from_byte_array([0x11; 32]);
+        let note_y = EventId::from_byte_array([0x22; 32]);
+
+        let inner_x = EventBuilder::new(Kind::ZapPrivateMessage, "secret for X")
+            .tags(vec![Tag::public_key(bob.public_key()), Tag::event(note_x)])
+            .finalize(&alice)
+            .unwrap();
+        let outer_x = compose_private_zap_request(
+            inner_x,
+            &ephemeral,
+            ZapRequestData::new(bob.public_key(), test_relays())
+                .amount(21_000)
+                .event_id(note_x),
+            &[],
+        )
+        .unwrap();
+        let AnonKind::Private(payload_x) = classify_anon(&outer_x) else {
+            panic!("expected private anon payload");
+        };
+
+        // 1. Pre-emptive cache-poisoning DoS: attacker replays `payload_x` on
+        // Event Y BEFORE Bob views Alice's legitimate Event X zap.
+        let forged_y_tags = vec![
+            Tag::public_key(bob.public_key()),
+            Tag::event(note_y),
+            Tag::custom("anon", [payload_x.clone()]),
+        ];
+        let forged_y_same_eph = EventBuilder::new(Kind::ZapRequest, "")
+            .tags(forged_y_tags.clone())
+            .finalize(&ephemeral)
+            .unwrap();
+        assert!(
+            decrypt_private_zap_with_backend(
+                &forged_y_same_eph,
+                DecryptBackend::LocalKeys(&bob),
+                bob.public_key(),
+                || true,
+            )
+            .await
+            .is_err(),
+            "forged replay with mismatched e-tag must fail"
+        );
+
+        // Genuine Event X zap must STILL decrypt (forged Event Y did not poison it).
+        let decrypted_x = decrypt_private_zap_with_backend(
+            &outer_x,
+            DecryptBackend::LocalKeys(&bob),
+            bob.public_key(),
+            || true,
+        )
+        .await
+        .expect("genuine Event X private zap must still decrypt");
+        assert_eq!(decrypted_x.sender_pubkey, alice.public_key());
+        assert_eq!(decrypted_x.message.as_deref(), Some("secret for X"));
+
+        // 2. Cross-event forgery after cache warm: replaying `payload_x` in a
+        // new Event Y request (same or different ephemeral key) must NOT return
+        // the cached `Ok` from Event X.
+        let forged_y_mallory = EventBuilder::new(Kind::ZapRequest, "")
+            .tags(forged_y_tags)
+            .finalize(&mallory_ephemeral)
+            .unwrap();
+        assert!(
+            decrypt_private_zap_with_backend(
+                &forged_y_mallory,
+                DecryptBackend::LocalKeys(&bob),
+                bob.public_key(),
+                || true,
+            )
+            .await
+            .is_err(),
+            "forged replay after cache warm must not hit Event X cache entry"
+        );
+
+        // 3. Cross-account isolation: another account fails on `outer_x`
+        // without poisoning Bob's cache entry.
+        let charlie = Keys::generate();
+        assert!(
+            decrypt_private_zap_with_backend(
+                &outer_x,
+                DecryptBackend::LocalKeys(&charlie),
+                charlie.public_key(),
+                || true,
+            )
+            .await
+            .is_err()
+        );
+        let still_ok = decrypt_private_zap_with_backend(
+            &outer_x,
+            DecryptBackend::LocalKeys(&bob),
+            bob.public_key(),
+            || true,
+        )
+        .await
+        .expect("Bob's cached entry must survive Charlie's failed decrypt");
+        assert_eq!(still_ok.sender_pubkey, alice.public_key());
+    }
+
+    #[tokio::test]
+    async fn remote_signer_prevalidates_before_nip04_decrypt_and_checks_session_gen() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct CountingRemoteSigner {
+            keys: Keys,
+            nip04_calls: AtomicUsize,
+            supersede_on_decrypt: Option<Arc<AtomicBool>>,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::stores::signer::BlueSigner for CountingRemoteSigner {
+            async fn get_public_key(&self) -> Result<PublicKey, String> {
+                Ok(self.keys.public_key())
+            }
+            async fn sign_event(
+                &self,
+                unsigned: nostr::event::UnsignedEvent,
+            ) -> Result<Event, String> {
+                self.keys.sign_event(unsigned).await
+            }
+            async fn nip44_encrypt(
+                &self,
+                key: &PublicKey,
+                plaintext: &str,
+            ) -> Result<String, String> {
+                self.keys.nip44_encrypt(key, plaintext).await
+            }
+            async fn nip44_decrypt(
+                &self,
+                key: &PublicKey,
+                payload: &str,
+            ) -> Result<String, String> {
+                self.keys.nip44_decrypt(key, payload).await
+            }
+            async fn nip04_decrypt(
+                &self,
+                key: &PublicKey,
+                payload: &str,
+            ) -> Result<String, String> {
+                self.nip04_calls.fetch_add(1, Ordering::SeqCst);
+                let res = self.keys.nip04_decrypt(key, payload).await;
+                if let Some(flag) = &self.supersede_on_decrypt {
+                    flag.store(false, Ordering::SeqCst);
+                }
+                res
+            }
+        }
+
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let charlie = Keys::generate();
+        let ephemeral = Keys::generate();
+        let remote = CountingRemoteSigner {
+            keys: bob.clone(),
+            nip04_calls: AtomicUsize::new(0),
+            supersede_on_decrypt: None,
+        };
+
+        let inner = signed_inner(&alice, &bob.public_key(), "hello remote");
+        let valid_outer = compose_private_zap_request(
+            inner,
+            &ephemeral,
+            ZapRequestData::new(bob.public_key(), test_relays()).amount(1_000),
+            &[],
+        )
+        .unwrap();
+        let AnonKind::Private(valid_payload) = classify_anon(&valid_outer) else {
+            panic!("expected private payload");
+        };
+
+        // 1. Wrong event kind must fail before touching remote signer.
+        let wrong_kind = EventBuilder::new(Kind::TextNote, "")
+            .tags(vec![
+                Tag::public_key(bob.public_key()),
+                Tag::custom("anon", [valid_payload.clone()]),
+            ])
+            .finalize(&ephemeral)
+            .unwrap();
+        assert!(matches!(
+            decrypt_private_zap_with_backend(
+                &wrong_kind,
+                DecryptBackend::Remote(&remote),
+                bob.public_key(),
+                || true,
+            )
+            .await,
+            Err(PrivateZapError::Malformed(_))
+        ));
+        assert_eq!(remote.nip04_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Tampered signature must fail before touching remote signer.
+        let mut bad_sig = valid_outer.clone();
+        bad_sig.content = "tampered".to_string();
+        assert!(matches!(
+            decrypt_private_zap_with_backend(
+                &bad_sig,
+                DecryptBackend::Remote(&remote),
+                bob.public_key(),
+                || true,
+            )
+            .await,
+            Err(PrivateZapError::Crypto(_))
+        ));
+        assert_eq!(remote.nip04_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Recipient p-tag != active signer must fail before touching remote signer.
+        let for_charlie = EventBuilder::new(Kind::ZapRequest, "")
+            .tags(vec![
+                Tag::public_key(charlie.public_key()),
+                Tag::custom("anon", [valid_payload]),
+            ])
+            .finalize(&ephemeral)
+            .unwrap();
+        assert!(matches!(
+            decrypt_private_zap_with_backend(
+                &for_charlie,
+                DecryptBackend::Remote(&remote),
+                bob.public_key(),
+                || true,
+            )
+            .await,
+            Err(PrivateZapError::Crypto(_))
+        ));
+        assert_eq!(remote.nip04_calls.load(Ordering::SeqCst), 0);
+
+        // 4. Malformed ciphertext/IV shape must fail before touching remote signer.
+        let short_iv = bech32::encode::<bech32::Bech32>(IV_HRP, &[0x11u8; 8]).unwrap();
+        let valid_ct = bech32::encode::<bech32::Bech32>(PZAP_HRP, &[0x22u8; 32]).unwrap();
+        let bad_shape = EventBuilder::new(Kind::ZapRequest, "")
+            .tags(vec![
+                Tag::public_key(bob.public_key()),
+                Tag::custom("anon", [format!("{valid_ct}_{short_iv}")]),
+            ])
+            .finalize(&ephemeral)
+            .unwrap();
+        assert!(matches!(
+            decrypt_private_zap_with_backend(
+                &bad_shape,
+                DecryptBackend::Remote(&remote),
+                bob.public_key(),
+                || true,
+            )
+            .await,
+            Err(PrivateZapError::Malformed(_))
+        ));
+        assert_eq!(remote.nip04_calls.load(Ordering::SeqCst), 0);
+
+        // 5. Session superseded during remote await must return NoSigner and MUST NOT cache.
+        let session_active = Arc::new(AtomicBool::new(true));
+        let remote_superseding = CountingRemoteSigner {
+            keys: bob.clone(),
+            nip04_calls: AtomicUsize::new(0),
+            supersede_on_decrypt: Some(Arc::clone(&session_active)),
+        };
+        assert!(matches!(
+            decrypt_private_zap_with_backend(
+                &valid_outer,
+                DecryptBackend::Remote(&remote_superseding),
+                bob.public_key(),
+                || session_active.load(Ordering::SeqCst),
+            )
+            .await,
+            Err(PrivateZapError::NoSigner)
+        ));
+        assert_eq!(remote_superseding.nip04_calls.load(Ordering::SeqCst), 1);
+
+        // 6. Current session decrypts once (proving step 5 did not cache) and hits cache on second call.
+        let ok = decrypt_private_zap_with_backend(
+            &valid_outer,
+            DecryptBackend::Remote(&remote),
+            bob.public_key(),
+            || true,
+        )
+        .await
+        .expect("current session remote decrypt succeeds");
+        assert_eq!(ok.sender_pubkey, alice.public_key());
+        assert_eq!(ok.message.as_deref(), Some("hello remote"));
+        assert_eq!(remote.nip04_calls.load(Ordering::SeqCst), 1);
+
+        let ok_cached = decrypt_private_zap_with_backend(
+            &valid_outer,
+            DecryptBackend::Remote(&remote),
+            bob.public_key(),
+            || true,
+        )
+        .await
+        .expect("cached remote decrypt succeeds");
+        assert_eq!(ok_cached, ok);
+        assert_eq!(remote.nip04_calls.load(Ordering::SeqCst), 1);
     }
 }

@@ -92,6 +92,7 @@ fn build_sandbox_csp(
             "sandbox allow-scripts allow-forms allow-pointer-lock allow-same-origin; \
              base-uri 'none'; \
              object-src 'none'; \
+             frame-ancestors 'self' dioxus: http://dioxus.localhost https://dioxus.localhost; \
              default-src 'self' data: blob: https:; \
              script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; \
              style-src 'self' 'unsafe-inline' data: https:; \
@@ -109,6 +110,7 @@ fn build_sandbox_csp(
             "sandbox allow-scripts allow-forms allow-pointer-lock; \
              base-uri 'none'; \
              object-src 'none'; \
+             frame-ancestors https://dioxus.index.html https://dioxus.localhost; \
              default-src 'self' {site_origin_src} data: blob: https:; \
              script-src 'self' {site_origin_src} 'unsafe-inline' 'wasm-unsafe-eval' blob:; \
              style-src 'self' {site_origin_src} 'unsafe-inline' data: https:; \
@@ -456,13 +458,18 @@ mod tests {
         assert!(per_site_csp.contains(&format!(
             "script-src 'self' https://nsite.{SAMPLE_KEY}.localhost "
         )));
+        assert!(per_site_csp.contains("frame-ancestors https://dioxus.index.html https://dioxus.localhost;"));
         assert!(!per_site_csp.contains("allow-same-origin"));
 
         let legacy_csp = build_sandbox_csp(SAMPLE_KEY, true, false, false);
         assert!(legacy_csp.contains(&format!(
             "script-src 'self' https://nsite.localhost/{SAMPLE_KEY}/ "
         )));
+        assert!(legacy_csp.contains("frame-ancestors https://dioxus.index.html https://dioxus.localhost;"));
         assert!(!legacy_csp.contains("allow-same-origin"));
+
+        let desktop_csp = build_sandbox_csp(SAMPLE_KEY, false, true, false);
+        assert!(desktop_csp.contains("frame-ancestors 'self' dioxus: http://dioxus.localhost https://dioxus.localhost;"));
     }
 
     #[test]

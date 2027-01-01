@@ -54,6 +54,9 @@ pub(super) fn spawn_home_realtime_session(
         let dynamic_rules =
             current_feed_type.dynamic_rules_with_wot(current_home_content_types(), open_wot_only);
         if let FeedType::Custom(ref def) = current_feed_type {
+            if def.is_dvm_only() {
+                return;
+            }
             let client = match nostr_client::get_client() {
                 Some(c) => c,
                 None => return,

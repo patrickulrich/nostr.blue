@@ -35,7 +35,8 @@ pub use init::{
     init_wallet_for_compartment, inspect_multisig_partial_tx, is_wallet_ready, join_federation,
     join_federation_pinned, merge_multisig_partial_txs, migrate_retired_ecash_notes,
     pay_mint_quote_from_l1, poll_mint_quote_now, preview_final_vault_qr,
-    propose_multisig_partial_tx, receive_ecash_token, reclaim_outgoing_token,
+    propose_multisig_partial_tx, receive_ecash_token, reclaim_expired_p2pk_token,
+    reclaim_outgoing_token,
     refresh_multisig_vault_balance, refund_htlc_token, remove_federation,
     remove_imported_compartment, remove_multisig_vault, rename_compartment, request_mint_quote,
     respond_to_pairing_invite_qr, restore_ecash_federation, rotate_tip_lock_key, send_ecash_bearer,
@@ -60,11 +61,12 @@ pub use signals::{
 };
 pub use storage::purge_account_blobs;
 pub use tips::{
-    clear_tip_session_caches, dismiss_unsent_tip, fetch_and_claim_incoming_tips, fetch_tip_config,
-    get_own_nipa3_scruple_address_tracked, get_unsent_tip_token, publish_my_l1_payto_address,
-    publish_my_scruple_profile, publish_my_tip_config, queue_tip_config_request,
-    reclaim_unsent_tip_refund, refresh_own_scruple_profile_status, retry_publish_unsent_tip,
-    send_scruple_tip, ScrupleProfilePublishResult, SendScrupleTipRequest,
+    claim_pending_tip, clear_tip_session_caches, dismiss_unsent_tip, fetch_and_claim_incoming_tips,
+    fetch_tip_config, get_own_nipa3_scruple_address_tracked, get_unsent_tip_token,
+    publish_my_l1_payto_address, publish_my_scruple_profile, publish_my_tip_config,
+    queue_tip_config_request, reclaim_unsent_tip_refund, refresh_own_scruple_profile_status,
+    retry_publish_unsent_tip, send_scruple_tip, ClaimPendingTipResult, ScrupleProfilePublishResult,
+    SendScrupleTipRequest,
 };
 pub use verifier::{enqueue_mode2_tip_verification, VERIFIED_TIP_COMMITMENTS_VERSION};
 

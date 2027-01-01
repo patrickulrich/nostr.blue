@@ -7,7 +7,7 @@ use super::helpers::{
     CUSTOM_FEED_ICONS,
 };
 use crate::components::icons::{
-    GlobeIcon, HashIcon, ListIcon, MapPinIcon, RadioIcon, UserIcon, UsersIcon, XIcon,
+    CpuIcon, GlobeIcon, HashIcon, ListIcon, MapPinIcon, RadioIcon, UserIcon, UsersIcon, XIcon,
 };
 use crate::components::UserAvatar;
 use crate::feeds::definition::{FeedDefinition, FeedSortOrder, FeedSource};
@@ -15,6 +15,9 @@ use crate::feeds::planner;
 use crate::feeds::types::FeedItem;
 use crate::hooks::use_profile_typeahead::{use_profile_typeahead, TypeaheadOptions};
 use crate::hooks::{use_stale_guard, UserList};
+use crate::stores::dvm_store::{
+    self, DvmLiveness, DVM_PROVIDERS, DVM_PROVIDERS_LOADING, KIND_CONTENT_DISCOVERY,
+};
 use crate::stores::{nostr_client, profiles};
 use crate::utils::format::{format_relative_time_or, truncate_pubkey};
 use crate::utils::list_kinds::{INTEREST_LIST, INTEREST_SET, NAMED_PEOPLE, NAMED_RELAYS};
@@ -30,6 +33,7 @@ enum SourceAddKind {
     Relay,
     RelaySet,
     Geohash,
+    Dvm,
 }
 
 #[component]
@@ -49,6 +53,7 @@ pub(super) fn CustomFeedEditor(
     let mut hashtag_input = use_signal(String::new);
     let mut relay_input = use_signal(String::new);
     let mut geohash_input = use_signal(String::new);
+    let mut dvm_input = use_signal(String::new);
     let mut author_query = use_signal(String::new);
     let mut author_enabled = use_signal(|| false);
     let empty_participants = use_signal(Vec::<PublicKey>::new);
@@ -284,6 +289,7 @@ pub(super) fn CustomFeedEditor(
                                     FeedSource::Authors { .. } => rsx! { UserIcon { class: "w-3.5 h-3.5 shrink-0".to_string() } },
                                     FeedSource::Relay { .. } | FeedSource::RelaySet { .. } => rsx! { RadioIcon { class: "w-3.5 h-3.5 shrink-0".to_string() } },
                                     FeedSource::Geohash { .. } => rsx! { MapPinIcon { class: "w-3.5 h-3.5 shrink-0".to_string() } },
+                                    FeedSource::Dvm { .. } => rsx! { CpuIcon { class: "w-3.5 h-3.5 shrink-0".to_string() } },
                                 }
                                 span { "{source_badge_label(src)}" }
                                 button {
@@ -336,6 +342,7 @@ pub(super) fn CustomFeedEditor(
                         (SourceAddKind::Relay, "+ Relay"),
                         (SourceAddKind::RelaySet, "+ Relay Set"),
                         (SourceAddKind::Geohash, "+ Geohash"),
+                        (SourceAddKind::Dvm, "+ DVM Feed"),
                     ] {
                         button {
                             key: "adder-{label}",
@@ -350,6 +357,13 @@ pub(super) fn CustomFeedEditor(
                                 active_adder.set(next);
                                 if next == Some(SourceAddKind::Authors) {
                                     author_enabled.set(true);
+                                } else if next == Some(SourceAddKind::Dvm)
+                                    && DVM_PROVIDERS.peek().is_empty()
+                                    && !*DVM_PROVIDERS_LOADING.peek()
+                                {
+                                    spawn(async move {
+                                        let _ = dvm_store::discover_content_dvms().await;
+                                    });
                                 }
                             },
                             "{label}"
@@ -639,6 +653,112 @@ pub(super) fn CustomFeedEditor(
                             }
                         }
                     },
+                    Some(SourceAddKind::Dvm) => {
+                        let dvm_providers: Vec<_> = DVM_PROVIDERS
+                            .read()
+                            .iter()
+                            .filter(|p| p.supports_kind(KIND_CONTENT_DISCOVERY))
+                            .take(8)
+                            .cloned()
+                            .collect();
+                        let dvm_loading = *DVM_PROVIDERS_LOADING.read();
+                        let parsed_manual = crate::routes::home::dvm_loader::parse_dvm_source_input(
+                            &dvm_input.read(),
+                        );
+                        rsx! {
+                            div { class: "p-3 rounded-lg border border-border bg-muted/30 space-y-2.5",
+                                p { class: "text-[11px] text-muted-foreground",
+                                    "Add a NIP-90 Content Discovery DVM (kind 5300 → 6300) by picking a discovered provider or pasting an npub, naddr, or hex pubkey."
+                                }
+                                div { class: "flex gap-2",
+                                    input {
+                                        r#type: "text",
+                                        class: "flex-1 px-2.5 py-1.5 text-xs rounded-md border border-border bg-background font-mono",
+                                        placeholder: "Paste DVM npub1…, naddr1…, or hex pubkey",
+                                        value: "{dvm_input}",
+                                        oninput: move |e| dvm_input.set(e.value()),
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "px-3 py-1.5 rounded-md bg-primary text-primary-foreground text-xs font-medium disabled:opacity-50",
+                                        disabled: parsed_manual.is_none(),
+                                        onclick: move |_| {
+                                            let raw_dvm = dvm_input.peek().clone();
+                                            if let Some(parsed) =
+                                                crate::routes::home::dvm_loader::parse_dvm_source_input(
+                                                    &raw_dvm,
+                                                )
+                                            {
+                                                add_source_unique(FeedSource::Dvm {
+                                                    pubkey: parsed.pubkey_hex,
+                                                    d_tag: parsed.d_tag,
+                                                    name: None,
+                                                    relays: parsed.relays,
+                                                });
+                                                dvm_input.set(String::new());
+                                                active_adder.set(None);
+                                            }
+                                        },
+                                        "Add"
+                                    }
+                                }
+                                if dvm_loading && dvm_providers.is_empty() {
+                                    p { class: "text-xs text-muted-foreground",
+                                        "Discovering NIP-90 kind:5300 feed DVMs…"
+                                    }
+                                } else {
+                                    div { class: "flex flex-wrap gap-1.5",
+                                        button {
+                                            r#type: "button",
+                                            class: "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-border bg-background hover:bg-accent text-xs font-medium",
+                                            onclick: move |_| {
+                                                add_source_unique(FeedSource::Dvm {
+                                                    pubkey: dvm_store::DEFAULT_CONTENT_DVM.to_string(),
+                                                    d_tag: None,
+                                                    name: Some("Default Feed DVM".to_string()),
+                                                    relays: Vec::new(),
+                                                });
+                                                active_adder.set(None);
+                                            },
+                                            CpuIcon { class: "w-3.5 h-3.5 text-primary shrink-0".to_string() }
+                                            span { "Default Feed DVM" }
+                                        }
+                                        for provider in dvm_providers.iter() {
+                                            {
+                                                let pk_hex = provider.pubkey.to_hex();
+                                                let d_tag = (!provider.d_tag.trim().is_empty())
+                                                    .then(|| provider.d_tag.clone());
+                                                let pname = provider.name.clone();
+                                                let dot_class = match provider.liveness {
+                                                    DvmLiveness::Online => "w-2 h-2 rounded-full bg-emerald-500 shrink-0",
+                                                    DvmLiveness::Recent => "w-2 h-2 rounded-full bg-sky-500 shrink-0",
+                                                    DvmLiveness::Unknown => "w-2 h-2 rounded-full bg-muted-foreground/40 shrink-0",
+                                                };
+                                                rsx! {
+                                                    button {
+                                                        key: "dvm-{provider.key}",
+                                                        r#type: "button",
+                                                        class: "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-border bg-background hover:bg-accent text-xs font-medium",
+                                                        onclick: move |_| {
+                                                            add_source_unique(FeedSource::Dvm {
+                                                                pubkey: pk_hex.clone(),
+                                                                d_tag: d_tag.clone(),
+                                                                name: Some(pname.clone()),
+                                                                relays: Vec::new(),
+                                                            });
+                                                            active_adder.set(None);
+                                                        },
+                                                        span { class: "{dot_class}" }
+                                                        span { class: "truncate max-w-[160px]", "{provider.name}" }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     None => rsx! {},
                 }
             }

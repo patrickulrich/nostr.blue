@@ -5,15 +5,18 @@
 //! Google Play AAB builds without `nostrblue-bch` — can safely parse and format BCH
 //! payment URIs.
 
+use std::fmt;
+
 use sha2::{Digest, Sha256};
 use url::form_urlencoded;
+use zeroize::Zeroizing;
 
 use crate::nips::bch_tips::{
     format_bch_number_plain, normalize_cashaddr, parse_bch_to_sats, DEFAULT_BCH_EXPLORER_URL,
 };
 
 /// Result of classifying a pasted string or locally camera-scanned QR code.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ParsedBchInput {
     /// BIP-21 Bitcoin Cash payment request (`bitcoincash:<payload>?amount=<bch>&message=<text>`)
     /// or bare mainnet CashAddr.
@@ -26,11 +29,43 @@ pub enum ParsedBchInput {
     /// Validated mainnet WIF private key (`5...` uncompressed or `K...`/`L...` compressed),
     /// either pasted directly or extracted locally from a physical gift-stamp QR URL's
     /// `stamp=<WIF>` query parameter (never navigated to, zero network fetches).
+    ///
+    /// Stored inside [`Zeroizing`] and redacted in [`fmt::Debug`] so private keys
+    /// are scrubbed on drop and never appear in debug logs.
     WifPrivateKey {
-        wif: String,
+        wif: Zeroizing<String>,
         compressed: bool,
         from_stamp_qr: bool,
     },
+}
+
+impl fmt::Debug for ParsedBchInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PaymentRequest {
+                address,
+                amount_sats,
+                message,
+                label,
+            } => f
+                .debug_struct("PaymentRequest")
+                .field("address", address)
+                .field("amount_sats", amount_sats)
+                .field("message", message)
+                .field("label", label)
+                .finish(),
+            Self::WifPrivateKey {
+                compressed,
+                from_stamp_qr,
+                ..
+            } => f
+                .debug_struct("WifPrivateKey")
+                .field("wif", &"<redacted>")
+                .field("compressed", compressed)
+                .field("from_stamp_qr", from_stamp_qr)
+                .finish(),
+        }
+    }
 }
 
 const BASE58_ALPHABET: &[u8; 58] =
@@ -52,7 +87,7 @@ pub fn validate_mainnet_wif(raw: &str) -> Result<bool, String> {
     if trimmed.is_empty() || trimmed.len() > 64 {
         return Err("Invalid WIF length".to_string());
     }
-    let decoded = base58_decode(trimmed)?;
+    let decoded = Zeroizing::new(base58_decode(trimmed)?);
     if decoded.len() < 5 {
         return Err("WIF payload too short".to_string());
     }
@@ -123,7 +158,7 @@ pub fn parse_bch_input(raw: &str) -> Result<ParsedBchInput, String> {
     // 1. Direct WIF private key (`5...`, `K...`, `L...`).
     if let Ok(compressed) = validate_mainnet_wif(trimmed) {
         return Ok(ParsedBchInput::WifPrivateKey {
-            wif: trimmed.to_string(),
+            wif: Zeroizing::new(trimmed.to_string()),
             compressed,
             from_stamp_qr: false,
         });
@@ -139,7 +174,7 @@ pub fn parse_bch_input(raw: &str) -> Result<ParsedBchInput, String> {
                 let candidate = v.trim();
                 if let Ok(compressed) = validate_mainnet_wif(candidate) {
                     return Ok(ParsedBchInput::WifPrivateKey {
-                        wif: candidate.to_string(),
+                        wif: Zeroizing::new(candidate.to_string()),
                         compressed,
                         from_stamp_qr: true,
                     });
@@ -339,18 +374,23 @@ mod tests {
         assert!(wif_c.starts_with('K') || wif_c.starts_with('L'));
         assert!(wif_u.starts_with('5'));
 
+        let parsed_c = parse_bch_input(&wif_c).unwrap();
         assert_eq!(
-            parse_bch_input(&wif_c).unwrap(),
+            parsed_c,
             ParsedBchInput::WifPrivateKey {
-                wif: wif_c.clone(),
+                wif: Zeroizing::new(wif_c.clone()),
                 compressed: true,
                 from_stamp_qr: false,
             }
         );
+        assert!(
+            !format!("{parsed_c:?}").contains(&wif_c),
+            "Debug formatting must redact WIF private keys"
+        );
         assert_eq!(
             parse_bch_input(&wif_u).unwrap(),
             ParsedBchInput::WifPrivateKey {
-                wif: wif_u.clone(),
+                wif: Zeroizing::new(wif_u.clone()),
                 compressed: false,
                 from_stamp_qr: false,
             }
@@ -360,7 +400,7 @@ mod tests {
         assert_eq!(
             parse_bch_input(&stamp_url).unwrap(),
             ParsedBchInput::WifPrivateKey {
-                wif: wif_c.clone(),
+                wif: Zeroizing::new(wif_c.clone()),
                 compressed: true,
                 from_stamp_qr: true,
             }

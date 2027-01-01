@@ -60,15 +60,118 @@ pub fn decode_relay_route_id(id: &str) -> Result<String, String> {
         .map(|url| url.to_string())
 }
 
+fn http_url_to_relay_url(http_url: &str) -> Option<String> {
+    let mut parsed = Url::parse(http_url.trim()).ok()?;
+    match parsed.scheme() {
+        "https" => parsed.set_scheme("wss").ok()?,
+        "http" => parsed.set_scheme("ws").ok()?,
+        _ => return None,
+    }
+    Some(parsed.to_string())
+}
+
+fn is_blocked_relay_any(relay_url: &str) -> bool {
+    RelayUrl::parse(relay_url)
+        .is_ok_and(|u| crate::services::admission_policy::is_blocked_relay(&u))
+        || relay::is_relay_blocked(relay_url)
+}
+
+fn is_allowed_local_or_e2e_relay(relay_url: &str) -> bool {
+    crate::stores::relay::e2e_override::is_active_e2e_relay_url(relay_url)
+        || crate::services::admission_policy::is_configured_local_relay(relay_url)
+}
+
+/// Validate a NIP-11 HTTP(S) target URL before issuing an outbound request.
+/// Returns `(parsed_url, is_local_or_e2e)`.
+fn validate_nip11_http_url(url: &str) -> Result<(Url, bool), String> {
+    let ws_equiv = http_url_to_relay_url(url);
+    if let Some(ref ws) = ws_equiv
+        && is_blocked_relay_any(ws)
+    {
+        return Err("Relay is blocked".to_string());
+    }
+    let is_local_or_e2e = ws_equiv
+        .as_deref()
+        .is_some_and(is_allowed_local_or_e2e_relay);
+    if is_local_or_e2e {
+        let parsed = crate::platform::http::validate_user_configured_url(url, true)?;
+        if parsed
+            .host_str()
+            .is_some_and(crate::platform::http::is_onion_host)
+            && !crate::stores::nostr_client::is_native_proxy_configured()
+            && !crate::platform::http::is_proxy_active()
+        {
+            return Err("Tor/SOCKS5 proxy required for .onion NIP-11 fetch".to_string());
+        }
+        return Ok((parsed, true));
+    }
+    let allow_onion = cfg!(not(target_arch = "wasm32"));
+    let parsed = crate::platform::http::validate_outbound_url(url, allow_onion)?;
+    if parsed
+        .host_str()
+        .is_some_and(crate::platform::http::is_onion_host)
+        && !crate::stores::nostr_client::is_native_proxy_configured()
+        && !crate::platform::http::is_proxy_active()
+    {
+        return Err("Tor/SOCKS5 proxy required for .onion NIP-11 fetch".to_string());
+    }
+    Ok((parsed, false))
+}
+
 pub fn relay_http_url(relay_url: &str) -> Result<String, String> {
-    let mut url = Url::parse(relay_url).map_err(|e| format!("Invalid relay URL: {}", e))?;
+    let mut url = Url::parse(relay_url.trim()).map_err(|e| format!("Invalid relay URL: {}", e))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Embedded credentials in relay URL are not allowed".to_string());
+    }
+    if is_blocked_relay_any(relay_url) {
+        return Err("Relay is blocked".to_string());
+    }
+    let is_onion = url
+        .host_str()
+        .is_some_and(crate::platform::http::is_onion_host);
+    let is_local_or_e2e = is_allowed_local_or_e2e_relay(relay_url);
+
+    if is_onion {
+        if !crate::stores::nostr_client::is_native_proxy_configured() {
+            return Err("Tor/SOCKS5 proxy required for .onion NIP-11 fetch".to_string());
+        }
+        match url.scheme() {
+            "wss" => url
+                .set_scheme("https")
+                .map_err(|_| "Failed to convert relay URL to HTTPS".to_string())?,
+            "ws" => url
+                .set_scheme("http")
+                .map_err(|_| "Failed to convert relay URL to HTTP".to_string())?,
+            scheme => return Err(format!("Unsupported relay scheme: {}", scheme)),
+        }
+        return Ok(url.to_string());
+    }
+
+    if is_local_or_e2e {
+        match url.scheme() {
+            "wss" => url
+                .set_scheme("https")
+                .map_err(|_| "Failed to convert relay URL to HTTPS".to_string())?,
+            "ws" => url
+                .set_scheme("http")
+                .map_err(|_| "Failed to convert relay URL to HTTP".to_string())?,
+            scheme => return Err(format!("Unsupported relay scheme: {}", scheme)),
+        }
+        nostrblue_protocol::validation::validate_user_configured_http_url(url.as_str(), false)?;
+        return Ok(url.to_string());
+    }
+
     match url.scheme() {
-        "wss" => url
-            .set_scheme("https")
-            .map_err(|_| "Failed to convert relay URL to HTTPS".to_string())?,
-        "ws" => url
-            .set_scheme("http")
-            .map_err(|_| "Failed to convert relay URL to HTTP".to_string())?,
+        "wss" => {
+            if !is_public_relay_url(relay_url) {
+                return Err("Private or local relay addresses are not allowed".to_string());
+            }
+            url.set_scheme("https")
+                .map_err(|_| "Failed to convert relay URL to HTTPS".to_string())?;
+        }
+        "ws" => {
+            return Err("Cleartext ws:// NIP-11 fetch is not allowed for public relays".to_string());
+        }
         scheme => return Err(format!("Unsupported relay scheme: {}", scheme)),
     }
     Ok(url.to_string())
@@ -76,6 +179,13 @@ pub fn relay_http_url(relay_url: &str) -> Result<String, String> {
 
 pub fn upgrade_to_secure_relay_url(url: &str) -> String {
     if crate::stores::relay::e2e_override::is_active_e2e_relay_url(url) {
+        return url.to_string();
+    }
+    if let Ok(parsed) = Url::parse(url)
+        && parsed
+            .host_str()
+            .is_some_and(crate::platform::http::is_onion_host)
+    {
         return url.to_string();
     }
     if let Some(stripped) = url.strip_prefix("ws://") {
@@ -217,6 +327,8 @@ pub async fn fetch_nip11_body(url: &str) -> Result<String, String> {
     use web_sys::{Request, RequestInit, RequestMode, RequestRedirect, Response};
     use wasm_bindgen_futures::JsFuture;
 
+    let _ = validate_nip11_http_url(url)?;
+
     let controller = AbortController::new()
         .map_err(|e| format!("Failed to create abort controller: {:?}", e))?;
     let opts = RequestInit::new();
@@ -299,12 +411,32 @@ pub async fn fetch_nip11_body(url: &str) -> Result<String, String> {
 
 #[cfg(not(feature = "web"))]
 pub async fn fetch_nip11_body(url: &str) -> Result<String, String> {
-    use crate::platform::http::http_client;
+    use crate::platform::http::{
+        http_client, is_full_proxy_active, is_onion_host, pinned_http_client,
+        resolve_and_validate_public_host, REQUEST_TIMEOUT,
+    };
     use futures::StreamExt;
 
-    let response = http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(url)
+    let (parsed, is_local_or_e2e) = validate_nip11_http_url(url)?;
+    let is_onion = parsed.host_str().is_some_and(is_onion_host);
+    let client = if is_local_or_e2e || is_onion || is_full_proxy_active() {
+        http_client().map_err(|e| format!("HTTP client init failed: {}", e))?
+    } else {
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| "Relay metadata URL missing host".to_string())?;
+        let port = parsed.port_or_known_default().unwrap_or(443);
+        let addrs = resolve_and_validate_public_host(
+            host,
+            port,
+            nostrblue_protocol::validation::is_non_public_ip,
+        )
+        .await?;
+        pinned_http_client(host, &addrs, false, REQUEST_TIMEOUT)?
+    };
+
+    let response = client
+        .get(parsed.as_str())
         .header("Accept", "application/nostr+json")
         .send()
         .await
@@ -312,7 +444,7 @@ pub async fn fetch_nip11_body(url: &str) -> Result<String, String> {
             if e.is_timeout() {
                 "Request timeout".to_string()
             } else {
-                format!("Failed to fetch relay metadata: {}", e)
+                format!("Failed to fetch relay metadata: {}", e.without_url())
             }
         })?;
 
@@ -344,7 +476,7 @@ pub async fn check_nip42_support() -> bool {
     let write_relays: Vec<String> = {
         let pool = RELAY_POOL.resolve();
         pool.data()
-            .read()
+            .peek()
             .iter()
             .filter(|r| {
                 r.has_write
@@ -418,14 +550,95 @@ mod tests {
 
     #[test]
     fn relay_http_url_converts_secure_ws() {
+        let _lock = crate::stores::nostr_client::proxy_test_lock();
+        crate::services::admission_policy::seed_relays_for_tests(&[], &[]);
+        crate::services::admission_policy::seed_local_relays_for_tests(&[]);
         let http = relay_http_url("wss://relay.example.com/path?q=1").expect("should convert");
         assert_eq!(http, "https://relay.example.com/path?q=1");
     }
 
     #[test]
-    fn relay_http_url_converts_insecure_ws() {
-        let http = relay_http_url("ws://relay.example.com:8080").expect("should convert");
-        assert_eq!(http, "http://relay.example.com:8080/");
+    fn relay_http_url_rejects_ssrf_blocked_and_clearnet_ws_while_allowing_local_and_proxied_onion() {
+        let _lock = crate::stores::nostr_client::proxy_test_lock();
+        crate::stores::nostr_client::set_proxy_mirror(None);
+        crate::services::admission_policy::seed_relays_for_tests(&[], &["wss://blocked.example"]);
+        crate::services::admission_policy::seed_local_relays_for_tests(&[]);
+
+        for bad in [
+            "ws://relay.example.com:8080",
+            "ws://127.0.0.1:8080",
+            "wss://localhost:8443",
+            "ws://169.254.169.254/latest/meta-data/",
+            "ws://192.168.1.1/",
+            "ws://foo.localhost/",
+            "wss://blocked.example/",
+            "wss://user:pass@relay.example.com/",
+            "ws://2jsnlhfnelig5acq6iacydmzdbdmg7xwunm4xl6qwbvzacw4lwrjmlyd.onion",
+        ] {
+            assert!(
+                relay_http_url(bad).is_err(),
+                "relay_http_url must reject {bad}"
+            );
+        }
+
+        // Explicitly configured LOCAL_RELAYS allow HTTP(S) NIP-11 conversion.
+        crate::services::admission_policy::seed_local_relays_for_tests(&[
+            "ws://127.0.0.1:7777",
+            "ws://192.168.1.50:4869",
+        ]);
+        assert_eq!(
+            relay_http_url("ws://127.0.0.1:7777").expect("configured local relay allowed"),
+            "http://127.0.0.1:7777/"
+        );
+        assert_eq!(
+            relay_http_url("ws://192.168.1.50:4869").expect("configured LAN relay allowed"),
+            "http://192.168.1.50:4869/"
+        );
+        // Link-local/metadata stays rejected even if placed in LOCAL_RELAYS.
+        crate::services::admission_policy::seed_local_relays_for_tests(&[
+            "ws://169.254.169.254/latest/meta-data/",
+        ]);
+        assert!(relay_http_url("ws://169.254.169.254/latest/meta-data/").is_err());
+
+        // Native proxy enables ws://*.onion -> http://*.onion.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            crate::stores::nostr_client::set_proxy_mirror(Some(
+                "socks5h://127.0.0.1:9050".to_string(),
+            ));
+            let onion = "ws://2jsnlhfnelig5acq6iacydmzdbdmg7xwunm4xl6qwbvzacw4lwrjmlyd.onion";
+            assert_eq!(
+                relay_http_url(onion).expect("proxied onion allowed"),
+                "http://2jsnlhfnelig5acq6iacydmzdbdmg7xwunm4xl6qwbvzacw4lwrjmlyd.onion/"
+            );
+            crate::stores::nostr_client::set_proxy_mirror(None);
+        }
+
+        crate::services::admission_policy::seed_relays_for_tests(&[], &[]);
+        crate::services::admission_policy::seed_local_relays_for_tests(&[]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn fetch_nip11_body_rejects_ssrf_and_blocked_without_network() {
+        let _lock = crate::stores::nostr_client::proxy_test_lock();
+        crate::stores::nostr_client::set_proxy_mirror(None);
+        crate::services::admission_policy::seed_relays_for_tests(&[], &["wss://blocked.example"]);
+        crate::services::admission_policy::seed_local_relays_for_tests(&[]);
+
+        for bad in [
+            "http://127.0.0.1:8080/",
+            "https://localhost:8443/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://192.168.1.1/",
+            "http://foo.localhost/",
+            "https://blocked.example/",
+        ] {
+            let res = fetch_nip11_body(bad).await;
+            assert!(res.is_err(), "fetch_nip11_body must reject {bad}, got {res:?}");
+        }
+
+        crate::services::admission_policy::seed_relays_for_tests(&[], &[]);
     }
 
     #[test]

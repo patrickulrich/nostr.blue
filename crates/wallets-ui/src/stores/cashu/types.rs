@@ -307,6 +307,19 @@ impl MeltQuoteInfo {
             unit: nostrblue_protocol::cashu_types::normalize_cashu_unit(&quote.unit),
         }
     }
+
+    /// Returns `true` when this melt quote targets a NUT-25 BOLT12 offer (`lno1…`).
+    pub fn is_bolt12(&self) -> bool {
+        let trimmed = self.invoice.trim();
+        let stripped = trimmed
+            .get(..10)
+            .filter(|p| p.eq_ignore_ascii_case("lightning:"))
+            .map(|_| &trimmed[10..])
+            .unwrap_or(trimmed);
+        stripped
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("lno1"))
+    }
 }
 /// Melt progress tracking
 #[derive(Clone, Debug, PartialEq)]

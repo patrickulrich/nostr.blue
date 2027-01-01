@@ -61,6 +61,8 @@ pub use nostrblue_code::services::git_worker;
 pub use nostrblue_code::services::pages;
 pub use nostrblue_core::services::nip05;
 pub mod nsite;
+pub mod push_notifications;
+pub mod relay_checkup;
 pub mod scheduler;
 pub mod sync;
 #[cfg(feature = "places")]

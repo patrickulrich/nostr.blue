@@ -200,6 +200,7 @@ pub async fn fetch_recipient_bch_info_batch(
     pubkeys_hex: &[String],
     force_refresh: bool,
 ) -> HashMap<String, BchRecipientInfo> {
+    let session_gen = auth_store::session_generation();
     let mut result: HashMap<String, BchRecipientInfo> = HashMap::new();
     let now = crate::platform::timestamp::now_secs();
 
@@ -271,6 +272,10 @@ pub async fn fetch_recipient_bch_info_batch(
                 .await
     {
         all_events.extend(idx_events);
+    }
+
+    if !auth_store::session_current(session_gen) {
+        return result;
     }
 
     // Reduce to newest verified event per (author, kind) for deterministic precedence resolution.
@@ -426,12 +431,11 @@ pub async fn publish_my_bch_address(
     cashaddr: &str,
     legacy_interop_override: Option<bool>,
 ) -> Result<String, String> {
+    let session_gen = auth_store::session_generation();
     if !*nostr_client::HAS_SIGNER.peek() {
         return Err("Sign in with a signer to publish your Bitcoin Cash address".to_string());
     }
-    let pk_hex = auth_store::get_pubkey()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .ok_or("Not authenticated")?;
+    let pk_hex = init::active_pubkey_hex().ok_or("Not authenticated")?;
     let canonical = normalize_cashaddr(cashaddr).map_err(|e| e.to_string())?;
     let bare_payload = strip_cashaddr_prefix(&canonical).map_err(|e| e.to_string())?;
     let write_legacy = legacy_interop_override.unwrap_or_else(|| {
@@ -444,25 +448,34 @@ pub async fn publish_my_bch_address(
 
     // 1. Canonical NIP-A3 kind:10133 safe read-modify-write + indexer broadcast.
     let my_pk = PublicKey::parse(&pk_hex).map_err(|e| e.to_string())?;
+    init::ensure_bch_session_matches(session_gen, &pk_hex)?;
     nipa3::upsert_payment_target("bitcoincash", &canonical).await?;
+    init::ensure_bch_session_matches(session_gen, &pk_hex)?;
 
     // 2. Legacy ecosystem writes (default ON, toggleable).
     let mut updated_kind0 = false;
     if write_legacy {
         let legacy_30078 = EventBuilder::new(Kind::ApplicationSpecificData, canonical.clone())
             .tags(build_legacy_bch_address_tags());
+        init::ensure_bch_session_matches(session_gen, &pk_hex)?;
         if let Err(e) = publish_queue::enqueue_builder(legacy_30078, QueueEventType::Bch).await {
             log::warn!("Legacy kind:30078 BCH address publish skipped: {e}");
         }
+        init::ensure_bch_session_matches(session_gen, &pk_hex)?;
 
         // Safe read-modify-write `kind:0`: ONLY update when a verified existing profile
         // is loaded (never overwrite an unverified/empty kind:0!).
-        if let Ok(true) = merge_bch_address_into_existing_kind0(&my_pk, Some(&bare_payload)).await {
+        if let Ok(true) =
+            merge_bch_address_into_existing_kind0_for_session(session_gen, &my_pk, Some(&bare_payload))
+                .await
+        {
             updated_kind0 = true;
         }
+        init::ensure_bch_session_matches(session_gen, &pk_hex)?;
     }
 
     // Refresh local cache & prefs immediately.
+    init::ensure_bch_session_matches(session_gen, &pk_hex)?;
     let now = crate::platform::timestamp::now_secs();
     invalidate_recipient_bch_cache(&pk_hex);
     cache_recipient_info(BchRecipientInfo {
@@ -488,22 +501,37 @@ pub async fn merge_bch_address_into_existing_kind0(
     my_pk: &PublicKey,
     bare_cashaddr: Option<&str>,
 ) -> Result<bool, String> {
+    let session_gen = auth_store::session_generation();
+    merge_bch_address_into_existing_kind0_for_session(session_gen, my_pk, bare_cashaddr).await
+}
+
+async fn merge_bch_address_into_existing_kind0_for_session(
+    session_gen: u64,
+    my_pk: &PublicKey,
+    bare_cashaddr: Option<&str>,
+) -> Result<bool, String> {
+    let my_pk_hex = my_pk.to_hex();
+    init::ensure_bch_session_matches(session_gen, &my_pk_hex)?;
+
     let filter = Filter::new().author(*my_pk).kind(Kind::Metadata).limit(5);
     let mut candidates = Vec::new();
     if let Some(client) = nostr_client::get_client() {
         if let Ok(local) = client.database().query(filter.clone()).await {
             candidates.extend(local);
         }
+        init::ensure_bch_session_matches(session_gen, &my_pk_hex)?;
         if let Ok(idx) =
             relay::nip65::fetch_events_from_indexers(&client, filter.clone(), Duration::from_secs(4))
                 .await
         {
             candidates.extend(idx);
         }
+        init::ensure_bch_session_matches(session_gen, &my_pk_hex)?;
     }
     if let Ok(remote) = nostr_client::fetch(FetchTarget::Auto(vec![filter]), FetchProfile::Discovery).await {
         candidates.extend(remote);
     }
+    init::ensure_bch_session_matches(session_gen, &my_pk_hex)?;
 
     let Some(newest) = candidates
         .into_iter()
@@ -555,6 +583,7 @@ pub async fn merge_bch_address_into_existing_kind0(
         }
     }
 
+    init::ensure_bch_session_matches(session_gen, &my_pk_hex)?;
     let extra_tags: Vec<nostr::event::Tag> = newest.tags.iter().cloned().collect();
     nostr_client::publish_metadata_with_extra_tags(metadata, extra_tags).await?;
     Ok(true)
@@ -589,6 +618,8 @@ pub struct SendBchTipOutcome {
 /// publish canonical NBIP-05 `kind:9323`, and optionally dual-publish a silent best-effort
 /// legacy `kind:9735` `#bch-tip` receipt.
 pub async fn send_bch_tip(req: SendBchTipRequest) -> Result<SendBchTipOutcome, String> {
+    let session_gen = auth_store::session_generation();
+    let sender_pk_opt = init::active_pubkey_hex();
     let decoded_addr = parse_cashaddr_mainnet(&req.recipient_address).map_err(|e| e.to_string())?;
     let dust_floor = decoded_addr.dust_floor_sats();
     if req.amount_sats < dust_floor {
@@ -597,7 +628,7 @@ pub async fn send_bch_tip(req: SendBchTipRequest) -> Result<SendBchTipOutcome, S
         ));
     }
     let recipient_pk_hex = req.recipient_pubkey.trim().to_ascii_lowercase();
-    if let Some(my_pk) = auth_store::get_pubkey()
+    if let Some(ref my_pk) = sender_pk_opt
         && my_pk.trim().eq_ignore_ascii_case(&recipient_pk_hex)
     {
         return Err("You cannot tip yourself.".to_string());
@@ -662,6 +693,24 @@ pub async fn send_bch_tip(req: SendBchTipRequest) -> Result<SendBchTipOutcome, S
     };
 
     let recipient_relays = resolve_recipient_read_relays(&recipient_pk_hex).await;
+    let session_still_valid = match sender_pk_opt.as_deref() {
+        Some(pk) => init::ensure_bch_session_matches(session_gen, pk).is_ok(),
+        None => auth_store::session_current(session_gen),
+    };
+    if !session_still_valid {
+        log::warn!(
+            "BCH tip tx {} broadcast on-chain, but active session changed before Nostr receipt publish; skipping cross-account signing",
+            sent.txid
+        );
+        return Ok(SendBchTipOutcome {
+            txid: sent.txid,
+            vout: sent.recipient_vout,
+            amount_sats: sent.amount_sats,
+            fee_sats: sent.fee_sats,
+            receipt_event_id: None,
+        });
+    }
+
     let receipt_result = publish_canonical_9323_receipt(
         &receipt_params,
         &req.comment,
@@ -670,6 +719,11 @@ pub async fn send_bch_tip(req: SendBchTipRequest) -> Result<SendBchTipOutcome, S
     )
     .await;
 
+    let session_still_valid = match sender_pk_opt.as_deref() {
+        Some(pk) => init::ensure_bch_session_matches(session_gen, pk).is_ok(),
+        None => auth_store::session_current(session_gen),
+    };
+
     let receipt_event_id = match receipt_result {
         Ok(ev_id) => Some(ev_id),
         Err(err) => {
@@ -677,28 +731,34 @@ pub async fn send_bch_tip(req: SendBchTipRequest) -> Result<SendBchTipOutcome, S
                 "BCH tx {} broadcast on-chain, but kind:9323 receipt publish failed ({err}); saving stranded receipt",
                 sent.txid
             );
-            record_stranded_receipt(StrandedTipReceipt {
-                txid: sent.txid.clone(),
-                vout: sent.recipient_vout,
-                amount_sats: sent.amount_sats,
-                recipient_pubkey: recipient_pk_hex.clone(),
-                recipient_address: canonical_addr.clone(),
-                target_event_id: req.target_event_id.clone(),
-                target_coordinate: req.target_coordinate.clone(),
-                target_kind: req.target_kind,
-                comment: req.comment.clone(),
-                created_at_secs: crate::platform::timestamp::now_secs(),
-                anonymous: req.anonymous,
-                is_superchat: req.is_superchat,
-                target_relay_hint: req.target_relay_hint.clone(),
-            })
-            .await;
+            if session_still_valid {
+                record_stranded_receipt(StrandedTipReceipt {
+                    txid: sent.txid.clone(),
+                    vout: sent.recipient_vout,
+                    amount_sats: sent.amount_sats,
+                    recipient_pubkey: recipient_pk_hex.clone(),
+                    recipient_address: canonical_addr.clone(),
+                    target_event_id: req.target_event_id.clone(),
+                    target_coordinate: req.target_coordinate.clone(),
+                    target_kind: req.target_kind,
+                    comment: req.comment.clone(),
+                    created_at_secs: crate::platform::timestamp::now_secs(),
+                    anonymous: req.anonymous,
+                    is_superchat: req.is_superchat,
+                    target_relay_hint: req.target_relay_hint.clone(),
+                })
+                .await;
+            }
             None
         }
     };
 
     // 3. Best-effort silent legacy kind:9735 #bch-tip dual-write (when legacy_interop_writes ON).
-    if write_legacy {
+    let session_still_valid = match sender_pk_opt.as_deref() {
+        Some(pk) => init::ensure_bch_session_matches(session_gen, pk).is_ok(),
+        None => auth_store::session_current(session_gen),
+    };
+    if write_legacy && session_still_valid {
         let _ = publish_legacy_9735_receipt_silent(
             &receipt_params,
             req.anonymous,
@@ -709,16 +769,18 @@ pub async fn send_bch_tip(req: SendBchTipRequest) -> Result<SendBchTipOutcome, S
 
     // 4. Immediately credit our own verified tip in local feed verifier + INTERACTION_REGISTRY,
     //    preserving the actual `NBT1` OP_RETURN commitment bytes so `op_return_bound` is exact!
-    super::verifier::record_locally_sent_verified_tip_with_op_return(
-        &sent.txid,
-        sent.recipient_vout,
-        sent.amount_sats,
-        &recipient_pk_hex,
-        req.target_event_id.as_deref(),
-        req.target_coordinate.as_deref(),
-        op_return_bytes.map(|b| b.to_vec()),
-        !req.anonymous,
-    );
+    if auth_store::session_current(session_gen) {
+        super::verifier::record_locally_sent_verified_tip_with_op_return(
+            &sent.txid,
+            sent.recipient_vout,
+            sent.amount_sats,
+            &recipient_pk_hex,
+            req.target_event_id.as_deref(),
+            req.target_coordinate.as_deref(),
+            op_return_bytes.map(|b| b.to_vec()),
+            !req.anonymous,
+        );
+    }
 
     Ok(SendBchTipOutcome {
         txid: sent.txid,
@@ -732,6 +794,8 @@ pub async fn send_bch_tip(req: SendBchTipRequest) -> Result<SendBchTipOutcome, S
 /// Retry publishing a stranded canonical `kind:9323` tip receipt without re-spending BCH,
 /// strictly preserving original `anonymous` & `is_superchat` settings and optional legacy dual-write.
 pub async fn retry_stranded_tip_receipt(receipt: &StrandedTipReceipt) -> Result<String, String> {
+    let session_gen = auth_store::session_generation();
+    let expected_pk = init::active_pubkey_hex();
     let params = BchTipReceiptParams {
         txid: &receipt.txid,
         vout: receipt.vout,
@@ -746,6 +810,11 @@ pub async fn retry_stranded_tip_receipt(receipt: &StrandedTipReceipt) -> Result<
         is_superchat: receipt.is_superchat,
     };
     let recipient_relays = resolve_recipient_read_relays(&receipt.recipient_pubkey).await;
+    if let Some(ref pk) = expected_pk {
+        init::ensure_bch_session_matches(session_gen, pk)?;
+    } else if !auth_store::session_current(session_gen) {
+        return Err("Session changed; aborting BCH tip receipt retry.".to_string());
+    }
     let ev_id = publish_canonical_9323_receipt(
         &params,
         &receipt.comment,
@@ -753,6 +822,11 @@ pub async fn retry_stranded_tip_receipt(receipt: &StrandedTipReceipt) -> Result<
         &recipient_relays,
     )
     .await?;
+    if let Some(ref pk) = expected_pk {
+        init::ensure_bch_session_matches(session_gen, pk)?;
+    } else if !auth_store::session_current(session_gen) {
+        return Ok(ev_id);
+    }
     let write_legacy = if dioxus::core::Runtime::try_current().is_some() {
         BCH_WALLET.resolve().prefs().peek().legacy_interop_writes
     } else {
@@ -766,7 +840,9 @@ pub async fn retry_stranded_tip_receipt(receipt: &StrandedTipReceipt) -> Result<
         )
         .await;
     }
-    clear_stranded_receipt(&receipt.txid).await;
+    if auth_store::session_current(session_gen) {
+        clear_stranded_receipt(&receipt.txid).await;
+    }
     Ok(ev_id)
 }
 
@@ -874,7 +950,7 @@ pub fn start_live_bch_tip_subscription() {
     if dioxus::core::Runtime::try_current().is_none() || !*nostr_client::HAS_SIGNER.peek() {
         return;
     }
-    let Some(pk_hex) = auth_store::get_pubkey().map(|s| s.trim().to_ascii_lowercase()) else {
+    let Some(pk_hex) = init::active_pubkey_hex() else {
         return;
     };
     let Ok(my_pk) = PublicKey::parse(&pk_hex) else {
@@ -1040,5 +1116,22 @@ mod tests {
         assert_eq!(m10133.get(&alice_hex).map(|e| e.id), Some(valid_10133.id));
         assert_eq!(m30078.get(&alice_hex).map(|e| e.id), Some(valid_30078.id));
         assert_eq!(m0.get(&alice_hex).map(|e| e.id), Some(valid_0.id));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn merge_bch_address_into_kind0_aborts_when_session_generation_stale() {
+        let keys = Keys::generate();
+        let stale_gen = auth_store::session_generation().wrapping_add(1);
+        let res = merge_bch_address_into_existing_kind0_for_session(
+            stale_gen,
+            &keys.public_key(),
+            Some("qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfnhks603"),
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "stale session generation must abort kind:0 bch_address merge before any fetch or publish"
+        );
     }
 }

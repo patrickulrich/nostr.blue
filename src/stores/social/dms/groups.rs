@@ -210,6 +210,76 @@ pub struct DmDeliveryRecord {
 pub static DM_DELIVERY_STATUS: crate::stores::entity_store::GlobalEntityStore<EventId, DmDeliveryRecord> =
     Global::new(|| crate::stores::entity_store::EntityMap::new(1024));
 
+/// Recompute aggregate [`DmDeliveryStatus`] from recorded wrap outcomes.
+///
+/// Used both by live relay callbacks (`record_wrap_delivery_outcome`) and by
+/// post-loop local failure accounting (`apply_local_delivery_failures`) so a
+/// multi-recipient DM never sticks in `Sending` if a later recipient fails
+/// local wrap creation or enqueue after earlier wraps have already resolved.
+pub(super) fn recompute_delivery_status(
+    rec: &DmDeliveryRecord,
+    fallback_error: Option<String>,
+) -> DmDeliveryStatus {
+    if rec.expected_recipient_wraps == 0 {
+        match rec.self_wrap_succeeded {
+            Some(true) => DmDeliveryStatus::Sent {
+                relay_count: rec.accepted_relays.len().max(1),
+            },
+            Some(false) => DmDeliveryStatus::Failed(
+                fallback_error
+                    .unwrap_or_else(|| "Failed to deliver message to your inbox relays".to_string()),
+            ),
+            None => DmDeliveryStatus::Sending,
+        }
+    } else {
+        let resolved = rec.recipient_wrap_outcomes.len();
+        let ok = rec.recipient_wrap_outcomes.values().filter(|&&v| v).count();
+        if resolved < rec.expected_recipient_wraps {
+            DmDeliveryStatus::Sending
+        } else if ok == rec.expected_recipient_wraps {
+            DmDeliveryStatus::Sent {
+                relay_count: rec.accepted_relays.len().max(1),
+            }
+        } else if ok > 0 {
+            DmDeliveryStatus::Partial {
+                ok,
+                total: rec.expected_recipient_wraps,
+            }
+        } else {
+            DmDeliveryStatus::Failed(
+                fallback_error
+                    .unwrap_or_else(|| "Recipient inbox relays rejected the message".to_string()),
+            )
+        }
+    }
+}
+
+/// Record local wrap/enqueue failures after the delivery loop completes and
+/// recompute aggregate status so earlier resolved wraps transition cleanly to
+/// `Partial` or `Failed` instead of sticking in `Sending`.
+pub(super) fn apply_local_delivery_failures(
+    rumor_id: EventId,
+    local_failed_recipients: Vec<String>,
+    self_wrap_failed_locally: bool,
+    fallback_error: Option<String>,
+) {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return;
+    }
+    let store = DM_DELIVERY_STATUS.resolve();
+    let Some(mut rec) = store.peek_entry(&rumor_id) else {
+        return;
+    };
+    for key in local_failed_recipients {
+        rec.recipient_wrap_outcomes.insert(key, false);
+    }
+    if rec.expected_recipient_wraps == 0 && self_wrap_failed_locally {
+        rec.self_wrap_succeeded = Some(false);
+    }
+    rec.status = recompute_delivery_status(&rec, fallback_error);
+    store.insert_entry(rumor_id, rec);
+}
+
 /// Update outgoing [`DM_DELIVERY_STATUS`] from a real `publish_queue` relay
 /// outcome for a single NIP-17 gift wrap (`A6`).
 ///
@@ -255,36 +325,7 @@ pub fn record_wrap_delivery_outcome(
     } else {
         rec.self_wrap_succeeded = Some(succeeded);
     }
-    rec.status = if rec.expected_recipient_wraps == 0 {
-        match rec.self_wrap_succeeded {
-            Some(true) => DmDeliveryStatus::Sent {
-                relay_count: rec.accepted_relays.len().max(1),
-            },
-            Some(false) => DmDeliveryStatus::Failed(
-                error.unwrap_or_else(|| "Failed to deliver message to your inbox relays".to_string()),
-            ),
-            None => DmDeliveryStatus::Sending,
-        }
-    } else {
-        let resolved = rec.recipient_wrap_outcomes.len();
-        let ok = rec.recipient_wrap_outcomes.values().filter(|&&v| v).count();
-        if resolved < rec.expected_recipient_wraps {
-            DmDeliveryStatus::Sending
-        } else if ok == rec.expected_recipient_wraps {
-            DmDeliveryStatus::Sent {
-                relay_count: rec.accepted_relays.len().max(1),
-            }
-        } else if ok > 0 {
-            DmDeliveryStatus::Partial {
-                ok,
-                total: rec.expected_recipient_wraps,
-            }
-        } else {
-            DmDeliveryStatus::Failed(
-                error.unwrap_or_else(|| "Recipient inbox relays rejected the message".to_string()),
-            )
-        }
-    };
+    rec.status = recompute_delivery_status(&rec, error);
     store.insert_entry(rumor_id, rec);
 }
 
@@ -438,6 +479,226 @@ pub fn set_dm_draft(room_key: &str, text: String) {
     if was_empty != is_empty {
         bump_dm_ui_state_revision();
     }
+}
+
+/// NIP-37 logical `d`-tag prefix for encrypted DM drafts (`dm:<partner_or_group_id>`).
+/// `draft_store::save_generic_draft(14, ...)` namespaces this as `14:dm:<id>`.
+pub const NIP37_DM_DRAFT_PREFIX: &str = "dm:";
+
+#[derive(Default)]
+struct CloudDmDraftsState {
+    hydrated_owner: Option<String>,
+    hydrating: bool,
+    synced_keys: std::collections::HashSet<String>,
+}
+
+static CLOUD_DM_DRAFTS_STATE: std::sync::LazyLock<std::sync::Mutex<CloudDmDraftsState>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(CloudDmDraftsState::default()));
+
+pub(super) fn clear_cloud_dm_drafts_state() {
+    let mut st = CLOUD_DM_DRAFTS_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    st.hydrated_owner = None;
+    st.hydrating = false;
+    st.synced_keys.clear();
+}
+
+/// Canonical NIP-37 draft identifier for a DM conversation (`dm:<partner_or_group_id>`).
+pub fn nip37_dm_draft_identifier(conversation_key: &str) -> String {
+    let normalized = conversation_key.trim().to_ascii_lowercase();
+    if normalized.starts_with(NIP37_DM_DRAFT_PREFIX) {
+        normalized
+    } else {
+        format!("{NIP37_DM_DRAFT_PREFIX}{normalized}")
+    }
+}
+
+/// Recover the canonical conversation key from a NIP-37 DM draft identifier.
+pub fn parse_nip37_dm_draft_identifier(identifier: &str) -> Option<String> {
+    let rest = identifier.trim().strip_prefix(NIP37_DM_DRAFT_PREFIX)?.trim();
+    if rest.is_empty() {
+        None
+    } else {
+        Some(rest.to_ascii_lowercase())
+    }
+}
+
+/// Build the unsigned NIP-17 kind-14 event JSON encrypted inside a NIP-37
+/// kind-31234 DM draft wrap.
+pub fn build_dm_draft_payload_json(
+    sender_pubkey_hex: &str,
+    conversation_key: &str,
+    content: &str,
+    reply_to: Option<EventId>,
+    subject: Option<&str>,
+) -> Result<String, String> {
+    let now = crate::platform::timestamp::now_secs();
+    let mut tags: Vec<Vec<String>> = conversation_key
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|p| vec!["p".to_string(), p.to_ascii_lowercase()])
+        .collect();
+    if let Some(reply_id) = reply_to {
+        tags.push(vec!["e".to_string(), reply_id.to_hex()]);
+    }
+    if let Some(subj) = subject.map(str::trim).filter(|s| !s.is_empty()) {
+        tags.push(vec!["subject".to_string(), subj.to_string()]);
+    }
+    let payload = serde_json::json!({
+        "kind": nostr::event::Kind::PrivateDirectMessage.as_u16(),
+        "pubkey": sender_pubkey_hex,
+        "created_at": now,
+        "content": content,
+        "tags": tags,
+    });
+    serde_json::to_string(&payload).map_err(|e| format!("Failed to serialize DM draft: {e}"))
+}
+
+/// Parse decrypted NIP-37 unsigned kind-14 DM draft JSON back into draft text.
+pub fn parse_dm_draft_payload_json(json: &str) -> Result<String, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("Failed to parse DM draft JSON: {e}"))?;
+    if let Some(kind) = value.get("kind").and_then(|v| v.as_u64())
+        && kind != u64::from(nostr::event::Kind::PrivateDirectMessage.as_u16())
+    {
+        return Err(format!("Unexpected DM draft kind: {kind}"));
+    }
+    Ok(value
+        .get("content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string())
+}
+
+/// Whether a conversation currently has a tracked NIP-37 encrypted cloud draft.
+pub fn has_synced_cloud_dm_draft(conversation_key: &str) -> bool {
+    let key = conversation_key.trim().to_ascii_lowercase();
+    CLOUD_DM_DRAFTS_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .synced_keys
+        .contains(&key)
+}
+
+/// Hydrate encrypted NIP-37 (`kind 31234`, `k=14`) DM drafts once per signed-in
+/// session into `DM_DRAFTS` without overwriting any non-empty local draft text.
+pub async fn hydrate_cloud_dm_drafts_once() -> Result<usize, String> {
+    if !*crate::stores::nostr_client::HAS_SIGNER.peek() {
+        return Ok(0);
+    }
+    let owner = crate::stores::nostr_client::get_cached_pubkey()?
+        .to_hex()
+        .to_ascii_lowercase();
+    {
+        let mut st = CLOUD_DM_DRAFTS_STATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if st.hydrating || st.hydrated_owner.as_deref() == Some(owner.as_str()) {
+            return Ok(0);
+        }
+        st.hydrating = true;
+    }
+    let session_gen = auth_store::session_generation();
+    let res = crate::stores::draft_store::load_generic_drafts(
+        nostr::event::Kind::PrivateDirectMessage.as_u16(),
+    )
+    .await;
+    if !auth_store::session_current(session_gen) {
+        let mut st = CLOUD_DM_DRAFTS_STATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.hydrating = false;
+        return Ok(0);
+    }
+    match res {
+        Ok(raw) => {
+            let mut hydrated_count = 0usize;
+            let mut synced_keys = Vec::new();
+            for (identifier, decrypted_json, _ts) in raw {
+                let Some(convo_key) = parse_nip37_dm_draft_identifier(&identifier) else {
+                    continue;
+                };
+                match parse_dm_draft_payload_json(&decrypted_json) {
+                    Ok(text) => {
+                        synced_keys.push(convo_key.clone());
+                        if !text.trim().is_empty()
+                            && get_dm_draft_peek(&convo_key).trim().is_empty()
+                        {
+                            set_dm_draft(&convo_key, text);
+                            hydrated_count += 1;
+                        }
+                    }
+                    Err(e) => {
+                        log::debug!("Skipping unreadable NIP-37 DM draft {identifier}: {e}");
+                    }
+                }
+            }
+            let mut st = CLOUD_DM_DRAFTS_STATE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.hydrating = false;
+            st.hydrated_owner = Some(owner);
+            for k in synced_keys {
+                st.synced_keys.insert(k);
+            }
+            Ok(hydrated_count)
+        }
+        Err(e) => {
+            let mut st = CLOUD_DM_DRAFTS_STATE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.hydrating = false;
+            Err(e)
+        }
+    }
+}
+
+/// Save a debounced encrypted NIP-37 (`kind 31234`, `k=14`, `d=14:dm:<key>`) DM draft.
+pub async fn save_cloud_dm_draft(
+    conversation_key: &str,
+    content: &str,
+    reply_to: Option<EventId>,
+    subject: Option<&str>,
+) -> Result<(), String> {
+    if content.trim().is_empty() {
+        return Ok(());
+    }
+    let sender_hex = crate::stores::nostr_client::get_cached_pubkey()?.to_hex();
+    let payload_json =
+        build_dm_draft_payload_json(&sender_hex, conversation_key, content, reply_to, subject)?;
+    let identifier = nip37_dm_draft_identifier(conversation_key);
+    crate::stores::draft_store::save_generic_draft(
+        nostr::event::Kind::PrivateDirectMessage.as_u16(),
+        &identifier,
+        &payload_json,
+    )
+    .await?;
+    CLOUD_DM_DRAFTS_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .synced_keys
+        .insert(conversation_key.trim().to_ascii_lowercase());
+    Ok(())
+}
+
+/// Delete (tombstone) a previously saved NIP-37 encrypted DM draft on send or clear.
+pub async fn delete_cloud_dm_draft(conversation_key: &str) -> Result<(), String> {
+    let identifier = nip37_dm_draft_identifier(conversation_key);
+    let res = crate::stores::draft_store::delete_generic_draft(
+        nostr::event::Kind::PrivateDirectMessage.as_u16(),
+        &identifier,
+    )
+    .await;
+    if res.is_ok() {
+        CLOUD_DM_DRAFTS_STATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .synced_keys
+            .remove(&conversation_key.trim().to_ascii_lowercase());
+    }
+    res
 }
 
 fn lookup_notification_mode(prefs: &DmPrefsData, room_key: &str) -> ChatNotificationMode {
@@ -732,8 +993,9 @@ pub fn read_state_is_empty() -> bool {
     DM_LAST_READ.resolve().snapshot_entries().is_empty()
 }
 
-/// Maximum future clock skew honored when advancing local read cursors (5 min).
-pub(super) const MAX_CURSOR_FUTURE_SKEW_SECS: u64 = 300;
+/// Maximum future clock skew honored when advancing local read cursors and
+/// clamping sender-asserted inbox activity timestamps (5 min).
+pub const MAX_CURSOR_FUTURE_SKEW_SECS: u64 = 300;
 /// Messages timestamped further than 15 minutes in the future are ignored when
 /// computing unread badge counts so spoofed future rumors cannot pin an
 /// un-clearable unread badge after clamping read cursors.
@@ -1017,6 +1279,9 @@ pub fn clear_caches() {
     *DM_UI_STATE_REVISION.write() = 0;
     LAST_REMOTE_READ_SYNC_SECS.store(0, std::sync::atomic::Ordering::Relaxed);
     clear_seen_dm_wraps();
+    clear_last_send_warning();
+    clear_unwrap_index_hydrated();
+    clear_cloud_dm_drafts_state();
     *ACTIVE_DM_CONVERSATION.write() = None;
     get_decrypt_cache()
         .lock()
@@ -1245,6 +1510,115 @@ mod delivery_tests {
             lookup_notification_mode(&parsed, "peer1"),
             ChatNotificationMode::All
         );
+    }
+
+    #[test]
+    fn local_failure_after_earlier_recipient_resolution_does_not_stick_in_sending() {
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let rt = vdom.runtime();
+        let _guard = dioxus::core::RuntimeGuard::new(rt.clone());
+        rt.in_scope(dioxus::core::ScopeId::ROOT, || {
+            let session_gen = auth_store::session_generation();
+
+            // Case A: recipient 1 resolves OK before recipient 2 fails locally -> Partial(1/2).
+            let rid_partial = EventId::from_byte_array([0x33; 32]);
+            DM_DELIVERY_STATUS
+                .resolve()
+                .insert_entry(rid_partial, blank_record(2));
+            record_wrap_delivery_outcome(
+                rid_partial,
+                "rcpt-1".to_string(),
+                true,
+                true,
+                vec!["wss://a.example.com".to_string()],
+                None,
+                session_gen,
+            );
+            assert_eq!(
+                DM_DELIVERY_STATUS
+                    .resolve()
+                    .peek_entry(&rid_partial)
+                    .unwrap()
+                    .status,
+                DmDeliveryStatus::Sending
+            );
+            apply_local_delivery_failures(
+                rid_partial,
+                vec!["local-rcpt-wrap-1".to_string()],
+                false,
+                Some("Failed to wrap recipient 2".to_string()),
+            );
+            assert_eq!(
+                DM_DELIVERY_STATUS
+                    .resolve()
+                    .peek_entry(&rid_partial)
+                    .unwrap()
+                    .status,
+                DmDeliveryStatus::Partial { ok: 1, total: 2 }
+            );
+
+            // Case B: recipient 1 fails on relay before recipient 2 fails locally -> Failed.
+            let rid_failed = EventId::from_byte_array([0x44; 32]);
+            DM_DELIVERY_STATUS
+                .resolve()
+                .insert_entry(rid_failed, blank_record(2));
+            record_wrap_delivery_outcome(
+                rid_failed,
+                "rcpt-1".to_string(),
+                true,
+                false,
+                Vec::new(),
+                Some("relay rejected".to_string()),
+                session_gen,
+            );
+            apply_local_delivery_failures(
+                rid_failed,
+                vec!["local-rcpt-wrap-1".to_string()],
+                false,
+                Some("Failed to wrap recipient 2".to_string()),
+            );
+            assert!(matches!(
+                DM_DELIVERY_STATUS
+                    .resolve()
+                    .peek_entry(&rid_failed)
+                    .unwrap()
+                    .status,
+                DmDeliveryStatus::Failed(_)
+            ));
+
+            DM_DELIVERY_STATUS.resolve().clear_entries();
+        });
+    }
+
+    #[test]
+    fn nip37_dm_draft_identifier_and_payload_round_trip() {
+        let key = "ABCDEF0123456789";
+        let id = nip37_dm_draft_identifier(key);
+        assert_eq!(id, "dm:abcdef0123456789");
+        // Idempotent if already prefixed
+        assert_eq!(nip37_dm_draft_identifier(&id), "dm:abcdef0123456789");
+        assert_eq!(
+            parse_nip37_dm_draft_identifier(&id).as_deref(),
+            Some("abcdef0123456789")
+        );
+        assert_eq!(parse_nip37_dm_draft_identifier("other:abc"), None);
+        assert_eq!(parse_nip37_dm_draft_identifier("dm:   "), None);
+
+        let reply_id = EventId::from_byte_array([0xab; 32]);
+        let json = build_dm_draft_payload_json(
+            "11".repeat(32).as_str(),
+            "peer1,peer2",
+            "Draft secret note",
+            Some(reply_id),
+            Some("Planning"),
+        )
+        .expect("serializes DM draft payload");
+        let decoded = parse_dm_draft_payload_json(&json).expect("parses DM draft payload");
+        assert_eq!(decoded, "Draft secret note");
+
+        // Wrong kind in payload is rejected
+        let wrong_kind = r#"{"kind":30023,"content":"article"}"#;
+        assert!(parse_dm_draft_payload_json(wrong_kind).is_err());
     }
 }
 

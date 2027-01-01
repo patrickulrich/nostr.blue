@@ -5,7 +5,8 @@ use nostr::event::{EventBuilder, Kind};
 use nostr::filter::Filter;
 use nostr::key::PublicKey;
 use nostrblue_protocol::bch_tips::{
-    is_legacy_wallet_event_tombstoned, LEGACY_BCH_WALLET_D_TAG, LEGACY_WALLET_DELETED_SENTINEL,
+    is_legacy_wallet_event_tombstoned, LEGACY_BCH_WALLET_D_TAG, LEGACY_WALLET_DELETED_ALT,
+    LEGACY_WALLET_DELETED_SENTINEL,
 };
 use nostrblue_protocol::bch_types::{
     BchDerivationScheme, BchError, BchFeeEstimate, BchHeaderSyncStatus, BchOutputRecipient,
@@ -35,8 +36,59 @@ fn bch_seed_fingerprint_8hex(mnemonic: &str) -> String {
     hex::encode(&digest[..4])
 }
 
-fn active_pubkey_hex() -> Option<String> {
-    auth_store::get_pubkey().map(|s| s.trim().to_ascii_lowercase())
+pub(crate) fn active_pubkey_hex() -> Option<String> {
+    if dioxus::core::Runtime::try_current().is_some() {
+        auth_store::AUTH_STATE
+            .peek()
+            .pubkey
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+    } else {
+        auth_store::mirrored_pubkey()
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+    }
+}
+
+pub(crate) fn check_bch_session_matches(
+    session_current: bool,
+    active_pk: Option<&str>,
+    expected_pk_hex: &str,
+) -> Result<(), String> {
+    if !session_current {
+        return Err("Session changed; aborting Bitcoin Cash operation.".to_string());
+    }
+    let expected = expected_pk_hex.trim();
+    if expected.is_empty()
+        || !active_pk.is_some_and(|cur| cur.trim().eq_ignore_ascii_case(expected))
+    {
+        return Err("Active account changed; aborting Bitcoin Cash operation.".to_string());
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_bch_session_matches(
+    session_gen: u64,
+    expected_pk_hex: &str,
+) -> Result<(), String> {
+    let active_pk = active_pubkey_hex();
+    check_bch_session_matches(
+        auth_store::session_current(session_gen),
+        active_pk.as_deref(),
+        expected_pk_hex,
+    )
+}
+
+fn ensure_bch_session_current(session_gen: u64, expected_pk: Option<&str>) -> Result<(), String> {
+    if let Some(pk) = expected_pk {
+        ensure_bch_session_matches(session_gen, pk)
+    } else if !auth_store::session_current(session_gen) {
+        Err("Session changed; aborting Bitcoin Cash operation.".to_string())
+    } else {
+        Ok(())
+    }
 }
 
 fn terms_storage_key(pubkey: &str) -> String {
@@ -68,15 +120,19 @@ pub fn check_terms_accepted() -> bool {
 
 /// Persist BCH wallet terms acceptance locally and sync to encrypted `UserPrefsBlob`.
 pub async fn accept_terms() -> Result<(), String> {
-    if let Some(pk) = active_pubkey_hex() {
-        let _ = crate::platform::storage::set(&terms_storage_key(&pk), &true);
+    let session_gen = auth_store::session_generation();
+    let expected_pk = active_pubkey_hex();
+    if let Some(ref pk) = expected_pk {
+        let _ = crate::platform::storage::set(&terms_storage_key(pk), &true);
     }
     if auth_store::is_authenticated()
         && let Err(e) = crate::lifecycle::run_prefs_publish_now_hook().await
     {
         log::warn!("bch::accept_terms: main blob publish deferred ({e})");
     }
-    if dioxus::core::Runtime::try_current().is_some() {
+    if ensure_bch_session_current(session_gen, expected_pk.as_deref()).is_ok()
+        && dioxus::core::Runtime::try_current().is_some()
+    {
         BCH_WALLET.resolve().terms_accepted().set(Some(true));
     }
     Ok(())
@@ -291,11 +347,11 @@ pub async fn init_wallet() -> Result<(), String> {
 
     // Non-intrusive metadata probe for an existing legacy NIP-44 `d = "bchnostr/tip-wallet"` event.
     crate::platform::spawn::spawn_forever_catch_unwind("bch_probe_legacy_wallet", async move {
-        if !auth_store::session_current(session_gen) {
+        if ensure_bch_session_matches(session_gen, &pk).is_err() {
             return;
         }
         if let Ok(detected_event_id) = probe_legacy_tip_wallet_exists(&pk).await
-            && auth_store::session_current(session_gen)
+            && ensure_bch_session_matches(session_gen, &pk).is_ok()
             && dioxus::core::Runtime::try_current().is_some()
         {
             let store = BCH_WALLET.resolve();
@@ -311,22 +367,29 @@ pub async fn init_wallet() -> Result<(), String> {
 
 /// Sync wallet UTXOs, history, DSProofs, and chain tip atomically against Fulcrum.
 pub async fn sync_wallet() -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
+    let expected_pk = active_pubkey_hex();
     let _op = acquire_operation("Syncing Bitcoin Cash wallet…").await;
+    ensure_bch_session_current(session_gen, expected_pk.as_deref())?;
     match call_bch_engine(BchWorkerRequest::Sync {
         custom_server: custom_server_pref(),
     })
     .await
     {
         Ok(BchWorkerResponse::Snapshot { snapshot }) => {
-            apply_projected_snapshot(&snapshot);
-            if dioxus::core::Runtime::try_current().is_some() {
-                BCH_WALLET.resolve().last_error().set(None);
+            if ensure_bch_session_current(session_gen, expected_pk.as_deref()).is_ok() {
+                apply_projected_snapshot(&snapshot);
+                if dioxus::core::Runtime::try_current().is_some() {
+                    BCH_WALLET.resolve().last_error().set(None);
+                }
             }
             Ok(())
         }
         Ok(_) => Err("Unexpected response from BCH Sync".to_string()),
         Err(msg) => {
-            if dioxus::core::Runtime::try_current().is_some() {
+            if ensure_bch_session_current(session_gen, expected_pk.as_deref()).is_ok()
+                && dioxus::core::Runtime::try_current().is_some()
+            {
                 BCH_WALLET.resolve().last_error().set(Some(msg.clone()));
             }
             Err(msg)
@@ -336,13 +399,17 @@ pub async fn sync_wallet() -> Result<(), String> {
 
 /// Run a full BIP-44 gap-limit (20) discovery rescan across External & Change chains.
 pub async fn full_rescan_wallet() -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
+    let expected_pk = active_pubkey_hex();
     let _op = acquire_operation("Rescanning BIP-44 Bitcoin Cash addresses…").await;
+    ensure_bch_session_current(session_gen, expected_pk.as_deref())?;
     match call_bch_engine(BchWorkerRequest::FullRescan {
         custom_server: custom_server_pref(),
     })
     .await?
     {
         BchWorkerResponse::Snapshot { snapshot } => {
+            ensure_bch_session_current(session_gen, expected_pk.as_deref())?;
             apply_projected_snapshot(&snapshot);
             if dioxus::core::Runtime::try_current().is_some() {
                 BCH_WALLET.resolve().last_error().set(None);
@@ -355,9 +422,13 @@ pub async fn full_rescan_wallet() -> Result<(), String> {
 
 /// Advance to the next fresh HD receive address and subscribe it on Fulcrum.
 pub async fn allocate_receive_address() -> Result<String, String> {
+    let session_gen = auth_store::session_generation();
+    let expected_pk = active_pubkey_hex();
     let _op = acquire_operation("Deriving fresh CashAddr…").await;
+    ensure_bch_session_current(session_gen, expected_pk.as_deref())?;
     match call_bch_engine(BchWorkerRequest::AllocateReceiveAddress).await? {
         BchWorkerResponse::AddressWithSnapshot { cashaddr, snapshot } => {
+            ensure_bch_session_current(session_gen, expected_pk.as_deref())?;
             apply_projected_snapshot(&snapshot);
             Ok(cashaddr)
         }
@@ -368,23 +439,31 @@ pub async fn allocate_receive_address() -> Result<String, String> {
 /// Rotate the dedicated published Nostr tip address to a fresh unused external index
 /// and publish it across configured discovery layers (`kind:10133` + optional legacy).
 pub async fn rotate_and_publish_tip_address() -> Result<String, String> {
+    let session_gen = auth_store::session_generation();
+    let expected_pk = active_pubkey_hex();
     let new_addr = {
         let _op = acquire_operation("Rotating BCH tip address…").await;
+        ensure_bch_session_current(session_gen, expected_pk.as_deref())?;
         match call_bch_engine(BchWorkerRequest::RotatePublishedTipAddress).await? {
             BchWorkerResponse::AddressWithSnapshot { cashaddr, snapshot } => {
+                ensure_bch_session_current(session_gen, expected_pk.as_deref())?;
                 apply_projected_snapshot(&snapshot);
                 cashaddr
             }
             _ => return Err("Unexpected response from BCH RotatePublishedTipAddress".to_string()),
         }
     };
+    ensure_bch_session_current(session_gen, expected_pk.as_deref())?;
     super::tips::publish_my_bch_address(&new_addr, None).await?;
     Ok(new_addr)
 }
 
 /// Freeze or unfreeze an individual UTXO outpoint (`"<txid>:<vout>"`) for coin control.
 pub async fn set_utxo_frozen(outpoint: &str, frozen: bool) -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
+    let expected_pk = active_pubkey_hex();
     let _op = acquire_operation("Updating coin control…").await;
+    ensure_bch_session_current(session_gen, expected_pk.as_deref())?;
     match call_bch_engine(BchWorkerRequest::SetUtxoFrozen {
         outpoint: outpoint.to_string(),
         frozen,
@@ -392,6 +471,7 @@ pub async fn set_utxo_frozen(outpoint: &str, frozen: bool) -> Result<(), String>
     .await?
     {
         BchWorkerResponse::Snapshot { snapshot } => {
+            ensure_bch_session_current(session_gen, expected_pk.as_deref())?;
             apply_projected_snapshot(&snapshot);
             Ok(())
         }
@@ -401,7 +481,10 @@ pub async fn set_utxo_frozen(outpoint: &str, frozen: bool) -> Result<(), String>
 
 /// Save a strictly local encrypted label on a UTXO outpoint.
 pub async fn set_utxo_label(outpoint: &str, label: Option<String>) -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
+    let expected_pk = active_pubkey_hex();
     let _op = acquire_operation("Saving UTXO label…").await;
+    ensure_bch_session_current(session_gen, expected_pk.as_deref())?;
     match call_bch_engine(BchWorkerRequest::SetUtxoLabel {
         outpoint: outpoint.to_string(),
         label,
@@ -409,6 +492,7 @@ pub async fn set_utxo_label(outpoint: &str, label: Option<String>) -> Result<(),
     .await?
     {
         BchWorkerResponse::Snapshot { snapshot } => {
+            ensure_bch_session_current(session_gen, expected_pk.as_deref())?;
             apply_projected_snapshot(&snapshot);
             Ok(())
         }
@@ -418,7 +502,10 @@ pub async fn set_utxo_label(outpoint: &str, label: Option<String>) -> Result<(),
 
 /// Save a strictly local encrypted memo on a transaction (NEVER broadcast on Nostr).
 pub async fn set_tx_memo(txid: &str, memo: Option<String>) -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
+    let expected_pk = active_pubkey_hex();
     let _op = acquire_operation("Saving local note…").await;
+    ensure_bch_session_current(session_gen, expected_pk.as_deref())?;
     match call_bch_engine(BchWorkerRequest::SetTxMemo {
         txid: txid.to_string(),
         memo,
@@ -426,6 +513,7 @@ pub async fn set_tx_memo(txid: &str, memo: Option<String>) -> Result<(), String>
     .await?
     {
         BchWorkerResponse::Snapshot { snapshot } => {
+            ensure_bch_session_current(session_gen, expected_pk.as_deref())?;
             apply_projected_snapshot(&snapshot);
             Ok(())
         }
@@ -435,6 +523,8 @@ pub async fn set_tx_memo(txid: &str, memo: Option<String>) -> Result<(), String>
 
 /// Update the custom Fulcrum WSS server preference, reconnect, and sync.
 pub async fn set_custom_server_url(server_url: Option<String>) -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
+    let expected_pk = active_pubkey_hex();
     let cleaned = server_url
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -446,6 +536,7 @@ pub async fn set_custom_server_url(server_url: Option<String>) -> Result<(), Str
     }
     update_bch_prefs(|p| p.custom_server_url = cleaned);
     let _ = call_bch_engine(BchWorkerRequest::DisconnectFulcrum).await;
+    ensure_bch_session_current(session_gen, expected_pk.as_deref())?;
     if is_wallet_ready() {
         sync_wallet().await?;
     }
@@ -455,6 +546,8 @@ pub async fn set_custom_server_url(server_url: Option<String>) -> Result<(), Str
 /// Run a forward ASERT SPV header-chain sync step now and schedule background catch-up
 /// if additional batches remain.
 pub async fn sync_headers_now() -> Result<BchHeaderSyncStatus, String> {
+    let session_gen = auth_store::session_generation();
+    let expected_pk = active_pubkey_hex();
     match call_bch_engine(BchWorkerRequest::SyncHeaders {
         custom_server: custom_server_pref(),
         max_batches: Some(8),
@@ -462,6 +555,7 @@ pub async fn sync_headers_now() -> Result<BchHeaderSyncStatus, String> {
     .await?
     {
         BchWorkerResponse::HeaderSyncStatus { status } => {
+            ensure_bch_session_current(session_gen, expected_pk.as_deref())?;
             super::monitors::update_header_sync_signals(
                 status.verified_height,
                 status.target_height,
@@ -481,8 +575,11 @@ pub async fn sync_headers_now() -> Result<BchHeaderSyncStatus, String> {
 
 /// Clear the local unencrypted SPV header cache so the next sync re-verifies from the anchor.
 pub async fn reset_header_cache() -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
+    let expected_pk = active_pubkey_hex();
     match call_bch_engine(BchWorkerRequest::ResetHeaders).await? {
         BchWorkerResponse::Ok => {
+            ensure_bch_session_current(session_gen, expected_pk.as_deref())?;
             super::monitors::update_header_sync_signals(0, 0, false);
             if is_wallet_ready() {
                 super::monitors::trigger_header_sync_catchup();
@@ -540,7 +637,10 @@ pub async fn send_bch(
     local_memo: Option<String>,
     fee_rate_override: Option<u64>,
 ) -> Result<BchSendResult, BchError> {
+    let session_gen = auth_store::session_generation();
+    let expected_pk = active_pubkey_hex();
     let _op = acquire_operation("Broadcasting Bitcoin Cash transaction…").await;
+    ensure_bch_session_current(session_gen, expected_pk.as_deref()).map_err(BchError::InvalidTx)?;
     match call_bch_engine(BchWorkerRequest::Send {
         custom_server: custom_server_pref(),
         recipient_cashaddr: recipient_cashaddr.to_string(),
@@ -553,7 +653,9 @@ pub async fn send_bch(
     .await
     {
         Ok(BchWorkerResponse::SendResult { result, snapshot }) => {
-            if let Some(snap) = snapshot {
+            if let Some(snap) = snapshot
+                && ensure_bch_session_current(session_gen, expected_pk.as_deref()).is_ok()
+            {
                 apply_projected_snapshot(&snap);
             }
             result
@@ -571,7 +673,10 @@ pub async fn send_bch_many(
     local_memo: Option<String>,
     fee_rate_override: Option<u64>,
 ) -> Result<BchSendResult, BchError> {
+    let session_gen = auth_store::session_generation();
+    let expected_pk = active_pubkey_hex();
     let _op = acquire_operation("Broadcasting multi-output BCH transaction…").await;
+    ensure_bch_session_current(session_gen, expected_pk.as_deref()).map_err(BchError::InvalidTx)?;
     match call_bch_engine(BchWorkerRequest::SendMany {
         custom_server: custom_server_pref(),
         recipients: recipients.to_vec(),
@@ -583,7 +688,9 @@ pub async fn send_bch_many(
     .await
     {
         Ok(BchWorkerResponse::SendResult { result, snapshot }) => {
-            if let Some(snap) = snapshot {
+            if let Some(snap) = snapshot
+                && ensure_bch_session_current(session_gen, expected_pk.as_deref()).is_ok()
+            {
                 apply_projected_snapshot(&snap);
             }
             result
@@ -597,7 +704,10 @@ pub async fn send_bch_many(
 
 /// Rebroadcast a stored WAL raw transaction (e.g., after an ambiguous broadcast timeout).
 pub async fn rebroadcast_pending_bch_tx(txid: &str) -> Result<String, String> {
+    let session_gen = auth_store::session_generation();
+    let expected_pk = active_pubkey_hex();
     let _op = acquire_operation("Rebroadcasting pending BCH transaction…").await;
+    ensure_bch_session_current(session_gen, expected_pk.as_deref())?;
     match call_bch_engine(BchWorkerRequest::RebroadcastPendingTx {
         custom_server: custom_server_pref(),
         txid: txid.to_string(),
@@ -605,7 +715,9 @@ pub async fn rebroadcast_pending_bch_tx(txid: &str) -> Result<String, String> {
     .await?
     {
         BchWorkerResponse::StringWithSnapshot { value, snapshot } => {
-            apply_projected_snapshot(&snapshot);
+            if ensure_bch_session_current(session_gen, expected_pk.as_deref()).is_ok() {
+                apply_projected_snapshot(&snapshot);
+            }
             Ok(value)
         }
         _ => Err("Unexpected response from BCH RebroadcastPendingTx".to_string()),
@@ -614,7 +726,10 @@ pub async fn rebroadcast_pending_bch_tx(txid: &str) -> Result<String, String> {
 
 /// Verify an ambiguous pending tx is absent from Fulcrum and safely release its spend locks.
 pub async fn release_ambiguous_bch_tx(txid: &str) -> Result<bool, String> {
+    let session_gen = auth_store::session_generation();
+    let expected_pk = active_pubkey_hex();
     let _op = acquire_operation("Checking ambiguous BCH transaction on Fulcrum…").await;
+    ensure_bch_session_current(session_gen, expected_pk.as_deref())?;
     match call_bch_engine(BchWorkerRequest::ReleaseAmbiguousTx {
         custom_server: custom_server_pref(),
         txid: txid.to_string(),
@@ -622,7 +737,9 @@ pub async fn release_ambiguous_bch_tx(txid: &str) -> Result<bool, String> {
     .await?
     {
         BchWorkerResponse::BoolWithSnapshot { value, snapshot } => {
-            apply_projected_snapshot(&snapshot);
+            if ensure_bch_session_current(session_gen, expected_pk.as_deref()).is_ok() {
+                apply_projected_snapshot(&snapshot);
+            }
             Ok(value)
         }
         _ => Err("Unexpected response from BCH ReleaseAmbiguousTx".to_string()),
@@ -635,7 +752,10 @@ pub async fn send_bch_max(
     local_memo: Option<String>,
     fee_rate_override: Option<u64>,
 ) -> Result<BchSendResult, BchError> {
+    let session_gen = auth_store::session_generation();
+    let expected_pk = active_pubkey_hex();
     let _op = acquire_operation("Sending full spendable BCH balance…").await;
+    ensure_bch_session_current(session_gen, expected_pk.as_deref()).map_err(BchError::InvalidTx)?;
     match call_bch_engine(BchWorkerRequest::SendMax {
         custom_server: custom_server_pref(),
         recipient_cashaddr: recipient_cashaddr.to_string(),
@@ -646,7 +766,9 @@ pub async fn send_bch_max(
     .await
     {
         Ok(BchWorkerResponse::SendResult { result, snapshot }) => {
-            if let Some(snap) = snapshot {
+            if let Some(snap) = snapshot
+                && ensure_bch_session_current(session_gen, expected_pk.as_deref()).is_ok()
+            {
                 apply_projected_snapshot(&snap);
             }
             result
@@ -660,7 +782,10 @@ pub async fn send_bch_max(
 
 /// Consolidate up to 100 smallest spendable UTXOs into a single clean HD change output.
 pub async fn consolidate_utxos() -> Result<BchSendResult, String> {
+    let session_gen = auth_store::session_generation();
+    let expected_pk = active_pubkey_hex();
     let _op = acquire_operation("Consolidating small BCH UTXOs…").await;
+    ensure_bch_session_current(session_gen, expected_pk.as_deref())?;
     match call_bch_engine(BchWorkerRequest::ConsolidateUtxos {
         custom_server: custom_server_pref(),
         sig_scheme: sig_scheme_pref(),
@@ -668,7 +793,9 @@ pub async fn consolidate_utxos() -> Result<BchSendResult, String> {
     .await?
     {
         BchWorkerResponse::SendResult { result, snapshot } => {
-            if let Some(snap) = snapshot {
+            if let Some(snap) = snapshot
+                && ensure_bch_session_current(session_gen, expected_pk.as_deref()).is_ok()
+            {
                 apply_projected_snapshot(&snap);
             }
             result.map_err(|e| e.to_string())
@@ -677,8 +804,13 @@ pub async fn consolidate_utxos() -> Result<BchSendResult, String> {
     }
 }
 
-async fn sweep_wif_typed(wif: &str) -> Result<BchSendResult, BchError> {
+async fn sweep_wif_typed_for_session(
+    wif: &str,
+    session_gen: u64,
+    expected_pk: Option<&str>,
+) -> Result<BchSendResult, BchError> {
     let _op = acquire_operation("Sweeping WIF paper wallet / stamp…").await;
+    ensure_bch_session_current(session_gen, expected_pk).map_err(BchError::InvalidTx)?;
     match call_bch_engine(BchWorkerRequest::SweepWif {
         custom_server: custom_server_pref(),
         wif: wif.to_string(),
@@ -687,7 +819,9 @@ async fn sweep_wif_typed(wif: &str) -> Result<BchSendResult, BchError> {
     .await
     {
         Ok(BchWorkerResponse::SendResult { result, snapshot }) => {
-            if let Some(snap) = snapshot {
+            if let Some(snap) = snapshot
+                && ensure_bch_session_current(session_gen, expected_pk).is_ok()
+            {
                 apply_projected_snapshot(&snap);
             }
             result
@@ -699,10 +833,47 @@ async fn sweep_wif_typed(wif: &str) -> Result<BchSendResult, BchError> {
     }
 }
 
+async fn sweep_wif_typed(wif: &str) -> Result<BchSendResult, BchError> {
+    let session_gen = auth_store::session_generation();
+    let expected_pk = active_pubkey_hex();
+    sweep_wif_typed_for_session(wif, session_gen, expected_pk.as_deref()).await
+}
+
 /// Sweep all clean BCH UTXOs from a compressed (`K`/`L`) or uncompressed (`5`) WIF key
 /// (including local QR-scanned gift stamps) into this wallet's HD receive address.
 pub async fn sweep_wif(wif: &str) -> Result<BchSendResult, String> {
     sweep_wif_typed(wif).await.map_err(|e| e.to_string())
+}
+
+async fn sweep_external_mnemonic_typed_for_session(
+    external_mnemonic: &str,
+    scheme: BchDerivationScheme,
+    session_gen: u64,
+    expected_pk: Option<&str>,
+) -> Result<BchSendResult, BchError> {
+    let _op = acquire_operation("Sweeping external BCH recovery phrase…").await;
+    ensure_bch_session_current(session_gen, expected_pk).map_err(BchError::InvalidTx)?;
+    match call_bch_engine(BchWorkerRequest::SweepExternalMnemonic {
+        custom_server: custom_server_pref(),
+        external_mnemonic: external_mnemonic.to_string(),
+        scheme,
+        sig_scheme: sig_scheme_pref(),
+    })
+    .await
+    {
+        Ok(BchWorkerResponse::SendResult { result, snapshot }) => {
+            if let Some(snap) = snapshot
+                && ensure_bch_session_current(session_gen, expected_pk).is_ok()
+            {
+                apply_projected_snapshot(&snap);
+            }
+            result
+        }
+        Ok(_) => Err(BchError::Transport(
+            "Unexpected response from BCH SweepExternalMnemonic".to_string(),
+        )),
+        Err(e) => Err(BchError::Transport(e)),
+    }
 }
 
 /// Sweep clean BCH UTXOs from an external 12/24-word BIP-39 phrase into this wallet.
@@ -710,23 +881,16 @@ pub async fn sweep_external_mnemonic(
     external_mnemonic: &str,
     scheme: BchDerivationScheme,
 ) -> Result<BchSendResult, String> {
-    let _op = acquire_operation("Sweeping external BCH recovery phrase…").await;
-    match call_bch_engine(BchWorkerRequest::SweepExternalMnemonic {
-        custom_server: custom_server_pref(),
-        external_mnemonic: external_mnemonic.to_string(),
+    let session_gen = auth_store::session_generation();
+    let expected_pk = active_pubkey_hex();
+    sweep_external_mnemonic_typed_for_session(
+        external_mnemonic,
         scheme,
-        sig_scheme: sig_scheme_pref(),
-    })
-    .await?
-    {
-        BchWorkerResponse::SendResult { result, snapshot } => {
-            if let Some(snap) = snapshot {
-                apply_projected_snapshot(&snap);
-            }
-            result.map_err(|e| e.to_string())
-        }
-        _ => Err("Unexpected response from BCH SweepExternalMnemonic".to_string()),
-    }
+        session_gen,
+        expected_pk.as_deref(),
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 fn format_sweep_remainder_notice(context: &str, rem: &BchSweepRemainder) -> String {
@@ -757,6 +921,8 @@ fn format_sweep_remainder_notice(context: &str, rem: &BchSweepRemainder) -> Stri
 
 /// Sweep any BCH left on prior Funding Keys archived during a 12-word -> 24-word upgrade.
 pub async fn sweep_archived_legacy_bch_mnemonics() -> Result<Vec<BchSendResult>, String> {
+    let session_gen = auth_store::session_generation();
+    let expected_pk = active_pubkey_hex().ok_or("Not authenticated")?;
     let archived = onboarding::load_legacy_bch_mnemonics();
     if archived.is_empty() {
         return Ok(Vec::new());
@@ -764,14 +930,21 @@ pub async fn sweep_archived_legacy_bch_mnemonics() -> Result<Vec<BchSendResult>,
     let mut results = Vec::new();
     let mut fatal_err = None;
     for phrase in archived {
-        match sweep_external_mnemonic(&phrase, BchDerivationScheme::StandardBip44Coin145).await {
+        ensure_bch_session_matches(session_gen, &expected_pk)?;
+        match sweep_external_mnemonic_typed_for_session(
+            &phrase,
+            BchDerivationScheme::StandardBip44Coin145,
+            session_gen,
+            Some(&expected_pk),
+        )
+        .await
+        {
             Ok(res) => results.push(res),
-            Err(e)
-                if e.to_ascii_lowercase().contains("insufficient")
-                    || e.to_ascii_lowercase().contains("dust") => {}
-            Err(e) => fatal_err = Some(e),
+            Err(err) if classify_legacy_sweep_empty_error(&err).is_some() => {}
+            Err(err) => fatal_err = Some(err.to_string()),
         }
     }
+    ensure_bch_session_matches(session_gen, &expected_pk)?;
     if results.is_empty() {
         if let Some(err) = fatal_err {
             Err(err)
@@ -922,13 +1095,35 @@ fn clear_legacy_tip_wallet_banner(dismissed_event_id: String) {
     }
 }
 
+fn build_legacy_wallet_tombstone_builder(
+    encrypted_tombstone: String,
+    tombstone_ts: nostr::types::Timestamp,
+) -> EventBuilder {
+    EventBuilder::new(Kind::ApplicationSpecificData, encrypted_tombstone)
+        .custom_created_at(tombstone_ts)
+        .tags(vec![
+            nostr::event::Tag::identifier(LEGACY_BCH_WALLET_D_TAG),
+            nostr::event::Tag::custom("status", vec!["tombstoned".to_string()]),
+            nostr::event::Tag::custom("alt", vec![LEGACY_WALLET_DELETED_ALT.to_string()]),
+        ])
+}
+
 async fn finalize_legacy_tip_wallet_cleanup(
+    session_gen: u64,
     signer: &crate::stores::signer::SignerType,
     pk: &PublicKey,
     newest_id: String,
     newest_created_at_secs: u64,
     tombstone_on_relays: bool,
 ) -> (bool, Option<String>) {
+    let pk_hex = pk.to_hex();
+    if ensure_bch_session_matches(session_gen, &pk_hex).is_err() {
+        return (
+            false,
+            Some("Session changed; skipped legacy BCH tip-wallet cleanup.".to_string()),
+        );
+    }
+
     let mut tombstoned = false;
     let mut tombstone_warning = None;
     let mut dismissed_id = newest_id;
@@ -940,17 +1135,21 @@ async fn finalize_legacy_tip_wallet_cleanup(
             .await
         {
             Ok(encrypted_tombstone) => {
+                if ensure_bch_session_matches(session_gen, &pk_hex).is_err() {
+                    return (
+                        false,
+                        Some(
+                            "Session changed before relay tombstone could be published."
+                                .to_string(),
+                        ),
+                    );
+                }
                 let tombstone_ts = nostr::types::Timestamp::from(
                     crate::platform::timestamp::now_secs()
                         .max(newest_created_at_secs.saturating_add(1)),
                 );
                 let builder =
-                    EventBuilder::new(Kind::ApplicationSpecificData, encrypted_tombstone)
-                        .custom_created_at(tombstone_ts)
-                        .tags(vec![
-                            nostr::event::Tag::identifier(LEGACY_BCH_WALLET_D_TAG),
-                            nostr::event::Tag::custom("status", vec!["tombstoned".to_string()]),
-                        ]);
+                    build_legacy_wallet_tombstone_builder(encrypted_tombstone, tombstone_ts);
                 match publish_queue::enqueue_builder(builder, QueueEventType::Bch).await {
                     Ok(tomb_ev) => {
                         dismissed_id = tomb_ev.id.to_hex();
@@ -971,7 +1170,9 @@ async fn finalize_legacy_tip_wallet_cleanup(
         }
     }
 
-    clear_legacy_tip_wallet_banner(dismissed_id);
+    if ensure_bch_session_matches(session_gen, &pk_hex).is_ok() {
+        clear_legacy_tip_wallet_banner(dismissed_id);
+    }
     (tombstoned, tombstone_warning)
 }
 
@@ -980,7 +1181,8 @@ async fn finalize_legacy_tip_wallet_cleanup(
 pub async fn sweep_legacy_nostr_tip_wallet(
     tombstone_after_sweep: bool,
 ) -> Result<LegacyTipWalletSweepOutcome, String> {
-    if !*nostr_client::HAS_SIGNER.peek() {
+    let session_gen = auth_store::session_generation();
+    if dioxus::core::Runtime::try_current().is_some() && !*nostr_client::HAS_SIGNER.peek() {
         return Err(
             "Sign in with an active signer to decrypt and sweep a legacy BCH tip-wallet backup."
                 .to_string(),
@@ -993,6 +1195,8 @@ pub async fn sweep_legacy_nostr_tip_wallet(
         .get_public_key()
         .await
         .map_err(|e| format!("Failed to resolve active signer public key: {e}"))?;
+    let pk_hex = pk.to_hex();
+    ensure_bch_session_matches(session_gen, &pk_hex)?;
 
     let filter = Filter::new()
         .author(pk)
@@ -1002,6 +1206,7 @@ pub async fn sweep_legacy_nostr_tip_wallet(
     let events = nostr_client::fetch(FetchTarget::Auto(vec![filter]), FetchProfile::Discovery)
         .await
         .map_err(|e| format!("Failed to fetch legacy tip-wallet backup: {e}"))?;
+    ensure_bch_session_matches(session_gen, &pk_hex)?;
     let newest = events
         .into_iter()
         .filter(|e| {
@@ -1016,6 +1221,7 @@ pub async fn sweep_legacy_nostr_tip_wallet(
     let newest_created_at_secs = newest.created_at.as_secs();
 
     if is_legacy_wallet_event_tombstoned(&newest) {
+        ensure_bch_session_matches(session_gen, &pk_hex)?;
         clear_legacy_tip_wallet_banner(newest_id);
         return Ok(LegacyTipWalletSweepOutcome::AlreadyRemoved);
     }
@@ -1027,9 +1233,11 @@ pub async fn sweep_legacy_nostr_tip_wallet(
             .await
             .map_err(|e| format!("Failed to decrypt legacy BCH tip-wallet backup: {e}"))?,
     );
+    ensure_bch_session_matches(session_gen, &pk_hex)?;
     let wif = {
         let trimmed = decrypted.trim();
         if trimmed.is_empty() || trimmed == LEGACY_WALLET_DELETED_SENTINEL {
+            ensure_bch_session_matches(session_gen, &pk_hex)?;
             clear_legacy_tip_wallet_banner(newest_id);
             return Ok(LegacyTipWalletSweepOutcome::AlreadyRemoved);
         }
@@ -1056,8 +1264,10 @@ pub async fn sweep_legacy_nostr_tip_wallet(
     };
     drop(decrypted);
 
-    let sweep_res = sweep_wif_typed(&wif).await;
+    ensure_bch_session_matches(session_gen, &pk_hex)?;
+    let sweep_res = sweep_wif_typed_for_session(&wif, session_gen, Some(&pk_hex)).await;
     drop(wif);
+    ensure_bch_session_matches(session_gen, &pk_hex)?;
 
     match sweep_res {
         Ok(result) => {
@@ -1081,6 +1291,7 @@ pub async fn sweep_legacy_nostr_tip_wallet(
             }
 
             let (tombstoned_on_relays, tombstone_warning) = finalize_legacy_tip_wallet_cleanup(
+                session_gen,
                 &signer,
                 &pk,
                 newest_id,
@@ -1098,6 +1309,7 @@ pub async fn sweep_legacy_nostr_tip_wallet(
             if let Some(had_unspendable_dust) = classify_legacy_sweep_empty_error(&err) {
                 let (tombstoned_on_relays, tombstone_warning) =
                     finalize_legacy_tip_wallet_cleanup(
+                        session_gen,
                         &signer,
                         &pk,
                         newest_id,
@@ -1119,8 +1331,11 @@ pub async fn sweep_legacy_nostr_tip_wallet(
 
 /// Record a stranded tip receipt (tx broadcast on-chain, Nostr receipt publish failed).
 pub(crate) async fn record_stranded_receipt(receipt: StrandedTipReceipt) {
+    let session_gen = auth_store::session_generation();
+    let expected_pk = active_pubkey_hex();
     if let Ok(BchWorkerResponse::Snapshot { snapshot }) =
         call_bch_engine(BchWorkerRequest::RecordStrandedReceipt { receipt }).await
+        && ensure_bch_session_current(session_gen, expected_pk.as_deref()).is_ok()
     {
         apply_projected_snapshot(&snapshot);
     }
@@ -1128,11 +1343,14 @@ pub(crate) async fn record_stranded_receipt(receipt: StrandedTipReceipt) {
 
 /// Remove a stranded tip receipt after retry succeeds or user dismisses it.
 pub async fn clear_stranded_receipt(txid: &str) {
+    let session_gen = auth_store::session_generation();
+    let expected_pk = active_pubkey_hex();
     if let Ok(BchWorkerResponse::Snapshot { snapshot }) =
         call_bch_engine(BchWorkerRequest::ClearStrandedReceipt {
             txid: txid.to_string(),
         })
         .await
+        && ensure_bch_session_current(session_gen, expected_pk.as_deref()).is_ok()
     {
         apply_projected_snapshot(&snapshot);
     }
@@ -1257,5 +1475,45 @@ mod tests {
             classify_legacy_sweep_empty_error(&BchError::BroadcastAmbiguous("uncertain".into())),
             None
         );
+    }
+
+    #[test]
+    fn bch_session_guard_fails_closed_on_generation_or_account_change() {
+        let pk_a = "aa".repeat(32);
+        let pk_b = "bb".repeat(32);
+        assert!(check_bch_session_matches(true, Some(&pk_a), &pk_a).is_ok());
+        assert!(check_bch_session_matches(true, Some(&pk_a.to_uppercase()), &pk_a).is_ok());
+        assert!(check_bch_session_matches(false, Some(&pk_a), &pk_a).is_err());
+        assert!(check_bch_session_matches(true, Some(&pk_b), &pk_a).is_err());
+        assert!(check_bch_session_matches(true, None, &pk_a).is_err());
+        assert!(check_bch_session_matches(true, Some(&pk_a), "").is_err());
+
+        // Stale session generation must fail closed even when called through the live guard.
+        let stale_gen = auth_store::session_generation().wrapping_add(1);
+        assert!(ensure_bch_session_matches(stale_gen, &pk_a).is_err());
+    }
+
+    #[test]
+    fn legacy_wallet_tombstone_builder_emits_status_and_alt_wallet_deleted_tags() {
+        use nostr::event::FinalizeEvent;
+        use nostr::key::Keys;
+
+        let keys = Keys::generate();
+        let ev = build_legacy_wallet_tombstone_builder(
+            "nip44-ciphertext".to_string(),
+            nostr::types::Timestamp::from(1_750_000_000),
+        )
+        .finalize(&keys)
+        .unwrap();
+        assert_eq!(ev.tags.identifier().as_deref(), Some(LEGACY_BCH_WALLET_D_TAG));
+        assert!(ev.tags.iter().any(|t| {
+            let s = t.as_slice();
+            s.len() >= 2 && s[0] == "status" && s[1] == "tombstoned"
+        }));
+        assert!(ev.tags.iter().any(|t| {
+            let s = t.as_slice();
+            s.len() >= 2 && s[0] == "alt" && s[1] == LEGACY_WALLET_DELETED_ALT
+        }));
+        assert!(is_legacy_wallet_event_tombstoned(&ev));
     }
 }

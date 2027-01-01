@@ -5,7 +5,9 @@
 use dioxus::prelude::*;
 
 use super::format_relative_timestamp;
-use crate::components::icons::{CheckCircleIcon, ExternalLinkIcon, XIcon};
+use crate::components::icons::{
+    CheckCircleIcon, ExternalLinkIcon, EyeIcon, EyeOffIcon, XIcon,
+};
 use crate::components::{
     CopyButton, Sheet, SheetContent, SheetDescription, SheetHeader, SheetSide, SheetTitle,
     UserAvatar, WotAuthorCue,
@@ -34,6 +36,28 @@ pub struct TxReceiptDetails {
     pub explorer_url: Option<String>,
 }
 
+/// Mask receipt amounts, fiat conversion, and fee display when Privacy Eye is active.
+pub(crate) fn format_receipt_amounts(
+    amount_display: &str,
+    fiat_display: Option<&str>,
+    fee_display: Option<&str>,
+    hidden: bool,
+) -> (String, Option<String>, Option<String>) {
+    if hidden {
+        (
+            "••••".to_string(),
+            fiat_display.map(|_| "••••".to_string()),
+            fee_display.map(|_| "••••".to_string()),
+        )
+    } else {
+        (
+            amount_display.to_string(),
+            fiat_display.map(str::to_string),
+            fee_display.map(str::to_string),
+        )
+    }
+}
+
 #[component]
 pub fn TxReceiptSheet(
     mut open: Signal<bool>,
@@ -41,9 +65,22 @@ pub fn TxReceiptSheet(
     on_close: EventHandler<()>,
 ) -> Element {
     let is_open = *open.read();
+    let hide_balances = super::is_balance_hidden();
+    let mut reveal_override = use_signal(|| false);
+    let receipt_id = receipt.as_ref().map(|r| r.id.clone());
+    use_effect(use_reactive((&is_open, &receipt_id), move |_| {
+        reveal_override.set(false);
+    }));
     let Some(info) = receipt else {
         return rsx! {};
     };
+    let effective_hidden = hide_balances && !*reveal_override.read();
+    let (shown_amount, shown_fiat, shown_fee) = format_receipt_amounts(
+        &info.amount_display,
+        info.fiat_display.as_deref(),
+        info.fee_display.as_deref(),
+        effective_hidden,
+    );
     let counterparty = info
         .counterparty_pubkey
         .as_deref()
@@ -97,11 +134,15 @@ pub fn TxReceiptSheet(
                             } else {
                                 "text-2xl font-bold font-mono tabular-nums text-foreground"
                             },
-                            "{info.amount_display}"
+                            "{shown_amount}"
                         }
-                        if let Some(ref fiat) = info.fiat_display {
+                        if let Some(ref fiat) = shown_fiat {
                             div { class: "text-xs text-muted-foreground tabular-nums",
-                                "≈ {fiat}"
+                                if effective_hidden {
+                                    "{fiat}"
+                                } else {
+                                    "≈ {fiat}"
+                                }
                             }
                         }
                         div { class: "flex items-center justify-center gap-2 pt-1 text-[11px] text-muted-foreground",
@@ -109,6 +150,28 @@ pub fn TxReceiptSheet(
                                 "{info.asset_badge}"
                             }
                             span { "{info.rail_label}" }
+                            if hide_balances {
+                                button {
+                                    r#type: "button",
+                                    aria_label: if effective_hidden {
+                                        "Reveal receipt amounts"
+                                    } else {
+                                        "Hide receipt amounts"
+                                    },
+                                    class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-border bg-background hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer",
+                                    onclick: move |_| {
+                                        let next = !*reveal_override.peek();
+                                        reveal_override.set(next);
+                                    },
+                                    if effective_hidden {
+                                        EyeIcon { class: "w-3 h-3".to_string() }
+                                        "Reveal"
+                                    } else {
+                                        EyeOffIcon { class: "w-3 h-3".to_string() }
+                                        "Hide"
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -149,7 +212,7 @@ pub fn TxReceiptSheet(
 
                     // Details rows
                     div { class: "rounded-xl border border-border bg-card divide-y divide-border/60 text-xs",
-                        if let Some(ref fee) = info.fee_display {
+                        if let Some(ref fee) = shown_fee {
                             div { class: "px-3.5 py-2.5 flex items-center justify-between gap-2",
                                 span { class: "text-muted-foreground", "Network / Rail Fee" }
                                 span { class: "font-mono tabular-nums text-foreground", "{fee}" }
@@ -240,5 +303,33 @@ pub fn TxReceiptSheet(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_receipt_amounts;
+
+    #[test]
+    fn format_receipt_amounts_masks_all_present_fields_when_hidden() {
+        let (amount, fiat, fee) =
+            format_receipt_amounts("-21,000 sats", Some("$18.50"), Some("12 sats"), true);
+        assert_eq!(amount, "••••");
+        assert_eq!(fiat.as_deref(), Some("••••"));
+        assert_eq!(fee.as_deref(), Some("••••"));
+
+        let (amount_only, no_fiat, no_fee) = format_receipt_amounts("+500 sats", None, None, true);
+        assert_eq!(amount_only, "••••");
+        assert_eq!(no_fiat, None);
+        assert_eq!(no_fee, None);
+    }
+
+    #[test]
+    fn format_receipt_amounts_preserves_exact_values_when_visible() {
+        let (amount, fiat, fee) =
+            format_receipt_amounts("-21,000 sats", Some("$18.50"), Some("12 sats"), false);
+        assert_eq!(amount, "-21,000 sats");
+        assert_eq!(fiat.as_deref(), Some("$18.50"));
+        assert_eq!(fee.as_deref(), Some("12 sats"));
     }
 }

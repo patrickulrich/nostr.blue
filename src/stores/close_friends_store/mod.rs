@@ -10,15 +10,17 @@ pub mod delivery;
 pub mod list;
 pub mod media;
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dioxus::prelude::*;
-use nostr::event::Kind;
+use nostr::event::{EventId, Kind};
 use nostr::nips::nip59::UnwrappedGift;
 use nostrblue_protocol::close_friends::{
-    self, is_close_friends_post_rumor, is_close_friends_story_rumor,
-    is_private_media_comment_rumor, is_private_media_reaction_rumor, parse_encrypted_imeta_tag,
-    private_interaction_target_id, EncryptedImeta,
+    self, is_close_friends_engagement_for, is_close_friends_post_rumor,
+    is_close_friends_story_rumor, is_private_media_comment_rumor_for,
+    is_private_media_reaction_rumor_for, parse_encrypted_imeta_tag,
+    private_interaction_target_id_for, EncryptedImeta,
 };
 use nostrblue_protocol::event::first_tag_value;
 use nostrblue_protocol::nip68::PhotoPost;
@@ -241,20 +243,49 @@ pub(crate) fn ingest_private_story_rumor(
     }
 }
 
+/// Snapshot all locally held Close Friends post and story [`EventId`]s without
+/// subscribing reactively (safe inside NIP-59 demuxers and background ingestion).
+pub fn known_close_friends_event_ids() -> HashSet<EventId> {
+    let mut ids = HashSet::new();
+    for id_hex in CLOSE_FRIENDS_POSTS.resolve().snapshot_entries().keys() {
+        if let Ok(id) = EventId::from_hex(id_hex) {
+            ids.insert(id);
+        }
+    }
+    for id_hex in CLOSE_FRIENDS_STORIES.resolve().snapshot_entries().keys() {
+        if let Ok(id) = EventId::from_hex(id_hex) {
+            ids.insert(id);
+        }
+    }
+    ids
+}
+
+/// Whether an unwrapped NIP-59 `kind 7` reaction or `kind 1111` comment rumor
+/// targets Close Friends — admitted when it carries `["audience", "close-friends"]`
+/// **OR** an `e`/`E` tag matches a known local Close Friends post/story ID.
+pub fn is_known_close_friends_engagement(rumor: &nostr::event::UnsignedEvent) -> bool {
+    if rumor.kind != Kind::Reaction && rumor.kind != Kind::Comment {
+        return false;
+    }
+    let known_ids = known_close_friends_event_ids();
+    is_close_friends_engagement_for(rumor, &known_ids)
+}
+
 /// Ingest an unwrapped private reaction (`kind 7`) or NIP-22 comment (`kind 1111`)
 /// targeting a Close Friends photo or story.
 pub fn ingest_unwrapped_interaction(unwrapped: &UnwrappedGift) {
     if unwrapped.sender != unwrapped.rumor.pubkey {
         return;
     }
-    if !close_friends::has_close_friends_audience(&unwrapped.rumor.tags) {
+    let known_ids = known_close_friends_event_ids();
+    if !is_close_friends_engagement_for(&unwrapped.rumor, &known_ids) {
         return;
     }
     let sender_hex = unwrapped.sender.to_hex();
     if !is_sender_admitted(&sender_hex) {
         return;
     }
-    let Some(target_id) = private_interaction_target_id(&unwrapped.rumor) else {
+    let Some(target_id) = private_interaction_target_id_for(&unwrapped.rumor, &known_ids) else {
         return;
     };
     // Require the target to be an admitted Close Friends post or story we actually hold,
@@ -272,7 +303,9 @@ pub fn ingest_unwrapped_interaction(unwrapped: &UnwrappedGift) {
     let mut bucket = store.peek_entry(&target_id).unwrap_or_default();
     let mut changed = false;
 
-    if is_private_media_reaction_rumor(&unwrapped.rumor) && unwrapped.rumor.kind == Kind::Reaction {
+    if is_private_media_reaction_rumor_for(&unwrapped.rumor, &known_ids)
+        && unwrapped.rumor.kind == Kind::Reaction
+    {
         let emoji = if unwrapped.rumor.content.trim().is_empty() {
             "+".to_string()
         } else {
@@ -292,7 +325,7 @@ pub fn ingest_unwrapped_interaction(unwrapped: &UnwrappedGift) {
             });
             changed = true;
         }
-    } else if is_private_media_comment_rumor(&unwrapped.rumor)
+    } else if is_private_media_comment_rumor_for(&unwrapped.rumor, &known_ids)
         && unwrapped.rumor.kind == Kind::Comment
     {
         let content = unwrapped.rumor.content.trim().to_string();

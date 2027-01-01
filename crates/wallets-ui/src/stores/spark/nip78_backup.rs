@@ -183,9 +183,16 @@ fn build_backup_tombstone_builder(d_tag: &str) -> Result<EventBuilder, String> {
 }
 
 async fn resolve_active_signer_and_pubkey(
+    session_gen: u64,
+    expected_pk_hex: Option<&str>,
     err_no_signer: &str,
 ) -> Result<(std::sync::Arc<dyn signer::BlueSigner>, PublicKey), String> {
-    if !*nostr_client::HAS_SIGNER.peek() {
+    if let Some(expected) = expected_pk_hex {
+        super::init::ensure_spark_session(session_gen, expected)?;
+    } else if !auth_store::session_current(session_gen) {
+        return Err("Session changed; aborting Spark backup operation".to_string());
+    }
+    if dioxus::core::Runtime::try_current().is_some() && !*nostr_client::HAS_SIGNER.peek() {
         return Err(err_no_signer.to_string());
     }
     let active_signer = signer::get_signer()
@@ -195,11 +202,25 @@ async fn resolve_active_signer_and_pubkey(
         .get_public_key()
         .await
         .map_err(|e| format!("Failed resolving active signer public key: {e}"))?;
+    let pk_hex = pk.to_hex();
+    super::init::ensure_spark_session(session_gen, &pk_hex)?;
+    if let Some(expected) = expected_pk_hex
+        && !pk_hex.eq_ignore_ascii_case(expected)
+    {
+        return Err("Active account changed; aborting Spark backup operation".to_string());
+    }
     Ok((active_signer, pk))
 }
 
-async fn fetch_active_backup_events(pk: PublicKey, context: &str) -> Result<Vec<(String, Event)>, String> {
+async fn fetch_active_backup_events(
+    session_gen: u64,
+    pk: PublicKey,
+    context: &str,
+) -> Result<Vec<(String, Event)>, String> {
+    let pk_hex = pk.to_hex();
+    super::init::ensure_spark_session(session_gen, &pk_hex)?;
     let _ = relay::wait_for_user_relays(Duration::from_secs(8), context).await;
+    super::init::ensure_spark_session(session_gen, &pk_hex)?;
     let filter = Filter::new()
         .author(pk)
         .kind(Kind::ApplicationSpecificData)
@@ -207,36 +228,54 @@ async fn fetch_active_backup_events(pk: PublicKey, context: &str) -> Result<Vec<
     let events = nostr_client::fetch(FetchTarget::Auto(vec![filter]), FetchProfile::Discovery)
         .await
         .map_err(|e| format!("Failed fetching encrypted Spark backups: {e}"))?;
+    super::init::ensure_spark_session(session_gen, &pk_hex)?;
     Ok(select_active_spark_backups(events, pk))
+}
+
+pub(crate) async fn probe_backup_exists_for_session(
+    session_gen: u64,
+    expected_pk_hex: &str,
+) -> Result<bool, String> {
+    super::init::ensure_spark_session(session_gen, expected_pk_hex)?;
+    let has_signer =
+        dioxus::core::Runtime::try_current().is_some() && *nostr_client::HAS_SIGNER.peek();
+    let pk = if has_signer
+        && let Some(active) = signer::get_signer()
+        && let Ok(signer_pk) = active.as_nostr_signer().get_public_key().await
+    {
+        super::init::ensure_spark_session(session_gen, expected_pk_hex)?;
+        if !signer_pk.to_hex().eq_ignore_ascii_case(expected_pk_hex) {
+            return Err("Active account changed; aborting Spark backup probe".to_string());
+        }
+        signer_pk
+    } else {
+        PublicKey::parse(expected_pk_hex).map_err(|e| e.to_string())?
+    };
+
+    let active = fetch_active_backup_events(session_gen, pk, "spark_probe_nip78_backup").await?;
+    Ok(!active.is_empty())
 }
 
 /// Non-intrusive relay probe checking whether any active NIP-78 encrypted Spark backup
 /// slot exists for the active user (NEVER auto-decrypts; only sets a UI hint).
 pub async fn probe_backup_exists() -> Result<bool, String> {
-    let pk = if *nostr_client::HAS_SIGNER.peek()
-        && let Some(active) = signer::get_signer()
-        && let Ok(signer_pk) = active.as_nostr_signer().get_public_key().await
-    {
-        signer_pk
-    } else {
-        let pk_hex = auth_store::get_pubkey()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .ok_or("Not authenticated")?;
-        PublicKey::parse(&pk_hex).map_err(|e| e.to_string())?
-    };
-
-    let active = fetch_active_backup_events(pk, "spark_probe_nip78_backup").await?;
-    Ok(!active.is_empty())
+    let session_gen = auth_store::session_generation();
+    let pk_hex = super::init::active_pubkey_hex().ok_or("Not authenticated")?;
+    probe_backup_exists_for_session(session_gen, &pk_hex).await
 }
 
-/// List all active (non-tombstoned) NIP-78 Spark backup slots (`spark-wallet-backup*`)
-/// authored by the active signer, newest first (without decrypting any payloads).
-pub async fn list_backup_slots() -> Result<Vec<SparkBackupSlotInfo>, String> {
-    let (_, pk) =
-        resolve_active_signer_and_pubkey("Sign in with a signer to scan encrypted Spark backups")
-            .await?;
+pub(crate) async fn list_backup_slots_for_session(
+    session_gen: u64,
+    expected_pk_hex: Option<&str>,
+) -> Result<Vec<SparkBackupSlotInfo>, String> {
+    let (_, pk) = resolve_active_signer_and_pubkey(
+        session_gen,
+        expected_pk_hex,
+        "Sign in with a signer to scan encrypted Spark backups",
+    )
+    .await?;
     let primary = backup_d_tag(&pk.to_hex());
-    let active = fetch_active_backup_events(pk, "spark_list_nip78_backups").await?;
+    let active = fetch_active_backup_events(session_gen, pk, "spark_list_nip78_backups").await?;
     Ok(active
         .into_iter()
         .map(|(d_tag, ev)| SparkBackupSlotInfo {
@@ -247,14 +286,29 @@ pub async fn list_backup_slots() -> Result<Vec<SparkBackupSlotInfo>, String> {
         .collect())
 }
 
-/// Publish the given BIP-39 mnemonic as a strictly NIP-44 self-encrypted NIP-78
-/// `kind:30078` backup event (`d = "spark-wallet-backup:<sha256_16hex>"`).
-pub async fn publish_encrypted_backup(mnemonic: &str) -> Result<(), String> {
-    let (active_signer, pk) =
-        resolve_active_signer_and_pubkey("Sign in with a signer to publish an encrypted backup")
-            .await?;
+/// List all active (non-tombstoned) NIP-78 Spark backup slots (`spark-wallet-backup*`)
+/// authored by the active signer, newest first (without decrypting any payloads).
+pub async fn list_backup_slots() -> Result<Vec<SparkBackupSlotInfo>, String> {
+    let session_gen = auth_store::session_generation();
+    let expected_pk = super::init::active_pubkey_hex();
+    list_backup_slots_for_session(session_gen, expected_pk.as_deref()).await
+}
+
+pub(crate) async fn publish_encrypted_backup_for_session(
+    session_gen: u64,
+    expected_pk_hex: Option<&str>,
+    mnemonic: &str,
+) -> Result<(), String> {
+    let (active_signer, pk) = resolve_active_signer_and_pubkey(
+        session_gen,
+        expected_pk_hex,
+        "Sign in with a signer to publish an encrypted backup",
+    )
+    .await?;
+    let pk_hex = pk.to_hex();
     let valid = onboarding::validate_funds_mnemonic(mnemonic)?;
     let _ = relay::wait_for_user_relays(Duration::from_secs(8), "spark_publish_nip78_backup").await;
+    super::init::ensure_spark_session(session_gen, &pk_hex)?;
 
     let payload = SparkNip78BackupPayload {
         version: 1,
@@ -272,8 +326,9 @@ pub async fn publish_encrypted_backup(mnemonic: &str) -> Result<(), String> {
         .await
         .map_err(|e| format!("NIP-44 encryption failed: {e}"))?;
     drop(plaintext);
+    super::init::ensure_spark_session(session_gen, &pk_hex)?;
 
-    let d_tag = backup_d_tag(&pk.to_hex());
+    let d_tag = backup_d_tag(&pk_hex);
     let builder =
         EventBuilder::new(Kind::ApplicationSpecificData, ciphertext).tag(Tag::identifier(d_tag));
     publish_queue::enqueue_builder(builder, QueueEventType::Other("spark_backup".to_string()))
@@ -282,10 +337,17 @@ pub async fn publish_encrypted_backup(mnemonic: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Fetch and NIP-44-decrypt a NIP-78 encrypted Spark mnemonic backup from either a
-/// specific verified `spark-wallet-backup*` slot (`Some(d_tag)`) or the newest active
-/// slot (`None`). Strictly refuses unencrypted/plaintext payloads and skips tombstones.
-pub async fn restore_encrypted_backup_for_slot(
+/// Publish the given BIP-39 mnemonic as a strictly NIP-44 self-encrypted NIP-78
+/// `kind:30078` backup event (`d = "spark-wallet-backup:<sha256_16hex>"`).
+pub async fn publish_encrypted_backup(mnemonic: &str) -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
+    let expected_pk = super::init::active_pubkey_hex();
+    publish_encrypted_backup_for_session(session_gen, expected_pk.as_deref(), mnemonic).await
+}
+
+pub(crate) async fn restore_encrypted_backup_for_slot_session(
+    session_gen: u64,
+    expected_pk_hex: Option<&str>,
     slot_d_tag: Option<&str>,
 ) -> Result<ZeroizeString, String> {
     if let Some(tag) = slot_d_tag
@@ -294,10 +356,14 @@ pub async fn restore_encrypted_backup_for_slot(
         return Err(format!("Invalid Spark backup slot identifier '{tag}'"));
     }
 
-    let (active_signer, pk) =
-        resolve_active_signer_and_pubkey("Sign in with a signer to decrypt your Spark backup")
-            .await?;
-    let active = fetch_active_backup_events(pk, "spark_restore_nip78_backup").await?;
+    let (active_signer, pk) = resolve_active_signer_and_pubkey(
+        session_gen,
+        expected_pk_hex,
+        "Sign in with a signer to decrypt your Spark backup",
+    )
+    .await?;
+    let pk_hex = pk.to_hex();
+    let active = fetch_active_backup_events(session_gen, pk, "spark_restore_nip78_backup").await?;
 
     let (_, chosen) = match slot_d_tag {
         Some(target) => active
@@ -310,6 +376,7 @@ pub async fn restore_encrypted_backup_for_slot(
             .ok_or_else(|| "No active encrypted Spark backup found on your relays".to_string())?,
     };
 
+    super::init::ensure_spark_session(session_gen, &pk_hex)?;
     let content = chosen.content.trim();
     let plaintext = Zeroizing::new(
         active_signer
@@ -317,10 +384,22 @@ pub async fn restore_encrypted_backup_for_slot(
             .await
             .map_err(|e| format!("NIP-44 decryption failed (refusing plaintext): {e}"))?,
     );
+    super::init::ensure_spark_session(session_gen, &pk_hex)?;
     let candidate = extract_mnemonic_from_decrypted(&plaintext)?;
     drop(plaintext);
 
     onboarding::validate_funds_mnemonic(candidate.as_str())
+}
+
+/// Fetch and NIP-44-decrypt a NIP-78 encrypted Spark mnemonic backup from either a
+/// specific verified `spark-wallet-backup*` slot (`Some(d_tag)`) or the newest active
+/// slot (`None`). Strictly refuses unencrypted/plaintext payloads and skips tombstones.
+pub async fn restore_encrypted_backup_for_slot(
+    slot_d_tag: Option<&str>,
+) -> Result<ZeroizeString, String> {
+    let session_gen = auth_store::session_generation();
+    let expected_pk = super::init::active_pubkey_hex();
+    restore_encrypted_backup_for_slot_session(session_gen, expected_pk.as_deref(), slot_d_tag).await
 }
 
 /// Fetch and NIP-44-decrypt the newest active NIP-78 encrypted Spark mnemonic backup
@@ -329,17 +408,21 @@ pub async fn restore_encrypted_backup() -> Result<ZeroizeString, String> {
     restore_encrypted_backup_for_slot(None).await
 }
 
-/// Publish an explicit tombstone (`content = ""`, `["deleted", "true"]`) for a single
-/// verified `spark-wallet-backup*` NIP-78 slot.
-///
-/// Strictly rejects any `d_tag` outside `is_spark_backup_d_tag` so unrelated `kind:30078`
-/// events (such as `nostr.blue/prefs`) can never be overwritten.
-pub async fn delete_encrypted_backup(d_tag: &str) -> Result<(), String> {
+pub(crate) async fn delete_encrypted_backup_for_session(
+    session_gen: u64,
+    expected_pk_hex: Option<&str>,
+    d_tag: &str,
+) -> Result<(), String> {
     let builder = build_backup_tombstone_builder(d_tag)?;
-    let (_, _) =
-        resolve_active_signer_and_pubkey("Sign in with a signer to delete an encrypted backup")
-            .await?;
+    let (_, pk) = resolve_active_signer_and_pubkey(
+        session_gen,
+        expected_pk_hex,
+        "Sign in with a signer to delete an encrypted backup",
+    )
+    .await?;
+    let pk_hex = pk.to_hex();
     let _ = relay::wait_for_user_relays(Duration::from_secs(8), "spark_delete_nip78_backup").await;
+    super::init::ensure_spark_session(session_gen, &pk_hex)?;
 
     publish_queue::enqueue_builder(
         builder,
@@ -348,6 +431,17 @@ pub async fn delete_encrypted_backup(d_tag: &str) -> Result<(), String> {
     .await
     .map_err(|e| format!("Failed to delete encrypted Spark backup: {e}"))?;
     Ok(())
+}
+
+/// Publish an explicit tombstone (`content = ""`, `["deleted", "true"]`) for a single
+/// verified `spark-wallet-backup*` NIP-78 slot.
+///
+/// Strictly rejects any `d_tag` outside `is_spark_backup_d_tag` so unrelated `kind:30078`
+/// events (such as `nostr.blue/prefs`) can never be overwritten.
+pub async fn delete_encrypted_backup(d_tag: &str) -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
+    let expected_pk = super::init::active_pubkey_hex();
+    delete_encrypted_backup_for_session(session_gen, expected_pk.as_deref(), d_tag).await
 }
 
 #[cfg(test)]
@@ -506,5 +600,37 @@ mod tests {
 
         let missing = Zeroizing::new(r#"{"version":1}"#.to_string());
         assert!(extract_mnemonic_from_decrypted(&missing).is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn nip78_backup_ops_fail_closed_on_stale_session_generation() {
+        let pk_hex = "aa".repeat(32);
+        let stale_gen = auth_store::session_generation().wrapping_add(1);
+
+        assert!(
+            publish_encrypted_backup_for_session(
+                stale_gen,
+                Some(&pk_hex),
+                "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            restore_encrypted_backup_for_slot_session(stale_gen, Some(&pk_hex), None)
+                .await
+                .is_err()
+        );
+        assert!(
+            delete_encrypted_backup_for_session(stale_gen, Some(&pk_hex), LEGACY_BACKUP_D_TAG)
+                .await
+                .is_err()
+        );
+        assert!(
+            list_backup_slots_for_session(stale_gen, Some(&pk_hex))
+                .await
+                .is_err()
+        );
     }
 }

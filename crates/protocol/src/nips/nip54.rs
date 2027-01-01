@@ -467,6 +467,34 @@ pub struct WikiMergeRequest {
     pub created_at: u64,
 }
 
+/// Extract a leading AsciiDoc heading (`= Document Title`, `== Section Title`, etc.)
+/// from `content`, skipping leading blank lines, `//` comment lines, and `:attr:`
+/// document attribute preamble lines. Stops at the first non-preamble body line so
+/// mid-article headings do not override a missing document title.
+pub fn extract_asciidoc_heading_title(content: &str) -> Option<String> {
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty()
+            || line.starts_with("//")
+            || (line.starts_with(':') && line[1..].contains(':'))
+        {
+            continue;
+        }
+        let eq_count = line.bytes().take_while(|&b| b == b'=').count();
+        if (1..=6).contains(&eq_count) {
+            let rest = &line[eq_count..];
+            if rest.starts_with(' ') || rest.starts_with('\t') {
+                let title = rest.trim().trim_end_matches('=').trim();
+                if !title.is_empty() {
+                    return Some(title.to_string());
+                }
+            }
+        }
+        break;
+    }
+    None
+}
+
 /// Parse a wiki article from a Kind 30818 event
 pub fn parse_wiki_article(event: &Event) -> Result<WikiArticle, String> {
     if event.kind.as_u16() != KIND_WIKI_ARTICLE {
@@ -485,6 +513,7 @@ pub fn parse_wiki_article(event: &Event) -> Result<WikiArticle, String> {
     let naddr = build_wiki_naddr(&pubkey, &identifier).unwrap_or_default();
     let title = tag_value(event, "title")
         .filter(|t| !t.trim().is_empty())
+        .or_else(|| extract_asciidoc_heading_title(&event.content))
         .unwrap_or_else(|| identifier.clone());
     let summary = tag_value(event, "summary").filter(|s| !s.trim().is_empty());
 
@@ -925,5 +954,51 @@ mod tests {
         let naddr = build_wiki_naddr(pubkey, identifier);
         assert!(naddr.is_some());
         assert!(naddr.unwrap().starts_with("naddr1"));
+    }
+
+    #[test]
+    fn test_extract_asciidoc_heading_title_and_wiki_fallback() {
+        assert_eq!(
+            extract_asciidoc_heading_title("= Bitcoin Protocol\n\nBody text").as_deref(),
+            Some("Bitcoin Protocol")
+        );
+        assert_eq!(
+            extract_asciidoc_heading_title(
+                "// header comment\n:author: Satoshi\n\n== Section Heading ==\nBody"
+            )
+            .as_deref(),
+            Some("Section Heading")
+        );
+        assert_eq!(
+            extract_asciidoc_heading_title("Plain intro paragraph\n\n= Late Heading"),
+            None
+        );
+        assert_eq!(extract_asciidoc_heading_title("=NoSpace"), None);
+        assert_eq!(extract_asciidoc_heading_title("======= Too Deep"), None);
+
+        let keys = Keys::generate();
+        let ev_no_title = EventBuilder::new(
+            Kind::Custom(KIND_WIKI_ARTICLE),
+            "= Nostr Knowledge Base\n\nOverview text.",
+        )
+        .tags([Tag::identifier("nostr-knowledge-base")])
+        .finalize(&keys)
+        .unwrap();
+        let parsed = parse_wiki_article(&ev_no_title).unwrap();
+        assert_eq!(parsed.title, "Nostr Knowledge Base");
+
+        // Explicit `title` tag still takes precedence over AsciiDoc heading.
+        let ev_with_title = EventBuilder::new(
+            Kind::Custom(KIND_WIKI_ARTICLE),
+            "= Heading Title\n\nBody",
+        )
+        .tags([
+            Tag::identifier("explicit-title"),
+            Tag::custom("title", vec!["Explicit Tag Title"]),
+        ])
+        .finalize(&keys)
+        .unwrap();
+        let parsed_explicit = parse_wiki_article(&ev_with_title).unwrap();
+        assert_eq!(parsed_explicit.title, "Explicit Tag Title");
     }
 }

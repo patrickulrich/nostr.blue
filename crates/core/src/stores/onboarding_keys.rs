@@ -54,7 +54,9 @@ pub const SCRUPLE_IMPORTED_COMPARTMENTS_STORAGE_PREFIX: &str =
 const KEY_LEGACY_P2PK_PRIVKEYS: &str = "legacy_cashu_p2pk_privkeys";
 const KEY_LEGACY_SEEDS: &str = "legacy_cashu_seeds";
 const KEY_LEGACY_BCH_MNEMONICS: &str = "legacy_bch_mnemonics";
+const KEY_LEGACY_BTC_MNEMONICS: &str = "legacy_btc_mnemonics";
 const KEY_LEGACY_SPARK_MNEMONICS: &str = "legacy_spark_mnemonics";
+const KEY_LEGACY_SCRUPLE_MNEMONICS: &str = "legacy_scruple_mnemonics";
 const KEY_FUNDS_SCHEMA_VERSION: &str = "funds_schema_version";
 const KEY_CONVERSION_STAGE: &str = "cashu_conversion_stage";
 const KEY_UNSWEPT_LEGACY_SECRETS: &str = "cashu_unswept_legacy_secrets";
@@ -320,7 +322,9 @@ pub fn purge_account_funds_storage(pubkey_hex: &str) {
     let _ = secure_storage::delete_secret(&scoped_key(KEY_LEGACY_P2PK_PRIVKEYS, Some(&pk)));
     let _ = secure_storage::delete_secret(&scoped_key(KEY_LEGACY_SEEDS, Some(&pk)));
     let _ = secure_storage::delete_secret(&scoped_key(KEY_LEGACY_BCH_MNEMONICS, Some(&pk)));
+    let _ = secure_storage::delete_secret(&scoped_key(KEY_LEGACY_BTC_MNEMONICS, Some(&pk)));
     let _ = secure_storage::delete_secret(&scoped_key(KEY_LEGACY_SPARK_MNEMONICS, Some(&pk)));
+    let _ = secure_storage::delete_secret(&scoped_key(KEY_LEGACY_SCRUPLE_MNEMONICS, Some(&pk)));
     // Delete every imported SIP-0003 `xslsubA...` token from secure_storage by reading the
     // non-secret imported-compartment manifest FIRST. Intentionally leave manifest deletion to
     // `scruple::purge_account_blobs` -> `clear_scruple_auxiliary_storage_keys` so the sync-before-
@@ -383,6 +387,12 @@ pub fn store_standalone_scruple_mnemonic(words: &str) -> Result<(), String> {
         return Err("Scruple wallets require a 24-word post-quantum BIP-39 phrase".to_string());
     }
     let pk = active_pubkey_scope().ok_or("Not authenticated")?;
+    if let Some(prev) = try_load_standalone_scruple_mnemonic()?
+        && *prev != *valid
+        && is_24_word_phrase(&prev)
+    {
+        archive_legacy_scruple_mnemonic(&prev)?;
+    }
     secure_storage::set_secret(&scoped_key(KEY_SCRUPLE_MNEMONIC, Some(&pk)), &valid)
         .map_err(|e| format!("Failed to persist standalone Scruple recovery phrase: {e}"))?;
     Ok(())
@@ -608,12 +618,17 @@ pub fn store_funds_mnemonic_with_options(words: &str, rotate_mostro: bool) -> Re
         // Preserve any prior Funding Key phrase so a 12-word -> 24-word upgrade
         // (or cross-device V3 collision) never orphans Bitcoin Cash BIP-44 or Spark funds.
         archive_legacy_bch_mnemonic(prev)?;
+        archive_legacy_btc_mnemonic(prev)?;
         archive_legacy_spark_mnemonic(prev)?;
 
-        // Preserve any prior 24-word Scruple phrase into the standalone Scruple slot
-        // if that slot is still empty so a cross-device V3 collision cannot orphan Scruple keys.
-        if is_24_word_phrase(prev) && try_load_standalone_scruple_mnemonic()?.is_none() {
-            store_standalone_scruple_mnemonic(prev)?;
+        // Always archive any superseded 24-word Scruple phrase in the append-only
+        // legacy Scruple ledger AND preserve it into the standalone Scruple slot if empty
+        // so upgrades or cross-device V3 collisions never orphan Scruple keys (`P0-13`).
+        if is_24_word_phrase(prev) {
+            archive_legacy_scruple_mnemonic(prev)?;
+            if try_load_standalone_scruple_mnemonic()?.is_none() {
+                store_standalone_scruple_mnemonic(prev)?;
+            }
         }
 
         // Preserve any existing Mostro identity derived from an older funds_mnemonic
@@ -1026,6 +1041,118 @@ pub fn try_load_legacy_spark_mnemonics() -> Result<Vec<ZeroizeString>, String> {
 /// Load archived superseded Funding Key phrases for Spark sweeping.
 pub fn load_legacy_spark_mnemonics() -> Vec<ZeroizeString> {
     try_load_legacy_spark_mnemonics().unwrap_or_default()
+}
+
+/// Archive a superseded Funding Key BIP-39 phrase in per-account `secure_storage`
+/// (deduplicated, append-only) so 12w -> 24w upgrades never orphan Bitcoin L1 BIP-84 balances.
+pub fn archive_legacy_btc_mnemonic(mnemonic: &str) -> Result<(), String> {
+    let valid = validate_funds_mnemonic(mnemonic)?;
+    let pk = active_pubkey_scope().ok_or("Not authenticated")?;
+    let key = scoped_key(KEY_LEGACY_BTC_MNEMONICS, Some(&pk));
+    let mut list: Vec<String> = match secure_storage::lookup_secret(&key) {
+        secure_storage::SecretLookup::Found(json) => serde_json::from_str(&json)
+            .map_err(|e| format!("Corrupt archived legacy BTC mnemonics: {e}"))?,
+        secure_storage::SecretLookup::NotFound => Vec::new(),
+        secure_storage::SecretLookup::Error(e) => {
+            return Err(format!(
+                "Refusing to overwrite legacy BTC mnemonic archive on storage error: {e}"
+            ));
+        }
+    };
+    if !list.iter().any(|existing| existing == &*valid) {
+        list.push(valid.0.clone());
+        let json = serde_json::to_string(&list)
+            .map_err(|e| format!("Failed to serialize archived BTC phrases: {e}"))?;
+        secure_storage::set_secret(&key, &json)
+            .map_err(|e| format!("Failed to archive legacy BTC phrase: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Load archived superseded Funding Key phrases for Bitcoin L1 recovery, failing closed on storage error.
+pub fn try_load_legacy_btc_mnemonics() -> Result<Vec<ZeroizeString>, String> {
+    let Some(pk) = active_pubkey_scope() else {
+        return Ok(Vec::new());
+    };
+    let key = scoped_key(KEY_LEGACY_BTC_MNEMONICS, Some(&pk));
+    match secure_storage::lookup_secret(&key) {
+        secure_storage::SecretLookup::Found(json) => {
+            let parsed: Vec<String> = serde_json::from_str(&json)
+                .map_err(|e| format!("Corrupt archived legacy BTC mnemonics: {e}"))?;
+            Ok(parsed
+                .into_iter()
+                .filter(|s| !s.trim().is_empty())
+                .map(ZeroizeString)
+                .collect())
+        }
+        secure_storage::SecretLookup::NotFound => Ok(Vec::new()),
+        secure_storage::SecretLookup::Error(e) => Err(format!(
+            "Failed reading legacy BTC mnemonics from secure storage: {e}"
+        )),
+    }
+}
+
+/// Load archived superseded Funding Key phrases for Bitcoin L1 sweeping.
+pub fn load_legacy_btc_mnemonics() -> Vec<ZeroizeString> {
+    try_load_legacy_btc_mnemonics().unwrap_or_default()
+}
+
+/// Archive a superseded 24-word Scruple BIP-39 phrase in per-account `secure_storage`
+/// (deduplicated, append-only) so standalone replacement or cross-device V3 collisions
+/// never orphan Scruple funds (`P0-13`).
+pub fn archive_legacy_scruple_mnemonic(mnemonic: &str) -> Result<(), String> {
+    let valid = validate_funds_mnemonic(mnemonic)?;
+    if !is_24_word_phrase(&valid) {
+        return Err("Scruple legacy archive requires a 24-word BIP-39 phrase".to_string());
+    }
+    let pk = active_pubkey_scope().ok_or("Not authenticated")?;
+    let key = scoped_key(KEY_LEGACY_SCRUPLE_MNEMONICS, Some(&pk));
+    let mut list: Vec<String> = match secure_storage::lookup_secret(&key) {
+        secure_storage::SecretLookup::Found(json) => serde_json::from_str(&json)
+            .map_err(|e| format!("Corrupt archived legacy Scruple mnemonics: {e}"))?,
+        secure_storage::SecretLookup::NotFound => Vec::new(),
+        secure_storage::SecretLookup::Error(e) => {
+            return Err(format!(
+                "Refusing to overwrite legacy Scruple mnemonic archive on storage error: {e}"
+            ));
+        }
+    };
+    if !list.iter().any(|existing| existing == &*valid) {
+        list.push(valid.0.clone());
+        let json = serde_json::to_string(&list)
+            .map_err(|e| format!("Failed to serialize archived Scruple phrases: {e}"))?;
+        secure_storage::set_secret(&key, &json)
+            .map_err(|e| format!("Failed to archive legacy Scruple phrase: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Load archived superseded 24-word Scruple phrases for recovery, failing closed on storage error.
+pub fn try_load_legacy_scruple_mnemonics() -> Result<Vec<ZeroizeString>, String> {
+    let Some(pk) = active_pubkey_scope() else {
+        return Ok(Vec::new());
+    };
+    let key = scoped_key(KEY_LEGACY_SCRUPLE_MNEMONICS, Some(&pk));
+    match secure_storage::lookup_secret(&key) {
+        secure_storage::SecretLookup::Found(json) => {
+            let parsed: Vec<String> = serde_json::from_str(&json)
+                .map_err(|e| format!("Corrupt archived legacy Scruple mnemonics: {e}"))?;
+            Ok(parsed
+                .into_iter()
+                .filter(|s| !s.trim().is_empty())
+                .map(ZeroizeString)
+                .collect())
+        }
+        secure_storage::SecretLookup::NotFound => Ok(Vec::new()),
+        secure_storage::SecretLookup::Error(e) => Err(format!(
+            "Failed reading legacy Scruple mnemonics from secure storage: {e}"
+        )),
+    }
+}
+
+/// Load archived superseded 24-word Scruple phrases for recovery display/export.
+pub fn load_legacy_scruple_mnemonics() -> Vec<ZeroizeString> {
+    try_load_legacy_scruple_mnemonics().unwrap_or_default()
 }
 
 // ── Unswept Legacy Proofs Ledger (Zero-Fee Roll-on-Spend Tracking) ─────────

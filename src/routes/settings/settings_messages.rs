@@ -10,7 +10,9 @@
 
 use super::catalog::SettingsCategory;
 use super::shell::SettingsShell;
-use crate::components::icons::{ClockIcon, LockIcon, MessageCircleIcon, ShieldIcon};
+use crate::components::icons::{
+    ClockIcon, LockIcon, MessageCircleIcon, PhoneCallIcon, ShieldIcon,
+};
 use crate::components::{
     SegmentedChoice, SettingsNavRow, SettingsSectionCard, SettingsSegmentedRow, SettingsStatusPill,
     SettingsToggleRow, SettingsTone,
@@ -18,6 +20,7 @@ use crate::components::{
 use crate::routes::Route;
 use crate::stores::dms;
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::settings_store::{self, CallAllowlist};
 use nostrblue_protocol::messaging_types::{ChatFeedType, Nip29InboxMode};
 
 const DISAPPEARING_PRESETS: &[(u64, &str)] = &[
@@ -51,12 +54,13 @@ pub fn SettingsMessages() -> Element {
     let kp_ready = nostrblue_core::lifecycle::MARMOT_KEY_PACKAGE_REF
         .read()
         .is_some();
+    let call_prefs = settings_store::SETTINGS.read().calls.clone();
 
     rsx! {
         SettingsShell {
             active_category: SettingsCategory::Notifications,
             page_title: "Messages & Protocols".to_string(),
-            page_subtitle: Some("Choose which protocols appear in /dms, NIP-29 layout, and Marmot defaults".to_string()),
+            page_subtitle: Some("Choose which protocols appear in /dms, NIP-29 layout, Marmot defaults, and WebRTC calls".to_string()),
 
             // 1. Unified Inbox Protocols
             SettingsSectionCard {
@@ -193,6 +197,74 @@ pub fn SettingsMessages() -> Element {
                     on_change: move |checked| {
                         dms::set_auto_decrypt_known_media(checked);
                     },
+                }
+            }
+
+            // 4. Audio & Video Calls (NIP-AC · WebRTC)
+            SettingsSectionCard {
+                title: "Audio & Video Calls".to_string(),
+                description: Some("Peer-to-peer WebRTC voice and video calls signaled over NIP-59 encrypted gift wraps. Off by default with zero background relay subscription overhead until enabled.".to_string()),
+                protocol_tag: Some("NIP-AC · WebRTC".to_string()),
+                icon: Some(rsx! { PhoneCallIcon { class: "w-5 h-5".to_string() } }),
+                tone: if call_prefs.calls_enabled { SettingsTone::Emerald } else { SettingsTone::Primary },
+                header_action: Some(rsx! {
+                    SettingsStatusPill {
+                        label: if call_prefs.calls_enabled { "Enabled".to_string() } else { "Off".to_string() },
+                        tone: if call_prefs.calls_enabled { SettingsTone::Emerald } else { SettingsTone::Neutral },
+                    }
+                }),
+
+                div { class: "space-y-3",
+                    SettingsToggleRow {
+                        title: "Enable incoming audio & video calls".to_string(),
+                        description: Some("Listen for encrypted NIP-AC call invitations (kind 21059) while signed in. Leave disabled for zero background relay overhead.".to_string()),
+                        checked: call_prefs.calls_enabled,
+                        on_change: move |enabled| {
+                            spawn(async move {
+                                settings_store::update_call_preferences(|calls| {
+                                    calls.calls_enabled = enabled;
+                                })
+                                .await;
+                            });
+                        },
+                    }
+
+                    div { class: "pt-2 border-t border-border/60 space-y-3",
+                        SettingsSegmentedRow {
+                            title: "Who can call you".to_string(),
+                            description: Some("Incoming call offers from pubkeys outside this allowlist are silently ignored without ringing.".to_string()),
+                            options: vec![
+                                SegmentedChoice::new(CallAllowlist::FollowingOnly.as_str(), "Following Only"),
+                                SegmentedChoice::new(CallAllowlist::KnownContacts.as_str(), "Known Contacts"),
+                                SegmentedChoice::new(CallAllowlist::Everyone.as_str(), "Everyone"),
+                            ],
+                            selected: call_prefs.allowlist.as_str().to_string(),
+                            disabled: !call_prefs.calls_enabled,
+                            on_select: move |val: String| {
+                                let next = CallAllowlist::from_value(&val);
+                                spawn(async move {
+                                    settings_store::update_call_preferences(|calls| {
+                                        calls.allowlist = next;
+                                    })
+                                    .await;
+                                });
+                            },
+                        }
+
+                        SettingsNavRow {
+                            to: Route::SettingsPrivacy {},
+                            title: "Call Privacy, TURN Relay & ICE Servers".to_string(),
+                            subtitle: Some("Force TURN relay-only mode to hide your IP address and manage custom STUN/TURN servers.".to_string()),
+                            icon: Some(rsx! { ShieldIcon { class: "w-4 h-4".to_string() } }),
+                            tone: SettingsTone::Cyan,
+                            badge: if call_prefs.force_relay_only {
+                                Some("TURN only".to_string())
+                            } else {
+                                None
+                            },
+                            badge_tone: SettingsTone::Emerald,
+                        }
+                    }
                 }
             }
         }

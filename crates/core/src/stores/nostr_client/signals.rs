@@ -76,6 +76,12 @@ pub(crate) fn set_nostr_client_with_generation(generation: u64, client: Option<A
     }
 }
 
+/// Serializes unit tests that mutate or observe process-wide `CLIENT_GENERATION`
+/// or `CLIENT_HANDLE` (via `set_nostr_client`), preventing cross-module test races.
+#[cfg(test)]
+pub(crate) static CLIENT_STATE_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
 /// Set the global client, keeping the signal (reactive readers) and the
 /// runtime-free mirror (raw-thread readers) in lockstep. The mirror is
 /// written first and unconditionally; the signal write is skipped when no
@@ -155,8 +161,40 @@ pub struct SharedMuteList {
 pub static MUTE_LIST_CACHE: GlobalSignal<Option<SharedMuteList>> = Signal::global(|| None);
 
 static MUTE_LIST_FETCH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-static MUTE_LIST_LAST_ERROR_SECS: AtomicU64 = AtomicU64::new(0);
+/// Per-pubkey error cooldown `(pubkey_hex, last_error_secs)` so an error from
+/// Account A (or a superseded fetch) never blocks Account B's mute hydration.
+static MUTE_LIST_LAST_ERROR: std::sync::LazyLock<Mutex<Option<(String, u64)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(None));
 const MUTE_LIST_ERROR_COOLDOWN_SECS: u64 = 30;
+
+fn mute_list_in_error_cooldown(pubkey: &str, now_secs: u64) -> bool {
+    let mut guard = MUTE_LIST_LAST_ERROR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref() {
+        Some((err_pk, ts)) if err_pk == pubkey => {
+            *ts > 0 && now_secs.saturating_sub(*ts) < MUTE_LIST_ERROR_COOLDOWN_SECS
+        }
+        Some(_) => {
+            // Account switched: clear stale cooldown belonging to another account.
+            *guard = None;
+            false
+        }
+        None => false,
+    }
+}
+
+fn clear_mute_list_error_cooldown() {
+    *MUTE_LIST_LAST_ERROR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn record_mute_list_error_cooldown(pubkey: String, now_secs: u64) {
+    *MUTE_LIST_LAST_ERROR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some((pubkey, now_secs));
+}
 
 /// Whether mute-list hydration is ready to run for `auth_state`.
 ///
@@ -191,8 +229,21 @@ pub(crate) fn mute_list_hydration_ready(
 
 /// Coalesced single-flight hydrator for [`MUTE_LIST_CACHE`].
 /// Safe to call from any mounted card or hook: guarantees at most ONE relay/DB
-/// fetch is in flight for the current `(pubkey, MUTE_BLOCK_INVALIDATE)` tuple.
+/// fetch is in flight for the current `(pubkey, MUTE_BLOCK_INVALIDATE)` tuple,
+/// and automatically re-schedules hydration if an invalidation or account switch
+/// arrived while the in-flight fetch was running.
 pub fn ensure_mute_list_hydrated() {
+    ensure_mute_list_hydrated_with_fetcher(|| Box::pin(super::muting::get_mute_list_data()));
+}
+
+type MuteFetchFuture = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<super::muting::MuteListData, String>> + 'static>,
+>;
+
+fn ensure_mute_list_hydrated_with_fetcher<F>(fetcher: F)
+where
+    F: Fn() -> MuteFetchFuture + Clone + 'static,
+{
     if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
@@ -201,6 +252,7 @@ pub fn ensure_mute_list_hydrated() {
     let user_relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.peek();
     let auth_state = crate::stores::auth_store::AUTH_STATE.peek().clone();
     let Some(pubkey) = auth_state.pubkey.clone() else {
+        clear_mute_list_error_cooldown();
         if MUTE_LIST_CACHE.peek().is_some() {
             *MUTE_LIST_CACHE.write() = None;
         }
@@ -222,11 +274,8 @@ pub fn ensure_mute_list_hydrated() {
     if already_fresh {
         return;
     }
-    let last_err = MUTE_LIST_LAST_ERROR_SECS.load(Ordering::Relaxed);
-    if last_err > 0
-        && crate::platform::timestamp::now_secs().saturating_sub(last_err)
-            < MUTE_LIST_ERROR_COOLDOWN_SECS
-    {
+    let now = crate::platform::timestamp::now_secs();
+    if mute_list_in_error_cooldown(&pubkey, now) {
         return;
     }
     if MUTE_LIST_FETCH_IN_FLIGHT
@@ -242,15 +291,19 @@ pub fn ensure_mute_list_hydrated() {
                 MUTE_LIST_FETCH_IN_FLIGHT.store(false, Ordering::SeqCst);
             }
         }
-        let _guard = ResetGuard;
-        match super::muting::get_mute_list_data().await {
+        let guard = ResetGuard;
+        let result = fetcher().await;
+        let current_auth = crate::stores::auth_store::AUTH_STATE.peek().clone();
+        let current_tok = *MUTE_BLOCK_INVALIDATE.peek();
+        let still_current =
+            current_auth.pubkey.as_deref() == Some(pubkey.as_str()) && current_tok == token;
+
+        match result {
             Ok(data) => {
-                let current_pk = crate::stores::auth_store::AUTH_STATE.peek().pubkey.clone();
-                let current_tok = *MUTE_BLOCK_INVALIDATE.peek();
-                if current_pk.as_deref() == Some(pubkey.as_str()) && current_tok == token {
-                    MUTE_LIST_LAST_ERROR_SECS.store(0, Ordering::Relaxed);
+                if still_current {
+                    clear_mute_list_error_cooldown();
                     *MUTE_LIST_CACHE.write() = Some(SharedMuteList {
-                        pubkey,
+                        pubkey: pubkey.clone(),
                         invalidate_token: token,
                         muted_posts: Arc::new(data.muted_posts),
                         blocked_users: Arc::new(data.blocked_users),
@@ -261,11 +314,36 @@ pub fn ensure_mute_list_hydrated() {
             }
             Err(e) => {
                 log::warn!("Coalesced mute list hydration failed: {e}");
-                MUTE_LIST_LAST_ERROR_SECS.store(
-                    crate::platform::timestamp::now_secs(),
-                    Ordering::Relaxed,
-                );
+                // Only stamp the error cooldown if this fetch still belongs to
+                // the active `(pubkey, token)` — a superseded account/token
+                // failure must never throttle the new session or invalidation.
+                if still_current {
+                    record_mute_list_error_cooldown(
+                        pubkey.clone(),
+                        crate::platform::timestamp::now_secs(),
+                    );
+                }
             }
+        }
+
+        // Release `MUTE_LIST_FETCH_IN_FLIGHT` BEFORE checking whether an
+        // invalidation or account switch arrived mid-flight so the follow-up
+        // `ensure_mute_list_hydrated_with_fetcher` CAS succeeds immediately.
+        drop(guard);
+
+        let after_auth = crate::stores::auth_store::AUTH_STATE.peek().clone();
+        let after_tok = *MUTE_BLOCK_INVALIDATE.peek();
+        let target_changed =
+            after_auth.pubkey.as_deref() != Some(pubkey.as_str()) || after_tok != token;
+        if target_changed
+            && mute_list_hydration_ready(
+                &after_auth,
+                *CLIENT_INITIALIZED.peek(),
+                *HAS_SIGNER.peek(),
+                *crate::stores::relay::USER_RELAYS_APPLIED.peek(),
+            )
+        {
+            ensure_mute_list_hydrated_with_fetcher(fetcher);
         }
     });
 }
@@ -278,7 +356,7 @@ pub fn ensure_mute_list_hydrated() {
 /// and `.write()` overlap on the same signal (same trap as `bump_cache_version`
 /// in `stores/profiles.rs`).
 pub fn invalidate_mute_block_cache() {
-    MUTE_LIST_LAST_ERROR_SECS.store(0, Ordering::Relaxed);
+    clear_mute_list_error_cooldown();
     *MUTE_LIST_CACHE.write() = None;
     MUTE_BLOCK_INVALIDATE.with_mut(|v| *v = v.wrapping_add(1));
     log::debug!("Mute/block cache invalidated");
@@ -315,8 +393,9 @@ mod tests {
     /// The mirror round-trips through `set_nostr_client` without a Dioxus
     /// runtime present (the signal leg is skipped off-runtime by design —
     /// both production call sites run inside the runtime).
-    #[test]
-    fn set_nostr_client_updates_the_mirror_off_runtime() {
+    #[tokio::test]
+    async fn set_nostr_client_updates_the_mirror_off_runtime() {
+        let _guard = CLIENT_STATE_TEST_LOCK.lock().await;
         set_nostr_client(None);
         assert!(get_client().is_none());
     }
@@ -346,5 +425,198 @@ mod tests {
 
         // Logged-out never hydrates.
         assert!(!mute_list_hydration_ready(&AuthState::default(), true, true, true));
+    }
+
+    static MUTE_HYDRATION_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn drive_vdom_until(
+        vdom: &mut dioxus::prelude::VirtualDom,
+        mut done: impl FnMut() -> bool,
+    ) -> bool {
+        for _ in 0..200 {
+            vdom.process_events();
+            vdom.render_immediate(&mut dioxus::core::NoOpMutations);
+            if done() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        vdom.process_events();
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
+        done()
+    }
+
+    #[tokio::test]
+    async fn mute_list_invalidation_and_account_switch_mid_flight_reschedule_and_scope_cooldown() {
+        use crate::stores::auth_store::{AuthState, LoginMethod, AUTH_STATE};
+        use crate::stores::nostr_client::muting::MuteListData;
+        use std::sync::atomic::AtomicUsize;
+
+        let _guard = MUTE_HYDRATION_TEST_LOCK.lock().await;
+        let mut vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
+        vdom.rebuild_in_place();
+
+        let pk_a = "aa".repeat(32);
+        let pk_b = "bb".repeat(32);
+
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
+            clear_mute_list_error_cooldown();
+            MUTE_LIST_FETCH_IN_FLIGHT.store(false, Ordering::SeqCst);
+            *CLIENT_INITIALIZED.write() = true;
+            *HAS_SIGNER.write() = false;
+            *crate::stores::relay::USER_RELAYS_APPLIED.write() = false;
+            *MUTE_LIST_CACHE.write() = None;
+            *MUTE_BLOCK_INVALIDATE.write() = 1;
+            *AUTH_STATE.write() = AuthState {
+                pubkey: Some(pk_a.clone()),
+                is_authenticated: false,
+                login_method: Some(LoginMethod::ReadOnly),
+            };
+        });
+
+        // 1. Invalidation while fetch #1 is in flight must automatically trigger
+        //    fetch #2 once fetch #1 completes (instead of stranding MUTE_LIST_CACHE == None).
+        let call_count = Arc::new(AtomicUsize::new(0));
+        let release_first = Arc::new(tokio::sync::Notify::new());
+        let first_started = Arc::new(tokio::sync::Notify::new());
+
+        let fetcher = {
+            let call_count = call_count.clone();
+            let release_first = release_first.clone();
+            let first_started = first_started.clone();
+            move || -> MuteFetchFuture {
+                let n = call_count.fetch_add(1, Ordering::SeqCst);
+                let release_first = release_first.clone();
+                let first_started = first_started.clone();
+                Box::pin(async move {
+                    if n == 0 {
+                        first_started.notify_waiters();
+                        release_first.notified().await;
+                        Ok(MuteListData {
+                            muted_posts: HashSet::from(["old-post".to_string()]),
+                            ..Default::default()
+                        })
+                    } else {
+                        Ok(MuteListData {
+                            muted_posts: HashSet::from(["fresh-post".to_string()]),
+                            ..Default::default()
+                        })
+                    }
+                })
+            }
+        };
+
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
+            ensure_mute_list_hydrated_with_fetcher(fetcher.clone());
+        });
+        assert!(
+            drive_vdom_until(&mut vdom, || call_count.load(Ordering::SeqCst) == 1).await,
+            "first mute fetch should start"
+        );
+
+        // Invalidate while fetch #1 is still in flight; concurrent hydrate call hits CAS.
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
+            invalidate_mute_block_cache();
+            ensure_mute_list_hydrated_with_fetcher(fetcher.clone());
+        });
+        assert_eq!(call_count.load(Ordering::SeqCst), 1);
+
+        // Release fetch #1 -> must drop guard and automatically launch fetch #2.
+        release_first.notify_waiters();
+        let hydrated_fresh = drive_vdom_until(&mut vdom, || {
+            runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
+                MUTE_LIST_CACHE
+                    .peek()
+                    .as_ref()
+                    .is_some_and(|c| c.pubkey == pk_a && c.muted_posts.contains("fresh-post"))
+            })
+        })
+        .await;
+        assert!(
+            hydrated_fresh,
+            "MUTE_LIST_CACHE must auto-rehydrate with fresh data after mid-flight invalidation"
+        );
+        assert_eq!(call_count.load(Ordering::SeqCst), 2);
+
+        // 2. Account switch while Account A's fetch errors must NOT stamp cooldown
+        //    for Account B and must auto-hydrate Account B.
+        let switch_calls = Arc::new(AtomicUsize::new(0));
+        let release_err = Arc::new(tokio::sync::Notify::new());
+        let switch_fetcher = {
+            let switch_calls = switch_calls.clone();
+            let release_err = release_err.clone();
+            move || -> MuteFetchFuture {
+                let n = switch_calls.fetch_add(1, Ordering::SeqCst);
+                let release_err = release_err.clone();
+                Box::pin(async move {
+                    if n == 0 {
+                        release_err.notified().await;
+                        Err("account A network error".to_string())
+                    } else {
+                        Ok(MuteListData {
+                            blocked_users: HashSet::from(["blocked-by-b".to_string()]),
+                            ..Default::default()
+                        })
+                    }
+                })
+            }
+        };
+
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
+            *MUTE_LIST_CACHE.write() = None;
+            clear_mute_list_error_cooldown();
+            ensure_mute_list_hydrated_with_fetcher(switch_fetcher.clone());
+        });
+        assert!(
+            drive_vdom_until(&mut vdom, || switch_calls.load(Ordering::SeqCst) == 1).await
+        );
+
+        // Switch to Account B while Account A's fetch is still pending.
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
+            *AUTH_STATE.write() = AuthState {
+                pubkey: Some(pk_b.clone()),
+                is_authenticated: false,
+                login_method: Some(LoginMethod::ReadOnly),
+            };
+        });
+        release_err.notify_waiters();
+
+        let hydrated_b = drive_vdom_until(&mut vdom, || {
+            runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
+                MUTE_LIST_CACHE.peek().as_ref().is_some_and(|c| {
+                    c.pubkey == pk_b && c.blocked_users.contains("blocked-by-b")
+                })
+            })
+        })
+        .await;
+        assert!(
+            hydrated_b,
+            "Account A superseded error must not throttle Account B hydration"
+        );
+        assert!(
+            !mute_list_in_error_cooldown(&pk_b, crate::platform::timestamp::now_secs()),
+            "Account B must have zero cooldown after Account A error"
+        );
+
+        // 3. Even a non-superseded Account A cooldown must not block Account B.
+        record_mute_list_error_cooldown(pk_a.clone(), crate::platform::timestamp::now_secs());
+        assert!(mute_list_in_error_cooldown(
+            &pk_a,
+            crate::platform::timestamp::now_secs()
+        ));
+        assert!(!mute_list_in_error_cooldown(
+            &pk_b,
+            crate::platform::timestamp::now_secs()
+        ));
+
+        // Cleanup globals.
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
+            clear_mute_list_error_cooldown();
+            *MUTE_LIST_CACHE.write() = None;
+            *AUTH_STATE.write() = AuthState::default();
+            *CLIENT_INITIALIZED.write() = false;
+        });
     }
 }

@@ -116,7 +116,7 @@ impl MdkAccountSession {
     ) -> Result<MarmotGroupMutationResult, String> {
         self.last_known_now_secs = now_secs;
 
-        let (req, mut options, _) = Self::build_create_group_inputs(
+        let (mut req, mut options, _) = Self::build_create_group_inputs(
             name,
             description,
             relays,
@@ -128,6 +128,7 @@ impl MdkAccountSession {
             blossom_endpoints,
             now_secs,
         )?;
+        let kp_pq_alerts_changed = self.check_selected_pq_keys(&mut req.members, now_secs)?;
 
         let chosen_suite = options.ciphersuite.unwrap_or(CIPHERSUITE_CLASSICAL_0X0001);
         let (taken_siblings, sibling_kps) =
@@ -166,7 +167,8 @@ impl MdkAccountSession {
             }
         };
 
-        let effects = self.drain_effects(now_secs)?;
+        let mut effects = self.drain_effects(now_secs)?;
+        effects.peer_pq_key_alerts_changed |= kp_pq_alerts_changed;
         let summary = self.extract_group_summary(&group_id)?;
         let groups = self.list_groups();
         let partition_ops = self
@@ -203,7 +205,7 @@ impl MdkAccountSession {
         now_secs: u64,
     ) -> Result<(MarmotPreparedRatchetTreeBlob, Vec<StoragePartitionOp>), String> {
         self.last_known_now_secs = now_secs;
-        let (req, mut options, clean_blossom) = Self::build_create_group_inputs(
+        let (mut req, mut options, clean_blossom) = Self::build_create_group_inputs(
             name,
             description,
             relays,
@@ -215,6 +217,7 @@ impl MdkAccountSession {
             blossom_endpoints,
             now_secs,
         )?;
+        let _ = self.check_selected_pq_keys(&mut req.members, now_secs)?;
         // Verify every invitee KeyPackage advertises `0xF2E1` before staging.
         {
             let engine = self.engine()?;
@@ -445,8 +448,13 @@ impl MdkAccountSession {
         let summary = self.extract_group_summary(&gid)?;
         let group_relays = summary.relays.clone();
         let blossom_endpoints = summary.blossom_endpoints.clone();
-        let key_packages =
-            Self::parse_peer_key_package_events(candidates, deletion_events, Some(group_cs), now_secs)?;
+        let mut key_packages = Self::parse_peer_key_package_events(
+            candidates,
+            deletion_events,
+            Some(group_cs),
+            now_secs,
+        )?;
+        let kp_pq_alerts_changed = self.check_selected_pq_keys(&mut key_packages, now_secs)?;
         let invited_pubkey_hex = key_package_metadata(&key_packages[0])
             .map(|m| m.credential_identity_hex)
             .unwrap_or_default();
@@ -550,7 +558,8 @@ impl MdkAccountSession {
             .epoch(&gid)
             .map(|e| e.0)
             .unwrap_or_default();
-        let effects = self.drain_effects(now_secs)?;
+        let mut effects = self.drain_effects(now_secs)?;
+        effects.peer_pq_key_alerts_changed |= kp_pq_alerts_changed;
         let partition_ops = self
             .storage
             .take_dirty_partition_ops()

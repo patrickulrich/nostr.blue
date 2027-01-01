@@ -75,7 +75,7 @@ pub use nips::{
 pub use nkbips::{nkbip03, nkbip04, nkbip06, nkbip08};
 pub use audio::{blip10, opml, pc20_favorites, podcast};
 pub use parsing::{
-    asciidoc_markdown, content_parser, djot, markdown, mention_extractor, nostr_entities,
+    asciidoc_markdown, content_parser, djot, latex, markdown, mention_extractor, nostr_entities,
 };
 pub use recipes::{recipe, recipe_tags};
 pub use data_state::DataState;

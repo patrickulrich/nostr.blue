@@ -7,7 +7,8 @@ pub use crate::bible_datasets::{
     fetch_chapter_entities, fetch_entity_detail, fetch_history_globe_chapter,
     fetch_interlinear_chapter, fetch_lexicon_entry, fetch_theographic_chapter,
     fetch_verse_categories, fetch_verse_category, fetch_verse_of_the_day_dataset,
-    format_biblical_year, hash_verse_of_the_day_key, normalize_strongs_id, pick_verse_of_the_day,
+    format_biblical_year, hash_verse_of_the_day_key, normalize_interlinear_strongs,
+    normalize_strongs_id, pick_verse_of_the_day,
     resolve_api_url, start_time_for_verse, AudioTimingsResponse, CategorizedVerse,
     ChapterEntitiesData, ChapterEntitiesResponse, ChapterEntityEvent, ChapterEntityPerson,
     ChapterEntityPlace, DatasetEvent, DatasetPerson, DatasetPlace, DatasetSummary, EntityDetail,
@@ -81,6 +82,59 @@ pub struct TranslationLicense {
     pub copyleft: bool,
     #[serde(default)]
     pub public_domain: bool,
+}
+
+impl TranslationLicense {
+    /// Whether creating derivative works (such as stylized verse cards or AI
+    /// transformations) is permitted under this translation's license.
+    pub fn allows_derivatives(&self) -> bool {
+        self.public_domain || !self.derivatives.trim().eq_ignore_ascii_case("not-allowed")
+    }
+
+    /// Whether sending excerpts of this translation into AI chat/synthesis
+    /// pipelines is permitted under this translation's license.
+    pub fn allows_ai_context(&self) -> bool {
+        self.allows_derivatives()
+    }
+
+    /// Whether generating graphical verse cards from this translation is permitted.
+    pub fn allows_derivative_cards(&self) -> bool {
+        self.allows_derivatives()
+    }
+
+    /// Whether attribution to the source translation is required when sharing/quoting.
+    pub fn requires_attribution(&self) -> bool {
+        !self.public_domain && self.attribution.trim().eq_ignore_ascii_case("required")
+    }
+
+    /// Whether derivative works must be shared under the same license (copyleft/SA).
+    pub fn is_copyleft(&self) -> bool {
+        !self.public_domain && self.copyleft
+    }
+
+    /// Format a concise attribution/share-alike notice when required by the license.
+    pub fn attribution_notice(
+        &self,
+        translation_name: &str,
+        license_url: Option<&str>,
+    ) -> Option<String> {
+        if !self.requires_attribution() && !self.is_copyleft() {
+            return None;
+        }
+        let name = translation_name.trim();
+        let mut notice = if name.is_empty() {
+            "Licensed scripture text".to_string()
+        } else {
+            format!("Text: {name}")
+        };
+        if self.is_copyleft() {
+            notice.push_str(" (Share-Alike)");
+        }
+        if let Some(url) = license_url.map(str::trim).filter(|u| !u.is_empty()) {
+            notice.push_str(&format!(" — {url}"));
+        }
+        Some(notice)
+    }
 }
 
 /// HelloAO Bible API base URL
@@ -217,6 +271,55 @@ impl Translation {
             self.name.trim()
         }
     }
+
+    /// Whether this translation's license permits derivative works (verse cards, etc.).
+    pub fn allows_derivatives(&self) -> bool {
+        self.license
+            .as_ref()
+            .is_none_or(TranslationLicense::allows_derivatives)
+    }
+
+    /// Whether this translation's license permits AI processing/context injection.
+    pub fn allows_ai_processing(&self) -> bool {
+        self.license
+            .as_ref()
+            .is_none_or(TranslationLicense::allows_ai_context)
+    }
+
+    /// Whether sharing excerpts requires attribution to this translation.
+    pub fn requires_attribution(&self) -> bool {
+        self.license
+            .as_ref()
+            .is_some_and(TranslationLicense::requires_attribution)
+    }
+
+    /// Required attribution/share-alike notice for sharing flows, if any.
+    pub fn attribution_notice(&self) -> Option<String> {
+        let name = if !self.name.trim().is_empty() {
+            self.name.as_str()
+        } else {
+            self.display_short_name()
+        };
+        self.license
+            .as_ref()?
+            .attribution_notice(name, self.license_url.as_deref())
+    }
+
+    /// Concise UI notice summarizing license restrictions or attribution requirements.
+    pub fn license_restriction_summary(&self) -> Option<String> {
+        if !self.allows_derivatives() {
+            let mut msg = format!(
+                "{} does not permit derivative works (AI chat and verse cards disabled).",
+                self.display_short_name()
+            );
+            if let Some(attr) = self.attribution_notice() {
+                msg.push(' ');
+                msg.push_str(&attr);
+            }
+            return Some(msg);
+        }
+        self.attribution_notice()
+    }
 }
 /// Response wrapper for available translations
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -320,6 +423,190 @@ pub struct CompleteChapterData {
     #[serde(default)]
     pub this_chapter_audio_timings: Option<std::collections::HashMap<String, AudioTimingsSource>>,
     pub chapter: ChapterData,
+}
+
+/// Simplified chapter content item returned by Free Use Bible API `*.simple.json`
+/// endpoints (single plain `text` string per verse/heading/subtitle for lean
+/// parsing in search, AI, and low-RAM contexts).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SimpleChapterContent {
+    Heading {
+        #[serde(default)]
+        text: String,
+    },
+    LineBreak {
+        #[serde(default)]
+        paragraph: Option<String>,
+    },
+    Verse {
+        number: u32,
+        #[serde(default)]
+        text: String,
+    },
+    HebrewSubtitle {
+        #[serde(default)]
+        text: String,
+    },
+}
+
+impl From<SimpleChapterContent> for ChapterContent {
+    fn from(item: SimpleChapterContent) -> Self {
+        match item {
+            SimpleChapterContent::Heading { text } => Self::Heading {
+                content: if text.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![text]
+                },
+            },
+            SimpleChapterContent::LineBreak { paragraph } => Self::LineBreak { paragraph },
+            SimpleChapterContent::Verse { number, text } => Self::Verse {
+                number,
+                content: vec![VerseContent::Plain(text)],
+            },
+            SimpleChapterContent::HebrewSubtitle { text } => Self::HebrewSubtitle {
+                content: vec![VerseContent::Plain(text)],
+            },
+        }
+    }
+}
+
+/// Simplified chapter data from `{chapter}.simple.json` or `complete.simple.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SimpleChapterData {
+    pub number: u32,
+    #[serde(default)]
+    pub content: Vec<SimpleChapterContent>,
+    #[serde(default)]
+    pub footnotes: Vec<ChapterFootnote>,
+}
+
+impl SimpleChapterData {
+    pub fn into_chapter_data(self) -> ChapterData {
+        ChapterData {
+            number: self.number,
+            content: self.content.into_iter().map(ChapterContent::from).collect(),
+            footnotes: self.footnotes,
+        }
+    }
+}
+
+/// Simplified single-chapter response (`/{translation}/{book}/{chapter}.simple.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimpleChapterResponse {
+    pub translation: Translation,
+    pub book: Book,
+    #[serde(default)]
+    pub this_chapter_link: String,
+    #[serde(default)]
+    pub this_chapter_audio_links: Option<std::collections::HashMap<String, String>>,
+    #[serde(default)]
+    pub this_chapter_audio_timings: Option<std::collections::HashMap<String, AudioTimingsSource>>,
+    #[serde(default)]
+    pub this_chapter_words_link: Option<String>,
+    #[serde(default)]
+    pub next_chapter_api_link: Option<String>,
+    #[serde(default)]
+    pub next_chapter_audio_links: Option<std::collections::HashMap<String, String>>,
+    #[serde(default)]
+    pub next_chapter_audio_timings: Option<std::collections::HashMap<String, AudioTimingsSource>>,
+    #[serde(default)]
+    pub previous_chapter_api_link: Option<String>,
+    #[serde(default)]
+    pub number_of_verses: u32,
+    pub chapter: SimpleChapterData,
+}
+
+impl SimpleChapterResponse {
+    pub fn into_chapter_response(self) -> ChapterResponse {
+        ChapterResponse {
+            translation: self.translation,
+            book: self.book,
+            this_chapter_link: self.this_chapter_link,
+            this_chapter_audio_links: self.this_chapter_audio_links,
+            this_chapter_audio_timings: self.this_chapter_audio_timings,
+            this_chapter_words_link: self.this_chapter_words_link,
+            next_chapter_api_link: self.next_chapter_api_link,
+            next_chapter_audio_links: self.next_chapter_audio_links,
+            next_chapter_audio_timings: self.next_chapter_audio_timings,
+            previous_chapter_api_link: self.previous_chapter_api_link,
+            number_of_verses: self.number_of_verses,
+            chapter: self.chapter.into_chapter_data(),
+        }
+    }
+}
+
+/// Simplified chapter entry inside `/{translation}/complete.simple.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SimpleCompleteChapterData {
+    #[serde(default)]
+    pub number_of_verses: u32,
+    #[serde(default)]
+    pub this_chapter_audio_links: Option<std::collections::HashMap<String, String>>,
+    #[serde(default)]
+    pub this_chapter_audio_timings: Option<std::collections::HashMap<String, AudioTimingsSource>>,
+    pub chapter: SimpleChapterData,
+}
+
+/// Simplified book entry inside `/{translation}/complete.simple.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SimpleCompleteBook {
+    pub id: String,
+    pub name: String,
+    pub common_name: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub order: u32,
+    pub number_of_chapters: u32,
+    pub total_number_of_verses: u32,
+    #[serde(default)]
+    pub is_apocryphal: Option<bool>,
+    pub chapters: Vec<SimpleCompleteChapterData>,
+}
+
+/// Complete translation bundle using simplified plain-text chapter payloads
+/// (`/{translation}/complete.simple.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimpleTranslationComplete {
+    pub translation: Translation,
+    pub books: Vec<SimpleCompleteBook>,
+}
+
+impl SimpleTranslationComplete {
+    pub fn into_translation_complete(self) -> TranslationComplete {
+        TranslationComplete {
+            translation: self.translation,
+            books: self
+                .books
+                .into_iter()
+                .map(|book| CompleteBook {
+                    id: book.id,
+                    name: book.name,
+                    common_name: book.common_name,
+                    title: book.title,
+                    order: book.order,
+                    number_of_chapters: book.number_of_chapters,
+                    total_number_of_verses: book.total_number_of_verses,
+                    is_apocryphal: book.is_apocryphal,
+                    chapters: book
+                        .chapters
+                        .into_iter()
+                        .map(|ch| CompleteChapterData {
+                            number_of_verses: ch.number_of_verses,
+                            this_chapter_audio_links: ch.this_chapter_audio_links,
+                            this_chapter_audio_timings: ch.this_chapter_audio_timings,
+                            chapter: ch.chapter.into_chapter_data(),
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
 }
 /// Full chapter response from the API
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -707,6 +994,77 @@ pub async fn fetch_chapter(
     );
     fetch_bible_json(&url, "fetch chapter", MAX_CHAPTER_OR_DATASET_BYTES).await
 }
+
+/// Validate and resolve a relative or absolute Bible API link strictly to
+/// `https://bible.helloao.org/api/...`, rejecting protocol-relative URLs,
+/// embedded credentials, explicit ports, path traversal, and foreign hosts.
+pub fn validate_bible_api_url(api_link: &str) -> Option<String> {
+    let trimmed = api_link.trim();
+    if trimmed.is_empty() || trimmed.starts_with("//") {
+        return None;
+    }
+    let resolved = if trimmed.starts_with('/') {
+        format!("https://bible.helloao.org{trimmed}")
+    } else if trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        return None;
+    };
+    let parsed = url::Url::parse(&resolved).ok()?;
+    if parsed.scheme() != "https"
+        || parsed.host_str() != Some("bible.helloao.org")
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || !parsed.path().starts_with("/api/")
+    {
+        return None;
+    }
+    Some(parsed.to_string())
+}
+
+/// Fetch a chapter by an API-supplied link (e.g. `next_chapter_api_link`) after
+/// validating strict origin pinning, HTTP status, timeout, and a 4 MiB body cap.
+pub async fn fetch_chapter_by_api_link(api_link: &str) -> Result<ChapterResponse, String> {
+    let url = validate_bible_api_url(api_link)
+        .ok_or_else(|| format!("Refusing untrusted Bible API link: {api_link}"))?;
+    fetch_bible_json(&url, "prefetch chapter", MAX_CHAPTER_OR_DATASET_BYTES).await
+}
+
+/// Fetch the simplified plain-text chapter endpoint (`{chapter}.simple.json`).
+pub async fn fetch_chapter_simple(
+    translation: &str,
+    book: &str,
+    chapter: u32,
+) -> Result<SimpleChapterResponse, String> {
+    let url = format!(
+        "{}/{}/{}/{}.simple.json",
+        BIBLE_API_BASE,
+        urlencoding::encode(translation),
+        urlencoding::encode(book),
+        chapter,
+    );
+    fetch_bible_json(&url, "fetch simple chapter", MAX_CHAPTER_OR_DATASET_BYTES).await
+}
+
+/// Prefer `{chapter}.simple.json` for plain-text / search / AI / low-RAM paths,
+/// gracefully falling back to `{chapter}.json` if the simplified endpoint is unavailable.
+pub async fn fetch_chapter_plain_text_preferred(
+    translation: &str,
+    book: &str,
+    chapter: u32,
+) -> Result<ChapterResponse, String> {
+    match fetch_chapter_simple(translation, book, chapter).await {
+        Ok(simple) => Ok(simple.into_chapter_response()),
+        Err(simple_err) => {
+            log::debug!(
+                "Simple chapter endpoint unavailable for {translation}/{book}/{chapter} ({simple_err}); falling back to full chapter JSON"
+            );
+            fetch_chapter(translation, book, chapter).await
+        }
+    }
+}
+
 pub async fn fetch_complete_translation(
     translation: &str,
 ) -> Result<TranslationComplete, String> {
@@ -726,6 +1084,45 @@ pub async fn fetch_complete_translation(
     read_response_json_bounded(response, MAX_COMPLETE_TRANSLATION_BYTES)
         .await
         .map_err(|e| format!("Failed to parse complete translation: {}", e))
+}
+
+/// Fetch the simplified complete translation bundle (`complete.simple.json`)
+/// for lower memory overhead during offline indexing/search on web & mobile.
+pub async fn fetch_complete_translation_simple(
+    translation: &str,
+) -> Result<SimpleTranslationComplete, String> {
+    let url = format!(
+        "{}/{}/complete.simple.json",
+        BIBLE_API_BASE,
+        urlencoding::encode(translation),
+    );
+    let client = redirect_following_http_client()?;
+    let response = send_with_custom_timeout(
+        client.get(&url),
+        COMPLETE_TRANSLATION_TIMEOUT,
+        "fetch simple complete translation",
+    )
+    .await?;
+    check_bible_http_status(response.status(), "fetch simple complete translation")?;
+    read_response_json_bounded(response, MAX_COMPLETE_TRANSLATION_BYTES)
+        .await
+        .map_err(|e| format!("Failed to parse simple complete translation: {}", e))
+}
+
+/// Prefer `complete.simple.json` for search/low-RAM offline downloads, falling
+/// back gracefully to `complete.json` if unavailable for the requested translation.
+pub async fn fetch_complete_translation_for_search_or_low_ram(
+    translation: &str,
+) -> Result<TranslationComplete, String> {
+    match fetch_complete_translation_simple(translation).await {
+        Ok(simple) => Ok(simple.into_translation_complete()),
+        Err(simple_err) => {
+            log::debug!(
+                "complete.simple.json unavailable for {translation} ({simple_err}); falling back to complete.json"
+            );
+            fetch_complete_translation(translation).await
+        }
+    }
 }
 pub async fn fetch_commentaries() -> Result<Vec<Commentary>, String> {
     let url = format!("{}/available_commentaries.json", BIBLE_API_BASE);
@@ -1443,5 +1840,177 @@ mod tests {
         assert!(err.contains("404"));
         assert!(COMPLETE_TRANSLATION_TIMEOUT >= Duration::from_secs(60));
         assert!(MAX_COMPLETE_TRANSLATION_BYTES >= 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn validate_bible_api_url_pins_origin_and_rejects_traversal_and_tricks() {
+        assert_eq!(
+            validate_bible_api_url("/api/BSB/JHN/4.json").as_deref(),
+            Some("https://bible.helloao.org/api/BSB/JHN/4.json")
+        );
+        assert_eq!(
+            validate_bible_api_url("https://bible.helloao.org/api/BSB/JHN/4.simple.json")
+                .as_deref(),
+            Some("https://bible.helloao.org/api/BSB/JHN/4.simple.json")
+        );
+        for bad in [
+            "",
+            "//evil.example/api/BSB/JHN/4.json",
+            "@evil.example/api/BSB/JHN/4.json",
+            "https://bible.helloao.org@evil.example/api/BSB/JHN/4.json",
+            "http://bible.helloao.org/api/BSB/JHN/4.json",
+            "https://bible.helloao.org:8443/api/BSB/JHN/4.json",
+            "https://127.0.0.1/api/BSB/JHN/4.json",
+            "/api/../../etc/passwd",
+            "https://bible.helloao.org/not-api/file.json",
+        ] {
+            assert_eq!(
+                validate_bible_api_url(bad),
+                None,
+                "{bad} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn simple_chapter_and_complete_json_convert_to_standard_structures() {
+        let simple_chapter_json = r#"{
+            "translation": {
+                "id": "BSB",
+                "name": "Berean Standard Bible",
+                "englishName": "Berean Standard Bible",
+                "language": "eng",
+                "textDirection": "ltr"
+            },
+            "book": {
+                "id": "JHN",
+                "name": "John",
+                "commonName": "John",
+                "order": 43,
+                "numberOfChapters": 21,
+                "firstChapterNumber": 1,
+                "firstChapterApiLink": "/api/BSB/JHN/1.json",
+                "lastChapterNumber": 21,
+                "lastChapterApiLink": "/api/BSB/JHN/21.json",
+                "totalNumberOfVerses": 879
+            },
+            "thisChapterLink": "/api/BSB/JHN/3.simple.json",
+            "numberOfVerses": 36,
+            "chapter": {
+                "number": 3,
+                "content": [
+                    { "type": "heading", "text": "Jesus and Nicodemus" },
+                    { "type": "verse", "number": 16, "text": "For God so loved the world", "footnotes": [], "paragraphs": [] },
+                    { "type": "line_break", "paragraph": "p" },
+                    { "type": "hebrew_subtitle", "text": "A Psalm", "footnotes": [] }
+                ],
+                "footnotes": []
+            }
+        }"#;
+        let parsed: SimpleChapterResponse =
+            serde_json::from_str(simple_chapter_json).expect("parses simple chapter");
+        let standard = parsed.into_chapter_response();
+        assert_eq!(standard.chapter.number, 3);
+        assert_eq!(
+            standard.chapter.content[0].heading_text().as_deref(),
+            Some("Jesus and Nicodemus")
+        );
+        assert_eq!(standard.chapter.content[1].verse_number(), Some(16));
+        assert_eq!(
+            verse_to_plain_text(standard.chapter.content[1].verse_content().unwrap()),
+            "For God so loved the world"
+        );
+
+        let simple_complete_json = r#"{
+            "translation": {
+                "id": "BSB",
+                "name": "Berean Standard Bible",
+                "englishName": "Berean Standard Bible",
+                "language": "eng",
+                "textDirection": "ltr"
+            },
+            "books": [
+                {
+                    "id": "JHN",
+                    "name": "John",
+                    "commonName": "John",
+                    "title": null,
+                    "order": 43,
+                    "numberOfChapters": 1,
+                    "totalNumberOfVerses": 1,
+                    "chapters": [
+                        {
+                            "numberOfVerses": 1,
+                            "chapter": {
+                                "number": 3,
+                                "content": [
+                                    { "type": "verse", "number": 16, "text": "For God so loved the world", "footnotes": [] }
+                                ],
+                                "footnotes": []
+                            }
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let complete: SimpleTranslationComplete =
+            serde_json::from_str(simple_complete_json).expect("parses complete.simple.json");
+        let converted = complete.into_translation_complete();
+        let built = build_chapter_response_from_offline(&converted, "JHN", 3).unwrap();
+        assert_eq!(
+            verse_to_plain_text(built.chapter.content[0].verse_content().unwrap()),
+            "For God so loved the world"
+        );
+    }
+
+    #[test]
+    fn translation_license_gates_ai_derivatives_and_attribution() {
+        let mut t = make_test_translation().translation;
+
+        // Public domain (CC0): AI & derivatives allowed, no attribution required.
+        t.license = Some(TranslationLicense {
+            attribution: "not-required".to_string(),
+            commercial_use: "allowed".to_string(),
+            derivatives: "allowed".to_string(),
+            copyleft: false,
+            public_domain: true,
+        });
+        assert!(t.allows_ai_processing());
+        assert!(t.allows_derivatives());
+        assert!(!t.requires_attribution());
+        assert!(t.attribution_notice().is_none());
+
+        // CC-BY-ND: derivatives = "not-allowed", attribution = "required".
+        t.license_url = Some("https://creativecommons.org/licenses/by-nd/4.0/".to_string());
+        t.license = Some(TranslationLicense {
+            attribution: "required".to_string(),
+            commercial_use: "allowed".to_string(),
+            derivatives: "not-allowed".to_string(),
+            copyleft: false,
+            public_domain: false,
+        });
+        assert!(!t.allows_ai_processing());
+        assert!(!t.allows_derivatives());
+        assert!(t.requires_attribution());
+        assert!(t
+            .attribution_notice()
+            .unwrap()
+            .contains("Berean Standard Bible"));
+        assert!(t
+            .license_restriction_summary()
+            .unwrap()
+            .contains("does not permit derivative works"));
+
+        // CC-BY-SA: derivatives allowed, copyleft + attribution notice included.
+        t.license = Some(TranslationLicense {
+            attribution: "required".to_string(),
+            commercial_use: "allowed".to_string(),
+            derivatives: "allowed".to_string(),
+            copyleft: true,
+            public_domain: false,
+        });
+        assert!(t.allows_ai_processing());
+        assert!(t.allows_derivatives());
+        assert!(t.attribution_notice().unwrap().contains("Share-Alike"));
     }
 }

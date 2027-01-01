@@ -573,8 +573,8 @@ mod tests {
         assert!(select_coins(&utxos, &empty, &empty, 880_010, 540, &[23], 1).is_ok());
 
         // Send Max to P2SH32 (`35` bytes) rejects when net sendable is 575 sats.
-        // 1-in 1-out P2SH32 size = 4 + 1 + 1 + 4 + 149 + (8 + 1 + 35) = 203 bytes -> 203 sat fee.
-        let tight_p2sh32 = vec![mk_utxo(1, 203 + 575, 880_000, false)];
+        // 1-in 1-out P2SH32 size = 4 + 1 + 1 + 4 + 148 + (8 + 1 + 35) = 202 bytes -> 202 sat fee.
+        let tight_p2sh32 = vec![mk_utxo(1, 202 + 575, 880_000, false)];
         assert!(matches!(
             select_coins_send_max(&tight_p2sh32, &empty, &empty, 880_010, &[35], 1),
             Err(BchError::DustOutput {
@@ -582,7 +582,7 @@ mod tests {
                 dust_floor: 576
             })
         ));
-        let ok_p2sh32 = vec![mk_utxo(1, 203 + 576, 880_000, false)];
+        let ok_p2sh32 = vec![mk_utxo(1, 202 + 576, 880_000, false)];
         assert_eq!(
             select_coins_send_max(&ok_p2sh32, &empty, &empty, 880_010, &[35], 1)
                 .unwrap()

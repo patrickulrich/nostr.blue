@@ -24,6 +24,21 @@ pub fn ClinkBudgetModal(
     let mut submitting = use_signal(|| false);
     let mut error_msg = use_signal(|| Option::<String>::None);
     let mut success_msg = use_signal(|| Option::<String>::None);
+    // Keep ALL hooks strictly before the `entry` early return so Dioxus hook
+    // ordering never panics on `None -> Some` and `Some(A) -> None -> Some(A)`
+    // transitions are always detected cleanly.
+    let budget_rpc_guard = crate::hooks::use_stale_guard();
+    let is_open = *open.read();
+    let entry_id_key = entry.as_ref().map(|e| e.id.clone());
+    use_effect(use_reactive(
+        (&is_open, &entry_id_key),
+        move |(_open_now, _entry_id)| {
+            budget_rpc_guard.bump();
+            submitting.set(false);
+            error_msg.set(None);
+            success_msg.set(None);
+        },
+    ));
 
     let Some(target_entry) = entry else {
         return rsx! {};
@@ -159,6 +174,9 @@ pub fn ClinkBudgetModal(
                         disabled: *submitting.read() || amount_sats.read().is_none(),
                         class: "px-4 py-2 rounded-xl bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold cursor-pointer disabled:opacity-50",
                         onclick: move |_| {
+                            if *submitting.peek() {
+                                return;
+                            }
                             let Some(sats) = *amount_sats.peek() else {
                                 return;
                             };
@@ -179,11 +197,25 @@ pub fn ClinkBudgetModal(
                                     return;
                                 }
                             };
+                            if debit.is_session() {
+                                error_msg.set(Some(
+                                    "Single-use CLINK session pointers (k1) do not support budget requests."
+                                        .to_string(),
+                                ));
+                                return;
+                            }
+                            let stamp = budget_rpc_guard.bump();
                             submitting.set(true);
                             error_msg.set(None);
                             success_msg.set(None);
                             spawn(async move {
-                                match clink_store::request_clink_budget(&debit, sats, freq, desc_opt).await {
+                                let res =
+                                    clink_store::request_clink_budget(&debit, sats, freq, desc_opt)
+                                        .await;
+                                if budget_rpc_guard.is_stale(stamp) {
+                                    return;
+                                }
+                                match res {
                                     Ok(()) => {
                                         success_msg.set(Some("Budget request approved by wallet!".to_string()));
                                     }

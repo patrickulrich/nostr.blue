@@ -15,6 +15,10 @@ pub const KIND_DRAFT: u16 = 31234;
 pub const KIND_PRIVATE_RELAY_LIST: u16 = 10013;
 /// Kind 30023 - Long-form Content / Articles (NIP-23)
 pub const KIND_LONG_FORM: u16 = 30023;
+/// Kind 1 - Short Text Note (NIP-01)
+pub const KIND_TEXT_NOTE: u16 = 1;
+/// Identifier prefix isolating regular Kind 1 note drafts from scheduled posts (`scheduled-*`).
+pub const NOTE_DRAFT_PREFIX: &str = "note-";
 /// Default expiration for drafts: 90 days
 pub const DEFAULT_DRAFT_EXPIRATION_DAYS: u64 = 90;
 /// Default private relays if user has none configured
@@ -122,6 +126,166 @@ pub enum DraftStatus {
 #[derive(Clone, Debug)]
 pub struct LoadedDraft {
     pub draft: ArticleDraft,
+}
+
+/// Encrypted NIP-37 cloud draft for a Kind 1 text note (including Composer Power Tools fields).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CloudNoteDraft {
+    pub id: String,
+    pub content: String,
+    #[serde(default)]
+    pub subject: Option<String>,
+    #[serde(default)]
+    pub geohash: Option<String>,
+    #[serde(default)]
+    pub expiration_secs: Option<u64>,
+    #[serde(default)]
+    pub content_warning: Option<String>,
+    #[serde(default)]
+    pub is_protected: bool,
+    #[serde(default)]
+    pub pow_difficulty: u8,
+    pub updated_at: u64,
+}
+
+impl CloudNoteDraft {
+    /// Whether this note draft holds any content or subject worth syncing.
+    pub fn has_content(&self) -> bool {
+        !self.content.trim().is_empty()
+            || self
+                .subject
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    /// Serialize to a NIP-37 compliant unsigned Kind 1 event JSON payload.
+    pub fn to_unsigned_event_json(&self, pubkey: &str) -> Result<String, String> {
+        let now = if self.updated_at > 0 {
+            self.updated_at
+        } else {
+            current_timestamp()
+        };
+        let mut tags: Vec<Vec<String>> = Vec::new();
+        if let Some(ref subj) = self.subject {
+            let trimmed = subj.trim();
+            if !trimmed.is_empty() {
+                tags.push(vec!["subject".to_string(), trimmed.to_string()]);
+            }
+        }
+        if let Some(ref geo) = self.geohash {
+            let trimmed = geo.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                tags.push(vec!["g".to_string(), trimmed]);
+            }
+        }
+        if let Some(exp) = self.expiration_secs
+            && exp > 0
+        {
+            tags.push(vec!["expiration".to_string(), exp.to_string()]);
+        }
+        if let Some(ref cw) = self.content_warning {
+            let trimmed = cw.trim();
+            if trimmed.is_empty() {
+                tags.push(vec!["content-warning".to_string()]);
+            } else {
+                tags.push(vec!["content-warning".to_string(), trimmed.to_string()]);
+            }
+        }
+        if self.is_protected {
+            tags.push(vec!["-".to_string()]);
+        }
+        if self.pow_difficulty > 0 {
+            tags.push(vec![
+                "pow-target".to_string(),
+                self.pow_difficulty.to_string(),
+            ]);
+        }
+        let unsigned_event = serde_json::json!({
+            "kind": KIND_TEXT_NOTE,
+            "pubkey": pubkey,
+            "created_at": now,
+            "content": self.content,
+            "tags": tags,
+        });
+        serde_json::to_string(&unsigned_event)
+            .map_err(|e| format!("Failed to serialize note draft event: {e}"))
+    }
+
+    /// Parse a decrypted NIP-37 unsigned Kind 1 event JSON payload.
+    pub fn from_unsigned_event_json(
+        id: &str,
+        json: &str,
+        event_created_at: u64,
+    ) -> Result<Self, String> {
+        let value: serde_json::Value = serde_json::from_str(json)
+            .map_err(|e| format!("Failed to parse note draft JSON: {e}"))?;
+        let content = value
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let created_at = value
+            .get("created_at")
+            .and_then(|v| v.as_u64())
+            .filter(|&ts| ts > 0)
+            .unwrap_or(event_created_at);
+        let raw_tags = value
+            .get("tags")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let mut draft = Self {
+            id: id.to_string(),
+            content,
+            updated_at: created_at,
+            ..Default::default()
+        };
+        for tag in raw_tags {
+            let Some(arr) = tag.as_array() else {
+                continue;
+            };
+            let key = arr.first().and_then(|v| v.as_str()).unwrap_or("");
+            let val = arr.get(1).and_then(|v| v.as_str()).unwrap_or("");
+            match key {
+                "subject" if !val.trim().is_empty() => {
+                    draft.subject = Some(val.trim().to_string());
+                }
+                "g" if !val.trim().is_empty() => {
+                    // Prefer the longest geohash if a pyramid was stored.
+                    let clean = val.trim().to_ascii_lowercase();
+                    if draft
+                        .geohash
+                        .as_ref()
+                        .is_none_or(|prev| clean.len() > prev.len())
+                    {
+                        draft.geohash = Some(clean);
+                    }
+                }
+                "expiration" => {
+                    if let Ok(ts) = val.trim().parse::<u64>()
+                        && ts > 0
+                    {
+                        draft.expiration_secs = Some(ts);
+                    }
+                }
+                "content-warning" => {
+                    draft.content_warning = Some(val.to_string());
+                }
+                "-" => {
+                    draft.is_protected = true;
+                }
+                "pow-target" => {
+                    if let Ok(bits) = val.trim().parse::<u8>() {
+                        draft.pow_difficulty =
+                            bits.min(nostrblue_protocol::nip13_policy::MAX_POW_DIFFICULTY);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(draft)
+    }
 }
 /// Cached private relay URLs (Kind 10013)
 pub static PRIVATE_RELAYS: GlobalSignal<Vec<String>> = Signal::global(Vec::new);
@@ -541,6 +705,47 @@ pub async fn delete_generic_draft(target_kind: u16, identifier: &str) -> Result<
 pub async fn delete_draft(identifier: &str) -> Result<(), String> {
     delete_generic_draft(KIND_LONG_FORM, identifier).await
 }
+
+/// Save a Kind 1 note draft encrypted via NIP-37 (`kind 31234`, `k="1"`, `d="1:note-<id>"`).
+pub async fn save_note_draft_nip37(draft: &CloudNoteDraft) -> Result<String, String> {
+    if !draft.has_content() {
+        return Err("Draft has no content to save".to_string());
+    }
+    let pubkey = nostr_client::get_cached_pubkey()?;
+    let unsigned_json = draft.to_unsigned_event_json(&pubkey.to_hex())?;
+    let logical_id = format!("{NOTE_DRAFT_PREFIX}{}", draft.id);
+    save_generic_draft(KIND_TEXT_NOTE, &logical_id, &unsigned_json).await
+}
+
+/// Load all non-tombstoned Kind 1 note drafts encrypted via NIP-37 (`d="1:note-*"`),
+/// strictly ignoring scheduled post drafts (`d="1:scheduled-*"`).
+pub async fn load_note_drafts_nip37() -> Result<Vec<CloudNoteDraft>, String> {
+    let raw = load_generic_drafts(KIND_TEXT_NOTE).await?;
+    let mut drafts = Vec::new();
+    for (identifier, decrypted, created_at) in raw {
+        let Some(note_id) = identifier.strip_prefix(NOTE_DRAFT_PREFIX) else {
+            continue;
+        };
+        if note_id.is_empty() {
+            continue;
+        }
+        match CloudNoteDraft::from_unsigned_event_json(note_id, &decrypted, created_at) {
+            Ok(draft) if draft.has_content() => drafts.push(draft),
+            Ok(_) => {}
+            Err(e) => {
+                log::warn!("Failed to parse NIP-37 note draft {}: {}", note_id, e);
+            }
+        }
+    }
+    drafts.sort_compact_by_key(|d| std::cmp::Reverse(d.updated_at));
+    Ok(drafts)
+}
+
+/// Delete a Kind 1 note draft by publishing an empty-content NIP-37 tombstone.
+pub async fn delete_note_draft_nip37(id: &str) -> Result<(), String> {
+    let logical_id = format!("{NOTE_DRAFT_PREFIX}{id}");
+    delete_generic_draft(KIND_TEXT_NOTE, &logical_id).await
+}
 /// Get current WASM-compatible timestamp
 fn current_timestamp() -> u64 {
     crate::platform::timestamp::now_secs()
@@ -681,5 +886,28 @@ mod tests {
         // Newer namespaced wiki tombstone suppresses the older legacy un-namespaced wiki draft.
         let wikis = fold_latest_drafts_for_kind(all, Some(30818));
         assert!(wikis.is_empty());
+    }
+
+    #[test]
+    fn test_cloud_note_draft_round_trip_preserves_power_tools() {
+        let draft = CloudNoteDraft {
+            id: "abc123".to_string(),
+            content: "Hello $E = mc^2$".to_string(),
+            subject: Some("Physics Update".to_string()),
+            geohash: Some("u4pru".to_string()),
+            expiration_secs: Some(1_800_000_000),
+            content_warning: Some("math".to_string()),
+            is_protected: true,
+            pow_difficulty: 16,
+            updated_at: 1_750_000_000,
+        };
+        let pk = "a".repeat(64);
+        let json = draft.to_unsigned_event_json(&pk).expect("serialize");
+        let parsed = CloudNoteDraft::from_unsigned_event_json("abc123", &json, 0).expect("parse");
+        assert_eq!(parsed, draft);
+        assert_eq!(
+            namespaced_draft_d_tag(KIND_TEXT_NOTE, &format!("{NOTE_DRAFT_PREFIX}{}", draft.id)),
+            "1:note-abc123"
+        );
     }
 }

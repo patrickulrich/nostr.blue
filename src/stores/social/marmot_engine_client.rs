@@ -16,6 +16,59 @@ use nostrblue_protocol::marmot_types::{
 };
 use std::collections::HashMap;
 
+/// Coalesce duplicate `partition_key` ops within a single commit batch,
+/// retaining only the op with the highest `export_seq` (later op wins on equal
+/// `export_seq`, including `0`) so an older sequence can never overwrite a newer
+/// one and a batch can never execute both PUT and DELETE for the same key.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn coalesce_partition_ops_for_commit(
+    ops: &[StoragePartitionOp],
+) -> Vec<&StoragePartitionOp> {
+    let mut best: HashMap<String, (u64, usize, &StoragePartitionOp)> =
+        HashMap::with_capacity(ops.len());
+    for (idx, op) in ops.iter().enumerate() {
+        let pkey = op.partition_key();
+        let seq = op.export_seq();
+        match best.get_mut(&pkey) {
+            Some(entry) => {
+                if seq >= entry.0 {
+                    *entry = (seq, idx, op);
+                }
+            }
+            None => {
+                best.insert(pkey, (seq, idx, op));
+            }
+        }
+    }
+    let mut winners: Vec<(usize, &StoragePartitionOp)> = best
+        .into_values()
+        .map(|(_, idx, op)| (idx, op))
+        .collect();
+    winners.sort_by_key(|(idx, _)| *idx);
+    winners.into_iter().map(|(_, op)| op).collect()
+}
+
+/// Fail-closed decoder for existing Web IndexedDB hot chat-history blobs:
+/// distinguishes `NotFound` / empty (fresh history) from transient storage read
+/// errors or corrupt JSON (which MUST fail closed rather than wiping history).
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn decode_hot_messages_fail_closed(
+    lookup: Result<Option<&str>, &str>,
+    gid: &str,
+) -> Result<Vec<DecryptedMarmotMessage>, String> {
+    match lookup {
+        Ok(Some(json)) if !json.is_empty() => serde_json::from_str(json).map_err(|e| {
+            format!(
+                "Refusing to overwrite hot Marmot message history for {gid}: corrupt existing blob: {e}"
+            )
+        }),
+        Ok(_) => Ok(Vec::new()),
+        Err(err) => Err(format!(
+            "Refusing to overwrite hot Marmot message history for {gid}: IndexedDB read failed: {err}"
+        )),
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
     #[cfg(feature = "native")]
@@ -160,6 +213,20 @@ mod imp {
         let start_store_gen = STORE_GEN.load(Ordering::SeqCst);
         let start_session_gen = crate::stores::auth_store::session_generation();
         tokio::task::spawn_blocking(move || {
+            // Serialize DEK creation, DB open, and handle install under
+            // `holder_lock()` so concurrent `purge_account_storage` can never
+            // race with DEK lookup/re-creation or SQLite file removal (`P1-34`).
+            let mut guard = holder_lock()
+                .lock()
+                .map_err(|_| "Marmot native holder lock poisoned".to_string())?;
+            if STORE_GEN.load(Ordering::SeqCst) != start_store_gen
+                || !crate::stores::auth_store::session_current(start_session_gen)
+            {
+                return Err(
+                    "Marmot account session changed before loading encrypted database; discarding stale load"
+                        .to_string(),
+                );
+            }
             let dek = load_or_create_db_dek(&pk)?;
             let path = db_file_path(&pk);
             let store = NativeMarmotStore::open(&path, &pk, *dek)?;
@@ -173,18 +240,6 @@ mod imp {
                 if older {
                     has_older.insert(gid, true);
                 }
-            }
-            let mut guard = holder_lock()
-                .lock()
-                .map_err(|_| "Marmot native holder lock poisoned".to_string())?;
-            if STORE_GEN.load(Ordering::SeqCst) != start_store_gen
-                || !crate::stores::auth_store::session_current(start_session_gen)
-            {
-                drop(store);
-                return Err(
-                    "Marmot account session changed while loading encrypted database; discarding stale store"
-                        .to_string(),
-                );
             }
             guard.store = Some((pk, store));
             Ok((partitions, by_group, has_older))
@@ -369,26 +424,29 @@ mod imp {
     }
 
     pub async fn purge_account_storage(pubkey_hex: &str) -> Result<(), String> {
+        let _commit_guard = commit_lock().lock().await;
         let pk = pubkey_hex.to_ascii_lowercase();
         tokio::task::spawn_blocking(move || {
-            if let Ok(mut guard) = holder_lock().lock() {
-                STORE_GEN.fetch_add(1, Ordering::SeqCst);
-                if guard
-                    .session
-                    .as_ref()
-                    .is_some_and(|s| s.identity_pubkey_hex().eq_ignore_ascii_case(&pk))
-                {
-                    guard.session = None;
-                }
-                if guard
-                    .store
-                    .as_ref()
-                    .is_some_and(|(stored_pk, _)| stored_pk.eq_ignore_ascii_case(&pk))
-                {
-                    guard.store = None;
-                }
-            } else {
-                STORE_GEN.fetch_add(1, Ordering::SeqCst);
+            // Keep `holder_lock()` held across SQLite close, file deletion, and
+            // DEK deletion so no concurrent native load/commit can re-create the
+            // database or DEK mid-purge (`P1-34`).
+            let mut guard = holder_lock()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            STORE_GEN.fetch_add(1, Ordering::SeqCst);
+            if guard
+                .session
+                .as_ref()
+                .is_some_and(|s| s.identity_pubkey_hex().eq_ignore_ascii_case(&pk))
+            {
+                guard.session = None;
+            }
+            if guard
+                .store
+                .as_ref()
+                .is_some_and(|(stored_pk, _)| stored_pk.eq_ignore_ascii_case(&pk))
+            {
+                guard.store = None;
             }
             let db_path = db_file_path(&pk);
             let mut wal_os = db_path.as_os_str().to_os_string();
@@ -406,6 +464,8 @@ mod imp {
             }
             let _ = secure_storage::delete_secret(&db_key_secret_name(&pk));
             let _ = secure_storage::delete_secret(&format!("marmot_kp_ref_{pk}"));
+            let _ = secure_storage::delete_secret(&format!("marmot_inbox_watermark_{pk}"));
+            drop(guard);
             Ok(())
         })
         .await
@@ -434,7 +494,7 @@ mod imp {
         DecryptedMarmotMessage, LoadedMarmotPartitions, MarmotWorkerRequest, MarmotWorkerResponse,
         StoragePartitionOp,
     };
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
     use std::time::Duration;
     use wasm_bindgen::closure::Closure;
@@ -482,6 +542,7 @@ mod imp {
         static TAB_DIRTY_EPOCH: RefCell<u64> = const { RefCell::new(0) };
         static BROADCAST: RefCell<Option<BroadcastState>> = const { RefCell::new(None) };
         static LAST_COMMITTED_SEQ: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
+        static WEB_PURGE_GEN: Cell<u64> = const { Cell::new(0) };
     }
 
     fn partition_prefix(pubkey_hex: &str) -> String {
@@ -763,6 +824,18 @@ mod imp {
         ),
         String,
     > {
+        let session_gen = crate::stores::auth_store::session_generation();
+        let purge_gen = WEB_PURGE_GEN.with(|g| g.get());
+        let _commit_guard = web_commit_lock().lock().await;
+        let _msg_guard = web_msg_lock().lock().await;
+        if !crate::stores::auth_store::session_current(session_gen)
+            || WEB_PURGE_GEN.with(|g| g.get()) != purge_gen
+        {
+            return Err(
+                "Marmot account session changed or purged before loading encrypted storage"
+                    .to_string(),
+            );
+        }
         LAST_COMMITTED_SEQ.with(|m| m.borrow_mut().clear());
         let loaded = load_partitions_only(pubkey_hex).await?;
         let msg_prefix = group_messages_prefix(pubkey_hex);
@@ -923,18 +996,28 @@ mod imp {
         Ok((candidates, any_more))
     }
 
-    pub async fn commit_partition_ops(
+    async fn commit_partition_ops_locked(
         pubkey_hex: &str,
         ops: &[StoragePartitionOp],
+        session_gen: u64,
+        purge_gen: u64,
     ) -> Result<(), String> {
         if ops.is_empty() {
             return Ok(());
         }
-        let _commit_guard = web_commit_lock().lock().await;
+        if !crate::stores::auth_store::session_current(session_gen)
+            || WEB_PURGE_GEN.with(|g| g.get()) != purge_gen
+        {
+            return Err(
+                "Marmot account session changed or purged before committing encrypted partitions"
+                    .to_string(),
+            );
+        }
+        let coalesced = super::coalesce_partition_ops_for_commit(ops);
         let mut owned_puts: Vec<(String, String)> = Vec::new();
         let mut owned_deletes: Vec<String> = Vec::new();
         let mut seq_advances: Vec<(String, u64)> = Vec::new();
-        for op in ops {
+        for op in coalesced {
             let pkey = op.partition_key();
             let seq = op.export_seq();
             let stale = seq > 0
@@ -990,11 +1073,14 @@ mod imp {
             .collect();
         let del_refs: Vec<&str> = owned_deletes.iter().map(String::as_str).collect();
         if let Err(err) = secure_storage::set_blobs_batch(&put_refs, &del_refs).await {
-            if LOADED_WORKER_PUBKEY.with(|c| {
-                c.borrow()
-                    .as_deref()
-                    .is_some_and(|p| p.eq_ignore_ascii_case(pubkey_hex))
-            }) {
+            if crate::stores::auth_store::session_current(session_gen)
+                && WEB_PURGE_GEN.with(|g| g.get()) == purge_gen
+                && LOADED_WORKER_PUBKEY.with(|c| {
+                    c.borrow()
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(pubkey_hex))
+                })
+            {
                 let _ = call_raw(MarmotWorkerRequest::RestoreDirtyPartitionOps {
                     ops: ops.to_vec(),
                 })
@@ -1002,17 +1088,34 @@ mod imp {
             }
             return Err(err);
         }
-        LAST_COMMITTED_SEQ.with(|m| {
-            let mut map = m.borrow_mut();
-            for (pkey, seq) in seq_advances {
-                let entry = map.entry(pkey).or_insert(0);
-                if seq > *entry {
-                    *entry = seq;
+        if crate::stores::auth_store::session_current(session_gen)
+            && WEB_PURGE_GEN.with(|g| g.get()) == purge_gen
+        {
+            LAST_COMMITTED_SEQ.with(|m| {
+                let mut map = m.borrow_mut();
+                for (pkey, seq) in seq_advances {
+                    let entry = map.entry(pkey).or_insert(0);
+                    if seq > *entry {
+                        *entry = seq;
+                    }
                 }
-            }
-        });
-        broadcast_dirty(pubkey_hex);
+            });
+            broadcast_dirty(pubkey_hex);
+        }
         Ok(())
+    }
+
+    pub async fn commit_partition_ops(
+        pubkey_hex: &str,
+        ops: &[StoragePartitionOp],
+    ) -> Result<(), String> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let session_gen = crate::stores::auth_store::session_generation();
+        let purge_gen = WEB_PURGE_GEN.with(|g| g.get());
+        let _commit_guard = web_commit_lock().lock().await;
+        commit_partition_ops_locked(pubkey_hex, ops, session_gen, purge_gen).await
     }
 
     /// Lossless delta-based Web IndexedDB message persistence: merges upserts into
@@ -1033,16 +1136,25 @@ mod imp {
         {
             return Ok(());
         }
+        let session_gen = crate::stores::auth_store::session_generation();
+        let purge_gen = WEB_PURGE_GEN.with(|g| g.get());
         let _guard = web_msg_lock().lock().await;
+        if !crate::stores::auth_store::session_current(session_gen)
+            || WEB_PURGE_GEN.with(|g| g.get()) != purge_gen
+        {
+            return Err(
+                "Marmot account session changed or purged before persisting chat messages"
+                    .to_string(),
+            );
+        }
         let mut owned_puts: Vec<(String, String)> = Vec::new();
         let mut owned_deletes: Vec<String> = Vec::new();
 
         if let Some(ref gid) = delete_group {
             owned_deletes.push(group_messages_blob_key(pubkey_hex, gid));
             let arch_prefix = group_archive_prefix(pubkey_hex, gid);
-            if let Ok(keys) = secure_storage::list_blob_keys_with_prefix(&arch_prefix).await {
-                owned_deletes.extend(keys);
-            }
+            let keys = secure_storage::list_blob_keys_with_prefix(&arch_prefix).await?;
+            owned_deletes.extend(keys);
         }
 
         // Group upserts by group_id (skipping any group being deleted).
@@ -1062,13 +1174,18 @@ mod imp {
 
         for (gid, incoming) in by_group {
             let hot_key = group_messages_blob_key(pubkey_hex, &gid);
-            let mut list: Vec<DecryptedMarmotMessage> =
-                match secure_storage::lookup_blob(&hot_key).await {
-                    secure_storage::BlobLookup::Found(json) if !json.is_empty() => {
-                        serde_json::from_str(&json).unwrap_or_default()
-                    }
-                    _ => Vec::new(),
-                };
+            let lookup = secure_storage::lookup_blob(&hot_key).await;
+            let mut list: Vec<DecryptedMarmotMessage> = match &lookup {
+                secure_storage::BlobLookup::Found(json) => {
+                    super::decode_hot_messages_fail_closed(Ok(Some(json.as_str())), &gid)?
+                }
+                secure_storage::BlobLookup::NotFound => {
+                    super::decode_hot_messages_fail_closed(Ok(None), &gid)?
+                }
+                secure_storage::BlobLookup::Error(err) => {
+                    super::decode_hot_messages_fail_closed(Err(err.as_str()), &gid)?
+                }
+            };
             for msg in incoming {
                 if let Some(existing) = list.iter_mut().find(|m| m.event_id == msg.event_id) {
                     *existing = msg;
@@ -1084,9 +1201,7 @@ mod imp {
             if list.len() > WEB_HOT_TAIL_CAP + WEB_ARCHIVE_CHUNK_SIZE {
                 let arch_prefix = group_archive_prefix(pubkey_hex, &gid);
                 let mut existing_chunks =
-                    secure_storage::list_blob_keys_with_prefix(&arch_prefix)
-                        .await
-                        .unwrap_or_default();
+                    secure_storage::list_blob_keys_with_prefix(&arch_prefix).await?;
                 existing_chunks.sort();
                 let mut next_seq: u32 = existing_chunks
                     .last()
@@ -1097,18 +1212,18 @@ mod imp {
                 while list.len() > WEB_HOT_TAIL_CAP + WEB_ARCHIVE_CHUNK_SIZE {
                     let chunk: Vec<DecryptedMarmotMessage> =
                         list.drain(0..WEB_ARCHIVE_CHUNK_SIZE).collect();
-                    if let Ok(chunk_json) = serde_json::to_string(&chunk) {
-                        owned_puts.push((
-                            group_archive_chunk_key(pubkey_hex, &gid, next_seq),
-                            chunk_json,
-                        ));
-                        next_seq = next_seq.saturating_add(1);
-                    }
+                    let chunk_json = serde_json::to_string(&chunk)
+                        .map_err(|e| format!("Failed encoding Marmot archive chunk: {e}"))?;
+                    owned_puts.push((
+                        group_archive_chunk_key(pubkey_hex, &gid, next_seq),
+                        chunk_json,
+                    ));
+                    next_seq = next_seq.saturating_add(1);
                 }
             }
-            if let Ok(hot_json) = serde_json::to_string(&list) {
-                owned_puts.push((hot_key, hot_json));
-            }
+            let hot_json = serde_json::to_string(&list)
+                .map_err(|e| format!("Failed encoding Marmot hot message history: {e}"))?;
+            owned_puts.push((hot_key, hot_json));
         }
 
         if let Some((gid, eid)) = delete_message
@@ -1118,42 +1233,60 @@ mod imp {
         {
             let hot_key = group_messages_blob_key(pubkey_hex, &gid);
             let mut found_in_hot = false;
-            if let secure_storage::BlobLookup::Found(json) =
-                secure_storage::lookup_blob(&hot_key).await
-                && !json.is_empty()
-                && let Ok(mut list) = serde_json::from_str::<Vec<DecryptedMarmotMessage>>(&json)
-            {
-                let before = list.len();
-                list.retain(|m| m.event_id != eid);
-                if list.len() != before {
-                    found_in_hot = true;
-                    if list.is_empty() {
-                        owned_deletes.push(hot_key);
-                    } else if let Ok(updated) = serde_json::to_string(&list) {
-                        owned_puts.push((hot_key, updated));
+            match secure_storage::lookup_blob(&hot_key).await {
+                secure_storage::BlobLookup::Found(json) if !json.is_empty() => {
+                    let mut list =
+                        super::decode_hot_messages_fail_closed(Ok(Some(json.as_str())), &gid)?;
+                    let before = list.len();
+                    list.retain(|m| m.event_id != eid);
+                    if list.len() != before {
+                        found_in_hot = true;
+                        if list.is_empty() {
+                            owned_deletes.push(hot_key);
+                        } else {
+                            let updated = serde_json::to_string(&list)
+                                .map_err(|e| format!("Failed encoding updated hot messages: {e}"))?;
+                            owned_puts.push((hot_key, updated));
+                        }
                     }
+                }
+                secure_storage::BlobLookup::Found(_) | secure_storage::BlobLookup::NotFound => {}
+                secure_storage::BlobLookup::Error(err) => {
+                    return Err(format!(
+                        "Refusing to mutate hot message history for {gid}: IndexedDB read failed: {err}"
+                    ));
                 }
             }
             if !found_in_hot {
                 let arch_prefix = group_archive_prefix(pubkey_hex, &gid);
-                if let Ok(keys) = secure_storage::list_blob_keys_with_prefix(&arch_prefix).await {
-                    for chunk_key in keys {
-                        if let secure_storage::BlobLookup::Found(json) =
-                            secure_storage::lookup_blob(&chunk_key).await
-                            && !json.is_empty()
-                            && let Ok(mut list) =
-                                serde_json::from_str::<Vec<DecryptedMarmotMessage>>(&json)
-                        {
+                let keys = secure_storage::list_blob_keys_with_prefix(&arch_prefix).await?;
+                for chunk_key in keys {
+                    match secure_storage::lookup_blob(&chunk_key).await {
+                        secure_storage::BlobLookup::Found(json) if !json.is_empty() => {
+                            let mut list = super::decode_hot_messages_fail_closed(
+                                Ok(Some(json.as_str())),
+                                &gid,
+                            )?;
                             let before = list.len();
                             list.retain(|m| m.event_id != eid);
                             if list.len() != before {
                                 if list.is_empty() {
                                     owned_deletes.push(chunk_key);
-                                } else if let Ok(updated) = serde_json::to_string(&list) {
+                                } else {
+                                    let updated = serde_json::to_string(&list).map_err(|e| {
+                                        format!("Failed encoding updated archive chunk: {e}")
+                                    })?;
                                     owned_puts.push((chunk_key, updated));
                                 }
                                 break;
                             }
+                        }
+                        secure_storage::BlobLookup::Found(_)
+                        | secure_storage::BlobLookup::NotFound => {}
+                        secure_storage::BlobLookup::Error(err) => {
+                            return Err(format!(
+                                "Refusing to mutate archive chunk {chunk_key}: IndexedDB read failed: {err}"
+                            ));
                         }
                     }
                 }
@@ -1164,34 +1297,39 @@ mod imp {
             let mut scan_keys = secure_storage::list_blob_keys_with_prefix(&group_messages_prefix(
                 pubkey_hex,
             ))
-            .await
-            .unwrap_or_default();
-            if let Ok(arch_keys) =
-                secure_storage::list_blob_keys_with_prefix(&group_archive_account_prefix(
-                    pubkey_hex,
-                ))
-                .await
-            {
-                scan_keys.extend(arch_keys);
-            }
+            .await?;
+            let arch_keys = secure_storage::list_blob_keys_with_prefix(
+                &group_archive_account_prefix(pubkey_hex),
+            )
+            .await?;
+            scan_keys.extend(arch_keys);
             for key in scan_keys {
                 if owned_deletes.contains(&key) {
                     continue;
                 }
-                if let secure_storage::BlobLookup::Found(json) =
-                    secure_storage::lookup_blob(&key).await
-                    && !json.is_empty()
-                    && let Ok(mut list) =
-                        serde_json::from_str::<Vec<DecryptedMarmotMessage>>(&json)
-                {
-                    let before = list.len();
-                    list.retain(|m| !m.expires_at.is_some_and(|exp| exp <= now));
-                    if list.len() != before {
-                        if list.is_empty() {
-                            owned_deletes.push(key);
-                        } else if let Ok(updated) = serde_json::to_string(&list) {
-                            owned_puts.push((key, updated));
+                match secure_storage::lookup_blob(&key).await {
+                    secure_storage::BlobLookup::Found(json) if !json.is_empty() => {
+                        let mut list =
+                            super::decode_hot_messages_fail_closed(Ok(Some(json.as_str())), &key)?;
+                        let before = list.len();
+                        list.retain(|m| !m.expires_at.is_some_and(|exp| exp <= now));
+                        if list.len() != before {
+                            if list.is_empty() {
+                                owned_deletes.push(key);
+                            } else {
+                                let updated = serde_json::to_string(&list).map_err(|e| {
+                                    format!("Failed encoding pruned message history: {e}")
+                                })?;
+                                owned_puts.push((key, updated));
+                            }
                         }
+                    }
+                    secure_storage::BlobLookup::Found(_)
+                    | secure_storage::BlobLookup::NotFound => {}
+                    secure_storage::BlobLookup::Error(err) => {
+                        return Err(format!(
+                            "Refusing to prune message blob {key}: IndexedDB read failed: {err}"
+                        ));
                     }
                 }
             }
@@ -1199,6 +1337,13 @@ mod imp {
 
         if owned_puts.is_empty() && owned_deletes.is_empty() {
             return Ok(());
+        }
+        if !crate::stores::auth_store::session_current(session_gen)
+            || WEB_PURGE_GEN.with(|g| g.get()) != purge_gen
+        {
+            return Err(
+                "Marmot account session changed or purged before writing chat messages".to_string(),
+            );
         }
         let put_refs: Vec<(&str, &str)> = owned_puts
             .iter()
@@ -1209,6 +1354,12 @@ mod imp {
     }
 
     pub async fn purge_account_storage(pubkey_hex: &str) -> Result<(), String> {
+        // Acquire both locks in fixed order (`web_commit_lock` -> `web_msg_lock`)
+        // and bump `WEB_PURGE_GEN` so no in-flight partition commit or message
+        // persistence can race with or resurrect purged blobs (`P1-34`).
+        let _commit_guard = web_commit_lock().lock().await;
+        let _msg_guard = web_msg_lock().lock().await;
+        WEB_PURGE_GEN.with(|g| g.set(g.get().wrapping_add(1)));
         let pk = pubkey_hex.to_ascii_lowercase();
         let active_matches = LOADED_WORKER_PUBKEY.with(|c| {
             c.borrow()
@@ -1250,6 +1401,7 @@ mod imp {
             let _ = secure_storage::set_blobs_batch(&[], &del_refs).await;
         }
         let _ = secure_storage::delete_secret_async(&format!("marmot_kp_ref_{pk}")).await;
+        let _ = secure_storage::delete_secret_async(&format!("marmot_inbox_watermark_{pk}")).await;
         Ok(())
     }
 
@@ -1360,40 +1512,59 @@ mod imp {
         if needs_reload
             && let Some(pk) = LOADED_WORKER_PUBKEY.with(|c| c.borrow().clone())
         {
-            let dirty_epoch_before = TAB_DIRTY_EPOCH.with(|e| *e.borrow());
-            let loaded = load_partitions_only(&pk)
+            let session_gen = crate::stores::auth_store::session_generation();
+            let purge_gen = WEB_PURGE_GEN.with(|g| g.get());
+            // Serialize cross-tab `ReloadPartitions` under `web_commit_lock()`
+            // and reset `LAST_COMMITTED_SEQ` before committing reloaded ops so
+            // monotonic post-reload partition writes are never dropped (`P0-16`).
+            let reloaded_init = {
+                let _commit_guard = web_commit_lock().lock().await;
+                if !crate::stores::auth_store::session_current(session_gen)
+                    || WEB_PURGE_GEN.with(|g| g.get()) != purge_gen
+                {
+                    return Err(
+                        "Cross-tab Marmot ReloadPartitions aborted: account session changed"
+                            .to_string(),
+                    );
+                }
+                let dirty_epoch_before = TAB_DIRTY_EPOCH.with(|e| *e.borrow());
+                let loaded = load_partitions_only(&pk)
+                    .await
+                    .map_err(|e| format!("Cross-tab Marmot partition load failed: {e}"))?;
+                let reload_resp = call_raw(MarmotWorkerRequest::ReloadPartitions {
+                    loaded,
+                    now_secs: crate::platform::timestamp::now_secs(),
+                })
                 .await
-                .map_err(|e| format!("Cross-tab Marmot partition load failed: {e}"))?;
-            let reload_resp = call_raw(MarmotWorkerRequest::ReloadPartitions {
-                loaded,
-                now_secs: crate::platform::timestamp::now_secs(),
-            })
-            .await
-            .map_err(|e| format!("Cross-tab Marmot ReloadPartitions failed: {e}"))?;
-            match reload_resp {
-                MarmotWorkerResponse::Init(init) => {
-                    WORKER_READY.with(|r| *r.borrow_mut() = init.ready);
-                    if !init.ready {
-                        return Err(
-                            "Cross-tab Marmot ReloadPartitions requires account identity proofs"
-                                .to_string(),
-                        );
+                .map_err(|e| format!("Cross-tab Marmot ReloadPartitions failed: {e}"))?;
+                match reload_resp {
+                    MarmotWorkerResponse::Init(init) => {
+                        WORKER_READY.with(|r| *r.borrow_mut() = init.ready);
+                        if !init.ready {
+                            return Err(
+                                "Cross-tab Marmot ReloadPartitions requires account identity proofs"
+                                    .to_string(),
+                            );
+                        }
+                        if TAB_DIRTY_EPOCH.with(|e| *e.borrow()) == dirty_epoch_before {
+                            TAB_DIRTY_RELOAD.with(|d| *d.borrow_mut() = false);
+                        }
+                        LAST_COMMITTED_SEQ.with(|m| m.borrow_mut().clear());
+                        commit_partition_ops_locked(&pk, &init.partition_ops, session_gen, purge_gen)
+                            .await?;
+                        *init
                     }
-                    if TAB_DIRTY_EPOCH.with(|e| *e.borrow()) == dirty_epoch_before {
-                        TAB_DIRTY_RELOAD.with(|d| *d.borrow_mut() = false);
+                    other => {
+                        return Err(format!(
+                            "Unexpected Marmot ReloadPartitions response: {other:?}"
+                        ));
                     }
-                    commit_partition_ops(&pk, &init.partition_ops).await?;
-                    Box::pin(
-                        crate::stores::social::marmot_store::apply_reloaded_init_result(&pk, *init),
-                    )
-                    .await;
                 }
-                other => {
-                    return Err(format!(
-                        "Unexpected Marmot ReloadPartitions response: {other:?}"
-                    ));
-                }
-            }
+            };
+            Box::pin(
+                crate::stores::social::marmot_store::apply_reloaded_init_result(&pk, reloaded_init),
+            )
+            .await;
         }
 
         let resp = call_raw(req).await?;
@@ -1480,4 +1651,71 @@ pub async fn purge_account_storage(pubkey_hex: &str) -> Result<(), String> {
 
 pub async fn call_marmot_engine(req: MarmotWorkerRequest) -> Result<MarmotWorkerResponse, String> {
     imp::call(req).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalesce_partition_ops_keeps_highest_export_seq_and_resolves_put_delete_conflicts() {
+        let ops = vec![
+            StoragePartitionOp::PutAccount {
+                bytes_b64: "acct_v5".to_string(),
+                export_seq: 5,
+            },
+            StoragePartitionOp::PutGroup {
+                group_id_hex: "aa".to_string(),
+                bytes_b64: "grp_v2".to_string(),
+                export_seq: 2,
+            },
+            StoragePartitionOp::PutAccount {
+                bytes_b64: "acct_v3_stale".to_string(),
+                export_seq: 3,
+            },
+            StoragePartitionOp::DeleteGroup {
+                group_id_hex: "aa".to_string(),
+                export_seq: 4,
+            },
+            StoragePartitionOp::PutGroup {
+                group_id_hex: "bb".to_string(),
+                bytes_b64: "bb_first".to_string(),
+                export_seq: 0,
+            },
+            StoragePartitionOp::PutGroup {
+                group_id_hex: "bb".to_string(),
+                bytes_b64: "bb_second".to_string(),
+                export_seq: 0,
+            },
+        ];
+        let coalesced = coalesce_partition_ops_for_commit(&ops);
+        assert_eq!(coalesced.len(), 3);
+        assert!(matches!(
+            &coalesced[0],
+            StoragePartitionOp::PutAccount { bytes_b64, export_seq: 5 } if bytes_b64 == "acct_v5"
+        ));
+        assert!(matches!(
+            &coalesced[1],
+            StoragePartitionOp::DeleteGroup { group_id_hex, export_seq: 4 } if group_id_hex == "aa"
+        ));
+        assert!(matches!(
+            &coalesced[2],
+            StoragePartitionOp::PutGroup { group_id_hex, bytes_b64, export_seq: 0 }
+                if group_id_hex == "bb" && bytes_b64 == "bb_second"
+        ));
+    }
+
+    #[test]
+    fn decode_hot_messages_fails_closed_on_read_error_or_corrupt_json() {
+        assert!(decode_hot_messages_fail_closed(Ok(None), "g1").unwrap().is_empty());
+        assert!(decode_hot_messages_fail_closed(Ok(Some("")), "g1").unwrap().is_empty());
+        assert!(
+            decode_hot_messages_fail_closed(Err("indexeddb busy"), "g1").is_err(),
+            "transient IndexedDB read errors MUST fail closed instead of returning empty vec"
+        );
+        assert!(
+            decode_hot_messages_fail_closed(Ok(Some("{not valid json")), "g1").is_err(),
+            "corrupt JSON blob MUST fail closed instead of wiping hot history"
+        );
+    }
 }

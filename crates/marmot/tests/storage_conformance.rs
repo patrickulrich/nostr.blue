@@ -462,3 +462,218 @@ fn conformance_staged_external_invite_welcomes_survive_partition_reload() {
     assert_eq!(taken[0].payload.ciphertext, vec![1, 2, 3, 4]);
     assert!(!reloaded.has_staged_external_invite_welcomes());
 }
+
+#[test]
+fn conformance_p0_16_from_loaded_partitions_with_seq_keeps_export_seq_monotonic() {
+    let storage = MarmotEngineStorage::new_empty();
+    let g1 = GroupId::new(vec![0xA1; 32]);
+    storage
+        .put_group_keeping_roster(&sample_group(g1.as_slice(), "Monotonic Seq", 1))
+        .unwrap();
+    let ops1 = storage.take_dirty_partition_ops().unwrap();
+    let seq1 = ops1.iter().map(StoragePartitionOp::export_seq).max().unwrap_or(0);
+    assert!(seq1 >= 1);
+
+    let mut loaded = LoadedMarmotPartitions::default();
+    for op in &ops1 {
+        if let StoragePartitionOp::PutGroup {
+            group_id_hex,
+            bytes_b64,
+            ..
+        } = op
+        {
+            loaded.groups.push((group_id_hex.clone(), bytes_b64.clone()));
+        }
+    }
+
+    // Seed reloaded storage with a high `min_export_seq` (simulating cross-tab reload).
+    let floor_seq = seq1 + 50;
+    let reloaded = MarmotEngineStorage::from_loaded_partitions_with_seq(&loaded, floor_seq)
+        .expect("reload with min_export_seq");
+    assert_eq!(reloaded.current_export_seq(), floor_seq);
+
+    reloaded
+        .put_group_keeping_roster(&sample_group(g1.as_slice(), "After Reload", 2))
+        .unwrap();
+    let ops2 = reloaded.take_dirty_partition_ops().unwrap();
+    let seq2 = ops2.iter().map(StoragePartitionOp::export_seq).max().unwrap_or(0);
+    assert!(
+        seq2 > floor_seq,
+        "post-reload export_seq ({seq2}) must strictly exceed min_export_seq ({floor_seq})"
+    );
+}
+
+#[test]
+fn conformance_p1_30_sync_cursors_clamp_on_write_read_and_heal_future_skew() {
+    let storage = MarmotEngineStorage::new_empty();
+    let now = 1_750_000_000u64;
+    let gid_hex = "ab".repeat(32);
+
+    // Seed a pre-existing far-future skewed cursor (simulating legacy un-clamped data).
+    storage
+        .update_group_sync_cursors_clamped(
+            &[(gid_hex.clone(), "wss://relay.skew".to_string(), now + 90_000)],
+            now + 90_000,
+        )
+        .unwrap();
+
+    // Reading at `now` MUST clamp to `now + 300`.
+    let clamped_read = storage.get_group_sync_cursors_clamped(now).unwrap();
+    assert_eq!(
+        clamped_read,
+        vec![(gid_hex.clone(), "wss://relay.skew".to_string(), now + 300)]
+    );
+
+    // Writing a future-skewed cursor AND calling update with `&[]` heals the stored
+    // skewed cursor durably back to `now + 300`.
+    let changed = storage
+        .update_group_sync_cursors_clamped(
+            &[(gid_hex.clone(), "wss://relay.new".to_string(), now + 50_000)],
+            now,
+        )
+        .unwrap();
+    assert!(changed);
+
+    // Even when read later at `now + 100_000`, both stored cursors were healed down to `now + 300`.
+    let after_heal = storage
+        .get_group_sync_cursors_clamped(now + 100_000)
+        .unwrap();
+    assert_eq!(
+        after_heal,
+        vec![
+            (gid_hex.clone(), "wss://relay.new".to_string(), now + 300),
+            (gid_hex, "wss://relay.skew".to_string(), now + 300),
+        ]
+    );
+}
+
+#[test]
+fn conformance_p3_07_take_staged_welcomes_rollback_and_unconditional_gen_bump() {
+    let storage = MarmotEngineStorage::new_empty();
+    let welcome = OutboundWelcome {
+        local_id: MessageId::new(vec![0x77; 32]),
+        recipient: MemberId::new(vec![0xCC; 32]),
+        payload: EncryptedPayload {
+            ciphertext: vec![9, 8, 7],
+            aad: vec![6, 5],
+        },
+        metadata: None,
+    };
+    storage
+        .put_staged_external_invite_welcomes(91, vec![welcome])
+        .unwrap();
+
+    // Rolling back a transaction that called `take_staged_external_invite_welcomes`
+    // MUST restore the staged welcomes in memory (`P3-07`).
+    let rb: Result<(), StorageError> = storage.with_transaction(|tx| {
+        let taken = tx
+            .take_staged_external_invite_welcomes(91)?
+            .expect("staged welcomes present inside tx");
+        assert_eq!(taken.len(), 1);
+        assert!(!tx.has_staged_external_invite_welcomes());
+        Err(StorageError::Backend("rollback after take".into()))
+    });
+    assert!(rb.is_err());
+    assert!(
+        storage.has_staged_external_invite_welcomes(),
+        "rolled-back take_staged_external_invite_welcomes must preserve staged welcomes"
+    );
+    let recovered = storage
+        .take_staged_external_invite_welcomes(91)
+        .unwrap()
+        .expect("staged welcomes recovered after rollback");
+    assert_eq!(recovered[0].payload.ciphertext, vec![9, 8, 7]);
+
+    // Unconditional `mls_write_generation` and `past_peel_context_generation` bump on
+    // rollback even when the transaction performed zero MLS writes (`P3-07`).
+    let mls_gen_before = storage.mls_write_generation().unwrap();
+    let peel_gen_before = storage.past_peel_context_generation().unwrap();
+    let empty_rb: Result<(), StorageError> =
+        storage.with_transaction(|_tx| Err(StorageError::Backend("empty rollback".into())));
+    assert!(empty_rb.is_err());
+    assert!(
+        storage.mls_write_generation().unwrap() > mls_gen_before,
+        "mls_write_gen must bump unconditionally on rollback"
+    );
+    assert!(
+        storage.past_peel_context_generation().unwrap() > peel_gen_before,
+        "past_peel_gen must bump unconditionally on rollback"
+    );
+}
+
+#[test]
+fn conformance_p3_07_queue_and_remove_proposal_are_single_lock_atomic_with_rollback() {
+    use openmls_traits::storage::{
+        CURRENT_VERSION, Entity, Key, StorageProvider as OpenMlsStorageProvider, traits,
+    };
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct TestGroupId(Vec<u8>);
+    impl Key<CURRENT_VERSION> for TestGroupId {}
+    impl traits::GroupId<CURRENT_VERSION> for TestGroupId {}
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct TestProposalRef(Vec<u8>);
+    impl Entity<CURRENT_VERSION> for TestProposalRef {}
+    impl Key<CURRENT_VERSION> for TestProposalRef {}
+    impl traits::ProposalRef<CURRENT_VERSION> for TestProposalRef {}
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct TestQueuedProposal(Vec<u8>);
+    impl Entity<CURRENT_VERSION> for TestQueuedProposal {}
+    impl traits::QueuedProposal<CURRENT_VERSION> for TestQueuedProposal {}
+
+    let storage = MarmotEngineStorage::new_empty();
+    let mls = storage.mls_storage();
+    let gid = TestGroupId(vec![0xDE, 0xAD, 0xBE, 0xEF]);
+    let pref1 = TestProposalRef(vec![0x01; 16]);
+    let prop1 = TestQueuedProposal(vec![0xAA, 0xBB]);
+    let pref2 = TestProposalRef(vec![0x02; 16]);
+    let prop2 = TestQueuedProposal(vec![0xCC, 0xDD]);
+
+    // Single-lock atomic `queue_proposal` bumps `mls_write_generation` exactly ONCE.
+    let gen0 = storage.mls_write_generation().unwrap();
+    mls.queue_proposal(&gid, &pref1, &prop1).unwrap();
+    let gen1 = storage.mls_write_generation().unwrap();
+    assert_eq!(
+        gen1,
+        gen0 + 1,
+        "queue_proposal must update proposal + refs list under one lock (1 write-gen bump)"
+    );
+
+    mls.queue_proposal(&gid, &pref2, &prop2).unwrap();
+    let queued: Vec<(TestProposalRef, TestQueuedProposal)> = mls.queued_proposals(&gid).unwrap();
+    assert_eq!(queued, vec![(pref1.clone(), prop1.clone()), (pref2.clone(), prop2.clone())]);
+
+    // Rolled-back `remove_proposal` inside `with_transaction` restores both proposal & ref list.
+    let rb: Result<(), StorageError> = storage.with_transaction(|tx| {
+        tx.mls_storage()
+            .remove_proposal(&gid, &pref1)
+            .map_err(|e| StorageError::Backend(e.to_string()))?;
+        let mid: Vec<(TestProposalRef, TestQueuedProposal)> = tx
+            .mls_storage()
+            .queued_proposals(&gid)
+            .map_err(|e| StorageError::Backend(e.to_string()))?;
+        assert_eq!(mid, vec![(pref2.clone(), prop2.clone())]);
+        Err(StorageError::Backend("rollback remove_proposal".into()))
+    });
+    assert!(rb.is_err());
+    let after_rb: Vec<(TestProposalRef, TestQueuedProposal)> = mls.queued_proposals(&gid).unwrap();
+    assert_eq!(
+        after_rb,
+        vec![(pref1.clone(), prop1.clone()), (pref2.clone(), prop2.clone())]
+    );
+
+    // Single-lock atomic `remove_proposal` bumps `mls_write_generation` exactly ONCE.
+    let gen_before_rm = storage.mls_write_generation().unwrap();
+    mls.remove_proposal(&gid, &pref1).unwrap();
+    let gen_after_rm = storage.mls_write_generation().unwrap();
+    assert_eq!(
+        gen_after_rm,
+        gen_before_rm + 1,
+        "remove_proposal must remove proposal + ref entry under one lock (1 write-gen bump)"
+    );
+    let remaining: Vec<(TestProposalRef, TestQueuedProposal)> = mls.queued_proposals(&gid).unwrap();
+    assert_eq!(remaining, vec![(pref2, prop2)]);
+}

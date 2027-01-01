@@ -9,7 +9,7 @@
 //! parse, validate, and render incoming Scruple tips on Nostr feeds without shipping any
 //! Scruple wallet cryptography.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -633,8 +633,22 @@ impl DecodedScashToken {
     }
 
     pub fn total_amount_grains(&self) -> Result<u64, String> {
+        let mut seen_positions = HashSet::with_capacity(self.notes.len());
+        let mut seen_secrets = HashSet::with_capacity(self.notes.len());
+        let mut seen_commitments = HashSet::with_capacity(self.notes.len());
         let mut sum = 0u64;
         for note in &self.notes {
+            if !seen_positions.insert((note.tree_id, note.leaf_index)) {
+                return Err("Duplicate note position (tree_id, leaf_index) in TokenV1".to_string());
+            }
+            if !seen_secrets.insert(note.secret) {
+                return Err("Duplicate note secret in TokenV1".to_string());
+            }
+            if let Ok(cm) = note.commitment(&self.fed_id)
+                && !seen_commitments.insert(cm)
+            {
+                return Err("Duplicate note commitment in TokenV1".to_string());
+            }
             sum = sum
                 .checked_add(note.amount)
                 .ok_or_else(|| "Token amount overflow".to_string())?;
@@ -787,9 +801,15 @@ pub fn decode_scash_token_offline(raw_token: &str) -> Result<DecodedScashToken, 
     }
 
     let mut notes = Vec::with_capacity(note_count);
+    let mut seen_positions = HashSet::with_capacity(note_count);
+    let mut seen_secrets = HashSet::with_capacity(note_count);
+    let mut seen_commitments = HashSet::with_capacity(note_count);
     for _ in 0..note_count {
         let tree_id = cur.read_varint_u32(u32::MAX)?;
         let leaf_index = cur.read_varint_u32(MAX_TREE_LEAVES - 1)?;
+        if !seen_positions.insert((tree_id, leaf_index)) {
+            return Err("Duplicate note position (tree_id, leaf_index) in TokenV1".to_string());
+        }
         let amount = cur.read_varint()?;
         if amount == 0 || amount >= MAX_NOTE_AMOUNT {
             return Err(format!("Note amount {amount} out of valid SIP-0002 bounds"));
@@ -799,6 +819,9 @@ pub fn decode_scash_token_offline(raw_token: &str) -> Result<DecodedScashToken, 
             return Err(format!("Reserved CompactNote flag bits set: 0x{flags:02x}"));
         }
         let secret = cur.read_array::<32>()?;
+        if !seen_secrets.insert(secret) {
+            return Err("Duplicate note secret in TokenV1".to_string());
+        }
         let (lock_desc, p2pk_lock) = if (flags & NOTE_FLAG_HAS_LOCK_DESCRIPTOR) != 0 {
             let lock_len = cur.read_varint_usize(MAX_LOCK_DESC_LEN)?;
             if lock_len == 0 {
@@ -810,14 +833,20 @@ pub fn decode_scash_token_offline(raw_token: &str) -> Result<DecodedScashToken, 
         } else {
             (None, None)
         };
-        notes.push(DecodedTokenNote {
+        let note = DecodedTokenNote {
             tree_id,
             leaf_index,
             amount,
             secret,
             lock_desc,
             p2pk_lock,
-        });
+        };
+        if let Ok(cm) = note.commitment(&fed_id)
+            && !seen_commitments.insert(cm)
+        {
+            return Err("Duplicate note commitment in TokenV1".to_string());
+        }
+        notes.push(note);
     }
     cur.ensure_eof()?;
 
@@ -1666,5 +1695,114 @@ mod tests {
             normalize_gateway_url("https://user:pass@mint.example.com"),
             None
         );
+    }
+
+    #[test]
+    fn offline_token_decoder_rejects_duplicate_notes_positions_and_secrets() {
+        let fed_id = [0x33u8; 32];
+        let rx_pk = [0x44u8; SQISIGN_PK_LEN];
+        let dup_identical = encode_test_p2pk_token(
+            fed_id,
+            DEFAULT_SCRUPLE_FEDERATION_URL,
+            &[
+                TestP2pkNote {
+                    tree_id: 0,
+                    leaf_index: 9,
+                    amount: 25_000,
+                    secret: [0x11u8; 32],
+                    receiver_pk: rx_pk,
+                    locktime: 0,
+                },
+                TestP2pkNote {
+                    tree_id: 0,
+                    leaf_index: 9,
+                    amount: 25_000,
+                    secret: [0x11u8; 32],
+                    receiver_pk: rx_pk,
+                    locktime: 0,
+                },
+            ],
+        );
+        let err = decode_scash_token_offline(&dup_identical).unwrap_err();
+        assert!(
+            err.to_ascii_lowercase().contains("duplicate"),
+            "identical duplicate notes must fail decode, got: {err}"
+        );
+
+        let dup_position = encode_test_p2pk_token(
+            fed_id,
+            DEFAULT_SCRUPLE_FEDERATION_URL,
+            &[
+                TestP2pkNote {
+                    tree_id: 1,
+                    leaf_index: 5,
+                    amount: 25_000,
+                    secret: [0x21u8; 32],
+                    receiver_pk: rx_pk,
+                    locktime: 0,
+                },
+                TestP2pkNote {
+                    tree_id: 1,
+                    leaf_index: 5,
+                    amount: 25_000,
+                    secret: [0x22u8; 32],
+                    receiver_pk: rx_pk,
+                    locktime: 0,
+                },
+            ],
+        );
+        assert!(decode_scash_token_offline(&dup_position).is_err());
+
+        let dup_secret = encode_test_p2pk_token(
+            fed_id,
+            DEFAULT_SCRUPLE_FEDERATION_URL,
+            &[
+                TestP2pkNote {
+                    tree_id: 1,
+                    leaf_index: 5,
+                    amount: 25_000,
+                    secret: [0x31u8; 32],
+                    receiver_pk: rx_pk,
+                    locktime: 0,
+                },
+                TestP2pkNote {
+                    tree_id: 1,
+                    leaf_index: 6,
+                    amount: 25_000,
+                    secret: [0x31u8; 32],
+                    receiver_pk: rx_pk,
+                    locktime: 0,
+                },
+            ],
+        );
+        assert!(decode_scash_token_offline(&dup_secret).is_err());
+
+        // Direct DecodedScashToken::total_amount_grains must also reject duplicates.
+        let manual_dup = DecodedScashToken {
+            version: TOKEN_VERSION_V1,
+            suite_id: 1,
+            fed_id,
+            gateway_url: DEFAULT_SCRUPLE_FEDERATION_URL.to_string(),
+            memo: String::new(),
+            notes: vec![
+                DecodedTokenNote {
+                    tree_id: 0,
+                    leaf_index: 1,
+                    amount: 10_000,
+                    secret: [0x41u8; 32],
+                    lock_desc: None,
+                    p2pk_lock: None,
+                },
+                DecodedTokenNote {
+                    tree_id: 0,
+                    leaf_index: 2,
+                    amount: 10_000,
+                    secret: [0x41u8; 32],
+                    lock_desc: None,
+                    p2pk_lock: None,
+                },
+            ],
+        };
+        assert!(manual_dup.total_amount_grains().is_err());
     }
 }

@@ -91,7 +91,12 @@ pub fn MusicZapDialog() -> Element {
     let store = MUSIC_PLAYER.resolve();
     let mut amount = use_signal(|| 100u64);
     let mut comment = use_signal(String::new);
-    let zap_visibility = use_signal(|| ZapVisibility::Public);
+    let mut zap_visibility = use_signal(|| {
+        crate::stores::settings_store::SETTINGS
+            .peek()
+            .payments
+            .default_zap_visibility
+    });
     let mut invoice = use_signal(|| None::<String>);
     // The amount in whole sats the stored invoice was validated for at
     // generation; re-checked at the WebLN pay site.
@@ -120,6 +125,12 @@ pub fn MusicZapDialog() -> Element {
         if !show {
             return;
         }
+        zap_visibility.set(
+            crate::stores::settings_store::SETTINGS
+                .peek()
+                .payments
+                .default_zap_visibility,
+        );
         let pubkey_to_fetch = current_track.as_ref().and_then(|t| match &t.source {
             TrackSource::Nostr { pubkey, .. }
             | TrackSource::Radio { pubkey, .. }
@@ -171,10 +182,10 @@ pub fn MusicZapDialog() -> Element {
         let track_source = track_source.clone();
         let track_value_block = track_value_block.clone();
         let track_for_boostagram = track_for_boostagram.clone();
-        let amount_value = *amount.read();
-        let comment_value = comment.read().clone();
-        let visibility = *zap_visibility.read();
-        let profile = artist_profile.read().clone();
+        let amount_value = *amount.peek();
+        let comment_value = comment.peek().clone();
+        let visibility = *zap_visibility.peek();
+        let profile = artist_profile.peek().clone();
         let boost_token = boost_guard.bump();
         let session_gen = crate::stores::auth_store::session_generation();
         is_generating.set(true);
@@ -184,12 +195,6 @@ pub fn MusicZapDialog() -> Element {
         v4v_statuses.set(Vec::new());
         v4v_splits.set(Vec::new());
         spawn(async move {
-            enum InvoiceResult {
-                /// The invoice, and the amount in sats it was validated for at
-                /// generation.
-                Invoice(String, u64),
-                V4vDirectPaid,
-            }
             let result = match track_source {
                 TrackSource::Wavlake { .. } => {
                     generate_wavlake_lnurl_invoice(&track_id, amount_value, &comment_value)
@@ -345,27 +350,51 @@ pub fn MusicZapDialog() -> Element {
                     Err("Quran audio does not support zapping.".to_string())
                 }
             };
-            match result {
-                Ok(InvoiceResult::Invoice(inv, sats)) => {
+            match decide_zap_outcome_action(
+                boost_guard.is_stale(boost_token),
+                crate::stores::auth_store::session_current(session_gen),
+                result,
+                *publish_boostagram.peek(),
+                nostr_client::has_signer(),
+            ) {
+                ZapOutcomeAction::DropStale => {
+                    log::info!(
+                        "Dropping stale MusicZapDialog invoice outcome (dialog closed, track switched, or session changed)"
+                    );
+                }
+                ZapOutcomeAction::ApplyInvoice(inv, sats) => {
                     log::info!("Invoice generated successfully");
                     invoice.set(Some(inv));
                     invoice_sats.set(Some(sats));
                     is_generating.set(false);
                 }
-                Ok(InvoiceResult::V4vDirectPaid) => {
+                ZapOutcomeAction::ApplyV4vDirectPaid {
+                    publish_boostagram: should_publish,
+                } => {
                     log::info!("V4V boost sent successfully");
-                    if *publish_boostagram.peek() && nostr_client::has_signer() {
+                    if should_publish {
                         let t = track_for_boostagram.clone();
                         let c = comment_value.clone();
                         spawn(async move {
-                            if let Err(e) = v4v_payment::publish_nip73_boostagram(&t, amount_value, &c).await {
+                            if !crate::stores::auth_store::session_current(session_gen) {
+                                log::info!("Skipping NIP-73 boostagram publish: account session changed");
+                                return;
+                            }
+                            if let Err(e) = v4v_payment::publish_nip73_boostagram(
+                                &t,
+                                amount_value,
+                                &c,
+                                session_gen,
+                            )
+                            .await
+                            {
                                 log::warn!("Boostagram note publish failed: {e}");
                             }
                         });
                     }
                     is_generating.set(false);
                 }
-                Err(e) => {
+                ZapOutcomeAction::ApplyError(e) => {
                     log::error!("Invoice generation failed: {}", e);
                     error_msg.set(Some(e));
                     is_generating.set(false);
@@ -379,8 +408,10 @@ pub fn MusicZapDialog() -> Element {
                 open: open,
                 size: ModalSize::Md,
                 on_close: move |_| {
+                    boost_guard.bump();
                     music_player::hide_zap_dialog();
                     invoice.set(None);
+                    invoice_sats.set(None);
                     error_msg.set(None);
                 },
                 div {
@@ -426,6 +457,7 @@ pub fn MusicZapDialog() -> Element {
                             class: "h-8 w-8 p-0 inline-flex items-center justify-center rounded-md hover:bg-accent transition-colors",
                             onclick: move |e: Event<MouseData>| {
                                 e.stop_propagation();
+                                boost_guard.bump();
                                 music_player::hide_zap_dialog();
                             },
                             "✕"
@@ -796,7 +828,60 @@ fn decode_lnurl(lnurl: &str) -> Result<String, String> {
     let (_, data) = bech32::decode(lnurl).map_err(|e| format!("Bech32 decode error: {}", e))?;
     String::from_utf8(data).map_err(|e| format!("UTF-8 conversion error: {}", e))
 }
-/// Generate invoice for Nostr tracks using NIP-57 zap flow
+/// Clamp an optional plain LNURL comment to the server's `commentAllowed` limit.
+fn clamp_non_zap_comment(comment: &str, comment_allowed: Option<u64>) -> Option<String> {
+    let max = comment_allowed.filter(|&n| n > 0)? as usize;
+    let trimmed = comment.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let truncated: String = trimmed.chars().take(max).collect();
+    (!truncated.is_empty()).then_some(truncated)
+}
+
+/// Plain LNURL-pay invoice flow for `ZapVisibility::NonZap` (zero kind-9734 event,
+/// zero `nostr=` parameter, works even when `allowsNostr` is false).
+async fn generate_non_zap_lnurl_invoice(
+    lud16_opt: Option<&str>,
+    lud06_opt: Option<&str>,
+    amount_sats: u64,
+    comment: &str,
+) -> Result<String, String> {
+    if amount_sats == 0 {
+        return Err("Zap amount must be at least 1 sat".to_string());
+    }
+    let amount_msats = amount_sats
+        .checked_mul(1000)
+        .ok_or_else(|| "Amount overflow - too many sats".to_string())?;
+    let endpoint_url = if let Some(addr) = lud16_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        lnurl::lud16_to_url(addr).map_err(|e| format!("Invalid Lightning address: {e}"))?
+    } else if let Some(raw) = lud06_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        lnurl::decode_lud06(raw).map_err(|e| format!("Invalid LNURL: {e}"))?
+    } else {
+        return Err("This artist hasn't set up a Lightning address".to_string());
+    };
+    let pay_info = lnurl::fetch_lnurl_pay_info_simple(&endpoint_url)
+        .await
+        .map_err(|e| format!("Failed to fetch Lightning pay info: {e}"))?;
+    if amount_msats < pay_info.min_sendable || amount_msats > pay_info.max_sendable {
+        return Err(format!(
+            "Amount must be between {} and {} sats",
+            pay_info.min_sendable.div_ceil(1000),
+            pay_info.max_sendable / 1000,
+        ));
+    }
+    let clamped_comment = clamp_non_zap_comment(comment, pay_info.comment_allowed);
+    let invoice_response = lnurl::request_simple_invoice(
+        &pay_info.callback,
+        amount_msats,
+        clamped_comment.as_deref(),
+    )
+    .await
+    .map_err(|e| format!("Failed to get Lightning invoice: {e}"))?;
+    Ok(invoice_response.pr)
+}
+
+/// Generate invoice for Nostr tracks using NIP-57 zap flow (or plain LNURL for `NonZap`).
 async fn generate_nostr_zap_invoice(
     artist_pubkey: &str,
     track_coordinate: Option<&String>,
@@ -806,9 +891,10 @@ async fn generate_nostr_zap_invoice(
     visibility: ZapVisibility,
 ) -> Result<String, String> {
     log::info!(
-        "Starting NIP-57 zap flow for artist: {}, amount: {} sats",
+        "Starting Nostr zap flow for artist: {}, amount: {} sats, visibility: {:?}",
         artist_pubkey,
-        amount_sats
+        amount_sats,
+        visibility
     );
     let profile = profile.ok_or_else(|| "Artist profile not loaded yet".to_string())?;
     let lud16_opt = profile.lud16.as_deref();
@@ -816,6 +902,20 @@ async fn generate_nostr_zap_invoice(
     if lud16_opt.is_none() && lud06_opt.is_none() {
         return Err("This artist hasn't set up a Lightning address".to_string());
     }
+    enum Nip57Visibility {
+        Public,
+        Anonymous,
+        Private,
+    }
+    let nip57_vis = match visibility {
+        ZapVisibility::NonZap => {
+            return generate_non_zap_lnurl_invoice(lud16_opt, lud06_opt, amount_sats, comment)
+                .await;
+        }
+        ZapVisibility::Public => Nip57Visibility::Public,
+        ZapVisibility::Anonymous => Nip57Visibility::Anonymous,
+        ZapVisibility::Private => Nip57Visibility::Private,
+    };
     let (pay_info, amount_msats) = lnurl::prepare_zap(lud16_opt, lud06_opt, amount_sats)
         .await
         .map_err(|e| format!("Failed to prepare zap: {}", e))?;
@@ -853,8 +953,8 @@ async fn generate_nostr_zap_invoice(
     }
     let _client =
         nostr_client::get_client().ok_or_else(|| "Nostr client not available".to_string())?;
-    let zap_request = match visibility {
-        ZapVisibility::Public => {
+    let zap_request = match nip57_vis {
+        Nip57Visibility::Public => {
             let builder = lnurl::create_zap_request_unsigned(
                 recipient_pubkey,
                 relays,
@@ -868,7 +968,7 @@ async fn generate_nostr_zap_invoice(
                 .await
                 .map_err(|e| format!("Failed to sign zap request: {}", e))?
         }
-        ZapVisibility::Anonymous => dip03::build_anonymous_zap_request(
+        Nip57Visibility::Anonymous => dip03::build_anonymous_zap_request(
             recipient_pubkey,
             relays,
             amount_msats,
@@ -878,7 +978,7 @@ async fn generate_nostr_zap_invoice(
             &[],
         )
         .map_err(|e| e.to_string())?,
-        ZapVisibility::Private => dip03::build_private_zap_request(
+        Nip57Visibility::Private => dip03::build_private_zap_request(
             recipient_pubkey,
             relays,
             amount_msats,
@@ -1123,4 +1223,133 @@ async fn generate_v4v_single_invoice(
     )
     .map_err(|e| format!("Invoice check failed: {}", e))?;
     Ok((pr, recipient_share))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum InvoiceResult {
+    /// The invoice, and the amount in sats it was validated for at
+    /// generation.
+    Invoice(String, u64),
+    V4vDirectPaid,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ZapOutcomeAction {
+    DropStale,
+    ApplyInvoice(String, u64),
+    ApplyV4vDirectPaid { publish_boostagram: bool },
+    ApplyError(String),
+}
+
+fn decide_zap_outcome_action(
+    is_stale: bool,
+    session_current: bool,
+    result: Result<InvoiceResult, String>,
+    wants_boostagram: bool,
+    has_signer: bool,
+) -> ZapOutcomeAction {
+    if is_stale || !session_current {
+        return ZapOutcomeAction::DropStale;
+    }
+    match result {
+        Ok(InvoiceResult::Invoice(inv, sats)) => ZapOutcomeAction::ApplyInvoice(inv, sats),
+        Ok(InvoiceResult::V4vDirectPaid) => ZapOutcomeAction::ApplyV4vDirectPaid {
+            publish_boostagram: wants_boostagram && has_signer,
+        },
+        Err(e) => ZapOutcomeAction::ApplyError(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_boost_guard_drops_all_post_fetch_outcomes() {
+        assert_eq!(
+            decide_zap_outcome_action(
+                true,
+                true,
+                Ok(InvoiceResult::Invoice("lnbc1artist_a".to_string(), 100)),
+                true,
+                true,
+            ),
+            ZapOutcomeAction::DropStale
+        );
+        assert_eq!(
+            decide_zap_outcome_action(true, true, Ok(InvoiceResult::V4vDirectPaid), true, true),
+            ZapOutcomeAction::DropStale
+        );
+        assert_eq!(
+            decide_zap_outcome_action(true, true, Err("boom".to_string()), true, true),
+            ZapOutcomeAction::DropStale
+        );
+    }
+
+    #[test]
+    fn superseded_session_drops_all_post_fetch_outcomes_and_boostagram() {
+        assert_eq!(
+            decide_zap_outcome_action(
+                false,
+                false,
+                Ok(InvoiceResult::Invoice("lnbc1artist_a".to_string(), 500)),
+                true,
+                true,
+            ),
+            ZapOutcomeAction::DropStale
+        );
+        assert_eq!(
+            decide_zap_outcome_action(false, false, Ok(InvoiceResult::V4vDirectPaid), true, true),
+            ZapOutcomeAction::DropStale
+        );
+        assert_eq!(
+            decide_zap_outcome_action(false, false, Err("timeout".to_string()), true, true),
+            ZapOutcomeAction::DropStale
+        );
+    }
+
+    #[test]
+    fn fresh_matching_session_applies_invoice_v4v_and_error() {
+        assert_eq!(
+            decide_zap_outcome_action(
+                false,
+                true,
+                Ok(InvoiceResult::Invoice("lnbc1artist_b".to_string(), 210)),
+                true,
+                true,
+            ),
+            ZapOutcomeAction::ApplyInvoice("lnbc1artist_b".to_string(), 210)
+        );
+        assert_eq!(
+            decide_zap_outcome_action(false, true, Ok(InvoiceResult::V4vDirectPaid), true, true),
+            ZapOutcomeAction::ApplyV4vDirectPaid {
+                publish_boostagram: true
+            }
+        );
+        assert_eq!(
+            decide_zap_outcome_action(false, true, Ok(InvoiceResult::V4vDirectPaid), true, false),
+            ZapOutcomeAction::ApplyV4vDirectPaid {
+                publish_boostagram: false
+            }
+        );
+        assert_eq!(
+            decide_zap_outcome_action(false, true, Err("lnurl error".to_string()), true, true),
+            ZapOutcomeAction::ApplyError("lnurl error".to_string())
+        );
+    }
+
+    #[test]
+    fn non_zap_comment_clamping_respects_server_limit() {
+        assert_eq!(clamp_non_zap_comment("Great track!", None), None);
+        assert_eq!(clamp_non_zap_comment("Great track!", Some(0)), None);
+        assert_eq!(clamp_non_zap_comment("   ", Some(50)), None);
+        assert_eq!(
+            clamp_non_zap_comment("  Great track!  ", Some(5)),
+            Some("Great".to_string())
+        );
+        assert_eq!(
+            clamp_non_zap_comment("Hi", Some(50)),
+            Some("Hi".to_string())
+        );
+    }
 }

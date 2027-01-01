@@ -17,7 +17,7 @@ use super::sync::{
     push_timeline_entry, resolve_order_causal_status,
 };
 use super::*;
-use crate::stores::shop_database::composite_order_key;
+use crate::stores::shop_database::{composite_order_key, composite_order_key_for_order};
 use crate::utils::nip99::{sanitize_commerce_http_url, OrderMessageKind, OrderTimelineEntry};
 use nostrblue_protocol::nip99_commerce::{
     build_event_order_tags_v2, build_future_market_handoff_rumor_parts,
@@ -436,6 +436,70 @@ pub struct MerchantCheckoutMeta {
     pub organizer_fee_proof: Option<String>,
     pub event_order_tags: Option<nostrblue_protocol::nip99_commerce::EventOrderTagsInput>,
     pub order_id_override: Option<String>,
+    /// True if this merchant's Kind-16/17 order was already submitted and persisted
+    /// during an earlier partial multi-merchant attempt (prevents duplicate sends on retry).
+    pub already_submitted: bool,
+}
+
+/// Deterministically derive a collision-free per-merchant order ID from an optional
+/// `override_id` or fallback `base_order_id` (`P2-44`).
+///
+/// When `total_groups > 1`, appends `-{truncate_pubkey(merchant_pubkey)}` (idempotently)
+/// and optional `-{asset_suffix}` so multi-merchant / multi-asset checkouts never collide.
+pub fn derive_merchant_order_id(
+    override_id: Option<&str>,
+    base_order_id: &str,
+    merchant_pubkey: &str,
+    total_groups: usize,
+    asset_suffix: Option<&str>,
+) -> String {
+    let pk_tag = format!("-{}", truncate_pubkey(merchant_pubkey));
+    let asset_tag = asset_suffix
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("-{s}"));
+
+    let root = override_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(base_order_id);
+
+    if total_groups <= 1 {
+        return root.to_string();
+    }
+
+    let mut out = root.to_string();
+    let already_has_pk = out.ends_with(&pk_tag)
+        || asset_tag
+            .as_deref()
+            .is_some_and(|at| out.ends_with(&format!("{pk_tag}{at}")));
+    if !already_has_pk {
+        out.push_str(&pk_tag);
+    }
+    if let Some(ref at) = asset_tag
+        && !out.ends_with(at)
+    {
+        out.push_str(at);
+    }
+    out
+}
+
+/// Returns `true` if `BUYER_ORDERS` already holds a persisted order matching
+/// `(order_id, buyer_pubkey, merchant_pubkey)` (used to prevent duplicate Kind-16/17
+/// sends when retrying a partially delivered multi-merchant checkout).
+fn buyer_order_already_persisted(
+    order_id: &str,
+    buyer_pubkey: &str,
+    merchant_pubkey: &str,
+) -> bool {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return false;
+    }
+    let key = composite_order_key(order_id, buyer_pubkey, merchant_pubkey);
+    BUYER_ORDERS
+        .peek()
+        .iter()
+        .any(|o| composite_order_key_for_order(o) == key)
 }
 
 /// Create and place a BTC/Lightning/Cashu shop order with one payment proof per merchant.
@@ -491,25 +555,24 @@ pub async fn create_shop_order_with_proofs(
 
     let merchant_count = merchants.len();
     let now = now_secs();
-    let mut created_orders = Vec::with_capacity(merchant_count);
     let mut primary_return_order_id: Option<String> = None;
 
     for (merchant_pubkey, (merchant_items, item_subtotal)) in &merchants {
         let meta = merchant_meta.get(merchant_pubkey);
-        let merchant_order_id = meta
-            .and_then(|m| m.order_id_override.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                if merchant_count > 1 {
-                    format!("{}-{}", base_order_id, truncate_pubkey(merchant_pubkey))
-                } else {
-                    base_order_id.clone()
-                }
-            });
+        let merchant_order_id = derive_merchant_order_id(
+            meta.and_then(|m| m.order_id_override.as_deref()),
+            &base_order_id,
+            merchant_pubkey,
+            merchant_count,
+            None,
+        );
         if primary_return_order_id.is_none() {
             primary_return_order_id = Some(merchant_order_id.clone());
+        }
+        if meta.is_some_and(|m| m.already_submitted)
+            || buyer_order_already_persisted(&merchant_order_id, &buyer_pubkey, merchant_pubkey)
+        {
+            continue;
         }
 
         let eff_method = meta
@@ -676,17 +739,12 @@ pub async fn create_shop_order_with_proofs(
                 carrier: None,
             },
         );
-        created_orders.push(order);
-    }
-
-    for order in created_orders {
+        // Persist each succeeded merchant immediately so partial multi-merchant delivery
+        // never loses an already-delivered order or its pickup claim secret (`P2-44`).
         add_buyer_order(order).await;
     }
-    Ok(if merchant_count == 1 {
-        primary_return_order_id.unwrap_or(base_order_id)
-    } else {
-        base_order_id
-    })
+
+    Ok(primary_return_order_id.unwrap_or(base_order_id))
 }
 
 /// Create and place a Scruple-denominated (`XSL` / `grains`) marketplace order.
@@ -728,25 +786,24 @@ pub async fn create_scruple_shop_order_with_proofs(
     }
     let merchant_count = merchants.len();
     let now = now_secs();
-    let mut created_orders = Vec::with_capacity(merchant_count);
     let mut primary_return_order_id: Option<String> = None;
 
     for (merchant_pubkey, (merchant_items, item_subtotal_grains)) in &merchants {
         let meta = merchant_meta.get(merchant_pubkey);
-        let merchant_order_id = meta
-            .and_then(|m| m.order_id_override.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                if merchant_count > 1 {
-                    format!("{}-{}", base_order_id, truncate_pubkey(merchant_pubkey))
-                } else {
-                    base_order_id.clone()
-                }
-            });
+        let merchant_order_id = derive_merchant_order_id(
+            meta.and_then(|m| m.order_id_override.as_deref()),
+            &base_order_id,
+            merchant_pubkey,
+            merchant_count,
+            None,
+        );
         if primary_return_order_id.is_none() {
             primary_return_order_id = Some(merchant_order_id.clone());
+        }
+        if meta.is_some_and(|m| m.already_submitted)
+            || buyer_order_already_persisted(&merchant_order_id, &buyer_pubkey, merchant_pubkey)
+        {
+            continue;
         }
 
         let (base_medium, merchant_proof) = merchant_proofs
@@ -916,17 +973,12 @@ pub async fn create_scruple_shop_order_with_proofs(
                 carrier: None,
             },
         );
-        created_orders.push(order);
-    }
-
-    for order in created_orders {
+        // Persist each succeeded merchant immediately so partial multi-merchant delivery
+        // never loses an already-delivered order or its pickup claim secret (`P2-44`).
         add_buyer_order(order).await;
     }
-    Ok(if merchant_count == 1 {
-        primary_return_order_id.unwrap_or(base_order_id)
-    } else {
-        base_order_id
-    })
+
+    Ok(primary_return_order_id.unwrap_or(base_order_id))
 }
 
 /// Create and place a Bitcoin Cash (`BCH` / `bch-sat`) marketplace order.
@@ -981,25 +1033,24 @@ pub async fn create_bch_shop_order_with_proofs(
 
     let merchant_count = merchants.len();
     let now = now_secs();
-    let mut created_orders = Vec::with_capacity(merchant_count);
     let mut primary_return_order_id: Option<String> = None;
 
     for (merchant_pubkey, (merchant_items, subtotal_bch_sats)) in &merchants {
         let meta = merchant_meta.get(merchant_pubkey);
-        let merchant_order_id = meta
-            .and_then(|m| m.order_id_override.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                if merchant_count > 1 {
-                    format!("{}-{}", base_order_id, truncate_pubkey(merchant_pubkey))
-                } else {
-                    base_order_id.clone()
-                }
-            });
+        let merchant_order_id = derive_merchant_order_id(
+            meta.and_then(|m| m.order_id_override.as_deref()),
+            &base_order_id,
+            merchant_pubkey,
+            merchant_count,
+            None,
+        );
         if primary_return_order_id.is_none() {
             primary_return_order_id = Some(merchant_order_id.clone());
+        }
+        if meta.is_some_and(|m| m.already_submitted)
+            || buyer_order_already_persisted(&merchant_order_id, &buyer_pubkey, merchant_pubkey)
+        {
+            continue;
         }
 
         let eff_method = meta
@@ -1162,17 +1213,12 @@ pub async fn create_bch_shop_order_with_proofs(
                 carrier: None,
             },
         );
-        created_orders.push(order);
-    }
-
-    for order in created_orders {
+        // Persist each succeeded merchant immediately so partial multi-merchant delivery
+        // never loses an already-delivered order or its pickup claim secret (`P2-44`).
         add_buyer_order(order).await;
     }
-    Ok(if merchant_count == 1 {
-        primary_return_order_id.unwrap_or(base_order_id)
-    } else {
-        base_order_id
-    })
+
+    Ok(primary_return_order_id.unwrap_or(base_order_id))
 }
 
 /// Place a Pay-Later / Request-Invoice order partitioned strictly by `(merchant, asset)`
@@ -1234,41 +1280,25 @@ pub async fn create_pay_later_order_with_meta(
 
     for ((merchant_pubkey, asset), (merchant_items, subtotal)) in &groups {
         let meta = merchant_meta.get(merchant_pubkey);
-        let merchant_order_id = meta
-            .and_then(|m| m.order_id_override.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|oid| {
-                if group_count > 1 {
-                    let suffix = match asset {
-                        PaymentAsset::BtcSats => "btc",
-                        PaymentAsset::ScrupleGrains => "xsl",
-                        PaymentAsset::BchSats => "bch",
-                    };
-                    format!("{oid}-{suffix}")
-                } else {
-                    oid.to_string()
-                }
-            })
-            .unwrap_or_else(|| {
-                if group_count > 1 {
-                    let suffix = match asset {
-                        PaymentAsset::BtcSats => "btc",
-                        PaymentAsset::ScrupleGrains => "xsl",
-                        PaymentAsset::BchSats => "bch",
-                    };
-                    format!(
-                        "{}-{}-{}",
-                        base_order_id,
-                        truncate_pubkey(merchant_pubkey),
-                        suffix
-                    )
-                } else {
-                    base_order_id.clone()
-                }
-            });
+        let asset_suffix = match asset {
+            PaymentAsset::BtcSats => "btc",
+            PaymentAsset::ScrupleGrains => "xsl",
+            PaymentAsset::BchSats => "bch",
+        };
+        let merchant_order_id = derive_merchant_order_id(
+            meta.and_then(|m| m.order_id_override.as_deref()),
+            &base_order_id,
+            merchant_pubkey,
+            group_count,
+            Some(asset_suffix),
+        );
         if primary_return_order_id.is_none() {
             primary_return_order_id = Some(merchant_order_id.clone());
+        }
+        if meta.is_some_and(|m| m.already_submitted)
+            || buyer_order_already_persisted(&merchant_order_id, &buyer_pubkey, merchant_pubkey)
+        {
+            continue;
         }
 
         let pickup_item = find_merchant_pickup_item(&items, merchant_pubkey, Some(*asset));
@@ -1389,11 +1419,7 @@ pub async fn create_pay_later_order_with_meta(
         );
         add_buyer_order(order).await;
     }
-    Ok(if group_count == 1 {
-        primary_return_order_id.unwrap_or(base_order_id)
-    } else {
-        base_order_id
-    })
+    Ok(primary_return_order_id.unwrap_or(base_order_id))
 }
 
 /// Place a Pay-Later / Request-Invoice order partitioned strictly by `(merchant, asset)`.
@@ -1987,7 +2013,12 @@ pub async fn mark_seller_payment_verified(order_id: &str) -> Result<()> {
         .payment_proof
         .as_deref()
         .map(str::trim)
-        .filter(|p| !p.is_empty() && *p != "manual_payment" && *p != "manual_scruple_payment")
+        .filter(|p| {
+            !p.is_empty()
+                && *p != "manual_payment"
+                && *p != "manual_scruple_payment"
+                && *p != "manual_bch_payment"
+        })
         && dioxus::core::Runtime::try_current().is_some()
         && SELLER_ORDERS.peek().iter().any(|o| {
             order_composite_key(o) != order_key
@@ -2776,5 +2807,41 @@ mod order_action_tests {
         let orders = [real_order, spoofed_unverified, verified_prior];
         let excluded = collect_verified_scruple_ecash_proofs(&orders, &real_key);
         assert_eq!(excluded, vec!["scashA_already_claimed_token"]);
+    }
+
+    #[test]
+    fn derive_merchant_order_id_is_deterministic_collision_free_and_idempotent() {
+        let pk_a = "1111111122222222333333334444444455555555666666667777777788888888";
+        let pk_b = "aaaaaaaabbbbbbbbccccccccddddddddeeeeeeeeffffffff0000000011111111";
+
+        // Single merchant preserves exact override
+        assert_eq!(
+            derive_merchant_order_id(Some("ord-claim"), "ord-rand", pk_a, 1, None),
+            "ord-claim"
+        );
+
+        // Multi-merchant disambiguates even if both receive the same base override
+        let id_a = derive_merchant_order_id(Some("ord-claim"), "ord-rand", pk_a, 2, None);
+        let id_b = derive_merchant_order_id(Some("ord-claim"), "ord-rand", pk_b, 2, None);
+        assert_ne!(id_a, id_b);
+        assert!(id_a.starts_with("ord-claim-"));
+        assert!(id_b.starts_with("ord-claim-"));
+
+        // Passing an already-disambiguated override is idempotent (no double suffix!)
+        assert_eq!(
+            derive_merchant_order_id(Some(&id_a), "ord-rand", pk_a, 2, None),
+            id_a
+        );
+
+        // Multi-merchant + multi-asset disambiguates by BOTH merchant pubkey AND asset
+        let id_a_btc = derive_merchant_order_id(Some("ord-claim"), "ord-rand", pk_a, 2, Some("btc"));
+        let id_b_btc = derive_merchant_order_id(Some("ord-claim"), "ord-rand", pk_b, 2, Some("btc"));
+        let id_a_bch = derive_merchant_order_id(Some("ord-claim"), "ord-rand", pk_a, 2, Some("bch"));
+        assert_ne!(id_a_btc, id_b_btc);
+        assert_ne!(id_a_btc, id_a_bch);
+        assert_eq!(
+            derive_merchant_order_id(Some(&id_a_btc), "ord-rand", pk_a, 2, Some("btc")),
+            id_a_btc
+        );
     }
 }

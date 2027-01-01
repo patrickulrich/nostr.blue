@@ -157,6 +157,10 @@ pub use signals::{
     MUTE_BLOCK_INVALIDATE, MUTE_LIST_CACHE, NOSTR_CLIENT,
 };
 pub(crate) use signals::mute_list_hydration_ready;
+#[cfg(test)]
+pub(crate) use signals::CLIENT_STATE_TEST_LOCK;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use signals::set_nostr_client;
 #[cfg(any(test, feature = "test-support"))]
 pub use signals::get_contacts_cache;
 pub use streaming::{
@@ -976,35 +980,30 @@ pub fn parse_proxy_config(raw: &str) -> Option<(std::net::SocketAddr, bool)> {
     None
 }
 
-/// Returns `true` when `url` targets a loopback relay (`localhost`, `*.localhost`,
-/// `127.0.0.0/8`, `::1`, or IPv4-mapped `::ffff:127.0.0.0/104`) that must connect
-/// directly instead of being routed through a remote SOCKS5/Tor proxy.
+/// Returns `true` when `url` is explicitly allowlisted to bypass a full
+/// SOCKS5/Tor proxy on the main relay pool: ONLY an active E2E loopback relay
+/// or an entry explicitly configured by the user in `LOCAL_RELAYS` (read via
+/// the runtime-free `LOCAL_RELAYS_MIRROR`). Arbitrary loopback or `*.localhost`
+/// URLs are NEVER exempted.
 #[cfg(not(target_arch = "wasm32"))]
-fn is_loopback_relay_url(url: &nostr::types::url::RelayUrl) -> bool {
-    if url.is_localhost() {
-        return true;
-    }
-    match url.host() {
-        Some(url::Host::Domain(d)) => {
-            let lower = d.trim().to_ascii_lowercase();
-            lower == "localhost" || lower.ends_with(".localhost")
-        }
-        Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
-        Some(url::Host::Ipv6(v6)) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
-        None => false,
-    }
+fn should_bypass_proxy_for_main_pool(url: &nostr::types::url::RelayUrl) -> bool {
+    let url_str = url.as_str();
+    crate::stores::relay::e2e_override::is_active_e2e_relay_url(url_str)
+        || crate::services::admission_policy::is_configured_local_relay(url_str)
 }
 
 /// Build the SDK [`nostr_sdk::proxy::Proxy`] for the active mirror state.
 ///
 /// Fails **closed** when `PROXY_URL_MIRROR` holds an unparseable non-empty
 /// specification by pointing at an unroutable closed loopback sentinel port
-/// (`127.0.0.1:0` -> `127.0.0.1:1`) so relays never silently connect direct.
-/// Valid full-proxy specs bypass loopback relays via [`nostr_sdk::proxy::Proxy::custom`].
+/// (`127.0.0.1:1`) so relays never silently connect direct.
+///
+/// When `allow_local_relay_bypass` is `true` (main pool), full-proxy specs
+/// bypass ONLY explicitly user-configured `LOCAL_RELAYS` (and active E2E
+/// override) via [`nostr_sdk::proxy::Proxy::custom`]. When `false`
+/// (`ephemeral_client`), full-proxy specs strictly use [`nostr_sdk::proxy::Proxy::all`].
 #[cfg(not(target_arch = "wasm32"))]
-fn resolve_sdk_proxy() -> Option<nostr_sdk::proxy::Proxy> {
+fn resolve_sdk_proxy_for_pool(allow_local_relay_bypass: bool) -> Option<nostr_sdk::proxy::Proxy> {
     let mirror = PROXY_URL_MIRROR
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -1012,16 +1011,23 @@ fn resolve_sdk_proxy() -> Option<nostr_sdk::proxy::Proxy> {
     let raw = mirror.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
     match parse_proxy_config(raw) {
         Some((addr, true)) => Some(nostr_sdk::proxy::Proxy::onion(addr)),
-        Some((addr, false)) => Some(nostr_sdk::proxy::Proxy::custom(move |url| {
-            if is_loopback_relay_url(url) {
-                None
+        Some((addr, false)) => {
+            if allow_local_relay_bypass {
+                Some(nostr_sdk::proxy::Proxy::custom(move |url| {
+                    if should_bypass_proxy_for_main_pool(url) {
+                        None
+                    } else {
+                        Some(addr)
+                    }
+                }))
             } else {
-                Some(addr)
+                Some(nostr_sdk::proxy::Proxy::all(addr))
             }
-        })),
+        }
         None => {
+            let safe_raw = crate::platform::http::redact_proxy_url(raw);
             log::error!(
-                "Invalid configured relay proxy '{raw}'; failing closed instead of connecting direct"
+                "Invalid configured relay proxy '{safe_raw}'; failing closed instead of connecting direct"
             );
             let dead = std::net::SocketAddr::from(([127, 0, 0, 1], 1));
             if raw.starts_with("onion://") {
@@ -1031,6 +1037,11 @@ fn resolve_sdk_proxy() -> Option<nostr_sdk::proxy::Proxy> {
             }
         }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_sdk_proxy() -> Option<nostr_sdk::proxy::Proxy> {
+    resolve_sdk_proxy_for_pool(true)
 }
 
 /// Update the runtime-free proxy URL mirror (called on boot and settings update).
@@ -1085,18 +1096,45 @@ pub fn active_relay_options_with_proxy() -> nostr_sdk::relay::RelayOptions {
     opts
 }
 
-/// Attach the active native SOCKS5/Tor proxy (if configured) to a
-/// [`nostr_sdk::client::ClientBuilder`]. Shared by `base_client_builder` and
-/// `ephemeral_client`.
+/// Attach the active native SOCKS5/Tor proxy (if configured) to the main pool's
+/// [`nostr_sdk::client::ClientBuilder`] (exempting only explicit `LOCAL_RELAYS`).
 pub(crate) fn apply_proxy_to_client_builder(
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     mut builder: nostr_sdk::client::ClientBuilder,
 ) -> nostr_sdk::client::ClientBuilder {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(proxy) = resolve_sdk_proxy() {
+    if let Some(proxy) = resolve_sdk_proxy_for_pool(true) {
         builder = builder.proxy(proxy);
     }
     builder
+}
+
+/// Attach the active native SOCKS5/Tor proxy strictly (`Proxy::all` for full
+/// proxies, with ZERO local/loopback exemption) to an ephemeral client builder.
+pub(crate) fn apply_ephemeral_proxy_to_client_builder(
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    mut builder: nostr_sdk::client::ClientBuilder,
+) -> nostr_sdk::client::ClientBuilder {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(proxy) = resolve_sdk_proxy_for_pool(false) {
+        builder = builder.proxy(proxy);
+    }
+    builder
+}
+
+/// Compute `GossipAllowedRelays` for the main client pool.
+///
+/// When `allow_onion` is `true` (native SOCKS5/Tor proxy active), `without_tls`
+/// MUST also be `true` because `nostr-gossip`'s `is_allowed()` rejects
+/// `ws://*.onion` whenever `without_tls == false`. Clearnet `ws://` relays are
+/// still strictly rejected by [`NostrBlueAdmissionPolicy::admit_relay`] via
+/// [`crate::stores::relay::coverage::is_connectable_relay_url`].
+fn gossip_allowed_relays(allow_onion: bool, has_e2e_relay: bool) -> GossipAllowedRelays {
+    GossipAllowedRelays {
+        onion: allow_onion,
+        local: false,
+        without_tls: allow_onion || has_e2e_relay,
+    }
 }
 
 /// Rebuild the active Nostr client so a changed native SOCKS5/Tor proxy takes
@@ -1165,11 +1203,10 @@ fn base_client_builder(
         .gossip_config(
             GossipConfig::default()
                 .limits(gossip_limits)
-                .allowed(GossipAllowedRelays {
-                    onion: allow_onion,
-                    without_tls: crate::stores::relay::e2e_override::active_e2e_relay().is_some(),
-                    ..Default::default()
-                }),
+                .allowed(gossip_allowed_relays(
+                    allow_onion,
+                    crate::stores::relay::e2e_override::active_e2e_relay().is_some(),
+                )),
         )
         .verify_subscriptions(true)
         // See relay_options_default(): banning on filter mismatch is a trap
@@ -1227,7 +1264,11 @@ fn base_client_builder(
 /// Add the bootstrap relays (defaults + DISCOVERY-only indexers) to a fresh
 /// client. Uses granular `AddRelay` methods (never `.opts(...)`) so the
 /// client-level native SOCKS5/Tor proxy and idle-sleep config are preserved.
-async fn bootstrap_relay_pool(client: &Client) {
+///
+/// When `use_default_relays_only` is `true` (used by [`set_read_only`] during
+/// logout/account switch), always uses `DEFAULT_INDEXER_RELAYS` instead of
+/// consulting the departing account's `INDEXER_RELAYS`.
+async fn bootstrap_relay_pool(client: &Client, use_default_relays_only: bool) {
     // Synchronize the admission policy's AUTH-approved and blocked-relay
     // mirrors synchronously before adding/connecting any relay so early
     // NIP-42 AUTH challenges never race the background reactive mirror sync.
@@ -1297,17 +1338,24 @@ async fn bootstrap_relay_pool(client: &Client) {
     // hardcoded defaults wastes pool slots on relays the user may not need.
 
     log::info!("Adding discovery relays for gossip...");
-    let discovery_urls = crate::stores::relay::nip65::get_indexer_relay_urls();
-    let discovery_urls = if discovery_urls.is_empty() {
-        // Consolidated indexer defaults (single source: plan item #12 — the
-        // legacy 3-relay DEFAULT_DISCOVERY_RELAYS set was merged into this
-        // 6-relay taxonomy fallback).
+    let discovery_urls = if use_default_relays_only {
         crate::stores::relay::nip65::DEFAULT_INDEXER_RELAYS
             .iter()
             .map(|s| s.to_string())
             .collect::<Vec<_>>()
     } else {
-        discovery_urls
+        let urls = crate::stores::relay::nip65::get_indexer_relay_urls();
+        if urls.is_empty() {
+            // Consolidated indexer defaults (single source: plan item #12 — the
+            // legacy 3-relay DEFAULT_DISCOVERY_RELAYS set was merged into this
+            // 6-relay taxonomy fallback).
+            crate::stores::relay::nip65::DEFAULT_INDEXER_RELAYS
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+        } else {
+            urls
+        }
     };
     for discovery_url in &discovery_urls {
         if let Err(e) = client
@@ -1342,6 +1390,13 @@ static REBUILD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 async fn rebuild_client(
     authenticator: Option<crate::stores::signer::BlueAuthenticator>,
 ) -> Result<Arc<Client>, String> {
+    rebuild_client_inner(authenticator, false).await
+}
+
+async fn rebuild_client_inner(
+    authenticator: Option<crate::stores::signer::BlueAuthenticator>,
+    use_default_relays_only: bool,
+) -> Result<Arc<Client>, String> {
     // Held across the whole swap (including the settle sleep) so the next
     // rebuild observes this rebuild's client as `old`.
     let _rebuild_serial = REBUILD_LOCK.lock().await;
@@ -1351,7 +1406,7 @@ async fn rebuild_client(
     // (AUTH challenges, initial EOSEs, fast backfill events) are buffered
     // for NotificationDispatcher rather than dropped before it re-attaches.
     let pre_rx = new_client.notifications();
-    bootstrap_relay_pool(&new_client).await;
+    bootstrap_relay_pool(&new_client, use_default_relays_only).await;
     new_client.connect().await;
     let old = get_client();
     // Compute the next generation, stash the pre-connect notification stream
@@ -1391,7 +1446,7 @@ pub async fn initialize_client() -> std::result::Result<Arc<Client>, String> {
     // Capture the notification stream before connecting so NotificationDispatcher
     // drains early boot frames instead of missing everything sent during boot.
     let pre_rx = client.notifications();
-    bootstrap_relay_pool(&client).await;
+    bootstrap_relay_pool(&client, false).await;
 
     // Use fast connection with 2-second timeout for quick initial connection
     log::info!("Attempting fast relay connection...");
@@ -1598,14 +1653,18 @@ pub async fn set_read_only() -> std::result::Result<(), String> {
     // What the drain left is persisted for the account; none of it stays in
     // memory for the next login to merge into and publish.
     crate::stores::publish_queue::forget_in_memory();
-    // Clear signer readiness BEFORE rebuilding the client so no consumer starts
-    // an authenticated fetch/publish against the departing signer while teardown
-    // is in flight.
+    // Clear signer readiness AND departing account's custom indexer/blocklist
+    // state BEFORE rebuilding the read-only client so Account A's kind-10086
+    // indexers and kind-10006 blocklist never leak into the logged-out or
+    // incoming Account B pool during `bootstrap_relay_pool`.
     *HAS_SIGNER.write() = false;
     *CURRENT_SIGNER.write() = None;
     *relay::USER_RELAYS_APPLIED.write() = false;
+    *relay::nip65::INDEXER_RELAYS.write() = Vec::new();
+    *relay::nip65::BLOCKED_RELAYS.write() = Vec::new();
+    crate::services::admission_policy::refresh_relay_mirrors();
     notify_readiness_gates();
-    rebuild_client(None).await?;
+    rebuild_client_inner(None, true).await?;
     // Now that the rebuilt client has no authenticator, disable NIP-42 AUTH
     // handling and clear the departing account's auth/refusal state.
     crate::stores::relay::auth_coordinator::set_auth_available(false);
@@ -1656,5 +1715,86 @@ pub async fn cache_queued_place_event(event: &nostr::event::Event) {
         && let Err(err) = client.database().save_event(event).await
     {
         log::warn!("Could not cache queued place event: {err}");
+    }
+}
+
+/// Process-wide test mutex serializing tests that mutate `PROXY_URL_MIRROR` or
+/// `LOCAL_RELAYS_MIRROR` so parallel test threads cannot interleave proxy state.
+#[cfg(test)]
+pub(crate) fn proxy_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod proxy_and_gossip_tests {
+    use super::*;
+    use nostr::types::url::RelayUrl;
+
+    #[test]
+    fn gossip_allowed_relays_permits_ws_onion_when_onion_enabled() {
+        let onion_ws =
+            RelayUrl::parse("ws://2jsnlhfnelig5acq6iacydmzdbdmg7xwunm4xl6qwbvzacw4lwrjmlyd.onion")
+                .unwrap();
+        let onion_wss =
+            RelayUrl::parse("wss://2jsnlhfnelig5acq6iacydmzdbdmg7xwunm4xl6qwbvzacw4lwrjmlyd.onion")
+                .unwrap();
+
+        let without_onion = gossip_allowed_relays(false, false);
+        assert!(!without_onion.onion);
+        assert!(!without_onion.local);
+        assert!(!without_onion.without_tls);
+        assert!(!without_onion.is_allowed(&onion_ws));
+        assert!(!without_onion.is_allowed(&onion_wss));
+
+        let with_onion = gossip_allowed_relays(true, false);
+        assert!(with_onion.onion);
+        assert!(!with_onion.local);
+        assert!(with_onion.without_tls);
+        assert!(
+            with_onion.is_allowed(&onion_ws),
+            "ws://*.onion must be allowed by GossipAllowedRelays when allow_onion is true"
+        );
+        assert!(with_onion.is_allowed(&onion_wss));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn main_pool_proxy_bypass_only_exempts_explicit_local_relays() {
+        let _lock = proxy_test_lock();
+        crate::services::admission_policy::seed_local_relays_for_tests(&[]);
+
+        // Arbitrary loopback / *.localhost URLs must NOT bypass SOCKS5/Tor.
+        for unconfigured in [
+            "wss://127.0.0.1:8443",
+            "ws://127.0.0.1:7777",
+            "wss://[::1]:8443",
+            "wss://localhost:8443",
+            "wss://foo.localhost:8443",
+            "wss://192.168.1.1:8443",
+        ] {
+            let parsed = RelayUrl::parse(unconfigured).unwrap();
+            assert!(
+                !should_bypass_proxy_for_main_pool(&parsed),
+                "unconfigured {unconfigured} must not bypass proxy"
+            );
+        }
+
+        // Only explicitly user-configured LOCAL_RELAYS bypass the main-pool proxy.
+        crate::services::admission_policy::seed_local_relays_for_tests(&["ws://127.0.0.1:7777"]);
+        assert!(should_bypass_proxy_for_main_pool(
+            &RelayUrl::parse("ws://127.0.0.1:7777").unwrap()
+        ));
+        assert!(should_bypass_proxy_for_main_pool(
+            &RelayUrl::parse("ws://127.0.0.1:7777/").unwrap()
+        ));
+        assert!(!should_bypass_proxy_for_main_pool(
+            &RelayUrl::parse("wss://127.0.0.1:8443").unwrap()
+        ));
+        assert!(!should_bypass_proxy_for_main_pool(
+            &RelayUrl::parse("wss://foo.localhost:7777").unwrap()
+        ));
+
+        crate::services::admission_policy::seed_local_relays_for_tests(&[]);
     }
 }

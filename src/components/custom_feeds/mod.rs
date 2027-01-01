@@ -8,7 +8,8 @@ mod editor;
 pub mod helpers;
 
 use crate::components::icons::{
-    BookOpenIcon, CameraIcon, ChevronDownIcon, ChevronUpIcon, PlusIcon, SparklesIcon, ZapIcon,
+    BookOpenIcon, CameraIcon, ChevronDownIcon, ChevronUpIcon, CpuIcon, PlusIcon, SparklesIcon,
+    ZapIcon,
 };
 use crate::components::modal::{ModalAnchor, ModalSize};
 use crate::components::Modal;
@@ -129,7 +130,7 @@ pub fn CustomFeedManagerModal(
                     ManagerView::List => rsx! {
                         div { class: "flex flex-wrap items-center justify-between gap-3",
                             p { class: "text-xs text-muted-foreground",
-                                "Build custom feeds from follows, lists, interest sets, hashtags, relays, or geohashes. Pinned feeds appear in your Home switcher."
+                                "Build custom feeds from follows, lists, interest sets, hashtags, relays, geohashes, or NIP-90 DVMs. Pinned feeds appear in your Home switcher."
                             }
                             button {
                                 r#type: "button",
@@ -163,6 +164,13 @@ pub fn CustomFeedManagerModal(
                                 onclick: move |_| start_new_feed(starter_template("topic")),
                                 ZapIcon { class: "w-3.5 h-3.5 text-amber-500".to_string() }
                                 span { "Bitcoin & Nostr" }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-border hover:bg-accent transition",
+                                onclick: move |_| start_new_feed(starter_template("dvm")),
+                                CpuIcon { class: "w-3.5 h-3.5 text-primary".to_string() }
+                                span { "Algorithmic DVM" }
                             }
                         }
 

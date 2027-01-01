@@ -76,6 +76,8 @@ pub(super) fn get_event(notification: &NotificationType) -> &NostrEvent {
         | NotificationType::Repost(e)
         | NotificationType::Quote(e)
         | NotificationType::Zap(e)
+        | NotificationType::Bolt12Zap(e)
+        | NotificationType::OnchainZap(e)
         | NotificationType::BadgeAward(e)
         | NotificationType::Highlight(e)
         | NotificationType::WikiMergeRequest(e)
@@ -101,6 +103,10 @@ pub(super) fn extract_actor_pubkey(notification: &NotificationType) -> Option<St
             matches!(dip03::classify_anon(&req), dip03::AnonKind::None)
                 .then(|| req.pubkey.to_hex())
         }),
+        NotificationType::Bolt12Zap(e) => nostrblue_protocol::nips::nip_b1::verify_bolt12_zap_event(e)
+            .ok()
+            .and_then(|v| v.payer_pubkey),
+        NotificationType::OnchainZap(e) => Some(e.pubkey.to_hex()),
         #[cfg(feature = "bch")]
         NotificationType::BchTip(e) => Some(e.pubkey.to_hex()),
         other => Some(get_event(other).pubkey.to_hex()),
@@ -213,6 +219,27 @@ pub(super) fn classify_notification(
                 return None;
             }
             Some(NotificationType::Zap(event.clone()))
+        }
+        Kind::Custom(k) if k == nostrblue_protocol::nips::nip_b1::KIND_BOLT12_ZAP => {
+            let verified = nostrblue_protocol::nips::nip_b1::verify_bolt12_zap_event(event).ok()?;
+            if !verified.recipient_pubkey.eq_ignore_ascii_case(my_pubkey) {
+                return None;
+            }
+            if verified
+                .payer_pubkey
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(my_pubkey))
+            {
+                return None;
+            }
+            Some(NotificationType::Bolt12Zap(event.clone()))
+        }
+        Kind::Custom(k) if k == nostrblue_protocol::nips::nip_bc::KIND_ONCHAIN_ZAP => {
+            let parsed = nostrblue_protocol::nips::nip_bc::parse_onchain_zap_event(event).ok()?;
+            if !parsed.recipient_pubkey.eq_ignore_ascii_case(my_pubkey) {
+                return None;
+            }
+            Some(NotificationType::OnchainZap(event.clone()))
         }
         #[cfg(feature = "cashu")]
         Kind::Custom(9321) => Some(NotificationType::Nutzap(event.clone())),
@@ -489,6 +516,8 @@ pub(super) async fn prefetch_notification_posts(notifications: &[NotificationTyp
             | NotificationType::Repost(e)
             | NotificationType::Quote(e)
             | NotificationType::Zap(e)
+            | NotificationType::Bolt12Zap(e)
+            | NotificationType::OnchainZap(e)
             | NotificationType::Reply(e)
             | NotificationType::Highlight(e) => e,
             #[cfg(feature = "cashu")]
@@ -563,6 +592,8 @@ mod tests {
         assert!(kinds.contains(&Kind::Comment));
         assert!(kinds.contains(&Kind::GenericRepost));
         assert!(kinds.contains(&Kind::BadgeAward));
+        assert!(kinds.contains(&Kind::Custom(nostrblue_protocol::nips::nip_b1::KIND_BOLT12_ZAP)));
+        assert!(kinds.contains(&Kind::Custom(nostrblue_protocol::nips::nip_bc::KIND_ONCHAIN_ZAP)));
         assert!(kinds.contains(&Kind::Custom(9802)));
         assert!(kinds.contains(&Kind::Custom(818)));
     }
@@ -611,6 +642,40 @@ mod tests {
         assert!(matches!(
             classify_notification(&merge_req, &me),
             Some(NotificationType::WikiMergeRequest(_))
+        ));
+
+        // Forged kind:9736 BOLT12 zap fails closed in classify_notification.
+        let forged_b12 = EventBuilder::new(
+            Kind::Custom(nostrblue_protocol::nips::nip_b1::KIND_BOLT12_ZAP),
+            "fake",
+        )
+        .tag(Tag::custom("p", [me.clone()]))
+        .finalize(&other)
+        .unwrap();
+        assert!(classify_notification(&forged_b12, &me).is_none());
+
+        // Structurally valid kind:8333 for `me` classifies as OnchainZap (display gated on Esplora Confirmed).
+        let txid = "7".repeat(64);
+        let valid_onchain = nostrblue_protocol::nips::nip_bc::build_onchain_zap_event_builder(
+            &nostrblue_protocol::nips::nip_bc::OnchainZapParams {
+                txid: &txid,
+                recipient_pubkey: &me,
+                amount_sats: 21_000,
+                target_event_id: None,
+                target_relay_hint: None,
+                target_coordinate: None,
+                block_height: None,
+                spv_block_hash: None,
+                spv_proof_hex: None,
+                comment: "onchain!",
+            },
+        )
+        .unwrap()
+        .finalize(&other)
+        .unwrap();
+        assert!(matches!(
+            classify_notification(&valid_onchain, &me),
+            Some(NotificationType::OnchainZap(_))
         ));
     }
 

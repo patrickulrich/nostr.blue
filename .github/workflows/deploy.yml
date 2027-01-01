@@ -76,9 +76,6 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
-      - name: Build CSS and JS assets
-        run: npm run build:all
-
       - name: Install protobuf compiler (Spark gRPC codegen)
         run: |
           sudo apt-get update
@@ -86,16 +83,21 @@ jobs:
 
       - name: Build lazy WASM worker sidecars
         run: |
-          if ! command -v wasm-bindgen >/dev/null 2>&1; then
-            curl -sL https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.128/wasm-bindgen-0.2.128-x86_64-unknown-linux-musl.tar.gz | tar xz
+          if ! wasm-bindgen --version 2>/dev/null | grep -q '0.2.128'; then
+            curl -fsSL https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.128/wasm-bindgen-0.2.128-x86_64-unknown-linux-musl.tar.gz | tar xz
             sudo mv wasm-bindgen-0.2.128-x86_64-unknown-linux-musl/wasm-bindgen /usr/local/bin/
+            rm -rf wasm-bindgen-0.2.128-x86_64-unknown-linux-musl
           fi
           npm run scruple-wasm:build
           npm run spark-wasm:build
           npm run qr-wasm:build
           npm run marmot-wasm:build
           npm run bch-wasm:build
+          npm run btc-wasm:build
           npm run cashu-wasm:build
+
+      - name: Build CSS and JS assets
+        run: npm run build:all
 
       - name: Install Dioxus CLI
         run: cargo install dioxus-cli --version "$DX_VERSION" --locked --force
@@ -177,6 +179,8 @@ jobs:
         run: npm ci
 
       - name: Build CSS and JS assets
+        env:
+          ALLOW_MISSING_WASM_SIDECARS: '1'
         run: npm run build:all
 
       - name: Install Linux desktop dependencies
@@ -301,6 +305,8 @@ jobs:
         run: npm ci
 
       - name: Build CSS and JS assets
+        env:
+          ALLOW_MISSING_WASM_SIDECARS: '1'
         run: npm run build:all
 
       - name: Install Dioxus CLI
@@ -325,6 +331,7 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_GOOGLE_OAUTH_CLIENT_ID: ${{ vars.ANDROID_GOOGLE_OAUTH_CLIENT_ID }}
           BREEZ_API_KEY: ${{ secrets.BREEZ_API_KEY }}
         run: |
           export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/27.0.12077973"

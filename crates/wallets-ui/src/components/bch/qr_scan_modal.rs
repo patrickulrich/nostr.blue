@@ -7,6 +7,7 @@
 use dioxus::prelude::*;
 use nostrblue_protocol::bch_uri::{parse_bch_input, ParsedBchInput};
 use nostrblue_ui::{Modal, ModalBody, ModalSize};
+use zeroize::{Zeroize, Zeroizing};
 
 use super::BchPrefillAction;
 use crate::components::icons::{CameraIcon, QrCodeIcon};
@@ -22,43 +23,54 @@ pub fn BchQrScanModal(
     let mut manual_input = use_signal(String::new);
     let mut parse_error = use_signal(|| Option::<String>::None);
 
-    // Zeroize any pasted WIF / CashStamp secret if modal unmounts cleanly.
-    use_drop(move || {
-        if let Ok(mut buf) = manual_input.try_write() {
-            buf.clear();
+    // Zeroize any pasted WIF / CashStamp secret whenever the modal closes or unmounts.
+    use_effect(move || {
+        if !*open.read() {
+            manual_input.write().zeroize();
+            parse_error.set(None);
+            camera_active.set(false);
         }
     });
 
-    let mut handle_payload = move |raw: String| match parse_bch_input(&raw) {
-        Ok(ParsedBchInput::PaymentRequest {
-            address,
-            amount_sats,
-            message,
-            label,
-        }) => {
-            parse_error.set(None);
-            manual_input.set(String::new());
-            camera_active.set(false);
-            on_routed.call(BchPrefillAction::Send {
-                address: Some(address),
+    use_drop(move || {
+        if let Ok(mut buf) = manual_input.try_write() {
+            buf.zeroize();
+        }
+    });
+
+    let mut handle_payload = move |raw: String| {
+        let raw_secret = Zeroizing::new(raw);
+        match parse_bch_input(&raw_secret) {
+            Ok(ParsedBchInput::PaymentRequest {
+                address,
                 amount_sats,
-                memo: message.or(label),
-            });
-            on_close.call(());
-        }
-        Ok(ParsedBchInput::WifPrivateKey {
-            wif,
-            from_stamp_qr,
-            ..
-        }) => {
-            parse_error.set(None);
-            manual_input.set(String::new());
-            camera_active.set(false);
-            on_routed.call(BchPrefillAction::SweepWif { wif, from_stamp_qr });
-            on_close.call(());
-        }
-        Err(err) => {
-            parse_error.set(Some(err));
+                message,
+                label,
+            }) => {
+                parse_error.set(None);
+                manual_input.write().zeroize();
+                camera_active.set(false);
+                on_routed.call(BchPrefillAction::Send {
+                    address: Some(address),
+                    amount_sats,
+                    memo: message.or(label),
+                });
+                on_close.call(());
+            }
+            Ok(ParsedBchInput::WifPrivateKey {
+                wif,
+                from_stamp_qr,
+                ..
+            }) => {
+                parse_error.set(None);
+                manual_input.write().zeroize();
+                camera_active.set(false);
+                on_routed.call(BchPrefillAction::SweepWif { wif, from_stamp_qr });
+                on_close.call(());
+            }
+            Err(err) => {
+                parse_error.set(Some(err));
+            }
         }
     };
 
@@ -70,7 +82,7 @@ pub fn BchQrScanModal(
             on_close: move |_| {
                 camera_active.set(false);
                 parse_error.set(None);
-                manual_input.set(String::new());
+                manual_input.write().zeroize();
                 on_close.call(());
             },
             ModalBody {

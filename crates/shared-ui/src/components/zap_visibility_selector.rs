@@ -8,6 +8,7 @@ fn visibility_label(mode: ZapVisibility) -> &'static str {
         ZapVisibility::Public => "Public",
         ZapVisibility::Anonymous => "Anonymous",
         ZapVisibility::Private => "Private",
+        ZapVisibility::NonZap => "Non-Zap",
     }
 }
 
@@ -20,10 +21,14 @@ fn visibility_meaning(mode: ZapVisibility, recipient: Option<&str>) -> String {
             Some(recipient) => format!("Only {recipient} can see your identity and message"),
             None => "Only the recipient can see your identity and message".to_string(),
         },
+        ZapVisibility::NonZap => {
+            "Plain Lightning payment with no public or private Nostr receipt (best for DM tips)"
+                .to_string()
+        }
     }
 }
 
-/// The three visibilities a zap can have, one button each, and a line saying
+/// The four visibilities a zap can have, one button each, and a line saying
 /// what the chosen one means. `recipient` names who a private zap is for
 /// ("Alby", "the artist").
 #[component]
@@ -33,13 +38,14 @@ pub fn ZapVisibilitySelector(
     recipient: Option<String>,
 ) -> Element {
     rsx! {
-        div {
+        div { class: "space-y-1.5",
             label { class: "block text-sm font-medium", "Visibility" }
-            div { class: "grid grid-cols-3 gap-2",
+            div { class: "grid grid-cols-2 sm:grid-cols-4 gap-2",
                 for (mode, name) in [
                     (ZapVisibility::Public, visibility_label(ZapVisibility::Public)),
                     (ZapVisibility::Anonymous, visibility_label(ZapVisibility::Anonymous)),
                     (ZapVisibility::Private, visibility_label(ZapVisibility::Private)),
+                    (ZapVisibility::NonZap, visibility_label(ZapVisibility::NonZap)),
                 ] {
                     button {
                         key: "{name}",
@@ -79,6 +85,22 @@ mod tests {
         assert_eq!(
             visibility_meaning(ZapVisibility::Public, Some("Alby")),
             "Everyone can see your identity and message"
+        );
+    }
+
+    #[test]
+    fn non_zap_label_and_meaning_describe_plain_lightning() {
+        assert_eq!(visibility_label(ZapVisibility::Public), "Public");
+        assert_eq!(visibility_label(ZapVisibility::Anonymous), "Anonymous");
+        assert_eq!(visibility_label(ZapVisibility::Private), "Private");
+        assert_eq!(visibility_label(ZapVisibility::NonZap), "Non-Zap");
+        assert_eq!(
+            visibility_meaning(ZapVisibility::NonZap, Some("Alice")),
+            "Plain Lightning payment with no public or private Nostr receipt (best for DM tips)"
+        );
+        assert_eq!(
+            visibility_meaning(ZapVisibility::NonZap, None),
+            "Plain Lightning payment with no public or private Nostr receipt (best for DM tips)"
         );
     }
 }

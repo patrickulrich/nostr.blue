@@ -96,6 +96,23 @@ pub fn get_cached_uri(url: &str, encryption: &MediaEncryption) -> Option<String>
     guard.lru.get(&key).map(|e| e.uri.clone())
 }
 
+/// Extract a trailing 64-hex SHA-256 hash from the final path segment of an
+/// HTTPS URL (`/<sha256>` or `/<sha256>.<ext>`), ignoring query/fragment and
+/// rejecting 64-hex directory prefixes.
+fn extract_trailing_https_sha256(raw_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw_url.trim()).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    let segment = parsed.path().trim_end_matches('/').rsplit('/').next()?;
+    let stem = segment.split('.').next()?;
+    if stem.len() == 64 && stem.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(stem.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
 /// Fetch, verify (`x`/`ox` SHA-256 + AES-256-GCM auth tag), decrypt, and cache
 /// a Close Friends media blob, returning a renderable `blob:` or `data:` URI.
 pub async fn fetch_and_decrypt_private_media(
@@ -117,13 +134,21 @@ pub async fn fetch_and_decrypt_private_media(
     let safe_mime = sanitize_encrypted_media_mime(mime)
         .ok_or_else(|| "Unsupported or unsafe encrypted media MIME type".to_string())?;
 
-    // Download ciphertext with 25 MiB cap and optional `x` SHA-256 verification.
-    let ciphertext = blossom_store::download_blob_checked(url, ciphertext_sha256.as_deref()).await?;
+    let expected_ciphertext_sha256 =
+        ciphertext_sha256.or_else(|| extract_trailing_https_sha256(url));
+
+    // Download ciphertext unauthenticated (never attaching BUD-11 auth or
+    // escalating into 402 payment flows) with 25 MiB cap and SHA-256 check.
+    let ciphertext = blossom_store::download_public_blob_unauthenticated(
+        url,
+        expected_ciphertext_sha256.as_deref(),
+    )
+    .await?;
 
     let attachment = encryption.to_nip17_attachment(
         url,
         safe_mime,
-        ciphertext_sha256,
+        expected_ciphertext_sha256,
         plaintext_sha256,
     );
 
@@ -181,4 +206,34 @@ pub fn clear_cache() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     guard.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_trailing_https_sha256_for_close_friends_media() {
+        let hash = "b1674191a88ec5cdd733e4240a81803105dc412d6c6708d53ab94fc248f4f553";
+        assert_eq!(
+            extract_trailing_https_sha256(&format!("https://cdn.example/{hash}")).as_deref(),
+            Some(hash)
+        );
+        assert_eq!(
+            extract_trailing_https_sha256(&format!(
+                "https://cdn.example/media/{}.enc?v=1",
+                hash.to_ascii_uppercase()
+            ))
+            .as_deref(),
+            Some(hash)
+        );
+        assert_eq!(
+            extract_trailing_https_sha256(&format!("https://cdn.example/{hash}/photo.jpg")),
+            None
+        );
+        assert_eq!(
+            extract_trailing_https_sha256(&format!("http://cdn.example/{hash}")),
+            None
+        );
+    }
 }

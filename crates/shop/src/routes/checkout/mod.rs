@@ -406,15 +406,25 @@ pub fn ShopCheckout() -> Element {
                     }
                 }
 
-                // Resolve Event Market organizer fee & verified v2 evidence (`P1-161`, `P1-163`, `P1-165`)
+                // Resolve Event Market organizer fee & verified v2 evidence (`P1-161`, `P1-163`, `P1-165`, `P1-40`)
                 let mut organizer_pubkey: Option<String> = None;
                 let mut organizer_fee_sats: u64 = 0;
                 let mut organizer_fee_lightning_address: Option<String> = None;
                 let mut event_order_tags = None;
 
+                let has_event_market_items = m_items
+                    .iter()
+                    .any(|i| i.event_market_coord.is_some() || i.event_occurrence_coord.is_some());
                 if let Some(em) = auth_opt.and_then(|a| a.event_market.as_ref()) {
                     organizer_pubkey = Some(em.organizer_pubkey.clone());
                     event_order_tags = em.order_tags.clone();
+                    if em.roster_created_at > now {
+                        prep_blocking_err = Some(format!(
+                            "{}: Event Market roster timestamp is in the future; checkout blocked.",
+                            em.market_title
+                        ));
+                        break;
+                    }
                     if em.organizer_fee_malformed {
                         prep_blocking_err = Some(format!(
                             "{}: Malformed Event Market organizer fee metadata; checkout blocked.",
@@ -468,6 +478,13 @@ pub fn ShopCheckout() -> Element {
                             }
                         }
                     }
+                } else if has_event_market_items {
+                    // Fail CLOSED if live preflight authority disappeared or became `None`
+                    // so Event Market items can never silently skip organizer fee or evidence checks (`P1-40`).
+                    prep_blocking_err = Some(format!(
+                        "{name}: Event Market authority and organizer fee terms must be verified live before checkout."
+                    ));
+                    break;
                 }
 
                 match effective_asset {
@@ -561,6 +578,7 @@ pub fn ShopCheckout() -> Element {
                             organizer_fee_invoice: None,
                             organizer_fee_payment_hash: None,
                             event_order_tags,
+                            order_submitted: false,
                         });
                     }
                     PaymentAsset::ScrupleGrains => {
@@ -628,6 +646,7 @@ pub fn ShopCheckout() -> Element {
                             organizer_fee_invoice: None,
                             organizer_fee_payment_hash: None,
                             event_order_tags,
+                            order_submitted: false,
                         });
                     }
                     PaymentAsset::BchSats => {
@@ -706,6 +725,7 @@ pub fn ShopCheckout() -> Element {
                             organizer_fee_invoice: None,
                             organizer_fee_payment_hash: None,
                             event_order_tags,
+                            order_submitted: false,
                         });
                     }
                 }

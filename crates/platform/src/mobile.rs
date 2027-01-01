@@ -31,11 +31,21 @@ pub fn android_back_request_count() -> u64 {
 /// Suspend asynchronously until an Android back-button press advances the
 /// monotonic counter past `last_seen` (zero idle polling).
 pub async fn wait_for_android_back_request(last_seen: u64) -> u64 {
+    wait_for_counter_advance(&ANDROID_BACK_REQUESTS, &ANDROID_BACK_NOTIFY, last_seen).await
+}
+
+async fn wait_for_counter_advance(
+    counter: &std::sync::atomic::AtomicU64,
+    notify: &tokio::sync::Notify,
+    last_seen: u64,
+) -> u64 {
     loop {
-        // Register waiter BEFORE checking the atomic counter so a concurrent
-        // JNI wake cannot be missed.
-        let notified = ANDROID_BACK_NOTIFY.notified();
-        let current = android_back_request_count();
+        // Pin and enable the waiter BEFORE checking the atomic counter so a
+        // concurrent JNI `notify_waiters()` arriving between the counter load
+        // and `.await` can never be lost.
+        let mut notified = std::pin::pin!(notify.notified());
+        notified.as_mut().enable();
+        let current = counter.load(std::sync::atomic::Ordering::SeqCst);
         if current > last_seen {
             return current;
         }
@@ -350,5 +360,54 @@ mod tests {
                 bytes: vec![1, 2, 3],
             })
         );
+    }
+
+    #[tokio::test]
+    async fn wait_for_counter_advance_never_loses_wakeup() {
+        use std::future::Future;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Wake, Waker};
+        use std::time::Duration;
+
+        struct NoopWaker;
+        impl Wake for NoopWaker {
+            fn wake(self: Arc<Self>) {}
+        }
+
+        let counter = AtomicU64::new(0);
+        let notify = tokio::sync::Notify::new();
+
+        // 1. Pre-advanced counter resolves immediately.
+        counter.store(1, Ordering::SeqCst);
+        let immediate = tokio::time::timeout(
+            Duration::from_millis(200),
+            wait_for_counter_advance(&counter, &notify, 0),
+        )
+        .await
+        .expect("pre-advanced counter must resolve immediately");
+        assert_eq!(immediate, 1);
+
+        // 2. Back press arriving after waiter registers must wake without losing signal.
+        let mut fut = std::pin::pin!(wait_for_counter_advance(&counter, &notify, 1));
+        let waker = Waker::from(Arc::new(NoopWaker));
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+
+        counter.fetch_add(1, Ordering::SeqCst);
+        notify.notify_waiters();
+
+        let next = tokio::time::timeout(Duration::from_millis(200), fut)
+            .await
+            .expect("wakeup must not be lost");
+        assert_eq!(next, 2);
+
+        // 3. Enabled `Notified` observes `notify_waiters()` fired before first poll.
+        let mut enabled_notified = std::pin::pin!(notify.notified());
+        enabled_notified.as_mut().enable();
+        notify.notify_waiters();
+        tokio::time::timeout(Duration::from_millis(200), enabled_notified)
+            .await
+            .expect("enabled notified future must observe prior notify_waiters()");
     }
 }

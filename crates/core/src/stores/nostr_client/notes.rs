@@ -8,61 +8,112 @@ use crate::utils::custom_emoji::build_custom_emoji_tags;
 use crate::utils::mention_extractor::{create_mention_tags, extract_mentioned_pubkeys};
 use dioxus::prelude::ReadableExt;
 use nostr_sdk::prelude::*;
-/// Extract quote tags from content containing nostr: URIs (NIP-18 compliance)
-/// Returns q tags for note1/nevent1/naddr1 references
-/// Deduplicates tags to avoid duplicate q tags for the same reference
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
+static QUOTE_URI_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?i)nostr:(note1[a-z0-9]+|nevent1[a-z0-9]+|naddr1[a-z0-9]+)")
+        .expect("valid NIP-18 quote URI regex")
+});
+
+/// Extract quote tags from content containing `nostr:` URIs (NIP-18 compliance).
+///
+/// Emits `q` tags via `Nip18Tag::Quote` / `Nip18Tag::QuoteAddress` for
+/// `note1`/`nevent1`/`naddr1` references (matching case-insensitively),
+/// deduplicated by canonical event ID or addressable coordinate while upgrading
+/// earlier hint-less references when a later URI carries relay/author hints.
 pub fn extract_quote_tags(content: &str) -> Vec<nostr::event::Tag> {
+    use nostr::nips::nip01::Coordinate;
     use nostr::nips::nip18::Nip18Tag;
     use nostr::nips::nip19::Nip19;
-    use nostr::nips::nip01::Coordinate;
-    use std::collections::HashSet;
-    let mut tags = Vec::new();
-    let mut seen_identifier = HashSet::new();
-    let re = match regex::Regex::new(r"nostr:(note1[a-z0-9]+|nevent1[a-z0-9]+|naddr1[a-z0-9]+)") {
-        Ok(r) => r,
-        Err(e) => {
-            log::error!("Failed to compile quote regex: {}", e);
-            return tags;
-        }
-    };
-    for cap in re.captures_iter(content) {
-        if let Some(bech32_match) = cap.get(1) {
-            let bech32 = bech32_match.as_str();
-            if !seen_identifier.insert(bech32.to_string()) {
-                continue;
+
+    let mut quote_tags: Vec<Nip18Tag> = Vec::new();
+    let mut canonical_index: HashMap<String, usize> = HashMap::new();
+
+    for cap in QUOTE_URI_RE.captures_iter(content) {
+        let Some(bech32_match) = cap.get(1) else {
+            continue;
+        };
+        let bech32 = bech32_match.as_str();
+        match Nip19::from_bech32(bech32) {
+            Ok(Nip19::EventId(id)) => {
+                let key = format!("e:{}", id.to_hex());
+                if let std::collections::hash_map::Entry::Vacant(entry) = canonical_index.entry(key)
+                {
+                    entry.insert(quote_tags.len());
+                    quote_tags.push(Nip18Tag::Quote {
+                        id,
+                        relay_hint: None,
+                        public_key: None,
+                    });
+                }
             }
-            match Nip19::from_bech32(bech32) {
-                Ok(nip19) => {
-                    let tag = match nip19 {
-                        Nip19::EventId(id) => Some(nostr::event::Tag::from(Nip18Tag::Quote {
-                            id,
-                            relay_hint: None,
-                            public_key: None,
-                        })),
-                        Nip19::Event(nevent) => Some(nostr::event::Tag::from(Nip18Tag::Quote {
-                            id: nevent.event_id,
-                            relay_hint: nevent.relays.first().cloned(),
-                            public_key: nevent.author,
-                        })),
-                        Nip19::Coordinate(coord) => Some(nostr::event::Tag::from(
-                            Nip18Tag::QuoteAddress {
-                                coordinate: Coordinate::new(coord.kind, coord.public_key)
-                                    .identifier(coord.identifier.clone()),
-                                relay_hint: coord.relays.first().cloned(),
-                            },
-                        )),
-                        _ => None,
-                    };
-                    if let Some(t) = tag {
-                        tags.push(t);
+            Ok(Nip19::Event(nevent)) => {
+                let key = format!("e:{}", nevent.event_id.to_hex());
+                let relay_hint = nevent.relays.first().cloned();
+                let public_key = nevent.author;
+                if let Some(&idx) = canonical_index.get(&key) {
+                    if let Some(Nip18Tag::Quote {
+                        relay_hint: existing_relay,
+                        public_key: existing_pk,
+                        ..
+                    }) = quote_tags.get_mut(idx)
+                    {
+                        if existing_relay.is_none() && relay_hint.is_some() {
+                            *existing_relay = relay_hint;
+                        }
+                        if existing_pk.is_none() && public_key.is_some() {
+                            *existing_pk = public_key;
+                        }
                     }
+                } else {
+                    canonical_index.insert(key, quote_tags.len());
+                    quote_tags.push(Nip18Tag::Quote {
+                        id: nevent.event_id,
+                        relay_hint,
+                        public_key,
+                    });
                 }
-                Err(e) => {
-                    log::debug!("Failed to parse nostr URI '{}': {}", bech32, e);
+            }
+            Ok(Nip19::Coordinate(coord)) => {
+                let coordinate = Coordinate::new(coord.kind, coord.public_key)
+                    .identifier(coord.identifier.clone());
+                let key = format!(
+                    "a:{}:{}:{}",
+                    coord.kind.as_u16(),
+                    coord.public_key.to_hex(),
+                    coord.identifier
+                );
+                let relay_hint = coord.relays.first().cloned();
+                if let Some(&idx) = canonical_index.get(&key) {
+                    if let Some(Nip18Tag::QuoteAddress {
+                        relay_hint: existing_relay,
+                        ..
+                    }) = quote_tags.get_mut(idx)
+                        && existing_relay.is_none()
+                        && relay_hint.is_some()
+                    {
+                        *existing_relay = relay_hint;
+                    }
+                } else {
+                    canonical_index.insert(key, quote_tags.len());
+                    quote_tags.push(Nip18Tag::QuoteAddress {
+                        coordinate,
+                        relay_hint,
+                    });
                 }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                log::debug!("Failed to parse nostr URI '{}': {}", bech32, e);
             }
         }
     }
+
+    let tags: Vec<nostr::event::Tag> = quote_tags
+        .into_iter()
+        .map(nostr::event::Tag::from)
+        .collect();
     log::debug!("Extracted {} quote tags from content", tags.len());
     tags
 }
@@ -132,4 +183,57 @@ pub async fn publish_note_tracked(
     let result = PublishResult::queued_with_event(queue_id, event);
     log::info!("Note queued: {}", result.event_id);
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::nips::nip01::Coordinate;
+    use nostr::nips::nip19::{Nip19Coordinate, Nip19Event};
+
+    #[test]
+    fn extract_quote_tags_matches_case_insensitively_and_dedupes_canonical_ids_with_hint_upgrade() {
+        let keys = Keys::generate();
+        let author = keys.public_key();
+        let event_id = EventId::from_slice(&[0x33; 32]).unwrap();
+        let relay = RelayUrl::parse("wss://relay.example").unwrap();
+
+        let note_bech32 = event_id.to_bech32().unwrap();
+        let nevent_bech32 = Nip19Event::new(event_id)
+            .author(author)
+            .relays([relay.clone()])
+            .to_bech32()
+            .unwrap();
+        let coord = Coordinate::new(Kind::LongFormTextNote, author).identifier("essay-1");
+        let naddr_plain = Nip19Coordinate::new(coord.clone(), Vec::<RelayUrl>::new())
+            .to_bech32()
+            .unwrap();
+        let naddr_hinted = Nip19Coordinate::new(coord.clone(), [relay.clone()])
+            .to_bech32()
+            .unwrap();
+
+        let content = format!(
+            "Look at NOSTR:{} and also nostr:{} plus NOSTR:{} and nostr:{}",
+            note_bech32.to_ascii_uppercase(),
+            nevent_bech32,
+            naddr_plain.to_ascii_uppercase(),
+            naddr_hinted,
+        );
+
+        let tags = extract_quote_tags(&content);
+        assert_eq!(tags.len(), 2, "expected 1 deduped event quote + 1 deduped coord quote");
+
+        // First tag: upgraded with relay hint and author pubkey from nevent1.
+        let e_slice = tags[0].as_slice();
+        assert_eq!(e_slice[0], "q");
+        assert_eq!(e_slice[1], event_id.to_hex());
+        assert_eq!(e_slice.get(2).map(String::as_str), Some(relay.as_str()));
+        assert_eq!(e_slice.get(3).map(String::as_str), Some(author.to_hex().as_str()));
+
+        // Second tag: upgraded with relay hint from second naddr1.
+        let a_slice = tags[1].as_slice();
+        assert_eq!(a_slice[0], "q");
+        assert_eq!(a_slice[1], coord.to_string());
+        assert_eq!(a_slice.get(2).map(String::as_str), Some(relay.as_str()));
+    }
 }

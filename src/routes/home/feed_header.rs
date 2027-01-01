@@ -1,13 +1,18 @@
-use crate::components::custom_feeds::helpers::normalize_relay_url;
+use crate::components::custom_feeds::helpers::{
+    build_dvm_feed_definition, normalize_relay_url, upsert_custom_feed,
+};
 use crate::components::icons::{
-    CheckIcon, ChevronDownIcon, EditIcon, FilterIcon, GlobeIcon, ListIcon, LockIcon,
+    CheckIcon, ChevronDownIcon, CpuIcon, EditIcon, FilterIcon, GlobeIcon, ListIcon, LockIcon,
     MessageCircleIcon, PlusIcon, RadioIcon, RefreshIcon, ShieldIcon, SparklesIcon, UsersIcon,
 };
 use crate::components::{PopoverBackdrop, PublishQueueIndicator};
-use crate::feeds::definition::{FeedDefinition, HomeContentTypes};
+use crate::feeds::definition::{FeedDefinition, FeedSource, HomeContentTypes};
 use crate::hooks::UserList;
 use crate::routes::home::types::FeedType;
 use crate::routes::sidebar::MobileMenuAvatarTrigger;
+use crate::stores::dvm_store::{
+    self, DvmLiveness, DVM_PROVIDERS, DVM_PROVIDERS_LOADING, KIND_CONTENT_DISCOVERY,
+};
 use crate::stores::relay;
 use crate::stores::settings_store::{self, AppSettingsStoreExt, SETTINGS};
 use crate::stores::social::wot_store;
@@ -31,6 +36,8 @@ pub(super) fn HomeFeedHeader(
     let mut show_content_settings = use_signal(|| false);
     let mut relay_url_input = use_signal(String::new);
     let mut relay_input_error = use_signal(|| None::<String>);
+    let mut dvm_input = use_signal(String::new);
+    let mut dvm_input_error = use_signal(|| None::<String>);
 
     let home_settings = SETTINGS.resolve().home_feed().read().clone();
     let content_types = home_settings.content_types;
@@ -77,6 +84,33 @@ pub(super) fn HomeFeedHeader(
         }
     };
 
+    let mut submit_dvm_jump = move |pin: bool| {
+        let raw = dvm_input.peek().clone();
+        match crate::routes::home::dvm_loader::parse_dvm_source_input(&raw) {
+            Some(parsed) => {
+                let label = parsed.d_tag.clone().unwrap_or_else(|| {
+                    format!("DVM {}", crate::utils::truncate_pubkey(&parsed.pubkey_hex))
+                });
+                open_or_pin_dvm(
+                    feed_type,
+                    show_dropdown,
+                    parsed.pubkey_hex,
+                    parsed.d_tag,
+                    label,
+                    parsed.relays,
+                    pin,
+                );
+                dvm_input.set(String::new());
+                dvm_input_error.set(None);
+            }
+            None => {
+                dvm_input_error.set(Some(
+                    "Enter a valid DVM npub, naddr, or hex pubkey".to_string(),
+                ));
+            }
+        }
+    };
+
     rsx! {
         div { class: "sticky top-0 z-20 bg-background/85 backdrop-blur-md border-b border-border/70 pt-safe-top lg:pt-0",
             // Row 1: Unified 52px frosted hub header aligned with PhotosHeader
@@ -96,6 +130,14 @@ pub(super) fn HomeFeedHeader(
                                     let next = !*show_dropdown.peek();
                                     show_content_settings.set(false);
                                     show_dropdown.set(next);
+                                    if next
+                                        && DVM_PROVIDERS.peek().is_empty()
+                                        && !*DVM_PROVIDERS_LOADING.peek()
+                                    {
+                                        spawn(async move {
+                                            let _ = dvm_store::discover_content_dvms().await;
+                                        });
+                                    }
                                 },
                                 {render_active_feed_icon(&active_feed)}
                                 span { class: "truncate", "{active_feed.label()}" }
@@ -115,6 +157,7 @@ pub(super) fn HomeFeedHeader(
                                     on_close: move |_| {
                                         show_dropdown.set(false);
                                         relay_input_error.set(None);
+                                        dvm_input_error.set(None);
                                     },
                                 }
                                 div {
@@ -247,6 +290,203 @@ pub(super) fn HomeFeedHeader(
                                             },
                                             SparklesIcon { class: "w-4 h-4 shrink-0".to_string() }
                                             span { "Create / Manage Custom Feeds" }
+                                        }
+                                    }
+
+                                    // Algorithmic DVM Feeds (NIP-90 kind:5300)
+                                    {
+                                        let discovered_dvms: Vec<_> = DVM_PROVIDERS
+                                            .read()
+                                            .iter()
+                                            .filter(|p| p.supports_kind(KIND_CONTENT_DISCOVERY))
+                                            .take(5)
+                                            .cloned()
+                                            .collect();
+                                        let dvm_loading = *DVM_PROVIDERS_LOADING.read();
+                                        let is_dvm_pinned = |pk: &str, dt: &Option<String>| -> bool {
+                                            pinned_custom_feeds.iter().any(|f| {
+                                                f.is_dvm_only()
+                                                    && f.sources.iter().any(|s| {
+                                                        matches!(
+                                                            s,
+                                                            FeedSource::Dvm { pubkey, d_tag, .. }
+                                                            if pubkey.eq_ignore_ascii_case(pk) && d_tag == dt
+                                                        )
+                                                    })
+                                            })
+                                        };
+                                        let default_pk = dvm_store::DEFAULT_CONTENT_DVM.to_string();
+                                        let default_pinned = is_dvm_pinned(&default_pk, &None);
+                                        let dvm_input_valid =
+                                            crate::routes::home::dvm_loader::parse_dvm_source_input(
+                                                &dvm_input.read(),
+                                            )
+                                            .is_some();
+                                        rsx! {
+                                            div { class: "my-1.5 border-t border-border/70" }
+                                            div { class: "px-3.5 pt-1 pb-1 flex items-center justify-between text-[11px] font-semibold text-muted-foreground uppercase tracking-wider",
+                                                span { "DVM Feeds (NIP-90)" }
+                                                if dvm_loading {
+                                                    span { class: "text-[10px] font-normal normal-case", "Discovering…" }
+                                                }
+                                            }
+                                            if discovered_dvms.is_empty() {
+                                                div { class: "px-3.5 py-2 hover:bg-accent transition flex items-center justify-between gap-2",
+                                                    button {
+                                                        r#type: "button",
+                                                        role: "menuitem",
+                                                        class: "flex-1 min-w-0 text-left flex items-center gap-2.5 cursor-pointer",
+                                                        onclick: {
+                                                            let pk = default_pk.clone();
+                                                            move |_| {
+                                                                open_or_pin_dvm(
+                                                                    feed_type,
+                                                                    show_dropdown,
+                                                                    pk.clone(),
+                                                                    None,
+                                                                    "Default Feed DVM".to_string(),
+                                                                    Vec::new(),
+                                                                    false,
+                                                                );
+                                                            }
+                                                        },
+                                                        span { class: "w-7 h-7 rounded-lg bg-muted text-primary flex items-center justify-center shrink-0",
+                                                            CpuIcon { class: "w-4 h-4".to_string() }
+                                                        }
+                                                        div { class: "min-w-0",
+                                                            div { class: "text-sm font-medium truncate", "Default Feed DVM" }
+                                                            div { class: "text-xs text-muted-foreground truncate", "Kind 5300 content discovery" }
+                                                        }
+                                                    }
+                                                    if default_pinned {
+                                                        span { class: "px-2 py-0.5 rounded-full bg-primary/15 text-primary text-[10px] font-semibold shrink-0",
+                                                            "Pinned"
+                                                        }
+                                                    } else {
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "px-2 py-1 rounded-md border border-border hover:bg-background text-[11px] font-medium text-foreground transition shrink-0 cursor-pointer",
+                                                            onclick: {
+                                                                let pk = default_pk.clone();
+                                                                move |_| {
+                                                                    open_or_pin_dvm(
+                                                                        feed_type,
+                                                                        show_dropdown,
+                                                                        pk.clone(),
+                                                                        None,
+                                                                        "Default Feed DVM".to_string(),
+                                                                        Vec::new(),
+                                                                        true,
+                                                                    );
+                                                                }
+                                                            },
+                                                            "Pin"
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                for provider in discovered_dvms.iter() {
+                                                    {
+                                                        let pk_hex = provider.pubkey.to_hex();
+                                                        let d_tag = (!provider.d_tag.trim().is_empty())
+                                                            .then(|| provider.d_tag.clone());
+                                                        let pname = provider.name.clone();
+                                                        let already_pinned = is_dvm_pinned(&pk_hex, &d_tag);
+                                                        let dot_class = match provider.liveness {
+                                                            DvmLiveness::Online => "w-2 h-2 rounded-full bg-emerald-500 shrink-0",
+                                                            DvmLiveness::Recent => "w-2 h-2 rounded-full bg-sky-500 shrink-0",
+                                                            DvmLiveness::Unknown => "w-2 h-2 rounded-full bg-muted-foreground/40 shrink-0",
+                                                        };
+                                                        let pk_open = pk_hex.clone();
+                                                        let dt_open = d_tag.clone();
+                                                        let name_open = pname.clone();
+                                                        rsx! {
+                                                            div {
+                                                                key: "sw-dvm-{provider.key}",
+                                                                class: "px-3.5 py-2 hover:bg-accent transition flex items-center justify-between gap-2",
+                                                                button {
+                                                                    r#type: "button",
+                                                                    role: "menuitem",
+                                                                    class: "flex-1 min-w-0 text-left flex items-center gap-2.5 cursor-pointer",
+                                                                    onclick: move |_| {
+                                                                        open_or_pin_dvm(
+                                                                            feed_type,
+                                                                            show_dropdown,
+                                                                            pk_open.clone(),
+                                                                            dt_open.clone(),
+                                                                            name_open.clone(),
+                                                                            Vec::new(),
+                                                                            false,
+                                                                        );
+                                                                    },
+                                                                    span { class: "w-7 h-7 rounded-lg bg-muted text-primary flex items-center justify-center shrink-0 relative",
+                                                                        CpuIcon { class: "w-4 h-4".to_string() }
+                                                                        span { class: "absolute -bottom-0.5 -right-0.5 ring-2 ring-card {dot_class}" }
+                                                                    }
+                                                                    div { class: "min-w-0",
+                                                                        div { class: "text-sm font-medium truncate", "{provider.name}" }
+                                                                        div { class: "text-xs text-muted-foreground truncate",
+                                                                            "{provider.about.as_deref().unwrap_or(\"Kind 5300 content discovery\")}"
+                                                                        }
+                                                                    }
+                                                                }
+                                                                if already_pinned {
+                                                                    span { class: "px-2 py-0.5 rounded-full bg-primary/15 text-primary text-[10px] font-semibold shrink-0",
+                                                                        "Pinned"
+                                                                    }
+                                                                } else {
+                                                                    button {
+                                                                        r#type: "button",
+                                                                        class: "px-2 py-1 rounded-md border border-border hover:bg-background text-[11px] font-medium text-foreground transition shrink-0 cursor-pointer",
+                                                                        onclick: move |_| {
+                                                                            open_or_pin_dvm(
+                                                                                feed_type,
+                                                                                show_dropdown,
+                                                                                pk_hex.clone(),
+                                                                                d_tag.clone(),
+                                                                                pname.clone(),
+                                                                                Vec::new(),
+                                                                                true,
+                                                                            );
+                                                                        },
+                                                                        "Pin"
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            div { class: "mt-1 pt-2 px-3 pb-1 border-t border-border/60 space-y-1.5",
+                                                div { class: "flex gap-1.5",
+                                                    input {
+                                                        class: "flex-1 min-w-0 text-xs font-mono px-2.5 py-1.5 bg-muted/70 border border-border rounded-lg focus:outline-none focus:ring-1 focus:ring-primary",
+                                                        r#type: "text",
+                                                        placeholder: "DVM npub1… / naddr1… / hex",
+                                                        value: "{dvm_input}",
+                                                        oninput: move |e| {
+                                                            dvm_input.set(e.value());
+                                                            dvm_input_error.set(None);
+                                                        },
+                                                        onkeydown: move |e: KeyboardEvent| {
+                                                            if e.key() == Key::Enter {
+                                                                e.prevent_default();
+                                                                submit_dvm_jump(true);
+                                                            }
+                                                        },
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        disabled: !dvm_input_valid,
+                                                        class: "px-3 py-1.5 text-xs font-semibold bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 disabled:opacity-50 transition shrink-0 cursor-pointer",
+                                                        onclick: move |_| submit_dvm_jump(true),
+                                                        "Pin"
+                                                    }
+                                                }
+                                                if let Some(ref err) = *dvm_input_error.read() {
+                                                    p { class: "text-[11px] text-destructive px-0.5", "{err}" }
+                                                }
+                                            }
                                         }
                                     }
 
@@ -750,8 +990,68 @@ fn render_active_feed_icon(feed_type: &FeedType) -> Element {
         FeedType::RelayFeed { .. } | FeedType::RelaySetFeed { .. } => {
             rsx! { RadioIcon { class: "w-4 h-4 text-primary shrink-0".to_string() } }
         }
+        FeedType::Custom(def) if def.is_dvm_only() => {
+            rsx! { CpuIcon { class: "w-4 h-4 text-primary shrink-0".to_string() } }
+        }
         FeedType::Custom(_) => rsx! { SparklesIcon { class: "w-4 h-4 text-primary shrink-0".to_string() } },
     }
+}
+
+fn open_or_pin_dvm(
+    mut feed_type: Signal<FeedType>,
+    mut show_dropdown: Signal<bool>,
+    pubkey_hex: String,
+    d_tag: Option<String>,
+    name: String,
+    relays: Vec<String>,
+    pin: bool,
+) {
+    let existing_feeds = SETTINGS.resolve().home_feed().peek().custom_feeds.clone();
+    if let Some(existing) = existing_feeds.iter().find(|f| {
+        f.is_dvm_only()
+            && f.sources.iter().any(|s| {
+                matches!(
+                    s,
+                    FeedSource::Dvm { pubkey, d_tag: dt, .. }
+                    if pubkey.eq_ignore_ascii_case(&pubkey_hex) && dt == &d_tag
+                )
+            })
+    }) {
+        let mut updated = existing.clone();
+        if pin && !updated.pinned_to_home {
+            updated.pinned_to_home = true;
+            let to_save = updated.clone();
+            spawn(async move {
+                settings_store::update_home_feed_settings(move |hf| {
+                    upsert_custom_feed(&mut hf.custom_feeds, to_save);
+                })
+                .await;
+            });
+        }
+        feed_type.set(FeedType::Custom(Box::new(updated)));
+        show_dropdown.set(false);
+        return;
+    }
+    let existing_ids: Vec<String> = existing_feeds.iter().map(|f| f.id.clone()).collect();
+    let def = build_dvm_feed_definition(
+        pubkey_hex,
+        d_tag,
+        name,
+        relays,
+        &existing_ids,
+        crate::platform::timestamp::now_secs(),
+    );
+    if pin {
+        let to_save = def.clone();
+        spawn(async move {
+            settings_store::update_home_feed_settings(move |hf| {
+                upsert_custom_feed(&mut hf.custom_feeds, to_save);
+            })
+            .await;
+        });
+    }
+    feed_type.set(FeedType::Custom(Box::new(def)));
+    show_dropdown.set(false);
 }
 
 #[component]

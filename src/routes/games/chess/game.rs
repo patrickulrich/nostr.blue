@@ -640,9 +640,10 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                 let tags = vec![
                     ("White".to_string(), white_name),
                     ("Black".to_string(), black_name),
+                    ("Result".to_string(), result_str),
                 ];
 
-                let pgn_res = game_state.read().to_pgn(tags);
+                let pgn_res = game_state.peek().to_pgn(tags);
                 if let Ok(pgn_text) = pgn_res {
                     let _ = crate::stores::chess::publish::publish_pgn_game(
                         pgn_text,

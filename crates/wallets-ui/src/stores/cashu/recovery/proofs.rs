@@ -585,9 +585,17 @@ pub async fn sync_orphaned_cdk_proofs_to_nostr() -> CashuResult<OrphanSyncResult
     .await
     {
         Ok(CashuWorkerResponse::AllWalletsProofs { wallets }) => wallets,
-        Ok(_) => return Ok(result),
+        Ok(other) => {
+            result.errors.push(format!(
+                "Unexpected response querying unspent proofs across wallets: {other:?}"
+            ));
+            return Ok(result);
+        }
         Err(e) => {
             log::warn!("Failed to query unspent proofs across wallets: {}", e);
+            result
+                .errors
+                .push(format!("Failed to query unspent proofs across wallets: {e}"));
             return Ok(result);
         }
     };
@@ -603,6 +611,9 @@ pub async fn sync_orphaned_cdk_proofs_to_nostr() -> CashuResult<OrphanSyncResult
                 "Skipping orphan sync for {} - operation in progress",
                 mint_url
             );
+            result
+                .errors
+                .push(format!("Mint {mint_url} busy during orphan proof sync"));
             continue;
         };
         let potentially_orphaned: Vec<CashuProofDto> = engine_proofs

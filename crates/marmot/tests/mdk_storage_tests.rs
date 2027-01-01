@@ -3499,3 +3499,680 @@ fn phase3_maintenance_honors_policy_and_manual_replay_obligations() {
         .expect("obligation exists");
     assert_eq!(ob_after.phase, MaintenancePhase::Complete);
 }
+
+#[test]
+fn wave3_p0_16_reload_partitions_monotonic_seq_and_native_store_batch_coalescing() {
+    let alice_keys = Keys::generate();
+    let pk_hex = alice_keys.public_key().to_hex();
+    let (mut alice, init_ops) = init_ready_session(&alice_keys, T0);
+
+    let mut db = NativeMarmotStore::open_in_memory(&pk_hex, [0x61u8; 32]).unwrap();
+    db.apply_partition_ops(&init_ops, T0).unwrap();
+
+    // Create a group so `export_seq` advances past 1.
+    let created = alice
+        .create_group(
+            "Reload Seq Group".to_string(),
+            String::new(),
+            vec!["wss://relay.example".to_string()],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Some(CIPHERSUITE_CLASSICAL_0X0001),
+            None,
+            Vec::new(),
+            T0 + 1,
+        )
+        .expect("create group");
+    db.apply_partition_ops(&created.partition_ops, T0 + 1)
+        .unwrap();
+    let seq_before_reload = alice.storage().current_export_seq();
+    assert!(seq_before_reload >= 1);
+
+    // Reload partitions (simulating cross-tab reload) -> reloaded session's
+    // `current_export_seq` MUST stay >= `seq_before_reload`, and any ops emitted
+    // during/after reload MUST carry strictly higher `export_seq`.
+    let loaded = db.load_all_partitions().unwrap();
+    let reload_res = alice
+        .reload_partitions(&loaded, T0 + 2)
+        .expect("reload_partitions succeeds");
+    assert!(reload_res.ready);
+    assert!(
+        alice.storage().current_export_seq() >= seq_before_reload,
+        "reload_partitions must preserve monotonic export_seq floor"
+    );
+    for op in &reload_res.partition_ops {
+        assert!(
+            op.export_seq() > seq_before_reload,
+            "reload init ops must carry export_seq > pre-reload sequence"
+        );
+    }
+
+    // Subsequent mutation after reload must strictly advance `export_seq` and apply cleanly.
+    let (_, kp_ops) = alice.generate_key_packages(None, T0 + 3).unwrap();
+    let next_seq = kp_ops
+        .iter()
+        .map(StoragePartitionOp::export_seq)
+        .max()
+        .unwrap_or(0);
+    assert!(
+        next_seq > seq_before_reload,
+        "post-reload ops ({next_seq}) must strictly exceed pre-reload seq ({seq_before_reload})"
+    );
+    db.apply_partition_ops(&kp_ops, T0 + 3).unwrap();
+
+    // Verify `NativeMarmotStore::apply_partition_ops` coalesces duplicate
+    // `partition_key` ops within a single batch (keeping highest `export_seq`
+    // and resolving PUT vs DELETE conflicts cleanly).
+    let gid_keep = "11".repeat(32);
+    let gid_del = "22".repeat(32);
+    let old_b64 = BASE64_STD.encode(b"stale-payload");
+    let new_b64 = BASE64_STD.encode(b"fresh-payload");
+    let batch = vec![
+        // Higher-seq PUT arrives BEFORE lower-seq stale PUT in same batch -> higher-seq MUST win!
+        StoragePartitionOp::PutGroup {
+            group_id_hex: gid_keep.clone(),
+            bytes_b64: new_b64.clone(),
+            export_seq: 500,
+        },
+        StoragePartitionOp::PutGroup {
+            group_id_hex: gid_keep.clone(),
+            bytes_b64: old_b64.clone(),
+            export_seq: 450,
+        },
+        // Higher-seq DELETE arrives BEFORE lower-seq PUT in same batch -> DELETE MUST win!
+        StoragePartitionOp::DeleteGroup {
+            group_id_hex: gid_del.clone(),
+            export_seq: 600,
+        },
+        StoragePartitionOp::PutGroup {
+            group_id_hex: gid_del.clone(),
+            bytes_b64: old_b64,
+            export_seq: 550,
+        },
+    ];
+    db.apply_partition_ops(&batch, T0 + 4).unwrap();
+    let reloaded_parts = db.load_all_partitions().unwrap();
+    let keep_entry = reloaded_parts
+        .groups
+        .iter()
+        .find(|(id, _)| id == &gid_keep)
+        .expect("coalesced PutGroup must survive");
+    assert_eq!(
+        keep_entry.1, new_b64,
+        "intra-batch coalescing must retain the highest export_seq payload"
+    );
+    assert!(
+        !reloaded_parts.groups.iter().any(|(id, _)| id == &gid_del),
+        "higher-seq DeleteGroup must beat lower-seq PutGroup in the same batch"
+    );
+}
+
+#[test]
+fn wave3_p1_32_sibling_welcome_projects_pending_wall_and_0x8011_pq_conflict() {
+    use nostrblue_marmot::mdk_storage::partitions::StoredGroupLeafPqKey;
+
+    let now = cgka_traits::WallClock::now(&cgka_engine::engine::SystemWallClock).0;
+    let account_keys = Keys::generate();
+    let bob_keys = Keys::generate();
+    let bob_hex = bob_keys.public_key().to_hex();
+    let (mut existing_dev, _) = init_ready_session(&account_keys, now);
+    let (mut new_dev, _) = init_ready_session(&account_keys, now);
+    let (mut bob, _) = init_ready_session(&bob_keys, now);
+
+    // 1. Pair `existing_dev` and `new_dev` into their `0x800e` Device Group.
+    let (new_kps, _) = new_dev.generate_key_packages(None, now).unwrap();
+    let kp_staged = new_kps
+        .iter()
+        .find(|k| k.ciphersuite == CIPHERSUITE_CLASSICAL_0X0001)
+        .expect("primary 0x0001 KP");
+    let kp_event = kp_staged
+        .clone()
+        .into_event_builder()
+        .unwrap()
+        .finalize(&account_keys)
+        .unwrap();
+    let kp_eid = kp_event.id.to_hex();
+    let kp_ref = kp_staged.kp_ref_hex.clone();
+    let new_dev_slot_hex = kp_staged.slot_id.clone();
+
+    let (_, req_k, req_c, _) = new_dev
+        .pairing_start_new_device(&kp_eid, &kp_ref, now)
+        .unwrap();
+    let _ = existing_dev
+        .pairing_handle_message(req_k.unwrap(), &req_c.unwrap(), now, now + 1)
+        .unwrap();
+    let (_, ans_k, ans_c, _) = existing_dev
+        .pairing_answer_existing_device(&kp_eid, &kp_ref, Some(kp_event.clone()), now + 2)
+        .unwrap();
+    let (_, rev_k, rev_c, _) = new_dev
+        .pairing_handle_message(ans_k.unwrap(), &ans_c.unwrap(), now + 2, now + 3)
+        .unwrap();
+    let _ = existing_dev
+        .pairing_handle_message(rev_k.unwrap(), &rev_c.unwrap(), now + 3, now + 4)
+        .unwrap();
+    let (st6, c1_k, c1_c, _) = existing_dev.pairing_confirm_sas(None, now + 5).unwrap();
+    let device_gid = st6.unwrap().device_group_id_hex.expect("device_group_id");
+    let _ = new_dev
+        .pairing_handle_message(c1_k.unwrap(), &c1_c.unwrap(), now + 5, now + 6)
+        .unwrap();
+    let (_, c2_k, c2_c, _) = new_dev.pairing_confirm_sas(None, now + 7).unwrap();
+    let _ = existing_dev
+        .pairing_handle_message(c2_k.unwrap(), &c2_c.unwrap(), now + 7, now + 8)
+        .unwrap();
+    let link_res = existing_dev
+        .pairing_link_device_commit(
+            &device_gid,
+            kp_event,
+            &new_dev_slot_hex,
+            vec!["wss://relay.example.com".into()],
+            now + 9,
+        )
+        .unwrap();
+    let _ = deliver_welcome_to_session(
+        &account_keys,
+        &account_keys,
+        &mut new_dev,
+        link_res.welcomes[0].clone(),
+        now + 10,
+    );
+    let su = new_dev.stage_self_update(&device_gid, now + 11).unwrap();
+    let su_ev = su.commit_event.expect("SelfUpdate commit");
+    let _ = new_dev
+        .confirm_published(&device_gid, su.pending_ref.unwrap())
+        .unwrap();
+    let _ = existing_dev.process_group_event(&su_ev).unwrap();
+    if let (Some(ms), _) = existing_dev.prepare_convergence_delay(&device_gid).unwrap() {
+        std::thread::sleep(std::time::Duration::from_millis(ms.saturating_add(50)));
+        let _ = existing_dev.advance_convergence(Some(&device_gid)).unwrap();
+    }
+
+    // 2. Pre-pin a conflicting `0x8011` PQ key for Bob on `new_dev`!
+    new_dev
+        .storage()
+        .record_group_pq_keys(
+            &"99".repeat(32),
+            &[StoredGroupLeafPqKey {
+                leaf_index: 0,
+                account_id_hex: bob_hex.clone(),
+                pq_key_hash: Some([0x77u8; 32]),
+                downgraded: false,
+                incarnation_epoch: 0,
+                held: true,
+                signature_key_hash: [0x11u8; 32],
+            }],
+            true,
+            now + 11,
+        )
+        .unwrap();
+
+    // 3. `existing_dev` creates a 0x0020 PQ chat with Bob (so `existing_dev` is founder/accepted),
+    //    hands off a private 0x0020 KP from `new_dev`, and sends `kind 461` SiblingWelcome to `new_dev`.
+    let (bob_kps, _) = bob
+        .generate_key_packages(Some(CIPHERSUITE_PQ_0X0020), now + 12)
+        .unwrap();
+    let bob_kp_ev = bob_kps[0]
+        .clone()
+        .into_event_builder()
+        .unwrap()
+        .finalize(&bob_keys)
+        .unwrap();
+    let chat = existing_dev
+        .create_group(
+            "PQ Sibling Chat".into(),
+            String::new(),
+            vec!["wss://relay.example.com".into()],
+            Vec::new(),
+            vec![bob_kp_ev],
+            Vec::new(),
+            Some(CIPHERSUITE_PQ_0X0020),
+            None,
+            Vec::new(),
+            now + 13,
+        )
+        .unwrap();
+    let chat_gid = chat.summary.mls_group_id_hex.clone();
+
+    let req_459 = existing_dev
+        .device_group_request_private_key_packages(
+            &device_gid,
+            &new_dev_slot_hex,
+            CIPHERSUITE_PQ_0X0020,
+            2,
+            now + 14,
+        )
+        .unwrap();
+    let proc_459 = new_dev
+        .process_group_event(&req_459.outer_event.unwrap())
+        .unwrap();
+    for (handoff_ev, _) in proc_459.effects.auto_app_messages {
+        let _ = existing_dev.process_group_event(&handoff_ev).unwrap();
+    }
+
+    let add_own = existing_dev
+        .device_group_add_own_devices_to_chat(&chat_gid, now + 15)
+        .unwrap();
+    let add_own_confirmed = existing_dev
+        .confirm_published(&chat_gid, add_own.pending_ref.unwrap())
+        .unwrap();
+    assert!(!add_own_confirmed.effects.auto_app_messages.is_empty());
+
+    // 4. `new_dev` ingests the `kind 461` SiblingWelcome:
+    //    Full `project_group_events` MUST set `epoch_or_state_changed = true`,
+    //    detect Bob's `0x8011` PQ key conflict, keep `pending_confirmation = true`,
+    //    and refuse `accept_pending_group_invitation` until Bob's key is confirmed!
+    let mut saw_epoch_change = false;
+    let mut saw_pq_alert_change = false;
+    for (sw_ev, _) in add_own_confirmed.effects.auto_app_messages {
+        let proc_461 = new_dev.process_group_event(&sw_ev).unwrap();
+        if proc_461.effects.epoch_or_state_changed {
+            saw_epoch_change = true;
+        }
+        if proc_461.effects.peer_pq_key_alerts_changed {
+            saw_pq_alert_change = true;
+        }
+    }
+    assert!(
+        saw_epoch_change,
+        "kind 461 sibling Welcome join must set effects.epoch_or_state_changed"
+    );
+    assert!(
+        saw_pq_alert_change,
+        "kind 461 sibling Welcome join must scan 0x8011 PQ keys and raise conflict alert"
+    );
+    let sibling_summary = new_dev
+        .group_summary(&chat_gid)
+        .expect("new_dev joined chat via kind 461");
+    assert!(
+        sibling_summary.pending_confirmation,
+        "0x8011 PQ conflict on sibling Welcome must keep pending_confirmation = true"
+    );
+    let refuse = new_dev
+        .accept_pending_group_invitation(&chat_gid, now + 16)
+        .expect_err("accepting sibling-joined group with unconfirmed 0x8011 conflict must fail");
+    assert!(refuse.contains("0x8011"), "unexpected error: {refuse}");
+}
+
+#[test]
+fn wave3_p1_33_pq_pinning_holes_1_and_3_and_available_until_expiry() {
+    use nostrblue_marmot::mdk_storage::partitions::StoredGroupLeafPqKey;
+
+    let now = cgka_traits::WallClock::now(&cgka_engine::engine::SystemWallClock).0;
+    let alice_keys = Keys::generate();
+    let bob_keys = Keys::generate();
+    let alice_hex = alice_keys.public_key().to_hex();
+    let bob_hex = bob_keys.public_key().to_hex();
+    let (mut alice, _) = init_ready_session(&alice_keys, now);
+    let (mut bob, _) = init_ready_session(&bob_keys, now);
+
+    // Mint two fresh 0x0020 PQ KeyPackages for Bob.
+    let (bob_kps_a, _) = bob
+        .generate_key_packages(Some(CIPHERSUITE_PQ_0X0020), now + 1)
+        .unwrap();
+    let bob_kp_ev_a = bob_kps_a[0]
+        .clone()
+        .into_event_builder()
+        .unwrap()
+        .finalize(&bob_keys)
+        .unwrap();
+
+    // --- Hole 3: Outbound KeyPackage selection refuses conflicting pinned peer ---
+    alice
+        .storage()
+        .record_group_pq_keys(
+            &"88".repeat(32),
+            &[StoredGroupLeafPqKey {
+                leaf_index: 0,
+                account_id_hex: bob_hex.clone(),
+                pq_key_hash: Some([0x33u8; 32]),
+                downgraded: false,
+                incarnation_epoch: 0,
+                held: true,
+                signature_key_hash: [0x22u8; 32],
+            }],
+            true,
+            now + 2,
+        )
+        .unwrap();
+
+    let create_err = alice
+        .create_group(
+            "Blocked Create".into(),
+            String::new(),
+            vec!["wss://relay.example.com".into()],
+            Vec::new(),
+            vec![bob_kp_ev_a.clone()],
+            Vec::new(),
+            Some(CIPHERSUITE_PQ_0X0020),
+            None,
+            Vec::new(),
+            now + 3,
+        )
+        .expect_err("create_group must refuse peer KP with conflicting 0x8011 PQ pin");
+    assert!(create_err.contains("0x8011"), "got: {create_err}");
+
+    let ext_err = alice
+        .prepare_create_group_external_tree(
+            "Blocked Ext Create".into(),
+            String::new(),
+            vec!["wss://relay.example.com".into()],
+            Vec::new(),
+            vec![bob_kp_ev_a.clone()],
+            Vec::new(),
+            Some(CIPHERSUITE_PQ_0X0020),
+            None,
+            vec!["https://blossom.example.com".into()],
+            now + 4,
+        )
+        .expect_err("prepare_create_group_external_tree must refuse conflicting 0x8011 PQ pin");
+    assert!(ext_err.contains("0x8011"), "got: {ext_err}");
+
+    // Solo group + `stage_add_member` must ALSO refuse Bob's conflicting PQ KeyPackage.
+    let solo = alice
+        .create_group(
+            "Solo PQ".into(),
+            String::new(),
+            vec!["wss://relay.example.com".into()],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Some(CIPHERSUITE_PQ_0X0020),
+            None,
+            Vec::new(),
+            now + 5,
+        )
+        .expect("create solo PQ group");
+    let add_err = alice
+        .stage_add_member(
+            &solo.summary.mls_group_id_hex,
+            std::slice::from_ref(&bob_kp_ev_a),
+            &[],
+            &[],
+            false,
+            now + 6,
+        )
+        .expect_err("stage_add_member must refuse conflicting 0x8011 PQ pin");
+    assert!(add_err.contains("0x8011"), "got: {add_err}");
+
+    // Alice's conflict alert for Bob was recorded; confirming Bob's observed PQ key unblocks Alice!
+    let alice_alerts = alice.list_peer_pq_key_alerts().unwrap();
+    let bob_alert = alice_alerts
+        .iter()
+        .find(|a| a.account_id_hex == bob_hex)
+        .expect("outbound KP conflict alert recorded for Bob");
+    alice
+        .confirm_peer_pq_key(&bob_hex, bob_alert.observed_pq_key_hash_hex.as_deref(), now + 7)
+        .expect("confirm Bob PQ key on Alice");
+
+    // --- Hole 1: Case 1 `accept_pending_welcome` (0xF2E1) keeps `pending_confirmation = true` on conflict ---
+    bob.storage()
+        .record_group_pq_keys(
+            &"77".repeat(32),
+            &[StoredGroupLeafPqKey {
+                leaf_index: 0,
+                account_id_hex: alice_hex.clone(),
+                pq_key_hash: Some([0x55u8; 32]),
+                downgraded: false,
+                incarnation_epoch: 0,
+                held: true,
+                signature_key_hash: [0x44u8; 32],
+            }],
+            true,
+            now + 8,
+        )
+        .unwrap();
+
+    let (prepared_blob, _) = alice
+        .prepare_create_group_external_tree(
+            "0xF2E1 PQ Conflict".into(),
+            String::new(),
+            vec!["wss://relay.example.com".into()],
+            Vec::new(),
+            vec![bob_kp_ev_a],
+            Vec::new(),
+            Some(CIPHERSUITE_PQ_0X0020),
+            None,
+            vec!["https://blossom.example.com".into()],
+            now + 9,
+        )
+        .expect("prepare external-tree group after confirming Bob");
+    let locator_url = format!("https://blossom.example.com/{}", prepared_blob.blob_sha256_hex);
+    let ext_created = alice
+        .commit_create_group_external_tree(
+            &prepared_blob.blob_sha256_hex,
+            vec![locator_url],
+            now + 10,
+        )
+        .expect("commit external-tree group");
+
+    let wrap = match &ext_created.welcomes[0] {
+        MarmotOutboundWelcome::PreWrapped {
+            gift_wrap_event, ..
+        } => gift_wrap_event.clone(),
+        other => panic!("expected PreWrapped 0xF2E1 Welcome, got {other:?}"),
+    };
+    let (seal_json, rumor_json) = unwrap_nip59_with_raw(&bob_keys, &wrap);
+    let ingest = bob
+        .ingest_inbox_gift_wrap(&wrap.as_json(), &seal_json, &rumor_json, now + 11)
+        .expect("bob ingests 0xF2E1 Welcome");
+    assert_eq!(ingest.outcome, "needs_ratchet_tree_fetch");
+    let wid = bob.list_pending_welcomes()[0].welcome_id_hex.clone();
+
+    let accepted = bob
+        .accept_pending_welcome(&wid, Some(prepared_blob.ciphertext_b64.clone()), None)
+        .expect("accept_pending_welcome joins at MLS layer");
+    assert!(
+        accepted.summary.pending_confirmation,
+        "Hole 1: 0xF2E1 Welcome with 0x8011 PQ conflict MUST keep pending_confirmation = true"
+    );
+    assert!(
+        accepted.effects.peer_pq_key_alerts_changed,
+        "Hole 1: conflict alert must be surfaced in effects"
+    );
+    assert!(
+        bob.accept_pending_group_invitation(&accepted.summary.mls_group_id_hex, now + 12)
+            .is_err(),
+        "accepting group with unconfirmed 0x8011 conflict must still be refused"
+    );
+
+    // --- `available_until` expiry enforcement ---
+    let (bob_kps_b, _) = bob
+        .generate_key_packages(Some(CIPHERSUITE_PQ_0X0020), now + 13)
+        .unwrap();
+    let bob_kp_ev_b = bob_kps_b[0]
+        .clone()
+        .into_event_builder()
+        .unwrap()
+        .finalize(&bob_keys)
+        .unwrap();
+    let (exp_blob, _) = alice
+        .prepare_create_group_external_tree(
+            "Expired 0xF2E1".into(),
+            String::new(),
+            vec!["wss://relay.example.com".into()],
+            Vec::new(),
+            vec![bob_kp_ev_b],
+            Vec::new(),
+            Some(CIPHERSUITE_PQ_0X0020),
+            None,
+            vec!["https://blossom.example.com".into()],
+            now + 14,
+        )
+        .expect("prepare second external-tree group");
+    let exp_loc = format!("https://blossom.example.com/{}", exp_blob.blob_sha256_hex);
+    let exp_created = alice
+        .commit_create_group_external_tree(&exp_blob.blob_sha256_hex, vec![exp_loc], now + 15)
+        .expect("commit second external-tree group");
+    let exp_wrap = match &exp_created.welcomes[0] {
+        MarmotOutboundWelcome::PreWrapped {
+            gift_wrap_event, ..
+        } => gift_wrap_event.clone(),
+        other => panic!("expected PreWrapped 0xF2E1 Welcome, got {other:?}"),
+    };
+    let (exp_seal, exp_rumor) = unwrap_nip59_with_raw(&bob_keys, &exp_wrap);
+    let _ = bob
+        .ingest_inbox_gift_wrap(&exp_wrap.as_json(), &exp_seal, &exp_rumor, now + 16)
+        .expect("bob ingests second 0xF2E1 Welcome");
+    let exp_wid = bob.list_pending_welcomes()[0].welcome_id_hex.clone();
+
+    // Advance clock well past MDK's `available_until + 300s` skew window.
+    let _ = bob
+        .run_maintenance_pass(now + 100 * 86_400)
+        .expect("advance clock via maintenance");
+    assert!(
+        bob.list_pending_welcomes().is_empty(),
+        "expired 0xF2E1 Welcome must be filtered out of list_pending_welcomes"
+    );
+    let exp_err = bob
+        .accept_pending_welcome(&exp_wid, Some(exp_blob.ciphertext_b64), None)
+        .expect_err("accepting expired 0xF2E1 Welcome must fail");
+    assert!(
+        exp_err.to_ascii_lowercase().contains("expired"),
+        "expected expired error, got: {exp_err}"
+    );
+}
+
+#[test]
+fn wave3_p1_33_and_p2_39_reinit_phase2_external_tree_and_confirmation_parity() {
+    let now = cgka_traits::WallClock::now(&cgka_engine::engine::SystemWallClock).0;
+    let alice_keys = Keys::generate();
+    let bob_keys = Keys::generate();
+    let (mut alice, _) = init_ready_session(&alice_keys, now);
+    let (mut bob, _) = init_ready_session(&bob_keys, now);
+
+    // 1. Create classical 0x0001 group between Alice and Bob, and accept on Bob.
+    let (bob_kps, _) = bob.generate_key_packages(None, now).unwrap();
+    let bob_kp_events: Vec<Event> = bob_kps
+        .into_iter()
+        .map(|s| s.into_event_builder().unwrap().finalize(&bob_keys).unwrap())
+        .collect();
+    let created = alice
+        .create_group(
+            "ReInit External Tree".into(),
+            "Phase 2 external tree test".into(),
+            vec!["wss://relay.example.com".into()],
+            Vec::new(),
+            bob_kp_events,
+            Vec::new(),
+            Some(CIPHERSUITE_CLASSICAL_0X0001),
+            None,
+            vec!["https://blossom.example.com".into()],
+            now + 1,
+        )
+        .expect("create 0x0001 group");
+    let old_gid = created.summary.mls_group_id_hex.clone();
+
+    let _ = deliver_welcome_to_session(
+        &alice_keys,
+        &bob_keys,
+        &mut bob,
+        created.welcomes[0].clone(),
+        now + 2,
+    );
+    let _ = bob
+        .accept_pending_group_invitation(&old_gid, now + 2)
+        .expect("bob accepts classical group");
+
+    // 2. Request & exchange 462/463 offers, then commit + settle Phase 1 ReInit.
+    let req_462 = alice
+        .request_reinit_key_packages(&old_gid, CIPHERSUITE_PQ_0X0020, now + 3)
+        .unwrap();
+    let proc_bob_462 = bob
+        .process_group_event(&req_462.outer_event.unwrap())
+        .unwrap();
+    let (offer_463, _) = proc_bob_462.effects.auto_app_messages[0].clone();
+    let _ = alice.process_group_event(&offer_463).unwrap();
+
+    let staged_reinit = alice
+        .stage_reinit_commit(&old_gid, CIPHERSUITE_PQ_0X0020, now + 4)
+        .unwrap();
+    let reinit_commit_ev = staged_reinit.commit_event.unwrap();
+    let _ = alice
+        .confirm_published(&old_gid, staged_reinit.pending_ref.unwrap())
+        .unwrap();
+    if let (Some(ms), _) = alice.prepare_convergence_delay(&old_gid).unwrap() {
+        std::thread::sleep(std::time::Duration::from_millis(ms.saturating_add(50)));
+        let _ = alice.advance_convergence(Some(&old_gid)).unwrap();
+    }
+    let _ = bob.process_group_event(&reinit_commit_ev).unwrap();
+    if let (Some(ms), _) = bob.prepare_convergence_delay(&old_gid).unwrap() {
+        std::thread::sleep(std::time::Duration::from_millis(ms.saturating_add(50)));
+        let _ = bob.advance_convergence(Some(&old_gid)).unwrap();
+    }
+
+    // 3. Test `measure_reinit_phase2_needs_external_tree`, `prepare_reinit_phase2_external_tree`,
+    //    `abort_reinit_phase2_external_tree`, then re-prepare & `commit_reinit_phase2_external_tree`!
+    let _ = alice
+        .measure_reinit_phase2_needs_external_tree(&old_gid, 64 * 1024)
+        .expect("measure_reinit_phase2_needs_external_tree");
+    let (aborted_blob, _) = alice
+        .prepare_reinit_phase2_external_tree(
+            &old_gid,
+            vec!["https://blossom.example.com".into()],
+            now + 5,
+        )
+        .expect("prepare_reinit_phase2_external_tree (abort test)");
+    assert!(
+        alice.has_blocking_staged_state(),
+        "prepared_reinit_phase2 must block cross-tab reload"
+    );
+    let _ = alice
+        .abort_reinit_phase2_external_tree(&aborted_blob.blob_sha256_hex, "upload_failed")
+        .expect("abort_reinit_phase2_external_tree");
+    assert!(
+        !alice.has_blocking_staged_state(),
+        "aborting prepared ReInit Phase 2 must clear blocking staged state"
+    );
+
+    let (reinit_blob, _) = alice
+        .prepare_reinit_phase2_external_tree(
+            &old_gid,
+            vec!["https://blossom.example.com".into()],
+            now + 6,
+        )
+        .expect("re-prepare ReInit Phase 2 external tree");
+    let reinit_loc = format!("https://blossom.example.com/{}", reinit_blob.blob_sha256_hex);
+    let phase2 = alice
+        .commit_reinit_phase2_external_tree(
+            &reinit_blob.blob_sha256_hex,
+            vec![reinit_loc],
+            now + 7,
+        )
+        .expect("commit_reinit_phase2_external_tree");
+    assert_eq!(phase2.new_group.ciphersuite, CIPHERSUITE_PQ_0X0020);
+    assert!(phase2.new_group.is_post_quantum);
+    assert!(
+        !phase2.new_group.pending_confirmation,
+        "P2-39: ReInit Phase 2 creator must project synthesized GroupCreated confirmation"
+    );
+    assert!(
+        phase2.effects.epoch_or_state_changed,
+        "P2-39: ReInit Phase 2 must drain effects and flag epoch_or_state_changed before returning summary"
+    );
+    assert_eq!(phase2.welcomes.len(), 1);
+
+    // 4. Bob ingests the 0xF2E1 ReInit Welcome and joins G_new using `reinit_blob`!
+    let wrap = match &phase2.welcomes[0] {
+        MarmotOutboundWelcome::PreWrapped {
+            gift_wrap_event, ..
+        } => gift_wrap_event.clone(),
+        other => panic!("expected PreWrapped 0xF2E1 ReInit Welcome, got {other:?}"),
+    };
+    let (seal_json, rumor_json) = unwrap_nip59_with_raw(&bob_keys, &wrap);
+    let bob_ingest = bob
+        .ingest_inbox_gift_wrap(&wrap.as_json(), &seal_json, &rumor_json, now + 8)
+        .expect("bob ingests 0xF2E1 ReInit Welcome");
+    assert_eq!(bob_ingest.outcome, "needs_ratchet_tree_fetch");
+    let wid = bob.list_pending_welcomes()[0].welcome_id_hex.clone();
+    let bob_joined = bob
+        .accept_pending_welcome(&wid, Some(reinit_blob.ciphertext_b64), None)
+        .expect("bob joins ReInit G_new via 0xF2E1");
+    assert_eq!(
+        bob_joined.summary.mls_group_id_hex,
+        phase2.new_group.mls_group_id_hex
+    );
+    assert!(
+        !bob_joined.summary.pending_confirmation,
+        "accepted predecessor + explicit accept with no PQ conflict must clear pending_confirmation"
+    );
+}

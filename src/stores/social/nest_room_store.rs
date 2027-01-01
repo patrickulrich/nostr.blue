@@ -215,6 +215,9 @@ fn upsert_participant_in(
 /// Called on logout (`account_reset`), when the viewer/host unmounts, or when
 /// switching rooms.
 pub fn reset() {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return;
+    }
     let (active_pid, was_joined, was_connecting, active_coord, added_relays) = {
         let s = NEST_ROOM.peek();
         (
@@ -231,8 +234,7 @@ pub fn reset() {
             s.pool_added_relays.clone(),
         )
     };
-    let in_runtime = dioxus::core::Runtime::try_current().is_some();
-    if was_joined && !active_coord.is_empty() && in_runtime {
+    if was_joined && !active_coord.is_empty() {
         crate::services::nests_audio::room::publish_presence_goodbye(&active_coord);
     }
     for task_sig in [&HEARTBEAT_TASK, &CLIFF_TASK, &JWT_REFRESH_TASK, &LEVEL_POLL_TASK] {
@@ -241,7 +243,7 @@ pub fn reset() {
         }
     }
     *NEST_ROOM.write() = NestRoomState::default();
-    if in_runtime && *nostrblue_core::lifecycle::NEST_ROOM_ACTIVE.peek() {
+    if *nostrblue_core::lifecycle::NEST_ROOM_ACTIVE.peek() {
         *nostrblue_core::lifecycle::NEST_ROOM_ACTIVE.write() = false;
     }
     #[cfg(feature = "mobile_platform")]
@@ -253,7 +255,7 @@ pub fn reset() {
         }
     }
     let should_leave = (was_joined || was_connecting) && !active_pid.is_empty();
-    if (should_leave || !added_relays.is_empty()) && in_runtime {
+    if should_leave || !added_relays.is_empty() {
         crate::platform::spawn::spawn_forever_catch_unwind("nest_reset_teardown", async move {
             if should_leave {
                 let _ = crate::services::nests_audio::room::leave_room(&active_pid).await;
@@ -523,10 +525,20 @@ pub fn clear_last_frame_at() {
 /// on stage or in the audience list when they disconnect without a goodbye event.
 pub fn prune_stale_participants(now_secs: u64, ttl_secs: u64) {
     let cutoff = now_secs.saturating_sub(ttl_secs);
+    // Pre-check via `.peek()` in a prior statement so clean sweeps do not
+    // spuriously dirty subscribers, and execute each lens `.with_mut(...)`
+    // sequentially because every `GlobalStore` field lens borrows the same
+    // underlying `RefCell<NestRoomState>` (`P0-14`).
+    let has_stale = {
+        let participants = NEST_ROOM.resolve().participants();
+        let peeked = participants.peek();
+        peeked.iter().any(|p| p.created_at < cutoff)
+    };
+    if !has_stale {
+        return;
+    }
     let mut removed = Vec::new();
-    {
-        let mut binding = NEST_ROOM.resolve().participants();
-        let mut list = binding.write();
+    NEST_ROOM.resolve().participants().with_mut(|list| {
         list.retain(|p| {
             let keep = p.created_at >= cutoff;
             if !keep {
@@ -534,19 +546,45 @@ pub fn prune_stale_participants(now_secs: u64, ttl_secs: u64) {
             }
             keep
         });
+    });
+    if removed.is_empty() {
+        return;
     }
-    if !removed.is_empty() {
-        let mut speaking = NEST_ROOM.resolve().speaking_now();
-        let mut speaking_guard = speaking.write();
-        let mut frames = NEST_ROOM.resolve().last_frame_at();
-        let mut frames_guard = frames.write();
-        let mut denied = NEST_ROOM.resolve().denied_hands();
-        let mut denied_guard = denied.write();
-        for pk in &removed {
-            speaking_guard.remove(pk);
-            frames_guard.remove(pk);
-            denied_guard.remove(pk);
-        }
+    let has_speaking = {
+        let speaking = NEST_ROOM.resolve().speaking_now();
+        let peeked = speaking.peek();
+        removed.iter().any(|pk| peeked.contains(pk))
+    };
+    if has_speaking {
+        NEST_ROOM.resolve().speaking_now().with_mut(|speaking| {
+            for pk in &removed {
+                speaking.remove(pk);
+            }
+        });
+    }
+    let has_frames = {
+        let frames = NEST_ROOM.resolve().last_frame_at();
+        let peeked = frames.peek();
+        removed.iter().any(|pk| peeked.contains_key(pk))
+    };
+    if has_frames {
+        NEST_ROOM.resolve().last_frame_at().with_mut(|frames| {
+            for pk in &removed {
+                frames.remove(pk);
+            }
+        });
+    }
+    let has_denied = {
+        let denied = NEST_ROOM.resolve().denied_hands();
+        let peeked = denied.peek();
+        removed.iter().any(|pk| peeked.contains(pk))
+    };
+    if has_denied {
+        NEST_ROOM.resolve().denied_hands().with_mut(|denied| {
+            for pk in &removed {
+                denied.remove(pk);
+            }
+        });
     }
 }
 
@@ -770,6 +808,60 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].event_id, "ev-2");
         assert!(!list[0].publishing);
+    }
+
+    #[test]
+    fn prune_stale_participants_updates_fields_sequentially_without_borrow_panic() {
+        let dom = VirtualDom::new(VNode::empty);
+        dom.in_scope(ScopeId::ROOT, || {
+            let now = 1_700_002_000u64;
+            let stale_ts = now - PRESENCE_FRESHNESS_SECS - 10;
+            let fresh_ts = now - 5;
+
+            *NEST_ROOM.write() = NestRoomState::default();
+            NEST_ROOM.resolve().participants().with_mut(|list| {
+                list.push(presence("stale_pk", "ev-stale", stale_ts, true));
+                list.push(presence("stale_quiet", "ev-quiet", stale_ts, false));
+                list.push(presence("fresh_pk", "ev-fresh", fresh_ts, true));
+            });
+            NEST_ROOM.resolve().speaking_now().with_mut(|s| {
+                s.insert("stale_pk".to_string());
+                s.insert("fresh_pk".to_string());
+            });
+            NEST_ROOM.resolve().last_frame_at().with_mut(|f| {
+                f.insert("stale_pk".to_string(), 100.0);
+                f.insert("fresh_pk".to_string(), 200.0);
+            });
+            NEST_ROOM.resolve().denied_hands().with_mut(|d| {
+                d.insert("stale_pk".to_string());
+                d.insert("fresh_pk".to_string());
+            });
+
+            // Must prune all stale entries across all four store lenses without
+            // triggering `AlreadyBorrowedMut`.
+            prune_stale_participants(now, PRESENCE_FRESHNESS_SECS);
+
+            assert_eq!(NEST_ROOM.resolve().participants().peek().len(), 1);
+            assert_eq!(NEST_ROOM.resolve().participants().peek()[0].pubkey, "fresh_pk");
+            assert!(!NEST_ROOM.resolve().speaking_now().peek().contains("stale_pk"));
+            assert!(NEST_ROOM.resolve().speaking_now().peek().contains("fresh_pk"));
+            assert!(!NEST_ROOM.resolve().last_frame_at().peek().contains_key("stale_pk"));
+            assert!(NEST_ROOM.resolve().last_frame_at().peek().contains_key("fresh_pk"));
+            assert!(!NEST_ROOM.resolve().denied_hands().peek().contains("stale_pk"));
+            assert!(NEST_ROOM.resolve().denied_hands().peek().contains("fresh_pk"));
+
+            // Re-running when nothing is stale is a clean no-op.
+            prune_stale_participants(now, PRESENCE_FRESHNESS_SECS);
+            assert_eq!(NEST_ROOM.resolve().participants().peek().len(), 1);
+
+            reset();
+        });
+    }
+
+    #[test]
+    fn reset_outside_dioxus_runtime_is_safe_noop() {
+        assert!(dioxus::core::Runtime::try_current().is_none());
+        reset();
     }
 }
 

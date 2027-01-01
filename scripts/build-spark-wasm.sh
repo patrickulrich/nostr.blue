@@ -38,7 +38,7 @@ if command -v wasm-opt >/dev/null 2>&1; then
   mv "$OUT_DIR/nostrblue_spark_wasm_bg.wasm.opt" "$OUT_DIR/nostrblue_spark_wasm_bg.wasm"
 fi
 
-SPARK_HASH="$(sha256sum "$OUT_DIR/nostrblue_spark_wasm.js" "$OUT_DIR/nostrblue_spark_wasm_bg.wasm" | sha256sum | awk '{print substr($1,1,16)}')"
+SPARK_HASH="$( (cd "$OUT_DIR" && sha256sum nostrblue_spark_wasm.js nostrblue_spark_wasm_bg.wasm) | sha256sum | awk '{print substr($1,1,16)}' )"
 printf '{"hash":"%s"}\n' "$SPARK_HASH" > "$OUT_DIR/version.json"
 
 ls -lh "$OUT_DIR"

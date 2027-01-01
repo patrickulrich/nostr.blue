@@ -70,9 +70,15 @@ pub const LEGACY_BCH_WALLET_D_TAG: &str = "bchnostr/tip-wallet";
 /// Tombstone sentinel written to `LEGACY_BCH_WALLET_D_TAG` when a legacy wallet backup was deleted.
 pub const LEGACY_WALLET_DELETED_SENTINEL: &str = "__DELETED__";
 
+/// NIP-31 `alt` tag value emitted by legacy writers for a deleted `bchnostr/tip-wallet` event.
+pub const LEGACY_WALLET_DELETED_ALT: &str = "Wallet deleted";
+
 /// Returns `true` when a `kind:30078` (`d = "bchnostr/tip-wallet"`) event represents an already
 /// deleted or tombstoned legacy BCH tip-wallet backup (empty content, plaintext `"__DELETED__"`,
-/// or an explicit `["status", "tombstoned"]` tag).
+/// an explicit `["status", "tombstoned"]` tag, or an `["alt", "Wallet deleted"]` tag).
+///
+/// Callers MUST verify `event.pubkey == expected_pk && event.verify().is_ok()` before trusting
+/// tombstone tags.
 pub fn is_legacy_wallet_event_tombstoned(event: &Event) -> bool {
     let trimmed = event.content.trim();
     if trimmed.is_empty() || trimmed == LEGACY_WALLET_DELETED_SENTINEL {
@@ -80,7 +86,9 @@ pub fn is_legacy_wallet_event_tombstoned(event: &Event) -> bool {
     }
     event.tags.iter().any(|t| {
         let s = t.as_slice();
-        s.len() >= 2 && s[0] == "status" && s[1].eq_ignore_ascii_case("tombstoned")
+        s.len() >= 2
+            && ((s[0] == "status" && s[1].eq_ignore_ascii_case("tombstoned"))
+                || (s[0] == "alt" && s[1].trim().eq_ignore_ascii_case(LEGACY_WALLET_DELETED_ALT)))
     })
 }
 
@@ -1418,5 +1426,35 @@ mod tests {
                 .finalize(&keys)
                 .unwrap();
         assert!(is_legacy_wallet_event_tombstoned(&tagged_ciphertext));
+
+        let alt_deleted =
+            EventBuilder::new(Kind::ApplicationSpecificData, "nip44-ciphertext-legacy-tombstone")
+                .tags(vec![
+                    Tag::identifier(LEGACY_BCH_WALLET_D_TAG),
+                    Tag::custom("alt", vec![LEGACY_WALLET_DELETED_ALT.to_string()]),
+                ])
+                .finalize(&keys)
+                .unwrap();
+        assert!(is_legacy_wallet_event_tombstoned(&alt_deleted));
+
+        let alt_deleted_case =
+            EventBuilder::new(Kind::ApplicationSpecificData, "nip44-ciphertext-legacy-tombstone")
+                .tags(vec![
+                    Tag::identifier(LEGACY_BCH_WALLET_D_TAG),
+                    Tag::custom("alt", vec!["  wallet deleted ".to_string()]),
+                ])
+                .finalize(&keys)
+                .unwrap();
+        assert!(is_legacy_wallet_event_tombstoned(&alt_deleted_case));
+
+        let alt_other =
+            EventBuilder::new(Kind::ApplicationSpecificData, "nip44-ciphertext-wif")
+                .tags(vec![
+                    Tag::identifier(LEGACY_BCH_WALLET_D_TAG),
+                    Tag::custom("alt", vec!["Encrypted tip wallet".to_string()]),
+                ])
+                .finalize(&keys)
+                .unwrap();
+        assert!(!is_legacy_wallet_event_tombstoned(&alt_other));
     }
 }

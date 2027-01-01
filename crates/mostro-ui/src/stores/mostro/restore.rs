@@ -1051,8 +1051,29 @@ fn spawn_sequential_restore_pipeline(
         }
 
         // ── Commit: advance `trade_index` BEFORE persisting restored rows (`H22`) ──
-        let Some(precomputed_indices) =
-            build_trade_index_map_yielding(&mostro_keys, &stage2_orders, target.session_gen).await
+        let stage1_max_idx = restore_info
+            .restore_orders
+            .iter()
+            .filter(|o| o.trade_index > 0 && o.trade_index <= keys::MAX_TRADE_INDEX as i64)
+            .map(|o| o.trade_index as u32)
+            .chain(
+                restore_info
+                    .restore_disputes
+                    .iter()
+                    .filter(|d| d.trade_index > 0 && d.trade_index <= keys::MAX_TRADE_INDEX as i64)
+                    .map(|d| d.trade_index as u32),
+            )
+            .chain(remote_lti)
+            .max()
+            .unwrap_or(0);
+        let scan_floor = mostro_keys.trade_index.max(stage1_max_idx);
+        let Some(precomputed_indices) = build_trade_index_map_yielding(
+            &mostro_keys,
+            &stage2_orders,
+            scan_floor,
+            target.session_gen,
+        )
+        .await
         else {
             return;
         };
@@ -1486,15 +1507,27 @@ fn commit_restored_session(
             t
         } else {
             let now = crate::platform::timestamp::now_secs() as i64;
+            let is_maker_only_status = matches!(
+                status,
+                TradeStatus::Pending | TradeStatus::WaitingMakerBond
+            );
             Trade {
                 order_id: order_info.order_id.to_string(),
                 d_tag: order_info.order_id.to_string(),
-                maker_pubkey: String::new(),
+                maker_pubkey: if is_maker_only_status {
+                    restored_trade_pubkey.clone()
+                } else {
+                    String::new()
+                },
                 my_trade_pubkey: Some(restored_trade_pubkey.clone()),
                 counterparty_pubkey: restored_counterparty,
                 solver_pubkey: None,
                 last_request_id: None,
-                role: TradeRole::Taker,
+                role: if is_maker_only_status {
+                    TradeRole::Maker
+                } else {
+                    TradeRole::Taker
+                },
                 kind: String::new(),
                 fiat_amount: String::new(),
                 fiat_code: String::new(),
@@ -2083,14 +2116,58 @@ impl<'a> IncrementalTradeIndexScanner<'a> {
     }
 }
 
+/// Returns `true` when `trade` requires an HD trade-pubkey scan against
+/// `small_order`: either `trade_index` is missing, OR `small_order` carries at
+/// least one party trade pubkey (`buyer_trade_pubkey` / `seller_trade_pubkey`)
+/// and `trade.my_trade_pubkey` matches NEITHER side.
+///
+/// The mismatch case occurs after a maker rotates their pre-trade pubkey
+/// (`cas_rotate_maker_trade_pubkey`): the daemon moves `orders.*_pubkey`,
+/// `creator_pubkey`, and `bonds.pubkey` to the new HD key WITHOUT updating
+/// `orders.trade_index_*` or `users.last_trade_index`. Stage 1 `RestoreSession`
+/// therefore seeds the pre-rotation index/pubkey, and Stage 2 MUST scan HD keys
+/// to recover the rotated `(trade_index, my_trade_pubkey, maker_pubkey)`.
+fn trade_needs_pubkey_scan_for_order(
+    trade: &Trade,
+    small_order: &mostro_core::prelude::SmallOrder,
+) -> bool {
+    if trade.trade_index.is_none() {
+        return true;
+    }
+    let buyer = small_order
+        .buyer_trade_pubkey
+        .as_deref()
+        .and_then(super::client::normalize_pubkey_hex);
+    let seller = small_order
+        .seller_trade_pubkey
+        .as_deref()
+        .and_then(super::client::normalize_pubkey_hex);
+    if buyer.is_none() && seller.is_none() {
+        return false;
+    }
+    let my_pk = trade
+        .my_trade_pubkey
+        .as_deref()
+        .and_then(super::client::normalize_pubkey_hex);
+    match my_pk {
+        None => true,
+        Some(pk) => {
+            !buyer.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(&pk))
+                && !seller.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&pk))
+        }
+    }
+}
+
 /// Cooperatively precompute `(trade_pubkey_hex -> trade_index)` for any
-/// restored orders that still need trade-index discovery, yielding every 64
-/// indices on WASM so large trade histories never stall the UI thread.
+/// restored orders that still need trade-index discovery (including maker orders
+/// whose pre-trade pubkey was rotated via `Action::TradePubkey`), yielding every
+/// 64 indices on WASM so large trade histories never stall the UI thread.
 ///
 /// Returns `None` if the auth session changed mid-scan.
 async fn build_trade_index_map_yielding(
     mostro_keys: &keys::MostroKeys,
     orders: &[mostro_core::prelude::SmallOrder],
+    scan_floor: u32,
     session_gen: u64,
 ) -> Option<std::collections::HashMap<String, u32>> {
     let mut targets: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -2099,7 +2176,7 @@ async fn build_trade_index_map_yielding(
             continue;
         };
         let needs_index = trade_store::find_by_order_id(&id.to_string())
-            .is_none_or(|t| t.trade_index.is_none());
+            .is_none_or(|t| trade_needs_pubkey_scan_for_order(&t, small_order));
         if !needs_index {
             continue;
         }
@@ -2124,6 +2201,7 @@ async fn build_trade_index_map_yielding(
     }
     let scan_end = mostro_keys
         .trade_index
+        .max(scan_floor)
         .saturating_add(50)
         .clamp(200, keys::MAX_TRADE_INDEX);
     for idx in 1..=scan_end {
@@ -2174,12 +2252,21 @@ fn merge_small_orders_for_daemon_with_map(
         };
         let mut trade = match trade_store::find_by_order_id(&order_id) {
             Some(t) => t,
-            None => create_trade_from_small_order_with_scanner(
-                &mostro_keys,
-                &mut scanner,
-                small_order,
-                daemon_override,
-            ),
+            None => {
+                let created = create_trade_from_small_order_with_scanner(
+                    &mostro_keys,
+                    &mut scanner,
+                    small_order,
+                    daemon_override,
+                );
+                if let Some(idx) = created.trade_index
+                    && idx > 0
+                    && let Err(e) = keys::sync_trade_index_locked(idx)
+                {
+                    log::warn!("Restore failed to sync discovered trade_index {idx}: {e}");
+                }
+                created
+            }
         };
 
         if trade.d_tag.is_empty() {
@@ -2243,13 +2330,20 @@ fn merge_small_orders_for_daemon_with_map(
             }
         }
 
-        // Keep `(trade_index, my_trade_pubkey)` consistent if either was missing.
-        if trade.trade_index.is_none()
-            && let Some(idx) = scanner.find_for_order(small_order)
+        // Recover `(trade_index, my_trade_pubkey)` when missing OR when the
+        // daemon's `SmallOrder` reflects a rotated maker trade pubkey that does
+        // not match our Stage 1 / cached `my_trade_pubkey`.
+        if trade_needs_pubkey_scan_for_order(&trade, small_order)
+            && let Some(rot_idx) = scanner.find_for_order(small_order)
         {
-            trade.trade_index = Some(idx);
-            if let Ok(k) = mostro_keys.get_trade_key_by_index(idx) {
+            trade.trade_index = Some(rot_idx);
+            if let Ok(k) = mostro_keys.get_trade_key_by_index(rot_idx) {
                 trade.my_trade_pubkey = Some(k.public_key().to_hex());
+            }
+            trade.pending_rotation_pubkey = None;
+            trade.pending_rotation_index = None;
+            if let Err(e) = keys::sync_trade_index_locked(rot_idx) {
+                log::warn!("Restore failed to sync rotated trade_index {rot_idx}: {e}");
             }
         }
 
@@ -2263,7 +2357,23 @@ fn merge_small_orders_for_daemon_with_map(
             trade.role = role;
         }
 
-        if trade.counterparty_pubkey.is_none() {
+        // Keep `maker_pubkey` authoritative with the daemon's `SmallOrder`
+        // (including after a maker `Action::TradePubkey` rotation).
+        if let Some(maker_pk) = extract_maker_pubkey_from_small_order(small_order) {
+            trade.maker_pubkey = maker_pk;
+        } else if role == TradeRole::Maker
+            && trade.maker_pubkey.is_empty()
+            && let Some(ref my_pk) = trade.my_trade_pubkey
+        {
+            trade.maker_pubkey = my_pk.clone();
+        }
+
+        let counterparty_matches_self = trade
+            .counterparty_pubkey
+            .as_deref()
+            .zip(trade.my_trade_pubkey.as_deref())
+            .is_some_and(|(cp, mp)| cp.eq_ignore_ascii_case(mp));
+        if trade.counterparty_pubkey.is_none() || counterparty_matches_self {
             trade.counterparty_pubkey = derive_counterparty(&role, small_order);
         }
 
@@ -2640,8 +2750,13 @@ pub async fn recover_orders_batch(order_ids: Vec<uuid::Uuid>) -> Result<usize, S
                 Some(MostroPayload::Orders(list)) => list.as_slice(),
                 _ => &[],
             };
-            let Some(precomputed) =
-                build_trade_index_map_yielding(&mostro_keys, orders, expected_gen).await
+            let Some(precomputed) = build_trade_index_map_yielding(
+                &mostro_keys,
+                orders,
+                mostro_keys.trade_index,
+                expected_gen,
+            )
+            .await
             else {
                 return Ok(0);
             };
@@ -2833,8 +2948,13 @@ pub async fn recover_order_by_id_on(
             if let Some(MostroPayload::Orders(orders)) =
                 &unwrapped.message.get_inner_message_kind().payload
             {
-                let Some(precomputed) =
-                    build_trade_index_map_yielding(&mostro_keys, orders, expected_gen).await
+                let Some(precomputed) = build_trade_index_map_yielding(
+                    &mostro_keys,
+                    orders,
+                    mostro_keys.trade_index,
+                    expected_gen,
+                )
+                .await
                 else {
                     return Ok(0);
                 };
@@ -2994,6 +3114,7 @@ mod tests {
             identity_keys: id.clone(),
             storage_keys: id,
             identity_epoch: 0,
+            identity_epoch_seq: 0,
             owner_pubkey_hex: None,
             privacy_mode,
             trade_branch,
@@ -3783,5 +3904,204 @@ mod tests {
         ));
         assert!(matches_user_info_rpc_reply(&ok_user_info, Some(rid)));
         assert!(!matches_user_info_rpc_reply(&missing_user_info, Some(rid)));
+    }
+
+    #[test]
+    fn test_stage1_skeleton_sets_maker_role_for_pending_and_waiting_maker_bond() {
+        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
+
+        let mk = test_keys(false);
+        *keys::MOSTRO_KEYS.write() = keys::MostroKeyState::Ready(mk.clone());
+        trade_store::clear_memory();
+
+        let daemon = nostr::key::Keys::generate();
+        let target = RestoreTarget {
+            daemon_pubkey_hex: daemon.public_key().to_hex(),
+            daemon_pk: daemon.public_key(),
+            daemon_relays: vec!["wss://relay.example".to_string()],
+            relay_urls: vec![],
+            session_gen: crate::stores::auth_store::session_generation(),
+            restore_gen: RESTORE_GENERATION.load(Ordering::SeqCst),
+        };
+
+        let oid_pending = uuid::Uuid::new_v4();
+        let oid_maker_bond = uuid::Uuid::new_v4();
+        let oid_active = uuid::Uuid::new_v4();
+        let payload = mostro_core::prelude::RestoreSessionInfo {
+            restore_orders: vec![
+                mostro_core::prelude::RestoredOrdersInfo {
+                    order_id: oid_pending,
+                    trade_index: 1,
+                    status: "pending".to_string(),
+                    counterparty_trade_pubkey: None,
+                },
+                mostro_core::prelude::RestoredOrdersInfo {
+                    order_id: oid_maker_bond,
+                    trade_index: 2,
+                    status: "waiting-maker-bond".to_string(),
+                    counterparty_trade_pubkey: None,
+                },
+                mostro_core::prelude::RestoredOrdersInfo {
+                    order_id: oid_active,
+                    trade_index: 3,
+                    status: "active".to_string(),
+                    counterparty_trade_pubkey: None,
+                },
+            ],
+            restore_disputes: vec![],
+        };
+
+        let count = commit_restored_session(&target, &mk, &payload, &[], None, None);
+        assert_eq!(count, 3);
+
+        let t_pending = trade_store::find_by_order_id(&oid_pending.to_string()).unwrap();
+        assert_eq!(t_pending.role, TradeRole::Maker);
+        assert_eq!(
+            t_pending.maker_pubkey,
+            t_pending.my_trade_pubkey.clone().unwrap()
+        );
+
+        let t_bond = trade_store::find_by_order_id(&oid_maker_bond.to_string()).unwrap();
+        assert_eq!(t_bond.role, TradeRole::Maker);
+        assert_eq!(t_bond.maker_pubkey, t_bond.my_trade_pubkey.clone().unwrap());
+
+        let t_active = trade_store::find_by_order_id(&oid_active.to_string()).unwrap();
+        assert_eq!(t_active.role, TradeRole::Taker);
+
+        trade_store::clear_memory();
+        keys::clear_memory();
+    }
+
+    #[tokio::test]
+    async fn test_rotated_maker_fresh_device_restore_recovers_hd_key_and_bumps_trade_index() {
+        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
+
+        // Simulate a fresh device starting at trade_index = 1 with only the mnemonic.
+        let mut mk = test_keys(false);
+        mk.trade_index = 1;
+        let k2_hex = mk.get_trade_key_by_index(2).unwrap().public_key().to_hex();
+        let k5_hex = mk.get_trade_key_by_index(5).unwrap().public_key().to_hex();
+        assert_ne!(k2_hex, k5_hex);
+
+        *keys::MOSTRO_KEYS.write() = keys::MostroKeyState::Ready(mk.clone());
+        trade_store::clear_memory();
+
+        let daemon = nostr::key::Keys::generate();
+        let session_gen = crate::stores::auth_store::session_generation();
+        let target = RestoreTarget {
+            daemon_pubkey_hex: daemon.public_key().to_hex(),
+            daemon_pk: daemon.public_key(),
+            daemon_relays: vec!["wss://relay.example".to_string()],
+            relay_urls: vec![],
+            session_gen,
+            restore_gen: RESTORE_GENERATION.load(Ordering::SeqCst),
+        };
+
+        // Daemon commit 033a685 semantics:
+        // Maker created Sell order at index 2, then rotated trade pubkey to index 5 (k5).
+        // `orders.trade_index_seller` and `users.last_trade_index` remain 2, while
+        // `orders.seller_trade_pubkey` and `orders.creator_pubkey` moved to k5.
+        let oid = uuid::Uuid::new_v4();
+        let stage1 = mostro_core::prelude::RestoreSessionInfo {
+            restore_orders: vec![mostro_core::prelude::RestoredOrdersInfo {
+                order_id: oid,
+                trade_index: 2,
+                status: "pending".to_string(),
+                counterparty_trade_pubkey: None,
+            }],
+            restore_disputes: vec![],
+        };
+        let stage2 = vec![mostro_core::prelude::SmallOrder {
+            id: Some(oid),
+            kind: Some(mostro_core::order::Kind::Sell),
+            status: Some(mostro_core::order::Status::Pending),
+            amount: 100_000,
+            fiat_code: "USD".to_string(),
+            fiat_amount: 100,
+            seller_trade_pubkey: Some(k5_hex.clone()),
+            buyer_trade_pubkey: None,
+            ..Default::default()
+        }];
+
+        // Step A: Fresh device (empty TRADES) — build_trade_index_map_yielding + commit_restored_session.
+        let precomputed = build_trade_index_map_yielding(&mk, &stage2, 2, session_gen)
+            .await
+            .expect("scan must complete");
+        assert_eq!(precomputed.get(&k5_hex), Some(&5));
+
+        let count = commit_restored_session(
+            &target,
+            &mk,
+            &stage1,
+            &stage2,
+            Some(2),
+            Some(&precomputed),
+        );
+        assert_eq!(count, 1);
+
+        let restored = trade_store::find_by_order_id(&oid.to_string()).expect("restored trade");
+        assert_eq!(restored.trade_index, Some(5));
+        assert_eq!(restored.my_trade_pubkey.as_deref(), Some(k5_hex.as_str()));
+        assert_eq!(restored.maker_pubkey, k5_hex);
+        assert_eq!(restored.role, TradeRole::Maker);
+        assert!(restored.pending_rotation_pubkey.is_none());
+        assert!(restored.pending_rotation_index.is_none());
+        assert_eq!(
+            keys::try_get().unwrap().trade_index,
+            6,
+            "trade_index must advance past rotated index 5 to 6"
+        );
+
+        // Step B: Existing cached trade still pointing at pre-rotation (index 2, k2) with
+        // pending_rotation_* populated — BOTH build_trade_index_map_yielding AND
+        // merge_small_orders_for_daemon_with_map must detect the mismatch against k5,
+        // recover index 5, clear pending_rotation_*, update maker_pubkey, and bump trade_index.
+        let mut stale_mk = test_keys(false);
+        stale_mk.trade_index = 3;
+        *keys::MOSTRO_KEYS.write() = keys::MostroKeyState::Ready(stale_mk.clone());
+
+        let mut stale_local = Trade::new_pending_at(
+            1_700_000_000,
+            oid.to_string(),
+            oid.to_string(),
+            k2_hex.clone(),
+            TradeRole::Maker,
+            "sell".to_string(),
+            "100".to_string(),
+            "USD".to_string(),
+            Some(100_000),
+            0.0,
+            vec!["Wise".to_string()],
+            Some(2),
+        );
+        stale_local.my_trade_pubkey = Some(k2_hex.clone());
+        stale_local.pending_rotation_pubkey = Some(k5_hex.clone());
+        stale_local.pending_rotation_index = Some(5);
+        trade_store::replace_all_trades(vec![stale_local]);
+
+        let precomputed_b = build_trade_index_map_yielding(&stale_mk, &stage2, 3, session_gen)
+            .await
+            .expect("scan must trigger even when cached trade has non-None trade_index");
+        assert_eq!(precomputed_b.get(&k5_hex), Some(&5));
+
+        let enriched = merge_small_orders_for_daemon_with_map(
+            &stage2,
+            Some((&target.daemon_pubkey_hex, &target.daemon_relays)),
+            Some(&precomputed_b),
+        );
+        assert_eq!(enriched, 1);
+
+        let healed = trade_store::find_by_order_id(&oid.to_string()).expect("healed trade");
+        assert_eq!(healed.trade_index, Some(5));
+        assert_eq!(healed.my_trade_pubkey.as_deref(), Some(k5_hex.as_str()));
+        assert_eq!(healed.maker_pubkey, k5_hex);
+        assert!(healed.pending_rotation_pubkey.is_none());
+        assert!(healed.pending_rotation_index.is_none());
+        assert_eq!(keys::try_get().unwrap().trade_index, 6);
+
+        trade_store::clear_memory();
+        keys::clear_memory();
     }
 }

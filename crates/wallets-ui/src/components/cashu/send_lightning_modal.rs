@@ -43,6 +43,7 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
     let mut is_paying = use_signal(|| false);
     let mut error_message = use_signal(|| Option::<String>::None);
     let mut quote_info = use_signal(|| Option::<MeltQuoteInfo>::None);
+    let mut quote_is_bolt12 = use_signal(|| false);
     let mut payment_result = use_signal(|| Option::<(bool, Option<String>, u64, String)>::None);
     let mut melt_status = use_signal(|| Option::<String>::None);
     let is_mounted = use_hook(|| Rc::new(Cell::new(true)));
@@ -64,7 +65,11 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
     // appears for genuinely amountless (or fiat-denominated) offers.
     let bolt12_amount = use_memo(move || {
         let input = invoice.read().trim().to_string();
-        match classify_bolt12_amount(&input) {
+        let offer = match parse_payment_request(&input) {
+            Some(crate::utils::validation::PaymentRequestInput::Bolt12Offer(offer)) => offer,
+            _ => return None,
+        };
+        match classify_bolt12_amount(&offer) {
             Bolt12Amount::Fixed(msat) => Some((msat, true)),
             Bolt12Amount::Amountless => Some((0, false)),
             // Non-offer (or not-yet-decodable) input: no offer UI at all;
@@ -220,6 +225,10 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                     return;
                 }
                 spawn(async move {
+                    let is_bolt12_quote = matches!(
+                        payment_request,
+                        crate::utils::validation::PaymentRequestInput::Bolt12Offer(_)
+                    );
                     let quote_result = match payment_request {
                         crate::utils::validation::PaymentRequestInput::Bolt11(inv) => {
                             create_melt_quote_unit(mint, &unit, inv).await
@@ -254,6 +263,7 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                         Ok(q) => {
                             let preview_mint = q.mint_url.clone();
                             let preview_quote_id = q.quote_id.clone();
+                            quote_is_bolt12.set(is_bolt12_quote || q.is_bolt12());
                             quote_info.set(Some(q));
                             mpp_quote.set(None);
                             is_creating_quote.set(false);
@@ -354,6 +364,7 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                     let quote_id = q.quote_id.clone();
                     let mint = q.mint_url.clone();
                     let quote_unit = normalize_cashu_unit(&q.unit);
+                    let sub_kind = subscription_kind_for_melt_quote(q, *quote_is_bolt12.peek());
                     is_paying.set(true);
                     error_message.set(None);
                     let mint_for_ws = mint.clone();
@@ -365,7 +376,7 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                         if let Ok(mut rx) = cashu_ws::subscribe_to_quote(
                             mint_for_ws,
                             quote_id_for_ws,
-                            cashu_ws::SubscriptionKind::Bolt11MeltQuote,
+                            sub_kind,
                         )
                         .await
                         {
@@ -1153,6 +1164,18 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
         }
     }
 }
+/// Select the NUT-17 WebSocket subscription kind for a melt quote (`P3-11`).
+fn subscription_kind_for_melt_quote(
+    quote: &MeltQuoteInfo,
+    is_bolt12_hint: bool,
+) -> cashu_ws::SubscriptionKind {
+    if is_bolt12_hint || quote.is_bolt12() {
+        cashu_ws::SubscriptionKind::Bolt12MeltQuote
+    } else {
+        cashu_ws::SubscriptionKind::Bolt11MeltQuote
+    }
+}
+
 /// Format a compact multi-unit balance summary for a mint dropdown option.
 fn format_mint_dropdown_summary(mint_url: &str, sat_fallback: &[(String, u64)]) -> String {
     let by_unit = cashu::get_mint_balances_by_unit(mint_url);
@@ -1192,5 +1215,48 @@ fn ProgressStep(label: &'static str, is_active: bool, is_complete: bool) -> Elem
             span { class: "{icon_class} text-sm", "{icon}" }
             span { class: "text-sm {label_class}", "{label}" }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subscription_kind_for_melt_quote_selects_bolt12_vs_bolt11() {
+        let bolt11_q = MeltQuoteInfo {
+            quote_id: "q11".into(),
+            invoice: "lnbc100n1p0test".into(),
+            amount: 100,
+            fee_reserve: 2,
+            mint_url: "https://mint.example.com".into(),
+            expiry: Some(1_800_000_000),
+            unit: "sat".into(),
+        };
+        assert!(!bolt11_q.is_bolt12());
+        assert_eq!(
+            subscription_kind_for_melt_quote(&bolt11_q, false),
+            cashu_ws::SubscriptionKind::Bolt11MeltQuote
+        );
+
+        let bolt12_q = MeltQuoteInfo {
+            quote_id: "q12".into(),
+            invoice: "lno1qgsqvgnwgcg35z6ee2h3yczraddm72xrfua9uve2rlrm9deu7xyfzrcgq".into(),
+            amount: 100,
+            fee_reserve: 2,
+            mint_url: "https://mint.example.com".into(),
+            expiry: Some(1_800_000_000),
+            unit: "sat".into(),
+        };
+        assert!(bolt12_q.is_bolt12());
+        assert_eq!(
+            subscription_kind_for_melt_quote(&bolt12_q, false),
+            cashu_ws::SubscriptionKind::Bolt12MeltQuote
+        );
+        // Explicit hint also routes to Bolt12MeltQuote even for non-lno1 request strings.
+        assert_eq!(
+            subscription_kind_for_melt_quote(&bolt11_q, true),
+            cashu_ws::SubscriptionKind::Bolt12MeltQuote
+        );
     }
 }

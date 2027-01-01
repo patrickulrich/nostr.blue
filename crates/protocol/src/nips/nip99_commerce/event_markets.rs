@@ -75,6 +75,14 @@ impl EventPickupHandoffMode {
         }
     }
 
+    pub fn from_str_strict(s: &str) -> Option<Self> {
+        match s.trim() {
+            "merchant_present" => Some(Self::MerchantPresent),
+            "organizer_handoff" => Some(Self::OrganizerHandoff),
+            _ => None,
+        }
+    }
+
     pub fn from_str_lossy(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "organizer_handoff" | "organizer-handoff" => Self::OrganizerHandoff,
@@ -233,7 +241,8 @@ impl EventMarketOrganizerFee {
 
 /// Build the spec-compliant `WIRE_TAG_EVENT_FEE` tag:
 /// - 3 elements on `"disabled"` / `"revoked"` (`[tag, "1", state]`)
-/// - 7 elements on `"active"` (`[tag, "1", "active", bps, min_fee_sats, lightning_address, expires_at]`)
+/// - 6 elements on `"active"` without expiry (`[tag, "1", "active", bps, min_fee_sats, lightning_address]`)
+/// - 7 elements on `"active"` with expiry (`[tag, "1", "active", bps, min_fee_sats, lightning_address, expires_at]`)
 pub fn build_organizer_fee_tag(fee: &EventMarketOrganizerFee) -> Result<Tag, String> {
     let norm = fee.validate()?;
     if norm.state == "disabled" || norm.state == "revoked" {
@@ -242,17 +251,17 @@ pub fn build_organizer_fee_tag(fee: &EventMarketOrganizerFee) -> Result<Tag, Str
             vec!["1".to_string(), norm.state],
         ));
     }
-    Ok(Tag::custom(
-        WIRE_TAG_EVENT_FEE,
-        vec![
-            "1".to_string(),
-            "active".to_string(),
-            norm.fee_bps.unwrap_or(0).to_string(),
-            norm.min_fee_sats.unwrap_or(0).to_string(),
-            norm.lightning_address.unwrap_or_default(),
-            norm.expires_at.map(|ts| ts.to_string()).unwrap_or_default(),
-        ],
-    ))
+    let mut vals = vec![
+        "1".to_string(),
+        "active".to_string(),
+        norm.fee_bps.unwrap_or(0).to_string(),
+        norm.min_fee_sats.unwrap_or(0).to_string(),
+        norm.lightning_address.unwrap_or_default(),
+    ];
+    if let Some(exp) = norm.expires_at {
+        vals.push(exp.to_string());
+    }
+    Ok(Tag::custom(WIRE_TAG_EVENT_FEE, vals))
 }
 
 /// Calculate organizer fee in satoshis for an Event Market order subtotal using
@@ -260,9 +269,9 @@ pub fn build_organizer_fee_tag(fee: &EventMarketOrganizerFee) -> Result<Tag, Str
 ///
 /// Uses checked `u128` ceiling division bounded by `MAX_SAFE_MINOR_UNITS` /
 /// `MAX_SAFE_MSAT` so large untrusted inputs can never overflow or truncate a
-/// non-zero fee to `0`. Returns `0` when `subtotal_sats == 0` or fee is inactive.
+/// non-zero fee to `0`. Honors `min_fee_sats` even when `subtotal_sats == 0`.
 pub fn calculate_organizer_fee_sats(subtotal_sats: u64, fee: &EventMarketOrganizerFee) -> u64 {
-    if subtotal_sats == 0 || !fee.is_active() {
+    if !fee.is_active() {
         return 0;
     }
     let bounded_subtotal = subtotal_sats.min(super::MAX_SAFE_MINOR_UNITS);
@@ -299,6 +308,28 @@ pub fn calculate_organizer_fee_sats_at(
         return 0;
     }
     calculate_organizer_fee_sats(subtotal_sats, fee)
+}
+
+/// Calculate organizer fee in satoshis for a parsed roster at `now_secs`,
+/// failing closed on malformed fee tags or future-dated `roster.created_at > now_secs`.
+pub fn calculate_organizer_fee_sats_for_roster_at(
+    subtotal_sats: u64,
+    roster: &EventMarketRoster,
+    now_secs: u64,
+) -> Result<u64, String> {
+    if roster.organizer_fee_malformed {
+        return Err("Event market declares malformed organizer fee terms".to_string());
+    }
+    if roster.created_at > now_secs {
+        return Err(format!(
+            "Event market roster created_at ({}) is in the future (now={now_secs})",
+            roster.created_at
+        ));
+    }
+    Ok(roster
+        .organizer_fee
+        .as_ref()
+        .map_or(0, |fee| calculate_organizer_fee_sats_at(subtotal_sats, fee, now_secs)))
 }
 
 /// Compute mandatory NIP-52 `["D", "<utc_day>"]` day-bucket numbers covering
@@ -417,7 +448,8 @@ pub struct EventMarketAuthTransition {
     pub state: EventMarketAuthState,
     pub seq: Option<u64>,
     pub parents: Vec<String>,
-    pub repair: Option<EventAuthRepairRef>,
+    #[serde(default)]
+    pub repairs: Vec<EventAuthRepairRef>,
     pub created_at: u64,
     pub is_v2: bool,
 }
@@ -598,17 +630,26 @@ fn parse_organizer_fee_tag(event: &Event) -> Result<Option<EventMarketOrganizerF
                 .get(5)
                 .map(|s| s.trim())
                 .unwrap_or("");
-            let expires_at = match slice.get(6).map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                Some(raw_exp) => {
-                    let ts = raw_exp
-                        .parse::<u64>()
-                        .map_err(|_| format!("Invalid organizer fee expires_at '{raw_exp}'"))?;
-                    if ts == 0 {
-                        return Err("Organizer fee expires_at must be positive".to_string());
-                    }
-                    Some(ts)
+            let expires_at = if slice.len() == 7 {
+                let raw_exp = slice[6].trim();
+                if raw_exp.is_empty() {
+                    return Err(
+                        "Active organizer fee tag with 7 elements requires a non-empty expires_at timestamp"
+                            .to_string(),
+                    );
                 }
-                None => None,
+                let ts = raw_exp
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid organizer fee expires_at '{raw_exp}'"))?;
+                if ts <= event.created_at.as_secs() {
+                    return Err(format!(
+                        "Organizer fee expires_at ({ts}) must be strictly greater than event created_at ({})",
+                        event.created_at.as_secs()
+                    ));
+                }
+                Some(ts)
+            } else {
+                None
             };
             let candidate = EventMarketOrganizerFee {
                 state,
@@ -650,28 +691,25 @@ pub fn parse_event_market_roster(event: &Event) -> Result<EventMarketRoster, Str
         .find(|vals| vals.first().map(|v| v.trim()) == Some("2"));
     let protocol_version = if v2_marker.is_some() { 2 } else { 1 };
 
-    // On v2 rosters, `event.content` must be empty or a structured JSON object — never prose.
+    // On v2 rosters, `event.content` MUST be empty (`""`), and `shipping_option` / `p` tags
+    // are strictly forbidden (merchants must be declared via 4-element `merchant` tags).
     let description = if protocol_version >= 2 {
-        let trimmed = event.content.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            let parsed_json: serde_json::Value = serde_json::from_str(trimmed).map_err(|_| {
-                "Open Markets v2 kind 30409 content must be empty or structured JSON (not prose)"
-                    .to_string()
-            })?;
-            if !parsed_json.is_object() {
-                return Err(
-                    "Open Markets v2 kind 30409 content must be empty or a JSON object".to_string(),
-                );
-            }
-            parsed_json
-                .get("description")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
+        if !event.content.is_empty() {
+            return Err("Open Markets v2 kind 30409 content must be empty".to_string());
         }
+        if event.tags.iter().any(|t| t.kind() == "shipping_option") {
+            return Err(
+                "Open Markets v2 kind 30409 roster must not contain 'shipping_option' tags"
+                    .to_string(),
+            );
+        }
+        if event.tags.iter().any(|t| t.kind() == "p") {
+            return Err(
+                "Open Markets v2 kind 30409 roster must use 4-element 'merchant' tags instead of 'p' tags"
+                    .to_string(),
+            );
+        }
+        None
     } else {
         Some(event.content.clone()).filter(|s| !s.trim().is_empty())
     };
@@ -700,53 +738,100 @@ pub fn parse_event_market_roster(event: &Event) -> Result<EventMarketRoster, Str
     let mut merchants: Vec<EventRosterMerchant> = Vec::new();
     let mut seen_merchants: HashSet<String> = HashSet::new();
 
-    // v2 structured merchant tags: ["merchant", pubkey, handoff_mode, booth_label?]
-    // (also tolerates an optional relay hint ws(s):// before handoff_mode).
-    for vals in tag_lists(event, "merchant") {
-        let Some(raw_pk) = vals.first() else {
-            continue;
-        };
-        let norm = raw_pk.trim().to_ascii_lowercase();
-        if !is_hex_64(&norm) || !seen_merchants.insert(norm.clone()) {
-            continue;
-        }
-        let (mode_str, label_slot) = match vals.get(1).map(|s| s.trim()) {
-            Some(s) if s.starts_with("wss://") || s.starts_with("ws://") => {
-                (vals.get(2).map(|v| v.trim()), vals.get(3))
+    if protocol_version >= 2 {
+        // Strictly enforce v2 4-element merchant tags:
+        // `["merchant", 64-hex pubkey, "merchant_present"|"organizer_handoff", non_empty_assignment]`
+        for tag in event.tags.iter() {
+            let slice = tag.as_slice();
+            if slice.first().map(String::as_str) != Some("merchant") {
+                continue;
             }
-            other => (other, vals.get(2)),
-        };
-        let handoff_mode = mode_str
-            .map(EventPickupHandoffMode::from_str_lossy)
-            .unwrap_or_default();
-        if protocol_version >= 2
-            && norm == organizer_pubkey
-            && handoff_mode == EventPickupHandoffMode::OrganizerHandoff
-        {
-            return Err(
-                "Self-selling organizer cannot use organizer_handoff mode (must be merchant_present)"
-                    .to_string(),
-            );
-        }
-        let assignment_label = label_slot
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        merchants.push(EventRosterMerchant {
-            pubkey: norm,
-            handoff_mode,
-            assignment_label,
-        });
-    }
-
-    // Legacy v1 `p` tags (additive fallback)
-    for pk in tag_values(event, "p") {
-        let norm = pk.trim().to_ascii_lowercase();
-        if is_hex_64(&norm) && seen_merchants.insert(norm.clone()) {
+            if slice.len() != 4 {
+                return Err(format!(
+                    "Open Markets v2 kind 30409 'merchant' tag must have exactly 4 elements [\"merchant\", pubkey, mode, assignment], found {}",
+                    slice.len()
+                ));
+            }
+            let norm = slice[1].trim().to_ascii_lowercase();
+            if !is_hex_64(&norm) {
+                return Err(format!(
+                    "Malformed 64-hex merchant pubkey '{}' in v2 kind 30409 roster",
+                    slice[1]
+                ));
+            }
+            if !seen_merchants.insert(norm.clone()) {
+                return Err(format!(
+                    "Duplicate merchant pubkey '{norm}' in v2 kind 30409 roster"
+                ));
+            }
+            let handoff_mode = EventPickupHandoffMode::from_str_strict(&slice[2]).ok_or_else(|| {
+                format!(
+                    "Invalid v2 kind 30409 merchant handoff mode '{}' (expected 'merchant_present' or 'organizer_handoff')",
+                    slice[2]
+                )
+            })?;
+            if norm == organizer_pubkey && handoff_mode == EventPickupHandoffMode::OrganizerHandoff
+            {
+                return Err(
+                    "Self-selling organizer cannot use organizer_handoff mode (must be merchant_present)"
+                        .to_string(),
+                );
+            }
+            let assignment = slice[3].trim();
+            if assignment.is_empty()
+                || assignment.len() > 120
+                || assignment.chars().any(|c| c.is_control())
+            {
+                return Err(
+                    "Open Markets v2 kind 30409 'merchant' tag requires a non-empty assignment label (<= 120 bytes, no control chars)"
+                        .to_string(),
+                );
+            }
             merchants.push(EventRosterMerchant {
                 pubkey: norm,
-                handoff_mode: EventPickupHandoffMode::MerchantPresent,
-                assignment_label: None,
+                handoff_mode,
+                assignment_label: Some(assignment.to_string()),
             });
+        }
+    } else {
+        // Legacy v1 structured merchant tags + `p` fallback.
+        for vals in tag_lists(event, "merchant") {
+            let Some(raw_pk) = vals.first() else {
+                continue;
+            };
+            let norm = raw_pk.trim().to_ascii_lowercase();
+            if !is_hex_64(&norm) || !seen_merchants.insert(norm.clone()) {
+                continue;
+            }
+            let (mode_str, label_slot) = match vals.get(1).map(|s| s.trim()) {
+                Some(s) if s.starts_with("wss://") || s.starts_with("ws://") => {
+                    (vals.get(2).map(|v| v.trim()), vals.get(3))
+                }
+                other => (other, vals.get(2)),
+            };
+            let handoff_mode = mode_str
+                .map(EventPickupHandoffMode::from_str_lossy)
+                .unwrap_or_default();
+            let assignment_label = label_slot
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            merchants.push(EventRosterMerchant {
+                pubkey: norm,
+                handoff_mode,
+                assignment_label,
+            });
+        }
+
+        // Legacy v1 `p` tags (additive fallback ONLY on v1 rosters)
+        for pk in tag_values(event, "p") {
+            let norm = pk.trim().to_ascii_lowercase();
+            if is_hex_64(&norm) && seen_merchants.insert(norm.clone()) {
+                merchants.push(EventRosterMerchant {
+                    pubkey: norm,
+                    handoff_mode: EventPickupHandoffMode::MerchantPresent,
+                    assignment_label: None,
+                });
+            }
         }
     }
 
@@ -1108,11 +1193,9 @@ pub fn parse_event_market_auth_v2(event: &Event) -> Result<EventMarketAuthTransi
         }
     }
 
-    let repair_tags = tag_lists(event, "repair");
-    if repair_tags.len() > 1 {
-        return Err("Duplicate 'repair' tags on kind 3841 authorization".to_string());
-    }
-    let repair = if let Some(vals) = repair_tags.into_iter().next() {
+    let mut repairs = Vec::new();
+    let mut seen_repair_pairs: HashSet<(String, String)> = HashSet::new();
+    for vals in tag_lists(event, "repair") {
         if vals.len() != 2 {
             return Err(format!(
                 "repair tag must have 3 elements [\"repair\", deletion_id, target_id], found {}",
@@ -1132,13 +1215,14 @@ pub fn parse_event_market_auth_v2(event: &Event) -> Result<EventMarketAuthTransi
         if del_id == target_id {
             return Err("repair deletion_event_id and target_event_id cannot be equal".to_string());
         }
-        Some(EventAuthRepairRef {
+        if !seen_repair_pairs.insert((del_id.clone(), target_id.clone())) {
+            return Err("Duplicate 'repair' (deletion_id, target_id) pair on kind 3841 authorization".to_string());
+        }
+        repairs.push(EventAuthRepairRef {
             deletion_event_id: del_id,
             target_event_id: target_id,
-        })
-    } else {
-        None
-    };
+        });
+    }
 
     Ok(EventMarketAuthTransition {
         event_id: event.id.to_hex().to_ascii_lowercase(),
@@ -1149,7 +1233,7 @@ pub fn parse_event_market_auth_v2(event: &Event) -> Result<EventMarketAuthTransi
         state,
         seq,
         parents,
-        repair,
+        repairs,
         created_at: event.created_at.as_secs(),
         is_v2,
     })
@@ -1222,31 +1306,67 @@ fn descends_from(
     false
 }
 
+/// Collect verified organizer-authored NIP-09 `kind 5` deletion IDs explicitly
+/// scoped to `(market_coordinate, merchant_pubkey)` via `["a", market]` + `["p", merchant]`
+/// + valid 64-hex `["e", target_id]` tags (respecting `k` tag filtering when present).
+pub fn collect_scoped_auth_deletion_ids_by_target(
+    events: &[Event],
+    organizer_pubkey: &str,
+    market_coordinate: &str,
+    merchant_pubkey: &str,
+) -> HashMap<String, HashSet<String>> {
+    let org_norm = organizer_pubkey.trim().to_ascii_lowercase();
+    let merch_norm = merchant_pubkey.trim().to_ascii_lowercase();
+    let Some(norm_market) = normalize_coordinate(market_coordinate) else {
+        return HashMap::new();
+    };
+    let mut by_target: HashMap<String, HashSet<String>> = HashMap::new();
+    for event in events {
+        if event.kind.as_u16() != 5 || event.verify().is_err() {
+            continue;
+        }
+        if event.pubkey.to_hex().to_ascii_lowercase() != org_norm {
+            continue;
+        }
+        let Some(evidence) = super::parse_commerce_deletion(event) else {
+            continue;
+        };
+        if !evidence.targeted_kinds.is_empty()
+            && !evidence.targeted_kinds.contains(&KIND_EVENT_MARKET_AUTH)
+        {
+            continue;
+        }
+        let has_market = tag_values(event, "a")
+            .into_iter()
+            .filter_map(|c| normalize_coordinate(&c))
+            .any(|c| c == norm_market);
+        let has_merchant = tag_values(event, "p")
+            .into_iter()
+            .any(|p| p.trim().eq_ignore_ascii_case(&merch_norm));
+        if !has_market || !has_merchant {
+            continue;
+        }
+        for target_id in evidence.targeted_event_ids {
+            by_target
+                .entry(target_id)
+                .or_default()
+                .insert(evidence.deletion_event_id.clone());
+        }
+    }
+    by_target
+}
+
 /// Fork-safe 8-state reducer for organizer-signed v2 `kind 3841` authorization DAGs
-/// with full Kind-5 `deletion_event_id` verification and fail-closed malformed notices.
-///
-/// Exact invariants enforced:
-/// - Any live organizer-authored malformed `kind 3841` notice targeting `(market, merchant)`
-///   (or targeting `market` with missing `p` tag) immediately returns `Malformed`.
-/// - Only transitions signed by `organizer_pubkey` for `(market_coordinate, merchant_pubkey)` are admitted.
-/// - Root grants (`parents.is_empty()`) MUST have **`seq == 0`**.
-/// - Child transitions MUST satisfy **`seq == 1 + max(parent.seq)`**.
-/// - Valid `repair` requires:
-///   1. `transition.event_id != repair.target_event_id`
-///   2. `descends_from(transition, repair.target_event_id)`
-///   3. The repairing transition itself is NOT deleted
-///   4. When real Kind-5 `deletion_event_id`s are known (`!known_del_ids.is_empty()`),
-///      EVERY real deletion ID targeting `node` MUST be cited by a live descending
-///      `repair` matching `(actual_deletion_event_id, node_event_id)` — mismatched
-///      `repair` tags NEVER suppress real deletions!
-/// - Conflicting active tips return `EventAuthReductionState::Conflicting` — never
-///   resolved by timestamp alone.
-pub fn reduce_event_market_auth_dag_with_deletions(
+/// with full Kind-5 `deletion_event_id` verification, scoped `(market, merchant)`
+/// deletion detection (`DeletedUnknown`), and fail-closed malformed notices.
+#[allow(clippy::too_many_arguments)]
+pub fn reduce_event_market_auth_dag_with_scoped_deletions(
     market_coordinate: &str,
     organizer_pubkey: &str,
     merchant_pubkey: &str,
     transitions: &[EventMarketAuthTransition],
     deleted_by_target_id: &HashMap<String, HashSet<String>>,
+    scoped_deleted_by_target_id: &HashMap<String, HashSet<String>>,
     malformed_notices: &[MalformedEventAuthNotice],
 ) -> EventAuthReductionState {
     let norm_market = match normalize_coordinate(market_coordinate) {
@@ -1291,6 +1411,9 @@ pub fn reduce_event_market_auth_dag_with_deletions(
         .collect();
 
     if relevant.is_empty() {
+        if !scoped_deleted_by_target_id.is_empty() {
+            return EventAuthReductionState::DeletedUnknown;
+        }
         return EventAuthReductionState::Missing;
     }
 
@@ -1377,16 +1500,17 @@ pub fn reduce_event_market_auth_dag_with_deletions(
                 reason: format!("Cycle detected involving transition {}", t.event_id),
             };
         }
-        if let Some(rep) = &t.repair
-            && (rep.target_event_id == t.event_id
-                || !descends_from(&t.event_id, &rep.target_event_id, &by_id))
-        {
-            return EventAuthReductionState::Malformed {
-                reason: format!(
-                    "Repair transition {} does not strictly descend from target {}",
-                    t.event_id, rep.target_event_id
-                ),
-            };
+        for rep in &t.repairs {
+            if rep.target_event_id == t.event_id
+                || !descends_from(&t.event_id, &rep.target_event_id, &by_id)
+            {
+                return EventAuthReductionState::Malformed {
+                    reason: format!(
+                        "Repair transition {} does not strictly descend from target {}",
+                        t.event_id, rep.target_event_id
+                    ),
+                };
+            }
         }
     }
 
@@ -1414,27 +1538,17 @@ pub fn reduce_event_market_auth_dag_with_deletions(
     }
 
     // Check EVERY deleted ancestor against live descending repair transitions.
-    // A repair transition only clears a deletion if:
-    //  - the repair transition itself is NOT deleted
-    //  - it strictly descends from `target` (verified above)
-    //  - when actual Kind-5 deletion event IDs are tracked (`!del_ids.is_empty()`),
-    //    EVERY real deletion event ID targeting `t.event_id` has a matching repair
-    //    citing that exact `deletion_event_id`!
     let live_repairs: Vec<&EventAuthRepairRef> = relevant
         .iter()
         .filter(|t| !deleted_by_target_id.contains_key(&t.event_id))
-        .filter_map(|t| t.repair.as_ref())
+        .flat_map(|t| t.repairs.iter())
         .collect();
 
     for t in &relevant {
         if let Some(actual_del_ids) = deleted_by_target_id.get(&t.event_id) {
             let is_repaired = if actual_del_ids.is_empty() {
-                // Legacy call path without deletion event IDs: any live descending repair
-                // for this target suffices.
                 live_repairs.iter().any(|r| r.target_event_id == t.event_id)
             } else {
-                // Strict path: EVERY actual Kind-5 deletion ID must be matched by a live
-                // descending repair citing BOTH the target ID and that exact deletion ID.
                 actual_del_ids.iter().all(|del_id| {
                     live_repairs.iter().any(|r| {
                         r.target_event_id == t.event_id
@@ -1447,6 +1561,16 @@ pub fn reduce_event_market_auth_dag_with_deletions(
                     tip_ids: vec![t.event_id.clone()],
                 };
             }
+        }
+    }
+
+    // Any scoped deletion targeting an event ID missing from the observed DAG
+    // cannot be repaired by a live descending transition and fails closed as Deleted.
+    for target_id in scoped_deleted_by_target_id.keys() {
+        if !by_id.contains_key(target_id.as_str()) {
+            return EventAuthReductionState::Deleted {
+                tip_ids: tips.iter().map(|t| t.event_id.clone()).collect(),
+            };
         }
     }
 
@@ -1472,6 +1596,28 @@ pub fn reduce_event_market_auth_dag_with_deletions(
             seq,
         },
     }
+}
+
+/// Fork-safe 8-state reducer for organizer-signed v2 `kind 3841` authorization DAGs
+/// with full Kind-5 `deletion_event_id` verification and fail-closed malformed notices.
+pub fn reduce_event_market_auth_dag_with_deletions(
+    market_coordinate: &str,
+    organizer_pubkey: &str,
+    merchant_pubkey: &str,
+    transitions: &[EventMarketAuthTransition],
+    deleted_by_target_id: &HashMap<String, HashSet<String>>,
+    malformed_notices: &[MalformedEventAuthNotice],
+) -> EventAuthReductionState {
+    let empty_scoped = HashMap::new();
+    reduce_event_market_auth_dag_with_scoped_deletions(
+        market_coordinate,
+        organizer_pubkey,
+        merchant_pubkey,
+        transitions,
+        deleted_by_target_id,
+        &empty_scoped,
+        malformed_notices,
+    )
 }
 
 /// Fork-safe 8-state reducer for organizer-signed v2 `kind 3841` authorization DAGs.
@@ -1555,12 +1701,19 @@ pub fn resolve_authorized_merchants_v2_from_events(
 
     let mut results = HashMap::new();
     for pk in &roster.merchant_pubkeys {
-        let state = reduce_event_market_auth_dag_with_deletions(
+        let scoped_deleted = collect_scoped_auth_deletion_ids_by_target(
+            raw_deletion_events,
+            &roster.organizer_pubkey,
+            &roster.coordinate,
+            pk,
+        );
+        let state = reduce_event_market_auth_dag_with_scoped_deletions(
             &roster.coordinate,
             &roster.organizer_pubkey,
             pk,
             &transitions,
             &deleted_by_target,
+            &scoped_deleted,
             &malformed_notices,
         );
         if roster.protocol_version < 2 && matches!(state, EventAuthReductionState::Missing) {
@@ -1878,8 +2031,29 @@ pub fn parse_event_market_assignment(event: &Event) -> Result<EventMarketAssignm
             return Err(format!("Unknown kind 30410 fulfillment method '{raw}'"));
         }
     }
-    if fulfillment_methods.is_empty() && state == EventAssignmentState::Active {
-        fulfillment_methods.push(EventFulfillmentMethod::Pickup);
+    match state {
+        EventAssignmentState::Active => {
+            if fulfillment_methods.is_empty() {
+                return Err(
+                    "Active kind 30410 assignment must declare at least one 'fulfillment' tag"
+                        .to_string(),
+                );
+            }
+        }
+        EventAssignmentState::Removed => {
+            if !fulfillment_methods.is_empty() {
+                return Err(
+                    "Removed kind 30410 assignment must not declare 'fulfillment' tags".to_string(),
+                );
+            }
+            if let EventAssignmentInventory::Tracked(qty) = inventory
+                && qty > 0
+            {
+                return Err(format!(
+                    "Removed kind 30410 assignment must declare tracked quantity 0 (got {qty})"
+                ));
+            }
+        }
     }
 
     let stock_pool = parse_stock_pool_tag(event, &market_org)?;
@@ -1900,6 +2074,67 @@ pub fn parse_event_market_assignment(event: &Event) -> Result<EventMarketAssignm
         stock_pool,
         is_v2,
     })
+}
+
+/// Full Open Markets v2 product-assignment eligibility validator including listing
+/// visibility/status, price integrity, stock bounds, optional stock-pool rules,
+/// and merchant roster handoff mode (`OrganizerHandoff` vs `MerchantPresent`).
+#[allow(clippy::too_many_arguments)]
+pub fn is_assignment_product_suitable_for_handoff(
+    product_type: &str,
+    is_digital: bool,
+    listing_status: ListingStatus,
+    price_evidence_malformed: bool,
+    product_stock: Option<u32>,
+    parent_is_variable: bool,
+    inventory: EventAssignmentInventory,
+    fulfillment_methods: &[EventFulfillmentMethod],
+    stock_pool: Option<&EventStockPool>,
+    handoff_mode: Option<EventPickupHandoffMode>,
+) -> Result<(), String> {
+    is_assignment_product_suitable_full(
+        product_type,
+        is_digital,
+        listing_status,
+        price_evidence_malformed,
+        product_stock,
+        parent_is_variable,
+        inventory,
+        fulfillment_methods,
+        stock_pool,
+    )?;
+    let active_pool = stock_pool.filter(|p| p.state.eq_ignore_ascii_case("active"));
+    match handoff_mode {
+        Some(EventPickupHandoffMode::OrganizerHandoff) => {
+            if !is_digital {
+                let Some(pool) = active_pool else {
+                    return Err(
+                        "Organizer-handoff assignments require an active organizer stock pool."
+                            .to_string(),
+                    );
+                };
+                if pool.quantity.saturating_sub(pool.imported_quantity) == 0 {
+                    return Err(
+                        "Organizer-handoff stock pool has no remaining capacity.".to_string(),
+                    );
+                }
+                if !matches!(inventory, EventAssignmentInventory::Tracked(_)) {
+                    return Err(
+                        "Organizer-handoff assignments require tracked event inventory."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        Some(EventPickupHandoffMode::MerchantPresent) if active_pool.is_some() => {
+            return Err(
+                "Merchant-present assignments cannot declare an active organizer stock pool."
+                    .to_string(),
+            );
+        }
+        Some(EventPickupHandoffMode::MerchantPresent) | None => {}
+    }
+    Ok(())
 }
 
 /// Full Open Markets v2 product-assignment eligibility validator including listing
@@ -1941,6 +2176,9 @@ pub fn is_assignment_product_suitable_full(
         }
         if pool.quantity == 0 {
             return Err("Active event stock pool must declare positive quantity.".to_string());
+        }
+        if pool.quantity.saturating_sub(pool.imported_quantity) == 0 {
+            return Err("Active event stock pool has no remaining capacity.".to_string());
         }
         if let EventAssignmentInventory::Tracked(qty) = inventory
             && qty > pool.quantity
@@ -2118,21 +2356,30 @@ pub fn try_build_event_market_roster_v2_tags(
     let mut seen = HashSet::new();
     for m in merchants {
         let norm = m.pubkey.trim().to_ascii_lowercase();
-        if is_hex_64(&norm) && seen.insert(norm.clone()) {
-            let mut vals = vec![norm.clone(), m.handoff_mode.as_str().to_string()];
-            if let Some(label) = m
-                .assignment_label
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                vals.push(label.to_string());
-            }
-            tags.push(Tag::custom("merchant", vals));
-            if let Ok(pubkey) = PublicKey::from_hex(&norm) {
-                tags.push(Tag::public_key(pubkey));
-            }
+        if !is_hex_64(&norm) {
+            return Err(format!("Malformed merchant pubkey '{}'", m.pubkey));
         }
+        if !seen.insert(norm.clone()) {
+            return Err(format!("Duplicate merchant pubkey '{norm}'"));
+        }
+        let label = m
+            .assignment_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 120 && !s.chars().any(|c| c.is_control()))
+            .ok_or_else(|| {
+                format!(
+                    "Open Markets v2 roster merchant '{norm}' requires a non-empty assignment label (<= 120 bytes)"
+                )
+            })?;
+        tags.push(Tag::custom(
+            "merchant",
+            vec![
+                norm,
+                m.handoff_mode.as_str().to_string(),
+                label.to_string(),
+            ],
+        ));
     }
 
     for t in topics {
@@ -2175,10 +2422,17 @@ pub fn build_event_market_roster_v2_tags(
             } else {
                 m.handoff_mode
             };
+            let assignment_label = m
+                .assignment_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 120 && !s.chars().any(|c| c.is_control()))
+                .map(str::to_string)
+                .or_else(|| Some("Booth".to_string()));
             EventRosterMerchant {
                 pubkey: norm,
                 handoff_mode: mode,
-                assignment_label: m.assignment_label.clone(),
+                assignment_label,
             }
         })
         .collect();
@@ -2262,14 +2516,15 @@ pub fn build_event_market_roster_tags(
     )
 }
 
-/// Build organizer-signed v2 `kind 3841` Event Market Authorization DAG tags.
-pub fn build_event_market_auth_v2_tags(
+/// Build organizer-signed v2 `kind 3841` Event Market Authorization DAG tags
+/// with zero, one, or multiple `["repair", deletion_id, target_id]` tags.
+pub fn build_event_market_auth_v2_tags_with_repairs(
     market_coordinate: &str,
     merchant_pubkey: &str,
     state: EventMarketAuthState,
     seq: u64,
     parents: &[String],
-    repair: Option<&EventAuthRepairRef>,
+    repairs: &[EventAuthRepairRef],
 ) -> Vec<Tag> {
     let mut tags = vec![
         Tag::custom(
@@ -2289,20 +2544,43 @@ pub fn build_event_market_auth_v2_tags(
             tags.push(Tag::custom("auth_parent", vec![norm]));
         }
     }
-    if let Some(rep) = repair {
-        tags.push(Tag::custom(
-            "repair",
-            vec![
-                rep.deletion_event_id.trim().to_ascii_lowercase(),
-                rep.target_event_id.trim().to_ascii_lowercase(),
-            ],
-        ));
+    let mut seen_repairs = HashSet::new();
+    for rep in repairs {
+        let del_id = rep.deletion_event_id.trim().to_ascii_lowercase();
+        let target_id = rep.target_event_id.trim().to_ascii_lowercase();
+        if is_hex_64(&del_id)
+            && is_hex_64(&target_id)
+            && del_id != target_id
+            && seen_repairs.insert((del_id.clone(), target_id.clone()))
+        {
+            tags.push(Tag::custom("repair", vec![del_id, target_id]));
+        }
     }
     tags.push(Tag::custom(
         "alt",
         vec!["Open Markets event merchant authorization".to_string()],
     ));
     tags
+}
+
+/// Build organizer-signed v2 `kind 3841` Event Market Authorization DAG tags.
+pub fn build_event_market_auth_v2_tags(
+    market_coordinate: &str,
+    merchant_pubkey: &str,
+    state: EventMarketAuthState,
+    seq: u64,
+    parents: &[String],
+    repair: Option<&EventAuthRepairRef>,
+) -> Vec<Tag> {
+    let repairs: Vec<EventAuthRepairRef> = repair.into_iter().cloned().collect();
+    build_event_market_auth_v2_tags_with_repairs(
+        market_coordinate,
+        merchant_pubkey,
+        state,
+        seq,
+        parents,
+        &repairs,
+    )
 }
 
 /// Build legacy tags for a merchant's Event Market Authorization (`kind 3841`).
@@ -3424,6 +3702,401 @@ mod tests {
         assert_eq!(
             compute_nip52_day_buckets(86_400 * 10 + 79_200, 86_400 * 11 + 7_200),
             vec![10, 11]
+        );
+    }
+
+    #[test]
+    fn test_v2_roster_strict_merchant_tags_and_forbidden_fields() {
+        let organizer = Keys::generate();
+        let merchant = Keys::generate();
+        let org_pk = organizer.public_key().to_hex();
+        let merch_pk = merchant.public_key().to_hex();
+        let sched = format!("31923:{org_pk}:sched");
+
+        // 3-element merchant tag (missing assignment) rejected on v2
+        let three_elem = EventBuilder::new(Kind::Custom(KIND_EVENT_MARKET), "")
+            .tags([
+                Tag::identifier("mkt-3"),
+                Tag::custom("a", [sched.clone()]),
+                Tag::custom("event_market", ["2", "open"]),
+                Tag::custom("merchant", [merch_pk.clone(), "merchant_present".into()]),
+            ])
+            .finalize(&organizer)
+            .unwrap();
+        assert!(parse_event_market_roster(&three_elem).is_err());
+
+        // `shipping_option` tag rejected on v2
+        let with_shipping = EventBuilder::new(Kind::Custom(KIND_EVENT_MARKET), "")
+            .tags([
+                Tag::identifier("mkt-ship"),
+                Tag::custom("a", [sched.clone()]),
+                Tag::custom("event_market", ["2", "open"]),
+                Tag::custom("shipping_option", [format!("30406:{org_pk}:pickup")]),
+            ])
+            .finalize(&organizer)
+            .unwrap();
+        assert!(parse_event_market_roster(&with_shipping).is_err());
+
+        // `p` tag rejected on v2
+        let with_p = EventBuilder::new(Kind::Custom(KIND_EVENT_MARKET), "")
+            .tags([
+                Tag::identifier("mkt-p"),
+                Tag::custom("a", [sched.clone()]),
+                Tag::custom("event_market", ["2", "open"]),
+                Tag::public_key(merchant.public_key()),
+            ])
+            .finalize(&organizer)
+            .unwrap();
+        assert!(parse_event_market_roster(&with_p).is_err());
+
+        // JSON object content rejected on v2 (must be strictly empty)
+        let with_json_content = EventBuilder::new(
+            Kind::Custom(KIND_EVENT_MARKET),
+            r#"{"description":"not allowed on v2"}"#,
+        )
+        .tags([
+            Tag::identifier("mkt-json"),
+            Tag::custom("a", [sched.clone()]),
+            Tag::custom("event_market", ["2", "open"]),
+        ])
+        .finalize(&organizer)
+        .unwrap();
+        assert!(parse_event_market_roster(&with_json_content).is_err());
+
+        // Built v2 tags emit strictly 4-element merchant tags and NO `p` tags
+        let built = try_build_event_market_roster_v2_tags(
+            "mkt-ok",
+            &sched,
+            EventMarketStatus::Open,
+            &[EventRosterMerchant {
+                pubkey: merch_pk.clone(),
+                handoff_mode: EventPickupHandoffMode::MerchantPresent,
+                assignment_label: Some("Booth A2".into()),
+            }],
+            Some("Farmers Market"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(!built.iter().any(|t| t.kind() == "p"));
+        let m_tag = built.iter().find(|t| t.kind() == "merchant").unwrap();
+        assert_eq!(
+            m_tag.as_slice(),
+            &["merchant", merch_pk.as_str(), "merchant_present", "Booth A2"]
+        );
+    }
+
+    #[test]
+    fn test_auth_multiple_repairs_and_scoped_deletion_deleted_unknown() {
+        let organizer = Keys::generate();
+        let merchant = Keys::generate();
+        let org_pk = organizer.public_key().to_hex();
+        let merch_pk = merchant.public_key().to_hex();
+        let market_coord = format!("30409:{org_pk}:mkt-rep");
+
+        let root_ev = EventBuilder::new(Kind::Custom(KIND_EVENT_MARKET_AUTH), "")
+            .tags(build_event_market_auth_v2_tags(
+                &market_coord,
+                &merch_pk,
+                EventMarketAuthState::Active,
+                0,
+                &[],
+                None,
+            ))
+            .finalize(&organizer)
+            .unwrap();
+        let child_ev = EventBuilder::new(Kind::Custom(KIND_EVENT_MARKET_AUTH), "")
+            .tags(build_event_market_auth_v2_tags(
+                &market_coord,
+                &merch_pk,
+                EventMarketAuthState::Revoked,
+                1,
+                &[root_ev.id.to_hex()],
+                None,
+            ))
+            .finalize(&organizer)
+            .unwrap();
+
+        let del1 = EventBuilder::new(Kind::EventDeletion, "d1")
+            .tags([
+                Tag::custom("e", [root_ev.id.to_hex()]),
+                Tag::custom("k", [KIND_EVENT_MARKET_AUTH.to_string()]),
+                Tag::custom("a", [market_coord.clone()]),
+                Tag::public_key(merchant.public_key()),
+            ])
+            .finalize(&organizer)
+            .unwrap();
+        let del2 = EventBuilder::new(Kind::EventDeletion, "d2")
+            .tags([
+                Tag::custom("e", [child_ev.id.to_hex()]),
+                Tag::custom("k", [KIND_EVENT_MARKET_AUTH.to_string()]),
+                Tag::custom("a", [market_coord.clone()]),
+                Tag::public_key(merchant.public_key()),
+            ])
+            .finalize(&organizer)
+            .unwrap();
+
+        // Single transition carrying TWO repair tags clears both deletions
+        let multi_repair_ev = EventBuilder::new(Kind::Custom(KIND_EVENT_MARKET_AUTH), "")
+            .tags(build_event_market_auth_v2_tags_with_repairs(
+                &market_coord,
+                &merch_pk,
+                EventMarketAuthState::Active,
+                2,
+                &[child_ev.id.to_hex()],
+                &[
+                    EventAuthRepairRef {
+                        deletion_event_id: del1.id.to_hex(),
+                        target_event_id: root_ev.id.to_hex(),
+                    },
+                    EventAuthRepairRef {
+                        deletion_event_id: del2.id.to_hex(),
+                        target_event_id: child_ev.id.to_hex(),
+                    },
+                ],
+            ))
+            .finalize(&organizer)
+            .unwrap();
+        let parsed_rep = parse_event_market_auth_v2(&multi_repair_ev).unwrap();
+        assert_eq!(parsed_rep.repairs.len(), 2);
+
+        let roster = EventMarketRoster {
+            event_id: "1".repeat(64),
+            d_tag: "mkt-rep".into(),
+            coordinate: market_coord.clone(),
+            naddr: "naddr1mkt".into(),
+            organizer_pubkey: org_pk.clone(),
+            schedule_coordinate: Some(format!("31923:{org_pk}:s")),
+            status: EventMarketStatus::Open,
+            title: "M".into(),
+            summary: None,
+            description: None,
+            banner: None,
+            location: None,
+            geohash: None,
+            pickup_instructions: None,
+            merchant_pubkeys: vec![merch_pk.clone()],
+            merchants: Vec::new(),
+            tags: Vec::new(),
+            protocol_version: 2,
+            prev_event_id: None,
+            organizer_fee: None,
+            organizer_fee_malformed: false,
+            created_at: 100,
+        };
+
+        let (_, states_repaired) = resolve_authorized_merchants_v2_from_events(
+            &roster,
+            &[root_ev, child_ev, multi_repair_ev],
+            &[del1.clone(), del2],
+        );
+        assert!(matches!(
+            states_repaired.get(&merch_pk),
+            Some(EventAuthReductionState::Active { seq: 2, .. })
+        ));
+
+        // No 3841 transitions observed, but scoped kind:5 exists -> DeletedUnknown (NOT Missing)
+        let (_, states_purged) =
+            resolve_authorized_merchants_v2_from_events(&roster, &[], &[del1]);
+        assert_eq!(
+            states_purged.get(&merch_pk),
+            Some(&EventAuthReductionState::DeletedUnknown)
+        );
+    }
+
+    #[test]
+    fn test_assignment_fulfillment_and_handoff_stock_pool_strictness() {
+        let organizer = Keys::generate();
+        let merchant = Keys::generate();
+        let org_pk = organizer.public_key().to_hex();
+        let merch_pk = merchant.public_key().to_hex();
+        let mkt = format!("30409:{org_pk}:mkt");
+        let occ = format!("31923:{org_pk}:occ");
+        let prod = format!("30402:{merch_pk}:coffee");
+        let d_tag = compute_event_assignment_d_tag(&mkt, &occ, &prod);
+
+        // Active 30410 without fulfillment tag MUST fail
+        let active_no_fulfill = EventBuilder::new(Kind::Custom(KIND_EVENT_MARKET_ASSIGNMENT), "")
+            .tags([
+                Tag::identifier(d_tag.clone()),
+                Tag::custom(WIRE_TAG_OPENMARKETS, ["event-market-assignment", "1"]),
+                Tag::custom("a", [mkt.clone()]),
+                Tag::custom("a", [occ.clone()]),
+                Tag::custom("a", [prod.clone()]),
+                Tag::custom("state", ["active"]),
+                Tag::custom("inventory", ["tracked", "5"]),
+            ])
+            .finalize(&merchant)
+            .unwrap();
+        assert!(parse_event_market_assignment(&active_no_fulfill).is_err());
+
+        // Removed 30410 WITH fulfillment tag MUST fail
+        let removed_with_fulfill =
+            EventBuilder::new(Kind::Custom(KIND_EVENT_MARKET_ASSIGNMENT), "")
+                .tags([
+                    Tag::identifier(d_tag),
+                    Tag::custom(WIRE_TAG_OPENMARKETS, ["event-market-assignment", "1"]),
+                    Tag::custom("a", [mkt]),
+                    Tag::custom("a", [occ]),
+                    Tag::custom("a", [prod]),
+                    Tag::custom("state", ["removed"]),
+                    Tag::custom("inventory", ["tracked", "0"]),
+                    Tag::custom("fulfillment", ["pickup"]),
+                ])
+                .finalize(&merchant)
+                .unwrap();
+        assert!(parse_event_market_assignment(&removed_with_fulfill).is_err());
+
+        // OrganizerHandoff requires active stock_pool + tracked + remaining capacity > 0
+        let pool_active = EventStockPool {
+            state: "active".into(),
+            pool_id: "pool-1".into(),
+            organizer_pubkey: org_pk.clone(),
+            quantity: 5,
+            imported_quantity: 2,
+        };
+        let pool_exhausted = EventStockPool {
+            state: "active".into(),
+            pool_id: "pool-1".into(),
+            organizer_pubkey: org_pk,
+            quantity: 5,
+            imported_quantity: 5,
+        };
+        assert!(is_assignment_product_suitable_for_handoff(
+            "simple",
+            false,
+            ListingStatus::Active,
+            false,
+            Some(10),
+            false,
+            EventAssignmentInventory::Tracked(5),
+            &[EventFulfillmentMethod::Pickup],
+            None,
+            Some(EventPickupHandoffMode::OrganizerHandoff),
+        )
+        .is_err());
+        assert!(is_assignment_product_suitable_for_handoff(
+            "simple",
+            false,
+            ListingStatus::Active,
+            false,
+            None,
+            false,
+            EventAssignmentInventory::Untracked,
+            &[EventFulfillmentMethod::Pickup],
+            Some(&pool_active),
+            Some(EventPickupHandoffMode::OrganizerHandoff),
+        )
+        .is_err());
+        assert!(is_assignment_product_suitable_for_handoff(
+            "simple",
+            false,
+            ListingStatus::Active,
+            false,
+            Some(10),
+            false,
+            EventAssignmentInventory::Tracked(5),
+            &[EventFulfillmentMethod::Pickup],
+            Some(&pool_exhausted),
+            Some(EventPickupHandoffMode::OrganizerHandoff),
+        )
+        .is_err());
+        assert!(is_assignment_product_suitable_for_handoff(
+            "simple",
+            false,
+            ListingStatus::Active,
+            false,
+            Some(10),
+            false,
+            EventAssignmentInventory::Tracked(5),
+            &[EventFulfillmentMethod::Pickup],
+            Some(&pool_active),
+            Some(EventPickupHandoffMode::OrganizerHandoff),
+        )
+        .is_ok());
+
+        // MerchantPresent MUST NOT have an active stock pool
+        assert!(is_assignment_product_suitable_for_handoff(
+            "simple",
+            false,
+            ListingStatus::Active,
+            false,
+            Some(10),
+            false,
+            EventAssignmentInventory::Tracked(5),
+            &[EventFulfillmentMethod::Pickup],
+            Some(&pool_active),
+            Some(EventPickupHandoffMode::MerchantPresent),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_organizer_fee_six_vs_seven_elements_min_floor_and_future_roster() {
+        let organizer = Keys::generate();
+        let org_pk = organizer.public_key().to_hex();
+        let sched = format!("31923:{org_pk}:sched");
+
+        // expires_at == None emits 6 elements (NO trailing empty string)
+        let fee_no_exp = EventMarketOrganizerFee {
+            state: "active".into(),
+            fee_bps: Some(250),
+            min_fee_sats: Some(500),
+            lightning_address: Some("host@example.com".into()),
+            expires_at: None,
+        };
+        let tag_6 = build_organizer_fee_tag(&fee_no_exp).unwrap();
+        assert_eq!(tag_6.as_slice().len(), 6);
+        assert_eq!(
+            tag_6.as_slice(),
+            &[WIRE_TAG_EVENT_FEE, "1", "active", "250", "500", "host@example.com"]
+        );
+
+        // min_fee_sats is honored even when subtotal_sats == 0
+        assert_eq!(calculate_organizer_fee_sats(0, &fee_no_exp), 500);
+
+        // expires_at <= event.created_at flags organizer_fee_malformed
+        let bad_exp_ev = EventBuilder::new(Kind::Custom(KIND_EVENT_MARKET), "")
+            .custom_created_at(nostr::types::Timestamp::from(1_800_000_000))
+            .tags([
+                Tag::identifier("mkt-bad-exp"),
+                Tag::custom("a", [sched.clone()]),
+                Tag::custom("event_market", ["2", "open"]),
+                Tag::custom(
+                    WIRE_TAG_EVENT_FEE,
+                    ["1", "active", "250", "500", "host@example.com", "1800000000"],
+                ),
+            ])
+            .finalize(&organizer)
+            .unwrap();
+        let parsed_bad = parse_event_market_roster(&bad_exp_ev).unwrap();
+        assert!(parsed_bad.organizer_fee_malformed);
+        assert!(parsed_bad.organizer_fee.is_none());
+
+        // Future roster.created_at > now fails closed in calculate_organizer_fee_sats_for_roster_at
+        let future_ev = EventBuilder::new(Kind::Custom(KIND_EVENT_MARKET), "")
+            .custom_created_at(nostr::types::Timestamp::from(1_900_000_000))
+            .tags([
+                Tag::identifier("mkt-future"),
+                Tag::custom("a", [sched]),
+                Tag::custom("event_market", ["2", "open"]),
+                tag_6,
+            ])
+            .finalize(&organizer)
+            .unwrap();
+        let parsed_future = parse_event_market_roster(&future_ev).unwrap();
+        assert!(!parsed_future.organizer_fee_malformed);
+        assert!(calculate_organizer_fee_sats_for_roster_at(10_000, &parsed_future, 1_800_000_000).is_err());
+        assert_eq!(
+            calculate_organizer_fee_sats_for_roster_at(10_000, &parsed_future, 1_900_000_000)
+                .unwrap(),
+            500
         );
     }
 }

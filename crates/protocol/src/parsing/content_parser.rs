@@ -143,6 +143,8 @@ pub enum ContentToken {
     NostrBlueRssPodcastEpisode(String, String),
     NostrBlueRssPodcastShow(String),
     NostrBlueMap(String),
+    /// Currency-safe inline (`display: false`) or display (`display: true`) LaTeX math expression.
+    Math { tex: String, display: bool },
 }
 /// Build a map of URL -> lowercase MIME type from NIP-92 `imeta` tags so
 /// extensionless media URLs (e.g. Blossom `https://host/<64-hex>`) classify
@@ -401,6 +403,16 @@ pub fn parse_content(content: &str, tags: &[Tag]) -> Vec<ContentToken> {
             matches.push((mat.start(), mat.start() + candidate.len(), ContentToken::BlossomUri(uri)));
         }
     }
+    for span in crate::parsing::latex::extract_math_spans(content) {
+        matches.push((
+            span.start,
+            span.end,
+            ContentToken::Math {
+                tex: span.tex,
+                display: span.display,
+            },
+        ));
+    }
     matches.sort_compact_by_key(|m| m.0);
     for (start, end, token) in matches {
         if start < last_end {
@@ -596,25 +608,36 @@ fn is_video_url(url: &str) -> bool {
         || path.ends_with(".3gpp")
         || path.ends_with(".flv")
 }
-/// Extract tweet ID from Twitter/X URLs
-/// Supports: twitter.com/*/status/{id}, x.com/*/status/{id}, mobile.twitter.com/*/status/{id}
+/// Extract tweet ID from Twitter/X URLs using strict host and path validation.
+/// Supports: `(www.|mobile.)?(twitter|x).com/<user>/status/<digits>`
 fn extract_twitter_tweet_id(url: &str) -> Option<String> {
-    let lower = url.to_lowercase();
-    if (lower.contains("twitter.com/") || lower.contains("x.com/")) && lower.contains("/status/")
-        && let Some(status_part) = url.split("/status/").nth(1) {
-            let tweet_id = status_part
-                .split('?')
-                .next()
-                .unwrap_or(status_part)
-                .split('/')
-                .next()
-                .unwrap_or(status_part)
-                .trim_end_matches('/')
-                .to_string();
-            if !tweet_id.is_empty() && tweet_id.chars().all(|c| c.is_numeric()) {
-                return Some(tweet_id);
-            }
-        }
+    let parsed = Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if !matches!(
+        host.as_str(),
+        "twitter.com"
+            | "www.twitter.com"
+            | "mobile.twitter.com"
+            | "x.com"
+            | "www.x.com"
+            | "mobile.x.com"
+    ) {
+        return None;
+    }
+    let segs: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if segs.len() < 3 || !segs[1].eq_ignore_ascii_case("status") {
+        return None;
+    }
+    let tweet_id = segs[2];
+    if !tweet_id.is_empty()
+        && tweet_id.len() <= 20
+        && tweet_id.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(tweet_id.to_string());
+    }
     None
 }
 /// Check that an embed identifier/slug consists solely of safe URL path/query
@@ -1682,5 +1705,79 @@ mod tests {
             t,
             ContentToken::NostrBlueWiki(v) if v == "nip-54"
         )));
+    }
+
+    #[test]
+    fn test_twitter_tweet_extractor_enforces_exact_hosts_and_ascii_digits() {
+        for valid in [
+            "https://twitter.com/jack/status/20",
+            "https://www.twitter.com/jack/status/20?s=20",
+            "https://mobile.twitter.com/jack/STATUS/1234567890123456789",
+            "https://x.com/user/status/9876543210",
+            "https://www.x.com/user/status/9876543210/photo/1",
+            "https://mobile.x.com/i/status/42",
+        ] {
+            assert!(
+                extract_twitter_tweet_id(valid).is_some(),
+                "expected valid tweet URL: {valid}"
+            );
+            let tokens = parse_content(valid, &[]);
+            assert!(
+                tokens
+                    .iter()
+                    .any(|t| matches!(t, ContentToken::TwitterTweet(_))),
+                "expected TwitterTweet token for {valid}, got {tokens:?}"
+            );
+        }
+
+        for invalid in [
+            "https://linux.com/project/status/12345",
+            "https://matrix.com/a/status/999",
+            "https://notx.com/u/status/123",
+            "https://evil.com/x.com/u/status/123",
+            "https://x.com/u/status/١٢٣",
+            "https://x.com/u/status/123456789012345678901",
+            "https://x.com/status/12345",
+        ] {
+            assert_eq!(
+                extract_twitter_tweet_id(invalid),
+                None,
+                "must reject non-Twitter/invalid URL: {invalid}"
+            );
+            let tokens = parse_content(invalid, &[]);
+            assert!(
+                !tokens
+                    .iter()
+                    .any(|t| matches!(t, ContentToken::TwitterTweet(_))),
+                "must remain plain Link for {invalid}, got {tokens:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_inline_and_display_math_without_currency_false_positives() {
+        let math_tokens = parse_content("Energy $E = mc^2$ and $$\\frac{1}{2}$$ done", &[]);
+        assert!(
+            math_tokens.iter().any(|t| matches!(
+                t,
+                ContentToken::Math { tex, display: false } if tex == "E = mc^2"
+            )),
+            "expected inline math token, got {math_tokens:?}"
+        );
+        assert!(
+            math_tokens.iter().any(|t| matches!(
+                t,
+                ContentToken::Math { tex, display: true } if tex == r"\frac{1}{2}"
+            )),
+            "expected display math token, got {math_tokens:?}"
+        );
+
+        let currency_tokens = parse_content("Costs $5 and $10 ($100/mo in $USD)", &[]);
+        assert!(
+            !currency_tokens
+                .iter()
+                .any(|t| matches!(t, ContentToken::Math { .. })),
+            "currency text must not emit math tokens: {currency_tokens:?}"
+        );
     }
 }

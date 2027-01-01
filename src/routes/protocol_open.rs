@@ -8,7 +8,40 @@ use crate::components::icons::{AlertTriangleIcon, ArrowLeftIcon, SpinnerIcon};
 use crate::components::viewers::ViewerHeader;
 use crate::routes::Route;
 use dioxus::prelude::*;
-use nostrblue_protocol::deep_links::{parse_nostr_uri, DeepLinkError, NostrDeepLink};
+use nostrblue_protocol::deep_links::{
+    contains_private_key_material, parse_nostr_uri, DeepLinkError, NostrDeepLink,
+};
+
+fn protocol_open_error_view(
+    parsed: Option<Result<NostrDeepLink, DeepLinkError>>,
+    raw_uri: Option<&str>,
+) -> (&'static str, String, bool) {
+    let contains_secret = raw_uri.is_some_and(contains_private_key_material);
+    match parsed {
+        Some(Ok(NostrDeepLink::UnsupportedRelay(_))) => (
+            "Unsupported Relay Link",
+            "Relay-only URIs (nrelay) are not yet supported as direct links.".to_string(),
+            false,
+        ),
+        Some(Err(DeepLinkError::PrivateKeyRejected)) => (
+            "Private Key Blocked",
+            DeepLinkError::PrivateKeyRejected.to_string(),
+            false,
+        ),
+        Some(Err(_)) if contains_secret => (
+            "Private Key Blocked",
+            DeepLinkError::PrivateKeyRejected.to_string(),
+            false,
+        ),
+        Some(Err(err)) => ("Invalid Nostr Link", err.to_string(), true),
+        None => (
+            "Missing Nostr Link",
+            "No Nostr URI was provided to open.".to_string(),
+            false,
+        ),
+        Some(Ok(NostrDeepLink::Address { .. })) => unreachable!(),
+    }
+}
 
 #[component]
 pub fn ProtocolOpen(uri: Option<String>) -> Element {
@@ -74,25 +107,7 @@ pub fn ProtocolOpen(uri: Option<String>) -> Element {
         };
     }
 
-    let (heading, message, show_raw_uri) = match parsed {
-        Some(Ok(NostrDeepLink::UnsupportedRelay(_))) => (
-            "Unsupported Relay Link",
-            "Relay-only URIs (nrelay) are not yet supported as direct links.".to_string(),
-            false,
-        ),
-        Some(Err(DeepLinkError::PrivateKeyRejected)) => (
-            "Private Key Blocked",
-            DeepLinkError::PrivateKeyRejected.to_string(),
-            false,
-        ),
-        Some(Err(err)) => ("Invalid Nostr Link", err.to_string(), true),
-        None => (
-            "Missing Nostr Link",
-            "No Nostr URI was provided to open.".to_string(),
-            false,
-        ),
-        Some(Ok(NostrDeepLink::Address { .. })) => unreachable!(),
-    };
+    let (heading, message, show_raw_uri) = protocol_open_error_view(parsed, uri.as_deref());
 
     rsx! {
         div { class: "min-h-screen flex flex-col bg-background",
@@ -123,5 +138,40 @@ pub fn ProtocolOpen(uri: Option<String>) -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr_sdk::prelude::{Keys, ToBech32};
+
+    #[test]
+    fn protocol_open_never_echoes_raw_private_keys() {
+        let nsec = Keys::generate().secret_key().to_bech32().unwrap();
+        for raw in [
+            nsec.as_str(),
+            &format!("nostr:{nsec}"),
+            &format!("https://example.test/{nsec}"),
+            "ncryptsec1qqqqqqqqqqqqqqqqqqqqqq",
+            "nostr:ncryptsec1qqqqqqqqqqqqqqqqqqqqqq",
+        ] {
+            let parsed = Some(parse_nostr_uri(raw));
+            let (heading, message, show_raw_uri) = protocol_open_error_view(parsed, Some(raw));
+            assert_eq!(heading, "Private Key Blocked", "input: {raw}");
+            assert!(!show_raw_uri, "raw private key must never be echoed for {raw}");
+            assert!(!message.contains(&nsec), "message must not contain raw secret");
+            assert!(
+                !message.contains("ncryptsec1"),
+                "message must not contain raw ncryptsec"
+            );
+        }
+
+        // Non-secret invalid scheme still shows the raw URI for user diagnostics.
+        let invalid = "http://example.com/not-nostr";
+        let (heading, _, show_raw_uri) =
+            protocol_open_error_view(Some(parse_nostr_uri(invalid)), Some(invalid));
+        assert_eq!(heading, "Invalid Nostr Link");
+        assert!(show_raw_uri);
     }
 }

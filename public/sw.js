@@ -20,7 +20,9 @@ const ROOT_NETWORK_FIRST = new Set([
   '/qr-worker.js',
   '/marmot-worker.js',
   '/bch-worker.js',
+  '/btc-worker.js',
   '/cashu-worker.js',
+  '/webrtc-call.js',
   '/moq-nest.js',
   '/hls-manager.js',
   '/google-drive.js',
@@ -515,7 +517,7 @@ self.addEventListener('activate', (event) => {
             if (sidecarPrefix && (p.endsWith('.wasm') || p.endsWith('.js'))) {
               const expectedHash = sidecarVersions[sidecarPrefix];
               const cachedVer = parsedUrl.searchParams.get('v');
-              if (expectedHash && cachedVer && cachedVer !== expectedHash) {
+              if (expectedHash && cachedVer !== expectedHash) {
                 console.log('[SW] Pruning stale sidecar asset:', p + parsedUrl.search);
                 orphanDeletes.push(cache.delete(req));
               }
@@ -605,6 +607,8 @@ self.addEventListener('fetch', (event) => {
               headers: {
                 'Content-Type': 'application/javascript; charset=utf-8',
                 'Cache-Control': 'no-store',
+                'X-Content-Type-Options': 'nosniff',
+                'Access-Control-Allow-Origin': '*',
               },
             });
           }
@@ -654,6 +658,7 @@ self.addEventListener('fetch', (event) => {
       pathname.startsWith('/qr-sdk/') ||
       pathname.startsWith('/marmot-sdk/') ||
       pathname.startsWith('/bch-sdk/') ||
+      pathname.startsWith('/btc-sdk/') ||
       pathname.startsWith('/cashu-sdk/')) &&
     pathname.endsWith('/version.json');
 
@@ -668,6 +673,7 @@ self.addEventListener('fetch', (event) => {
       pathname.startsWith('/qr-sdk/') ||
       pathname.startsWith('/marmot-sdk/') ||
       pathname.startsWith('/bch-sdk/') ||
+      pathname.startsWith('/btc-sdk/') ||
       pathname.startsWith('/cashu-sdk/')) &&
       (pathname.endsWith('.css') ||
         pathname.endsWith('.js') ||
@@ -704,9 +710,22 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(event.request)
         .then((response) => {
-          // Cache navigation responses under canonical '/index.html' (SPA shell)
-          // instead of duplicating every visited route URL in CacheStorage.
-          if (response.ok) {
+          // Cache only successful, non-redirected HTML SPA shell responses under
+          // canonical '/index.html' so direct navigations to static files (e.g.
+          // /favicon.svg, /docs/*.md) or redirected routes never corrupt offline boot.
+          const contentType = (response.headers.get('content-type') || '').toLowerCase();
+          const isNonHtmlStaticPath =
+            /\.(?:md|txt|svg|png|jpe?g|gif|webp|avif|ico|json|webmanifest|xml|pdf|css|m?js|wasm|map|woff2?|ttf|otf|mp3|mp4|webm|ogg|wav|pmtiles|zip|gz)$/i.test(
+              pathname
+            );
+          if (
+            response.ok &&
+            !response.redirected &&
+            response.type !== 'opaque' &&
+            response.type !== 'opaqueredirect' &&
+            contentType.includes('text/html') &&
+            !isNonHtmlStaticPath
+          ) {
             const clone = response.clone();
             caches.open(CACHE_NAME).then((cache) => {
               cache.put('/index.html', clone);

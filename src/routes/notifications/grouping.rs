@@ -142,7 +142,11 @@ impl NotificationDisplayItem {
     /// Unverified NIP-61 Nutzaps remain subject to WoT collapsing.
     pub fn is_zap_item(&self) -> bool {
         match self {
-            Self::Single(NotificationType::Zap(_)) => true,
+            Self::Single(
+                NotificationType::Zap(_)
+                | NotificationType::Bolt12Zap(_)
+                | NotificationType::OnchainZap(_),
+            ) => true,
             #[cfg(feature = "scruple")]
             Self::Single(NotificationType::ScrupleTip(_)) => true,
             #[cfg(feature = "bch")]
@@ -229,6 +233,8 @@ pub fn group_notifications(
     }
 
     let mut output: Vec<NotificationDisplayItem> = Vec::with_capacity(items.len());
+    let mut seen_bolt12_hashes: HashSet<String> = HashSet::new();
+    let mut seen_onchain_txids: HashSet<String> = HashSet::new();
     #[cfg(feature = "bch")]
     let mut seen_bch_txids: HashSet<String> = HashSet::new();
     // `(target_event_id, local_day)` -> mixed reactions, reposts, zaps, nutzaps
@@ -254,6 +260,29 @@ pub fn group_notifications(
             #[cfg(feature = "scruple")]
             NotificationType::ScrupleTip(_) => {
                 output.push(NotificationDisplayItem::Single(item.clone()));
+            }
+            NotificationType::Bolt12Zap(ev) => {
+                let Some(verified) =
+                    nostrblue_protocol::nips::nip_b1::verify_bolt12_zap_event(ev).ok()
+                else {
+                    continue;
+                };
+                if let Some(pk) = my_pubkey
+                    && !verified.recipient_pubkey.eq_ignore_ascii_case(&pk.to_hex())
+                {
+                    continue;
+                }
+                if seen_bolt12_hashes.insert(verified.payment_hash_hex.to_ascii_lowercase()) {
+                    output.push(NotificationDisplayItem::Single(item.clone()));
+                }
+            }
+            NotificationType::OnchainZap(ev) => {
+                let dedup_key = nostrblue_protocol::nips::nip_bc::parse_onchain_zap_event(ev)
+                    .map(|p| p.txid.to_ascii_lowercase())
+                    .unwrap_or_else(|_| ev.id.to_hex());
+                if seen_onchain_txids.insert(dedup_key) {
+                    output.push(NotificationDisplayItem::Single(item.clone()));
+                }
             }
             #[cfg(feature = "bch")]
             NotificationType::BchTip(ev) => {

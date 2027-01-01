@@ -47,7 +47,7 @@ pub fn accepts_own_optimistic_post(
             | FeedSource::Geohash { .. } => {
                 has_global_or_tag_pool = true;
             }
-            FeedSource::Relay { .. } | FeedSource::RelaySet { .. } => {}
+            FeedSource::Relay { .. } | FeedSource::RelaySet { .. } | FeedSource::Dvm { .. } => {}
         }
     }
     if !has_global_or_tag_pool && !matches_author_pool {

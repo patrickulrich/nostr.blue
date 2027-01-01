@@ -30,7 +30,8 @@ use cdk_common::wallet::{
     WalletSagaState,
 };
 use nostrblue_protocol::cashu_types::{
-    cashu_unit_sort_key, is_auth_unit, normalize_cashu_unit, strip_cashu_uri_prefix, CashuDleqData,
+    canonicalize_escrow_mint_url, cashu_unit_sort_key, is_auth_unit, normalize_cashu_unit,
+    strip_cashu_uri_prefix, CashuDleqData,
     CashuEngineError, CashuErrorKind, CashuFinalizeMeltsDto, CashuHealthStoreSnapshotDto,
     CashuKeysetInfoDto, CashuMeltFeePreviewDto, CashuMeltOutcomeDto, CashuMeltQuoteDto,
     CashuMeltQuoteState, CashuMintInfoDto, CashuMintQuoteDto, CashuMintQuoteState,
@@ -564,6 +565,7 @@ impl CashuEngineHost {
                 trade_secret_hex,
                 mint_url_hint,
                 signing_keys_hex,
+                expected_sats,
             } => {
                 self.handle_sweep_escrow_token(
                     &token_str,
@@ -571,6 +573,7 @@ impl CashuEngineHost {
                     &trade_secret_hex,
                     mint_url_hint.as_deref(),
                     &signing_keys_hex,
+                    expected_sats,
                 )
                 .await
             }
@@ -1052,11 +1055,19 @@ impl CashuEngineHost {
         }
 
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(ref proxy_spec) = proxy_url
-            && let Some(parsed_proxy) = parse_native_proxy_url(proxy_spec)?
+        let parsed_proxy = match proxy_url.as_deref() {
+            Some(proxy_spec) => parse_native_proxy_url(proxy_spec)?,
+            None => None,
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(ref parsed) = parsed_proxy
+            && !parsed.onion_only
         {
-            log::info!("Configuring Cashu WalletRepository with native proxy");
-            builder = builder.proxy_url(parsed_proxy);
+            log::info!("Configuring Cashu WalletRepository with full native proxy");
+            builder = builder.proxy_url(parsed.url.clone());
+        } else if parsed_proxy.as_ref().is_some_and(|p| p.onion_only) {
+            log::info!("Configuring Cashu WalletRepository with .onion-only native proxy");
         }
 
         let repo = builder
@@ -1065,11 +1076,16 @@ impl CashuEngineHost {
             .map_err(|e| cdk_err_to_engine("Failed to create WalletRepository", e))?;
 
         // On WASM, re-bind every pre-loaded wallet to plain `HttpClient` /
-        // `AuthHttpClient` so `cdk-common 0.18.8`'s `TokenBucket::ensure_started()`
+        // `AuthHttpClient` so `cdk-common`'s `TokenBucket::ensure_started()`
         // never invokes `tokio::task::spawn_local` outside a LocalSet.
+        // On native with any proxy configured (full or `.onion`-only), re-bind
+        // every pre-loaded wallet to `ProxyHttpOnlyConnector` + proxied
+        // `AuthHttpClient` so NUT-17 subscriptions poll over proxied HTTP
+        // instead of dialing unproxied clearnet WebSockets (`tokio_tungstenite`),
+        // and `.onion`-only routing honors the host matcher.
         #[cfg(target_arch = "wasm32")]
         for existing in repo.get_wallets().await {
-            let cfg = wallet_config_for_mint(&existing.mint_url);
+            let cfg = wallet_config_for_mint(&existing.mint_url, proxy_url.as_deref())?;
             repo.set_mint_config(existing.mint_url.clone(), existing.unit.clone(), cfg)
                 .await
                 .map_err(|e| {
@@ -1078,6 +1094,23 @@ impl CashuEngineHost {
                         e,
                     )
                 })?;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if parsed_proxy.is_some() {
+            for existing in repo.get_wallets().await {
+                let cfg = wallet_config_for_mint(&existing.mint_url, proxy_url.as_deref())?;
+                repo.set_mint_config(existing.mint_url.clone(), existing.unit.clone(), cfg)
+                    .await
+                    .map_err(|e| {
+                        cdk_err_to_engine(
+                            &format!(
+                                "Failed to configure proxied HTTP connector for {}",
+                                existing.mint_url
+                            ),
+                            e,
+                        )
+                    })?;
+            }
         }
 
         let repo_arc = Arc::new(repo);
@@ -1167,7 +1200,7 @@ impl CashuEngineHost {
                 if repo.get_wallet(&parsed, &unit).await.is_ok() {
                     continue;
                 }
-                let cfg = wallet_config_for_mint(&parsed);
+                let cfg = wallet_config_for_mint(&parsed, self.proxy_url.as_deref())?;
                 if let Err(e) = repo
                     .get_or_create_wallet(parsed.clone(), unit.clone(), Some(cfg))
                     .await
@@ -2093,23 +2126,76 @@ impl CashuEngineHost {
         trade_secret_hex: &str,
         mint_url_hint: Option<&str>,
         signing_keys_hex: &[String],
+        expected_sats: Option<u64>,
     ) -> Result<CashuWorkerResponse, CashuEngineError> {
+        let raw_hint = mint_url_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CashuEngineError::generic(
+                    "Authorized trade Cashu mint URL is required to sweep an escrow token.",
+                )
+            })?;
+        let expected_mint = canonicalize_escrow_mint_url(raw_hint)
+            .map_err(CashuEngineError::generic)?;
+
         let token = Token::from_str(token_str.trim())
             .map_err(|e| CashuEngineError::generic(format!("Invalid Cashu token: {e}")))?;
-        let mint_url = token
-            .mint_url()
-            .map(|u| u.to_string())
-            .ok()
-            .or_else(|| mint_url_hint.map(str::to_string))
-            .ok_or_else(|| {
-                CashuEngineError::generic("Could not determine Cashu mint URL from token.")
-            })?;
-        let unit = token
-            .unit()
-            .map(|u| u.to_string())
-            .unwrap_or_else(|| "sat".to_string());
-        let norm_mint = normalize_mint_url(&mint_url);
-        let wallet = self.get_or_create_wallet(&norm_mint, &unit).await?;
+
+        // Fail closed offline BEFORE touching any network/wallet state:
+        // 1. Token must explicitly declare unit `sat` (never absent / `msat` / `usd`).
+        if token.unit() != Some(CurrencyUnit::Sat) {
+            return Err(CashuEngineError::generic(format!(
+                "Cashu escrow token must explicitly use unit 'sat' (got {:?}).",
+                token.unit()
+            )));
+        }
+        // 2. Token mint URL must exist, pass canonical URL validation, and match the trade's authorized mint.
+        let token_mint_raw = token.mint_url().map_err(|e| {
+            CashuEngineError::generic(format!(
+                "Could not determine Cashu mint URL from escrow token: {e}"
+            ))
+        })?;
+        let token_mint = canonicalize_escrow_mint_url(&token_mint_raw.to_string())
+            .map_err(CashuEngineError::generic)?;
+        if token_mint != expected_mint {
+            return Err(CashuEngineError::generic(format!(
+                "Cashu escrow token mint '{token_mint}' does not match trade mint '{expected_mint}'."
+            )));
+        }
+        // 3. Reject empty tokens and duplicate proof secrets before trusting token value.
+        let token_secrets = token.token_secrets();
+        if token_secrets.is_empty() {
+            return Err(CashuEngineError::generic(
+                "Cashu token contains no proofs.",
+            ));
+        }
+        let mut seen_secrets: HashSet<&Secret> = HashSet::with_capacity(token_secrets.len());
+        for sec in &token_secrets {
+            if !seen_secrets.insert(*sec) {
+                return Err(CashuEngineError::generic(
+                    "Cashu escrow token contains duplicate proof secrets.",
+                ));
+            }
+        }
+        // 4. Enforce exact expected trade satoshi amount when provided.
+        let total_sats = u64::from(
+            token
+                .value()
+                .map_err(|e| CashuEngineError::generic(format!("Invalid Cashu token value: {e}")))?,
+        );
+        if let Some(expected) = expected_sats
+            && expected > 0
+            && total_sats != expected
+        {
+            return Err(CashuEngineError::generic(format!(
+                "Cashu escrow token amount ({total_sats} sats) does not match expected order amount ({expected} sats)."
+            )));
+        }
+
+        let unit = "sat";
+        let norm_mint = normalize_mint_url(&expected_mint);
+        let wallet = self.get_or_create_wallet(&norm_mint, unit).await?;
         let keysets = wallet_keyset_infos(&wallet)
             .await
             .map_err(|e| cdk_err_to_engine("Failed to fetch mint keysets", e))?;
@@ -2139,7 +2225,7 @@ impl CashuEngineHost {
         };
         self.handle_receive_proofs_inner(
             &norm_mint,
-            &unit,
+            unit,
             proofs,
             &pass_keys,
             &[],
@@ -3157,53 +3243,213 @@ impl CashuEngineHost {
         &self,
         mint_urls: &[String],
     ) -> Result<CashuWorkerResponse, CashuEngineError> {
-        let Some(repo) = &self.repo else {
-            return Ok(CashuWorkerResponse::SagaRecovery {
-                result: CashuSagaRecoveryDto::default(),
-            });
-        };
-        let wallets = repo.get_wallets().await;
-        let filter_set: HashSet<String> = mint_urls.iter().map(|m| normalize_mint_url(m)).collect();
         let mut out = CashuSagaRecoveryDto::default();
-        for wallet in &wallets {
-            let norm = normalize_mint_url(&wallet.mint_url.to_string());
-            if !filter_set.is_empty() && !filter_set.contains(&norm) {
-                continue;
-            }
-            out.wallets_checked += 1;
-            let pre_pending_sends: HashSet<uuid::Uuid> = wallet
-                .get_pending_sends()
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
-            match wallet.recover_incomplete_sagas().await {
-                Ok(report) => {
-                    // CDK 0.18.8 `recover_or_complete_send` reports `RecoveryAction::Recovered`
-                    // even when a `TokenCreated` send is still unclaimed and left pending.
-                    // Reclassify still-pending unclaimed sends as `skipped` so callers never
-                    // misreport unclaimed bearer tokens as recovered back to spendable balance.
-                    let post_pending_sends: HashSet<uuid::Uuid> = wallet
-                        .get_pending_sends()
-                        .await
-                        .unwrap_or_default()
-                        .into_iter()
-                        .collect();
-                    let still_unclaimed = pre_pending_sends
-                        .intersection(&post_pending_sends)
-                        .count();
-                    let true_recovered = report.recovered.saturating_sub(still_unclaimed);
-                    out.recovered += true_recovered;
-                    out.compensated += report.compensated;
-                    out.skipped += report.skipped + still_unclaimed;
-                    out.failed += report.failed;
+        if let Some(repo) = &self.repo {
+            let wallets = repo.get_wallets().await;
+            let filter_set: HashSet<String> =
+                mint_urls.iter().map(|m| normalize_mint_url(m)).collect();
+            let initial_issue_sagas: Vec<(String, CurrencyUnit)> = match &self.localstore {
+                Some(ls) => ls
+                    .erased()
+                    .get_incomplete_sagas()
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|s| matches!(s.state, WalletSagaState::Issue(_)))
+                    .map(|s| (normalize_mint_url(&s.mint_url.to_string()), s.unit))
+                    .collect(),
+                None => Vec::new(),
+            };
+            for wallet in &wallets {
+                let norm = normalize_mint_url(&wallet.mint_url.to_string());
+                if !filter_set.is_empty() && !filter_set.contains(&norm) {
+                    continue;
                 }
-                Err(e) => {
-                    log::warn!("CDK saga recovery failed for {}: {e}", wallet.mint_url);
-                    out.failed += 1;
+                out.wallets_checked += 1;
+                let had_issue_saga = initial_issue_sagas
+                    .iter()
+                    .any(|(m, u)| mint_matches(m, &norm) && *u == wallet.unit);
+                let (pre_unspent_secrets, preserved_non_unspent) = if had_issue_saga {
+                    let pre_secrets: HashSet<String> = wallet
+                        .get_unspent_proofs()
+                        .await
+                        .map(|ps| ps.into_iter().map(|p| p.secret.to_string()).collect())
+                        .unwrap_or_default();
+                    let preserved: HashMap<
+                        CdkPublicKey,
+                        (State, Option<uuid::Uuid>, String),
+                    > = match &self.localstore {
+                        Some(ls) => ls
+                            .erased()
+                            .get_proofs(
+                                Some(wallet.mint_url.clone()),
+                                Some(wallet.unit.clone()),
+                                Some(vec![State::Pending, State::PendingSpent, State::Reserved]),
+                                None,
+                            )
+                            .await
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|info| {
+                                (
+                                    info.y,
+                                    (
+                                        info.state,
+                                        info.used_by_operation,
+                                        info.proof.secret.to_string(),
+                                    ),
+                                )
+                            })
+                            .collect(),
+                        None => HashMap::new(),
+                    };
+                    (pre_secrets, preserved)
+                } else {
+                    (HashSet::new(), HashMap::new())
+                };
+                let pre_pending_sends: HashSet<uuid::Uuid> = wallet
+                    .get_pending_sends()
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
+                let mut saga_errored = false;
+                let mut saga_reported_failed = false;
+                match wallet.recover_incomplete_sagas().await {
+                    Ok(report) => {
+                        // CDK 0.18.9 `recover_or_complete_send` reports `RecoveryAction::Recovered`
+                        // even when a `TokenCreated` send is still unclaimed and left pending.
+                        // Reclassify still-pending unclaimed sends as `skipped` so callers never
+                        // misreport unclaimed bearer tokens as recovered back to spendable balance.
+                        let post_pending_sends: HashSet<uuid::Uuid> = wallet
+                            .get_pending_sends()
+                            .await
+                            .unwrap_or_default()
+                            .into_iter()
+                            .collect();
+                        let still_unclaimed = pre_pending_sends
+                            .intersection(&post_pending_sends)
+                            .count();
+                        let true_recovered = report.recovered.saturating_sub(still_unclaimed);
+                        out.recovered += true_recovered;
+                        out.compensated += report.compensated;
+                        out.skipped += report.skipped + still_unclaimed;
+                        out.failed += report.failed;
+                        if report.failed > 0 {
+                            saga_reported_failed = true;
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("CDK saga recovery failed for {}: {e}", wallet.mint_url);
+                        out.failed += 1;
+                        saga_errored = true;
+                    }
+                }
+
+                // Fallback: if `cdk-0.18.9` `IssueSaga` positional-zip replay failed on
+                // locked or non-deterministic outputs (or left an Issue saga incomplete),
+                // invoke `wallet.restore()` while preserving non-unspent proof states.
+                let issue_saga_still_incomplete = if had_issue_saga {
+                    match &self.localstore {
+                        Some(ls) => ls
+                            .erased()
+                            .get_incomplete_sagas()
+                            .await
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|s| {
+                                matches!(s.state, WalletSagaState::Issue(_))
+                                    && mint_matches(&s.mint_url.to_string(), &norm)
+                                    && s.unit == wallet.unit
+                            }),
+                        None => false,
+                    }
+                } else {
+                    false
+                };
+                if had_issue_saga
+                    && (saga_errored || saga_reported_failed || issue_saga_still_incomplete)
+                {
+                    log::warn!(
+                        "IssueSaga replay incomplete/failed for {} ({}); attempting wallet.restore() fallback",
+                        wallet.mint_url,
+                        wallet.unit
+                    );
+                    match wallet.restore().await {
+                        Ok(_restored) => {
+                            if !preserved_non_unspent.is_empty()
+                                && let Some(ls) = &self.localstore
+                            {
+                                let db = ls.erased();
+                                let ys: Vec<CdkPublicKey> =
+                                    preserved_non_unspent.keys().copied().collect();
+                                if let Ok(current_infos) = db.get_proofs_by_ys(ys).await {
+                                    let mut restored_infos = Vec::new();
+                                    for mut info in current_infos {
+                                        if info.state == State::Unspent
+                                            && let Some(&(orig_state, orig_op, _)) =
+                                                preserved_non_unspent.get(&info.y)
+                                        {
+                                            info.state = orig_state;
+                                            info.used_by_operation = orig_op;
+                                            restored_infos.push(info);
+                                        }
+                                    }
+                                    if !restored_infos.is_empty()
+                                        && let Err(e) =
+                                            db.update_proofs(restored_infos, vec![]).await
+                                    {
+                                        log::warn!(
+                                            "Failed to restore preserved non-unspent proof states after IssueSaga restore fallback on {norm}: {e}"
+                                        );
+                                    }
+                                }
+                            }
+                            let preserved_secrets: HashSet<&str> = preserved_non_unspent
+                                .values()
+                                .map(|(_, _, sec)| sec.as_str())
+                                .collect();
+                            let recovered_new = wallet
+                                .get_unspent_proofs()
+                                .await
+                                .map(|post_proofs| {
+                                    post_proofs
+                                        .iter()
+                                        .filter(|p| {
+                                            let sec = p.secret.to_string();
+                                            !pre_unspent_secrets.contains(&sec)
+                                                && !preserved_secrets.contains(sec.as_str())
+                                        })
+                                        .count()
+                                })
+                                .unwrap_or(0);
+                            if recovered_new > 0 {
+                                log::info!(
+                                    "IssueSaga restore fallback recovered {} proof(s) on {} ({})",
+                                    recovered_new,
+                                    wallet.mint_url,
+                                    wallet.unit
+                                );
+                                out.recovered += 1;
+                                if saga_errored {
+                                    out.failed = out.failed.saturating_sub(1);
+                                }
+                            }
+                        }
+                        Err(restore_err) => {
+                            log::warn!(
+                                "IssueSaga wallet.restore() fallback failed for {} ({}): {restore_err}",
+                                wallet.mint_url,
+                                wallet.unit
+                            );
+                        }
+                    }
                 }
             }
         }
+        // Unconditionally release any orphaned MintQuote reservations left behind
+        // by completed/compensated sagas so quotes never stay permanently locked.
+        self.release_orphaned_mint_quote_reservations(None).await;
         Ok(CashuWorkerResponse::SagaRecovery { result: out })
     }
 
@@ -3825,7 +4071,7 @@ impl CashuEngineHost {
             if repo.get_wallet(&parsed, &unit).await.is_ok() {
                 continue;
             }
-            let cfg = wallet_config_for_mint(&parsed);
+            let cfg = wallet_config_for_mint(&parsed, self.proxy_url.as_deref())?;
             // Offline-capable wallet registration so offline balance/proof reads
             // and unreachable mints never block or fail with UnknownWallet.
             repo.get_or_create_wallet(parsed.clone(), unit, Some(cfg))
@@ -3882,7 +4128,7 @@ impl CashuEngineHost {
         let repo = self.require_repo()?;
         let parsed = parse_mint_url(&normalize_mint_url(mint_url))?;
         let currency = parse_currency_unit(unit);
-        let cfg = wallet_config_for_mint(&parsed);
+        let cfg = wallet_config_for_mint(&parsed, self.proxy_url.as_deref())?;
         repo.get_or_create_wallet(parsed, currency, Some(cfg))
             .await
             .map_err(|e| cdk_err_to_engine(&format!("Failed to open wallet for {mint_url} ({unit})"), e))
@@ -4068,48 +4314,276 @@ impl CashuEngineHost {
 // Pure Conversion, Validation, and Safeguard Helpers
 // ============================================================================
 
-fn wallet_config_for_mint(mint_url: &MintUrl) -> WalletConfig {
+#[cfg(not(target_arch = "wasm32"))]
+const ONION_HOST_MATCHER: &str = r"(?i)\.onion\.?$";
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedNativeProxy {
+    url: url::Url,
+    onion_only: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn url_host_is_onion(raw_url: &str) -> bool {
+    url::Url::parse(raw_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .is_some_and(|h| {
+            let trimmed = h.trim_end_matches('.');
+            trimmed.ends_with(".onion") || trimmed == "onion"
+        })
+}
+
+/// Native `MintConnector` wrapper that delegates all HTTP, auth, and OIDC calls
+/// to a proxy-configured `HttpClient` while rejecting direct WebSocket upgrades
+/// (`WsError::NotSupported`) whenever the target must traverse a proxy.
+///
+/// CDK's `SubscriptionManager` catches `PubsubError::NotSupported` and falls
+/// back cleanly to HTTP polling over the proxied `reqwest` client, preventing
+/// `cdk-http-client`'s unproxied `tokio_tungstenite::connect_async` from
+/// leaking real IP/DNS on Desktop and FOSS Android.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct ProxyHttpOnlyConnector {
+    inner: HttpClient,
+    onion_only: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[async_trait::async_trait]
+impl MintConnector for ProxyHttpOnlyConnector {
+    fn auth_connector(
+        &self,
+        mint_url: MintUrl,
+        cat: Option<cdk_common::AuthToken>,
+    ) -> Arc<dyn cdk::wallet::AuthMintConnector + Send + Sync> {
+        self.inner.auth_connector(mint_url, cat)
+    }
+
+    fn oidc_client(&self, openid_discovery: String, client_id: Option<String>) -> cdk::OidcClient {
+        self.inner.oidc_client(openid_discovery, client_id)
+    }
+
+    async fn connect_websocket(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<
+        (
+            cdk_common::ws_client::WsSender,
+            cdk_common::ws_client::WsReceiver,
+        ),
+        cdk_common::ws_client::WsError,
+    > {
+        if !self.onion_only || url_host_is_onion(url) {
+            return Err(cdk_common::ws_client::WsError::NotSupported(
+                "Direct WebSocket disabled while native proxy is active; using proxied HTTP polling"
+                    .to_string(),
+            ));
+        }
+        self.inner.connect_websocket(url, headers).await
+    }
+
+    async fn fetch_lnurl_pay_request(
+        &self,
+        url: &str,
+    ) -> Result<cdk::wallet::LnurlPayResponse, cdk::Error> {
+        self.inner.fetch_lnurl_pay_request(url).await
+    }
+
+    async fn fetch_lnurl_invoice(
+        &self,
+        url: &str,
+    ) -> Result<cdk::wallet::LnurlPayInvoiceResponse, cdk::Error> {
+        self.inner.fetch_lnurl_invoice(url).await
+    }
+
+    async fn get_mint_keys(&self) -> Result<Vec<cdk::nuts::KeySet>, cdk::Error> {
+        self.inner.get_mint_keys().await
+    }
+
+    async fn get_mint_keyset(&self, keyset_id: Id) -> Result<cdk::nuts::KeySet, cdk::Error> {
+        self.inner.get_mint_keyset(keyset_id).await
+    }
+
+    async fn get_mint_keysets(&self) -> Result<cdk::nuts::KeysetResponse, cdk::Error> {
+        self.inner.get_mint_keysets().await
+    }
+
+    async fn post_mint_quote(
+        &self,
+        request: cdk_common::MintQuoteRequest,
+    ) -> Result<cdk_common::MintQuoteResponse<String>, cdk::Error> {
+        self.inner.post_mint_quote(request).await
+    }
+
+    async fn post_mint(
+        &self,
+        method: &PaymentMethod,
+        request: cdk::nuts::MintRequest<String>,
+    ) -> Result<cdk::nuts::MintResponse, cdk::Error> {
+        self.inner.post_mint(method, request).await
+    }
+
+    async fn post_batch_check_mint_quote_status(
+        &self,
+        method: &PaymentMethod,
+        request: cdk::nuts::BatchCheckMintQuoteRequest<String>,
+    ) -> Result<Vec<cdk_common::MintQuoteResponse<String>>, cdk::Error> {
+        self.inner
+            .post_batch_check_mint_quote_status(method, request)
+            .await
+    }
+
+    async fn post_batch_mint(
+        &self,
+        method: &PaymentMethod,
+        request: cdk::nuts::BatchMintRequest<String>,
+    ) -> Result<cdk::nuts::MintResponse, cdk::Error> {
+        self.inner.post_batch_mint(method, request).await
+    }
+
+    async fn post_melt_quote(
+        &self,
+        request: cdk_common::MeltQuoteRequest,
+    ) -> Result<cdk_common::MeltQuoteCreateResponse<String>, cdk::Error> {
+        self.inner.post_melt_quote(request).await
+    }
+
+    async fn get_mint_quote_status(
+        &self,
+        method: PaymentMethod,
+        quote_id: &str,
+    ) -> Result<cdk_common::MintQuoteResponse<String>, cdk::Error> {
+        self.inner.get_mint_quote_status(method, quote_id).await
+    }
+
+    async fn get_melt_quote_status(
+        &self,
+        method: PaymentMethod,
+        quote_id: &str,
+    ) -> Result<cdk_common::MeltQuoteResponse<String>, cdk::Error> {
+        self.inner.get_melt_quote_status(method, quote_id).await
+    }
+
+    async fn post_melt(
+        &self,
+        method: &PaymentMethod,
+        request: cdk::nuts::MeltRequest<String>,
+    ) -> Result<cdk_common::MeltQuoteResponse<String>, cdk::Error> {
+        self.inner.post_melt(method, request).await
+    }
+
+    async fn post_swap(
+        &self,
+        request: SwapRequest,
+    ) -> Result<cdk::nuts::SwapResponse, cdk::Error> {
+        self.inner.post_swap(request).await
+    }
+
+    async fn get_mint_info(&self) -> Result<MintInfo, cdk::Error> {
+        self.inner.get_mint_info().await
+    }
+
+    async fn post_check_state(
+        &self,
+        request: CheckStateRequest,
+    ) -> Result<cdk::nuts::CheckStateResponse, cdk::Error> {
+        self.inner.post_check_state(request).await
+    }
+
+    async fn post_restore(
+        &self,
+        request: cdk::nuts::RestoreRequest,
+    ) -> Result<cdk::nuts::RestoreResponse, cdk::Error> {
+        self.inner.post_restore(request).await
+    }
+
+    async fn get_auth_wallet(&self) -> Option<cdk::wallet::AuthWallet> {
+        self.inner.get_auth_wallet().await
+    }
+
+    async fn set_auth_wallet(&self, wallet: Option<cdk::wallet::AuthWallet>) {
+        self.inner.set_auth_wallet(wallet).await;
+    }
+}
+
+pub(crate) fn wallet_config_for_mint(
+    mint_url: &MintUrl,
+    proxy_url: Option<&str>,
+) -> Result<WalletConfig, CashuEngineError> {
     let config = WalletConfig::new()
         .with_target_proof_count(5)
         .with_metadata_cache_ttl(Some(std::time::Duration::from_secs(3600)));
     #[cfg(target_arch = "wasm32")]
-    let config = config
-        .with_mint_connector(Arc::new(HttpClient::new(mint_url.clone(), None)))
-        .with_auth_connector(Arc::new(cdk::wallet::AuthHttpClient::new(
-            mint_url.clone(),
-            None,
-        )));
+    {
+        let _ = proxy_url;
+        Ok(config
+            .with_mint_connector(Arc::new(HttpClient::new(mint_url.clone(), None)))
+            .with_auth_connector(Arc::new(cdk::wallet::AuthHttpClient::new(
+                mint_url.clone(),
+                None,
+            ))))
+    }
     #[cfg(not(target_arch = "wasm32"))]
-    let _ = mint_url;
-    config
+    {
+        if let Some(spec) = proxy_url
+            && let Some(parsed) = parse_native_proxy_url(spec)?
+        {
+            let host_matcher = parsed.onion_only.then_some(ONION_HOST_MATCHER);
+            let inner =
+                HttpClient::with_proxy(mint_url.clone(), parsed.url.clone(), host_matcher, false)
+                    .map_err(|e| cdk_err_to_engine("Failed to configure proxied mint client", e))?;
+            let auth = cdk::wallet::AuthHttpClient::with_proxy(
+                mint_url.clone(),
+                parsed.url,
+                host_matcher,
+                false,
+                None,
+            )
+            .map_err(|e| cdk_err_to_engine("Failed to configure proxied mint auth client", e))?;
+            let connector = ProxyHttpOnlyConnector {
+                inner,
+                onion_only: parsed.onion_only,
+            };
+            return Ok(config
+                .with_mint_connector(Arc::new(connector))
+                .with_auth_connector(Arc::new(auth)));
+        }
+        Ok(config)
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn parse_native_proxy_url(proxy_spec: &str) -> Result<Option<url::Url>, CashuEngineError> {
+fn parse_native_proxy_url(proxy_spec: &str) -> Result<Option<ParsedNativeProxy>, CashuEngineError> {
     let trimmed = proxy_spec.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let normalized = if let Some(rest) = trimmed.strip_prefix("onion://") {
-        format!("socks5h://{rest}")
+    let (normalized, onion_only) = if let Some(rest) = trimmed.strip_prefix("onion://") {
+        (format!("socks5h://{rest}"), true)
     } else if let Some(rest) = trimmed.strip_prefix("socks5://") {
-        format!("socks5h://{rest}")
+        (format!("socks5h://{rest}"), false)
     } else if trimmed.contains("://") {
-        trimmed.to_string()
+        (trimmed.to_string(), false)
     } else {
-        format!("socks5h://{trimmed}")
+        (format!("socks5h://{trimmed}"), false)
     };
     let parsed = url::Url::parse(&normalized).map_err(|e| {
         CashuEngineError::generic(format!(
-            "Invalid proxy URL '{trimmed}' for Cashu (failing closed): {e}"
+            "Invalid proxy URL for Cashu (failing closed): {e}"
         ))
     })?;
-    if parsed.host_str().is_none() || parsed.port().is_none() {
-        return Err(CashuEngineError::generic(format!(
-            "Invalid proxy URL '{trimmed}' for Cashu (must include host and port)"
-        )));
+    if parsed.host_str().is_none() || parsed.port_or_known_default().is_none() {
+        return Err(CashuEngineError::generic(
+            "Invalid proxy URL for Cashu (must include host and port)".to_string(),
+        ));
     }
-    Ok(Some(parsed))
+    Ok(Some(ParsedNativeProxy {
+        url: parsed,
+        onion_only,
+    }))
 }
 
 fn read_only_mint_http_client(
@@ -4120,7 +4594,8 @@ fn read_only_mint_http_client(
     if let Some(spec) = proxy_url
         && let Some(parsed) = parse_native_proxy_url(spec)?
     {
-        return HttpClient::with_proxy(mint_url.clone(), parsed, None, false)
+        let host_matcher = parsed.onion_only.then_some(ONION_HOST_MATCHER);
+        return HttpClient::with_proxy(mint_url.clone(), parsed.url, host_matcher, false)
             .map_err(|e| cdk_err_to_engine("Failed to configure proxied mint client", e));
     }
     #[cfg(target_arch = "wasm32")]
@@ -4584,6 +5059,7 @@ fn melt_quote_to_dto(quote: &MeltQuote, mint_url: &str) -> CashuMeltQuoteDto {
         state: cdk_melt_state_to_dto(quote.state),
         payment_proof: quote.payment_proof.clone(),
         mint_url: normalize_mint_url(mint_url),
+        payment_method: quote.payment_method.to_string().to_ascii_lowercase(),
         unit: normalize_cashu_unit(&quote.unit.to_string()),
     }
 }
@@ -7029,6 +7505,183 @@ mod tests {
 
     #[cfg(feature = "native")]
     #[tokio::test]
+    async fn handle_recover_incomplete_sagas_unconditionally_releases_orphaned_reservations() {
+        use cdk_common::wallet::{IssueSagaState, MintOperationData};
+
+        let dir = std::env::temp_dir().join(format!(
+            "nostrblue-host-p1-20-saga-release-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let dir_str = dir.to_string_lossy().into_owned();
+        let mint_a: MintUrl = "https://mint-a.invalid".parse().unwrap();
+
+        let mut host = CashuEngineHost::new();
+        let init = host
+            .dispatch(CashuWorkerRequest::Init {
+                seed_hex: "67".repeat(64),
+                account_pubkey_hex: Some("13".repeat(32)),
+                seed_tag: Some("p1200001".into()),
+                initial_mints: Vec::new(),
+                proxy_url: None,
+                data_dir: Some(dir_str),
+                legacy_claimed_on_host: false,
+                legacy_per_account_claimed_on_host: false,
+            })
+            .await;
+        assert!(matches!(init, CashuWorkerOutcome::Ok { .. }), "{init:?}");
+
+        let db = host.require_localstore().expect("localstore").erased();
+        let op_orphan = uuid::Uuid::new_v4();
+        let op_active = uuid::Uuid::new_v4();
+
+        let mut q_orphan = MintQuote::new(
+            "q-orphan-p120".into(),
+            mint_a.clone(),
+            PaymentMethod::BOLT11,
+            Some(Amount::from(50)),
+            CurrencyUnit::Sat,
+            "lnbc50".into(),
+            0,
+            None,
+        );
+        q_orphan.used_by_operation = Some(op_orphan.to_string());
+
+        let mut q_active = MintQuote::new(
+            "q-active-p120".into(),
+            mint_a.clone(),
+            PaymentMethod::BOLT11,
+            Some(Amount::from(60)),
+            CurrencyUnit::Sat,
+            "lnbc60".into(),
+            0,
+            None,
+        );
+        q_active.used_by_operation = Some(op_active.to_string());
+
+        db.add_mint_quote(q_orphan).await.unwrap();
+        db.add_mint_quote(q_active).await.unwrap();
+
+        let active_saga = WalletSaga::new(
+            op_active,
+            WalletSagaState::Issue(IssueSagaState::SecretsPrepared),
+            Amount::from(60),
+            mint_a.clone(),
+            CurrencyUnit::Sat,
+            OperationData::Mint(MintOperationData::new_single(
+                "q-active-p120".into(),
+                Amount::from(60),
+                None,
+                None,
+                None,
+            )),
+        );
+        db.add_saga(active_saga).await.unwrap();
+
+        // Dispatch RecoverIncompleteSagas with zero wallets loaded — orphan reservation must still be released.
+        let outcome = host
+            .dispatch(CashuWorkerRequest::RecoverIncompleteSagas {
+                mint_urls: Vec::new(),
+            })
+            .await;
+        assert!(matches!(outcome, CashuWorkerOutcome::Ok { .. }), "{outcome:?}");
+
+        assert_eq!(
+            db.get_mint_quote("q-orphan-p120")
+                .await
+                .unwrap()
+                .unwrap()
+                .used_by_operation,
+            None,
+            "handle_recover_incomplete_sagas must unconditionally release orphaned quote reservations"
+        );
+        assert_eq!(
+            db.get_mint_quote("q-active-p120")
+                .await
+                .unwrap()
+                .unwrap()
+                .used_by_operation,
+            Some(op_active.to_string()),
+            "active saga quote reservation must remain protected"
+        );
+
+        host.close_sync();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn handle_sweep_escrow_token_rejects_mismatched_mint_non_sat_unit_and_wrong_amount_offline() {
+        let mut host = CashuEngineHost::new();
+        let ks = Id::from_str("009a1f293253e41e").unwrap();
+        let trade_sk = CdkSecretKey::generate();
+        let mint_a: MintUrl = "https://mint-a.invalid".parse().unwrap();
+        let mint_b: MintUrl = "https://mint-b.invalid".parse().unwrap();
+        let proof_100 = Proof::new(
+            Amount::from(100),
+            ks,
+            Secret::new("escrow-sweep-test-secret"),
+            CdkSecretKey::generate().public_key(),
+        );
+
+        let sat_tok = Token::new(mint_a.clone(), vec![proof_100.clone()], None, CurrencyUnit::Sat)
+            .to_string();
+        let usd_tok = Token::new(mint_a.clone(), vec![proof_100.clone()], None, CurrencyUnit::Usd)
+            .to_string();
+        let wrong_mint_tok =
+            Token::new(mint_b, vec![proof_100], None, CurrencyUnit::Sat).to_string();
+
+        // Missing authorized mint hint fails closed before touching repo/network.
+        let missing_hint = host
+            .handle_sweep_escrow_token(&sat_tok, &[], &trade_sk.to_secret_hex(), None, &[], Some(100))
+            .await
+            .unwrap_err();
+        assert!(missing_hint.message.contains("Authorized trade Cashu mint URL"));
+
+        // Non-sat unit fails closed.
+        let non_sat = host
+            .handle_sweep_escrow_token(
+                &usd_tok,
+                &[],
+                &trade_sk.to_secret_hex(),
+                Some("https://mint-a.invalid"),
+                &[],
+                Some(100),
+            )
+            .await
+            .unwrap_err();
+        assert!(non_sat.message.contains("explicitly use unit 'sat'"));
+
+        // Mismatched mint fails closed.
+        let bad_mint = host
+            .handle_sweep_escrow_token(
+                &wrong_mint_tok,
+                &[],
+                &trade_sk.to_secret_hex(),
+                Some("https://mint-a.invalid"),
+                &[],
+                Some(100),
+            )
+            .await
+            .unwrap_err();
+        assert!(bad_mint.message.contains("does not match trade mint"));
+
+        // Amount mismatch fails closed.
+        let bad_amt = host
+            .handle_sweep_escrow_token(
+                &sat_tok,
+                &[],
+                &trade_sk.to_secret_hex(),
+                Some("https://mint-a.invalid"),
+                &[],
+                Some(200),
+            )
+            .await
+            .unwrap_err();
+        assert!(bad_amt.message.contains("does not match expected order amount"));
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
     async fn check_mint_quote_status_triggers_nut20_key_search_for_keyless_local_quote() {
         use core::time::Duration;
         use std::io::{Read, Write};
@@ -7825,5 +8478,91 @@ mod tests {
 
         host.close_sync();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn native_proxy_parses_socks5_and_onion_and_blocks_direct_ws() {
+        let socks5h = parse_native_proxy_url("socks5h://127.0.0.1:9050")
+            .expect("socks5h parses")
+            .expect("non-empty");
+        assert!(!socks5h.onion_only);
+        assert_eq!(socks5h.url.scheme(), "socks5h");
+
+        let socks5 = parse_native_proxy_url("socks5://127.0.0.1:9050")
+            .expect("socks5 parses")
+            .expect("non-empty");
+        assert!(!socks5.onion_only);
+        assert_eq!(socks5.url.scheme(), "socks5h");
+
+        let onion = parse_native_proxy_url("onion://127.0.0.1:9050")
+            .expect("onion parses")
+            .expect("non-empty");
+        assert!(onion.onion_only);
+        assert_eq!(onion.url.scheme(), "socks5h");
+
+        let http_default_port = parse_native_proxy_url("http://proxy.example")
+            .expect("http default port parses")
+            .expect("non-empty");
+        assert!(!http_default_port.onion_only);
+
+        assert!(parse_native_proxy_url("   ").expect("blank is None").is_none());
+        assert!(parse_native_proxy_url("socks5h://missing-port").is_err());
+
+        let clearnet_mint = MintUrl::from_str("https://mint.example.com").unwrap();
+        let onion_mint = MintUrl::from_str("http://examplemintabcdef.onion").unwrap();
+        for spec in [
+            "socks5h://127.0.0.1:9050",
+            "socks5://127.0.0.1:9050",
+            "onion://127.0.0.1:9050",
+            "http://127.0.0.1:8080",
+        ] {
+            read_only_mint_http_client(&clearnet_mint, Some(spec))
+                .expect("read_only_mint_http_client must accept native proxy via reqwest");
+            wallet_config_for_mint(&clearnet_mint, Some(spec))
+                .expect("wallet_config_for_mint must accept native proxy via reqwest");
+            wallet_config_for_mint(&onion_mint, Some(spec))
+                .expect("wallet_config_for_mint must accept .onion mint with proxy");
+        }
+
+        let full_conn = ProxyHttpOnlyConnector {
+            inner: HttpClient::with_proxy(
+                clearnet_mint,
+                socks5h.url,
+                None,
+                false,
+            )
+            .unwrap(),
+            onion_only: false,
+        };
+        let ws_err = full_conn
+            .connect_websocket("wss://mint.example.com/v1/ws", &[])
+            .await
+            .expect_err("full proxy must block direct WebSocket");
+        assert!(matches!(ws_err, cdk_common::ws_client::WsError::NotSupported(_)));
+
+        let onion_conn = ProxyHttpOnlyConnector {
+            inner: HttpClient::with_proxy(
+                onion_mint,
+                onion.url,
+                Some(ONION_HOST_MATCHER),
+                false,
+            )
+            .unwrap(),
+            onion_only: true,
+        };
+        for target in [
+            "ws://examplemintabcdef.onion/v1/ws",
+            "wss://examplemintabcdef.onion./v1/ws",
+        ] {
+            let err = onion_conn
+                .connect_websocket(target, &[])
+                .await
+                .expect_err("onion_only proxy must block direct .onion WebSocket");
+            assert!(matches!(err, cdk_common::ws_client::WsError::NotSupported(_)));
+        }
+        assert!(url_host_is_onion("ws://foo.onion/v1/ws"));
+        assert!(url_host_is_onion("https://foo.ONION./v1/info"));
+        assert!(!url_host_is_onion("https://mint.example.com/v1/info"));
     }
 }

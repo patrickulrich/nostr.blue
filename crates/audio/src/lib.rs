@@ -32,7 +32,7 @@ impl lifecycle::DownloadsRuntimePort for AudioDownloadsRuntimePort {
     }
 
     fn is_wifi_only(&self) -> bool {
-        stores::downloads::store::DOWNLOADS.peek().settings.wifi_only
+        stores::downloads::store::current_wifi_only()
     }
 }
 
@@ -96,9 +96,23 @@ fn audio_req_to_music_track(
     }
 }
 
+fn request_stop_at_end(req: &lifecycle::AudioTrackRequest) -> bool {
+    req.stop_at_end
+        || matches!(
+            req.source,
+            lifecycle::AudioSourceMeta::Bible { .. } | lifecycle::AudioSourceMeta::Quran { .. }
+        )
+}
+
 impl lifecycle::PlaybackCommandPort for AudioPlaybackPort {
     fn play_track(&self, req: lifecycle::AudioTrackRequest) {
-        stores::audio::music_player::play_track(audio_req_to_music_track(req), None, None);
+        let stop_at_end = request_stop_at_end(&req);
+        stores::audio::music_player::play_track_with_stop_at_end(
+            audio_req_to_music_track(req),
+            None,
+            None,
+            stop_at_end,
+        );
     }
 
     fn play_track_at(
@@ -108,12 +122,14 @@ impl lifecycle::PlaybackCommandPort for AudioPlaybackPort {
         start_index: Option<usize>,
         start_secs: f64,
     ) {
+        let stop_at_end = request_stop_at_end(&req);
         let q = queue.map(|v| v.into_iter().map(audio_req_to_music_track).collect());
-        stores::audio::music_player::play_track_at(
+        stores::audio::music_player::play_track_at_with_stop_at_end(
             audio_req_to_music_track(req),
             q,
             start_index,
             start_secs,
+            stop_at_end,
         );
     }
 
@@ -123,11 +139,13 @@ impl lifecycle::PlaybackCommandPort for AudioPlaybackPort {
         queue: Option<Vec<lifecycle::AudioTrackRequest>>,
         start_index: Option<usize>,
     ) {
+        let stop_at_end = request_stop_at_end(&req);
         let q = queue.map(|v| v.into_iter().map(audio_req_to_music_track).collect());
-        stores::audio::music_player::play_or_toggle_track(
+        stores::audio::music_player::play_or_toggle_track_with_stop_at_end(
             audio_req_to_music_track(req),
             q,
             start_index,
+            stop_at_end,
         );
     }
 
@@ -137,11 +155,13 @@ impl lifecycle::PlaybackCommandPort for AudioPlaybackPort {
         queue: Option<Vec<lifecycle::AudioTrackRequest>>,
         start_index: Option<usize>,
     ) {
+        let stop_at_end = request_stop_at_end(&req);
         let q = queue.map(|v| v.into_iter().map(audio_req_to_music_track).collect());
-        stores::audio::music_player::play_track(
+        stores::audio::music_player::play_track_with_stop_at_end(
             audio_req_to_music_track(req),
             q,
             start_index,
+            stop_at_end,
         );
     }
 

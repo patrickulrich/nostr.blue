@@ -35,6 +35,55 @@ pub struct CashuEscrowPanelProps {
     pub busy: bool,
 }
 
+/// Filter peer-shared Cashu escrow bundles strictly offline so bogus,
+/// wrong-mint, non-`sat`, or wrong-amount counterparty chat messages are never
+/// trusted or allowed to shadow a valid trade bundle (`P1-21`).
+fn filter_valid_peer_bundles(
+    bundles: Vec<CashuPeerEscrowBundle>,
+    expected_mint_url: Option<&str>,
+    expected_sats: Option<u64>,
+) -> Vec<CashuPeerEscrowBundle> {
+    bundles
+        .into_iter()
+        .filter(|b| {
+            cashu_escrow::validate_escrow_sweep_token_offline(
+                &b.token,
+                expected_mint_url,
+                expected_sats,
+            )
+            .is_ok()
+        })
+        .collect()
+}
+
+/// Select the escrow token candidate for sweeping with strict `local_token`
+/// priority (`local_token` > validated peer bundle > manual paste) so a
+/// counterparty chat message can NEVER shadow the seller's locked token (`P1-21`).
+fn select_sweep_token_candidate(
+    local_token: Option<&str>,
+    validated_peer_token: Option<&str>,
+    manual_input: &str,
+) -> Option<String> {
+    local_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            validated_peer_token
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            let manual = manual_input.trim();
+            if manual.is_empty() {
+                None
+            } else {
+                Some(manual.to_string())
+            }
+        })
+}
+
 fn format_locktime_remaining(secs: i64) -> String {
     if secs <= 0 {
         return "unlocked".to_string();
@@ -169,16 +218,19 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
 
     // Detect counterparty-shared 2-of-3 Cashu release/refund bundles from NIP-44
     // trade chat (`!m.is_me` ONLY — never treat our own echoed message as a
-    // counterparty signature!). Keep the latest signed counterparty bundle
-    // separately so a later unsigned token share never shadows an earlier
-    // counterparty signature.
-    let peer_bundles: Vec<CashuPeerEscrowBundle> = props
+    // counterparty signature!), validating offline against the trade's authorized
+    // mint, explicit `Sat` unit, and expected satoshi amount BEFORE trusting (`P1-21`).
+    let expected_mint_opt = (!mint_url.trim().is_empty()).then_some(mint_url.as_str());
+    let expected_sats_opt = (order_sats > 0).then_some(order_sats);
+    let raw_peer_bundles: Vec<CashuPeerEscrowBundle> = props
         .peer_messages
         .iter()
         .rev()
         .filter(|m| !m.is_me)
         .filter_map(|m| extract_peer_escrow_bundle(&m.content))
         .collect();
+    let peer_bundles =
+        filter_valid_peer_bundles(raw_peer_bundles, expected_mint_opt, expected_sats_opt);
     let detected_signed_bundle: Option<CashuPeerEscrowBundle> = peer_bundles
         .iter()
         .find(|b| !b.signatures.is_empty())
@@ -222,15 +274,14 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
     let locktime_unlocked = *locktime_unlocked_live.read()
         || (crate::platform::timestamp::now_secs() as i64) >= locktime_deadline;
 
-    // Determine effective token + external signatures available for sweeping.
-    let sweep_token_candidate = detected_bundle
-        .as_ref()
-        .map(|b| b.token.clone())
-        .or_else(|| local_token.clone())
-        .or_else(|| {
-            let manual = sweep_token_input.read().trim().to_string();
-            if manual.is_empty() { None } else { Some(manual) }
-        });
+    // Determine effective token + external signatures available for sweeping:
+    // strictly prioritize `local_token` over peer chat bundles so a losing
+    // counterparty can never shadow the seller's real locked token (`P1-21`).
+    let sweep_token_candidate = select_sweep_token_candidate(
+        local_token.as_deref(),
+        detected_bundle.as_ref().map(|b| b.token.as_str()),
+        sweep_token_input.read().as_str(),
+    );
     let mut external_sigs = pm_sigs.clone();
     if let Some(ref bundle) = detected_signed_bundle {
         for sig in &bundle.signatures {
@@ -742,7 +793,15 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
                                     let session_gen = crate::stores::auth_store::session_generation();
                                     crate::platform::spawn::spawn_forever_catch_unwind("mostro_cashu_sweep_escrow", async move {
                                         let hint = if m.is_empty() { None } else { Some(m.as_str()) };
-                                        let outcome = cashu_escrow::sweep_escrow_token_to_wallet(&tok, &sigs, &tk, hint).await;
+                                        let expected_sats = (order_sats > 0).then_some(order_sats);
+                                        let outcome = cashu_escrow::sweep_escrow_token_to_wallet(
+                                            &tok,
+                                            &sigs,
+                                            &tk,
+                                            hint,
+                                            expected_sats,
+                                        )
+                                        .await;
                                         if !crate::stores::auth_store::session_current(session_gen) {
                                             return;
                                         }
@@ -815,5 +874,92 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
                 p { class: "text-xs text-destructive", "{err_msg}" }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{filter_valid_peer_bundles, select_sweep_token_candidate};
+    use crate::stores::mostro::cashu_escrow::CashuPeerEscrowBundle;
+
+    fn mk_token(mint: &str, unit: Option<&str>, amount: u64) -> String {
+        use base64::Engine;
+        let mut body = serde_json::json!({
+            "token": [{
+                "mint": mint,
+                "proofs": [{
+                    "id": "009a1f293253e41e",
+                    "amount": amount,
+                    "secret": "panel-test-secret",
+                    "C": format!("02{}", "11".repeat(32))
+                }]
+            }]
+        });
+        if let Some(u) = unit {
+            body["unit"] = serde_json::Value::String(u.to_string());
+        }
+        format!(
+            "cashuA{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(&body).unwrap())
+        )
+    }
+
+    #[test]
+    fn sweep_candidate_prioritizes_local_token_and_filters_invalid_peer_bundles() {
+        let good_tok = mk_token("https://MINT.example.com/", Some("sat"), 5_000);
+        let wrong_mint = mk_token("https://evil.example.com", Some("sat"), 5_000);
+        let wrong_unit = mk_token("https://mint.example.com", Some("msat"), 5_000);
+        let no_unit = mk_token("https://mint.example.com", None, 5_000);
+        let wrong_amt = mk_token("https://mint.example.com", Some("sat"), 4_999);
+
+        let filtered = filter_valid_peer_bundles(
+            vec![
+                CashuPeerEscrowBundle {
+                    token: wrong_mint,
+                    mint_url: None,
+                    signatures: vec![],
+                },
+                CashuPeerEscrowBundle {
+                    token: wrong_unit,
+                    mint_url: None,
+                    signatures: vec![],
+                },
+                CashuPeerEscrowBundle {
+                    token: no_unit,
+                    mint_url: None,
+                    signatures: vec![],
+                },
+                CashuPeerEscrowBundle {
+                    token: wrong_amt,
+                    mint_url: None,
+                    signatures: vec![],
+                },
+                CashuPeerEscrowBundle {
+                    token: good_tok.clone(),
+                    mint_url: None,
+                    signatures: vec![],
+                },
+            ],
+            Some("https://mint.example.com"),
+            Some(5_000),
+        );
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].token, good_tok);
+
+        // Local seller token MUST take precedence over any peer chat bundle.
+        assert_eq!(
+            select_sweep_token_candidate(Some("cashuBlocal"), Some(&good_tok), "cashuBmanual"),
+            Some("cashuBlocal".to_string())
+        );
+        // Without local token, validated peer bundle is used; otherwise manual paste.
+        assert_eq!(
+            select_sweep_token_candidate(None, Some(&good_tok), "cashuBmanual"),
+            Some(good_tok)
+        );
+        assert_eq!(
+            select_sweep_token_candidate(None, None, "  cashuBmanual  "),
+            Some("cashuBmanual".to_string())
+        );
     }
 }

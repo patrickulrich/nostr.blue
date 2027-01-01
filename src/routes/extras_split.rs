@@ -27,6 +27,8 @@ use crate::components::lazy_vertical::LazyVerticalBoundary;
 pub enum SettingsOpsChunkArgs {
     Settings,
     SettingsAccount,
+    #[cfg(feature = "ai_chat")]
+    SettingsAi,
     SettingsAppearance,
     SettingsApps,
     SettingsBlocklist,
@@ -61,6 +63,10 @@ fn render_settings_ops_chunk(args: SettingsOpsChunkArgs) -> Element {
         SettingsOpsChunkArgs::Settings => rsx! { crate::routes::settings::Settings {} },
         SettingsOpsChunkArgs::SettingsAccount => {
             rsx! { crate::routes::settings::SettingsAccount {} }
+        }
+        #[cfg(feature = "ai_chat")]
+        SettingsOpsChunkArgs::SettingsAi => {
+            rsx! { crate::routes::settings::SettingsAi {} }
         }
         SettingsOpsChunkArgs::SettingsAppearance => {
             rsx! { crate::routes::settings::SettingsAppearance {} }
@@ -354,6 +360,12 @@ pub enum RecipesToolsChunkArgs {
         event_d_tag: String,
     },
     LiveStreamRecipePanel { coord: String },
+    Bookmarks,
+    Lists,
+    ListsQuietFollows,
+    ListDetail { identifier: String },
+    PhotoNew,
+    StoryNew,
 }
 
 fn render_recipes_tools_chunk(args: RecipesToolsChunkArgs) -> Element {
@@ -524,6 +536,16 @@ fn render_recipes_tools_chunk(args: RecipesToolsChunkArgs) -> Element {
         RecipesToolsChunkArgs::LiveStreamRecipePanel { coord } => {
             rsx! { LiveStreamRecipePanelInner { coord } }
         }
+        RecipesToolsChunkArgs::Bookmarks => rsx! { crate::routes::bookmarks::Bookmarks {} },
+        RecipesToolsChunkArgs::Lists => rsx! { crate::routes::lists::Lists {} },
+        RecipesToolsChunkArgs::ListsQuietFollows => {
+            rsx! { crate::routes::lists::ListsQuietFollows {} }
+        }
+        RecipesToolsChunkArgs::ListDetail { identifier } => {
+            rsx! { crate::routes::list_detail::ListDetail { identifier } }
+        }
+        RecipesToolsChunkArgs::PhotoNew => rsx! { crate::routes::photo_new::PhotoNew {} },
+        RecipesToolsChunkArgs::StoryNew => rsx! { crate::routes::story_new::StoryNew {} },
     }
 }
 
@@ -1065,4 +1087,33 @@ pub fn LiveStreamRecipePanelLazy(coord: String) -> Element {
             compact: true,
         }
     }
+}
+#[cfg(feature = "ai_chat")]
+#[component]
+pub fn SettingsAi() -> Element {
+    rsx! { LazyVerticalBoundary { loader: SETTINGS_OPS_LOADER, args: SettingsOpsChunkArgs::SettingsAi, label: "AI Settings".to_string() } }
+}
+#[component]
+pub fn Bookmarks() -> Element {
+    rsx! { LazyVerticalBoundary { loader: RECIPES_TOOLS_LOADER, args: RecipesToolsChunkArgs::Bookmarks, label: "Bookmarks".to_string() } }
+}
+#[component]
+pub fn Lists() -> Element {
+    rsx! { LazyVerticalBoundary { loader: RECIPES_TOOLS_LOADER, args: RecipesToolsChunkArgs::Lists, label: "Lists".to_string() } }
+}
+#[component]
+pub fn ListsQuietFollows() -> Element {
+    rsx! { LazyVerticalBoundary { loader: RECIPES_TOOLS_LOADER, args: RecipesToolsChunkArgs::ListsQuietFollows, label: "Quiet Follows".to_string() } }
+}
+#[component]
+pub fn ListDetail(identifier: String) -> Element {
+    rsx! { LazyVerticalBoundary { loader: RECIPES_TOOLS_LOADER, args: RecipesToolsChunkArgs::ListDetail { identifier }, label: "List".to_string() } }
+}
+#[component]
+pub fn PhotoNew() -> Element {
+    rsx! { LazyVerticalBoundary { loader: RECIPES_TOOLS_LOADER, args: RecipesToolsChunkArgs::PhotoNew, label: "New Photo".to_string() } }
+}
+#[component]
+pub fn StoryNew() -> Element {
+    rsx! { LazyVerticalBoundary { loader: RECIPES_TOOLS_LOADER, args: RecipesToolsChunkArgs::StoryNew, label: "New Story".to_string() } }
 }

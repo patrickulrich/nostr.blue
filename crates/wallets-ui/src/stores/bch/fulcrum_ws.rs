@@ -906,9 +906,88 @@ fn build_ping_payload() -> (u64, String) {
 #[cfg(feature = "bch_native")]
 mod backend {
     use super::*;
-    use crate::platform::http::{active_socks5_proxy, Socks5ProxyTarget};
+    use crate::platform::http::{active_socks5_proxy, is_onion_host, Socks5ProxyTarget};
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
+
+    fn extract_ws_target(ws_url: &str) -> BchResult<(String, u16, bool)> {
+        let parsed = reqwest::Url::parse(ws_url)
+            .map_err(|e| BchError::Transport(format!("invalid Fulcrum URL: {e}")))?;
+        let raw_host = parsed.host_str().unwrap_or_default();
+        let stripped = raw_host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(raw_host);
+        let is_onion = is_onion_host(stripped);
+        let target_host = if is_onion {
+            stripped.trim_end_matches('.').to_string()
+        } else {
+            stripped.to_string()
+        };
+        let target_port = parsed.port_or_known_default().unwrap_or(50004);
+        Ok((target_host, target_port, is_onion))
+    }
+
+    async fn connect_socks5h_tcp(
+        proxy_host: &str,
+        proxy_port: u16,
+        username: Option<&str>,
+        password: Option<&str>,
+        target_host: &str,
+        target_port: u16,
+    ) -> BchResult<tokio::net::TcpStream> {
+        let dial_proxy = proxy_host
+            .trim()
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(proxy_host.trim());
+        let dial_target = target_host
+            .trim()
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(target_host.trim());
+        match (username, password) {
+            (Some(u), Some(p)) if !u.is_empty() && !p.is_empty() => {
+                tokio_socks::tcp::Socks5Stream::connect_with_password(
+                    (dial_proxy, proxy_port),
+                    (dial_target, target_port),
+                    u,
+                    p,
+                )
+                .await
+                .map(tokio_socks::tcp::Socks5Stream::into_inner)
+                .map_err(|e| BchError::Transport(format!("SOCKS5h auth connect failed: {e}")))
+            }
+            (Some(_), _) | (_, Some(_)) => {
+                #[cfg(feature = "native")]
+                {
+                    crate::platform::webview_proxy::connect_via_socks5h(
+                        dial_proxy,
+                        proxy_port,
+                        username,
+                        password,
+                        dial_target,
+                        target_port,
+                    )
+                    .await
+                    .map_err(|e| BchError::Transport(format!("SOCKS5h auth connect failed: {e}")))
+                }
+                #[cfg(not(feature = "native"))]
+                {
+                    Err(BchError::Transport(
+                        "SOCKS5h single-sided authentication requires native feature".into(),
+                    ))
+                }
+            }
+            (None, None) => tokio_socks::tcp::Socks5Stream::connect(
+                (dial_proxy, proxy_port),
+                (dial_target, target_port),
+            )
+            .await
+            .map(tokio_socks::tcp::Socks5Stream::into_inner)
+            .map_err(|e| BchError::Transport(format!("SOCKS5h connect failed: {e}"))),
+        }
+    }
 
     pub async fn connect(
         ws_url: &str,
@@ -916,11 +995,7 @@ mod backend {
         session_gen: u64,
         ws_gen: u64,
     ) -> BchResult<(FulcrumWssTransport, BchTransportMode)> {
-        let parsed = reqwest::Url::parse(ws_url)
-            .map_err(|e| BchError::Transport(format!("invalid Fulcrum URL: {e}")))?;
-        let target_host = parsed.host_str().unwrap_or_default().to_string();
-        let target_port = parsed.port_or_known_default().unwrap_or(50004);
-        let is_onion = target_host.ends_with(".onion");
+        let (target_host, target_port, is_onion) = extract_ws_target(ws_url)?;
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<FulcrumCmd>();
         let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -946,16 +1021,20 @@ mod backend {
             Socks5ProxyTarget::Socks5h {
                 host,
                 port,
+                username,
+                password,
                 onion_only,
             } if !onion_only || is_onion => {
                 let connect_fut = async {
-                    let tcp = tokio_socks::tcp::Socks5Stream::connect(
-                        (host.as_str(), port),
-                        (target_host.as_str(), target_port),
+                    let tcp = connect_socks5h_tcp(
+                        &host,
+                        port,
+                        username.as_deref(),
+                        password.as_deref(),
+                        &target_host,
+                        target_port,
                     )
-                    .await
-                    .map_err(|e| BchError::Transport(format!("SOCKS5h connect failed: {e}")))?
-                    .into_inner();
+                    .await?;
                     let (ws, _) = tokio_tungstenite::client_async_tls(ws_url, tcp)
                         .await
                         .map_err(|e| BchError::Transport(format!("Fulcrum TLS over SOCKS5h failed: {e}")))?;
@@ -1136,11 +1215,7 @@ mod backend {
         ws_url: &str,
         height: u64,
     ) -> BchResult<BlockHeaderInfo> {
-        let parsed = reqwest::Url::parse(ws_url)
-            .map_err(|e| BchError::Transport(format!("invalid Fulcrum URL: {e}")))?;
-        let target_host = parsed.host_str().unwrap_or_default().to_string();
-        let target_port = parsed.port_or_known_default().unwrap_or(50004);
-        let is_onion = target_host.ends_with(".onion");
+        let (target_host, target_port, is_onion) = extract_ws_target(ws_url)?;
 
         let proxy = active_socks5_proxy();
         match proxy {
@@ -1153,16 +1228,20 @@ mod backend {
             Socks5ProxyTarget::Socks5h {
                 host,
                 port,
+                username,
+                password,
                 onion_only,
             } if !onion_only || is_onion => {
                 let connect_fut = async {
-                    let tcp = tokio_socks::tcp::Socks5Stream::connect(
-                        (host.as_str(), port),
-                        (target_host.as_str(), target_port),
+                    let tcp = connect_socks5h_tcp(
+                        &host,
+                        port,
+                        username.as_deref(),
+                        password.as_deref(),
+                        &target_host,
+                        target_port,
                     )
-                    .await
-                    .map_err(|e| BchError::Transport(format!("SOCKS5h connect failed: {e}")))?
-                    .into_inner();
+                    .await?;
                     let (ws, _) = tokio_tungstenite::client_async_tls(ws_url, tcp)
                         .await
                         .map_err(|e| {
@@ -1318,11 +1397,7 @@ mod backend {
         ws_url: &str,
         cp_height: u64,
     ) -> BchResult<(BlockHeaderInfo, String)> {
-        let parsed = reqwest::Url::parse(ws_url)
-            .map_err(|e| BchError::Transport(format!("invalid Fulcrum URL: {e}")))?;
-        let target_host = parsed.host_str().unwrap_or_default().to_string();
-        let target_port = parsed.port_or_known_default().unwrap_or(50004);
-        let is_onion = target_host.ends_with(".onion");
+        let (target_host, target_port, is_onion) = extract_ws_target(ws_url)?;
 
         let proxy = active_socks5_proxy();
         match proxy {
@@ -1335,16 +1410,20 @@ mod backend {
             Socks5ProxyTarget::Socks5h {
                 host,
                 port,
+                username,
+                password,
                 onion_only,
             } if !onion_only || is_onion => {
                 let connect_fut = async {
-                    let tcp = tokio_socks::tcp::Socks5Stream::connect(
-                        (host.as_str(), port),
-                        (target_host.as_str(), target_port),
+                    let tcp = connect_socks5h_tcp(
+                        &host,
+                        port,
+                        username.as_deref(),
+                        password.as_deref(),
+                        &target_host,
+                        target_port,
                     )
-                    .await
-                    .map_err(|e| BchError::Transport(format!("SOCKS5h connect failed: {e}")))?
-                    .into_inner();
+                    .await?;
                     let (ws, _) = tokio_tungstenite::client_async_tls(ws_url, tcp)
                         .await
                         .map_err(|e| {

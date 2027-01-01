@@ -2,7 +2,7 @@ use nostrblue_protocol::CompactSortExt;
 use super::super::*;
 use super::attribution::{
     apply_count_for_reference, attribute_referenced_events, BchTipAccumulator,
-    ScrupleTipAccumulator,
+    Bolt12ZapAccumulator, OnchainZapAccumulator, ScrupleTipAccumulator,
 };
 use super::fetch::resolve_anchor_recipients;
 use crate::stores::nostr_client::get_client;
@@ -78,6 +78,8 @@ pub async fn fetch_local_db_counts(
             Kind::Repost,
             Kind::GenericRepost,
             Kind::ZapReceipt,
+            Kind::Custom(nostrblue_protocol::nips::nip_b1::KIND_BOLT12_ZAP),
+            Kind::Custom(nostrblue_protocol::nips::nip_bc::KIND_ONCHAIN_ZAP),
             Kind::Custom(nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP),
             Kind::Custom(nostrblue_protocol::bch_tips::KIND_BCH_TIP),
             Kind::Custom(1010),
@@ -154,6 +156,8 @@ pub(super) fn fold_interaction_events<I: IntoIterator<Item = Event>>(
     let mut reactions_seen: HashSet<(String, nostr::key::PublicKey)> = HashSet::new();
     let mut scruple_tips = ScrupleTipAccumulator::default();
     let mut bch_tips = BchTipAccumulator::default();
+    let mut bolt12_zaps = Bolt12ZapAccumulator::default();
+    let mut onchain_zaps = OnchainZapAccumulator::default();
     let mut attributed: HashSet<EventId> = HashSet::new();
     let mut ordered: Vec<Event> = events
         .into_iter()
@@ -170,12 +174,18 @@ pub(super) fn fold_interaction_events<I: IntoIterator<Item = Event>>(
             &mut reactions_seen,
             &mut scruple_tips,
             &mut bch_tips,
+            &mut bolt12_zaps,
+            &mut onchain_zaps,
             current_user_pk,
             anchor_recipients,
         );
     }
     scruple_tips.finalize_into(result, current_user_pk);
     bch_tips.finalize_into(result, current_user_pk);
+    bolt12_zaps.finalize_into(result, current_user_pk);
+    // Zero-network local DB paint: uses only cached confirmed Esplora checks when opt-in is enabled.
+    let empty_preverified = HashMap::new();
+    onchain_zaps.finalize_into(result, current_user_pk, &empty_preverified);
 }
 
 /// Fold one interaction event's attribution into a counts map. Extracted
@@ -191,6 +201,8 @@ pub(super) fn fold_interaction_event(
     reactions_seen: &mut HashSet<(String, nostr::key::PublicKey)>,
     scruple_tips: &mut ScrupleTipAccumulator,
     bch_tips: &mut BchTipAccumulator,
+    bolt12_zaps: &mut Bolt12ZapAccumulator,
+    onchain_zaps: &mut OnchainZapAccumulator,
     current_user_pk: Option<nostr::key::PublicKey>,
     anchor_recipients: &HashMap<String, Vec<nostr::key::PublicKey>>,
 ) {
@@ -208,6 +220,8 @@ pub(super) fn fold_interaction_event(
             reactions_seen,
             scruple_tips,
             bch_tips,
+            bolt12_zaps,
+            onchain_zaps,
             &event_key,
             current_user_pk,
             allowed,

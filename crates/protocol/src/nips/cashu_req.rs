@@ -34,6 +34,11 @@ pub enum CborValue {
     Array(Vec<CborValue>),
     Map(Vec<(CborValue, CborValue)>),
     Bool(bool),
+    /// IEEE 754 floating-point value stored as canonical `f64::to_bits()` so `CborValue`
+    /// keeps `Eq` while never collapsing floats into `Null`.
+    Float(u64),
+    /// Non-boolean, non-null CBOR simple value (e.g. `23` = undefined, or 1-byte `32..=255`).
+    Simple(u8),
     Null,
 }
 
@@ -41,6 +46,13 @@ impl CborValue {
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             Self::Unsigned(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Float(bits) => Some(f64::from_bits(*bits)),
             _ => None,
         }
     }
@@ -292,27 +304,79 @@ fn cbor_decode_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<Cbor
         7 => match ai {
             20 => Ok(CborValue::Bool(false)),
             21 => Ok(CborValue::Bool(true)),
-            22 | 23 => Ok(CborValue::Null),
+            22 => Ok(CborValue::Null),
+            23 => Ok(CborValue::Simple(23)),
             24 => {
-                // 1-byte simple value
-                *pos = pos.checked_add(1).filter(|&p| p <= bytes.len()).ok_or("CBOR: EOF")?;
-                Ok(CborValue::Null)
+                // RFC 8949 §3.3: 1-byte simple value (values < 32 are ill-formed).
+                let b = *bytes.get(*pos).ok_or("CBOR: EOF")?;
+                *pos += 1;
+                if b < 32 {
+                    return Err(format!("CBOR: ill-formed 1-byte simple value {b}"));
+                }
+                Ok(CborValue::Simple(b))
             }
             25 => {
-                *pos = pos.checked_add(2).filter(|&p| p <= bytes.len()).ok_or("CBOR: EOF")?;
-                Ok(CborValue::Null)
+                if *pos + 2 > bytes.len() {
+                    return Err("CBOR: EOF".into());
+                }
+                let raw = u16::from_be_bytes([bytes[*pos], bytes[*pos + 1]]);
+                *pos += 2;
+                Ok(CborValue::Float(decode_cbor_f16(raw).to_bits()))
             }
             26 => {
-                *pos = pos.checked_add(4).filter(|&p| p <= bytes.len()).ok_or("CBOR: EOF")?;
-                Ok(CborValue::Null)
+                if *pos + 4 > bytes.len() {
+                    return Err("CBOR: EOF".into());
+                }
+                let val = f32::from_be_bytes([
+                    bytes[*pos],
+                    bytes[*pos + 1],
+                    bytes[*pos + 2],
+                    bytes[*pos + 3],
+                ]);
+                *pos += 4;
+                Ok(CborValue::Float(f64::from(val).to_bits()))
             }
             27 => {
-                *pos = pos.checked_add(8).filter(|&p| p <= bytes.len()).ok_or("CBOR: EOF")?;
-                Ok(CborValue::Null)
+                if *pos + 8 > bytes.len() {
+                    return Err("CBOR: EOF".into());
+                }
+                let val = f64::from_be_bytes([
+                    bytes[*pos],
+                    bytes[*pos + 1],
+                    bytes[*pos + 2],
+                    bytes[*pos + 3],
+                    bytes[*pos + 4],
+                    bytes[*pos + 5],
+                    bytes[*pos + 6],
+                    bytes[*pos + 7],
+                ]);
+                *pos += 8;
+                Ok(CborValue::Float(val.to_bits()))
             }
             _ => Err(format!("CBOR: unsupported simple value {ai}")),
         },
         _ => Err("CBOR: invalid major type".into()),
+    }
+}
+
+fn decode_cbor_f16(bits: u16) -> f64 {
+    let sign = if (bits & 0x8000) != 0 { -1.0 } else { 1.0 };
+    let exp = ((bits >> 10) & 0x1f) as i32;
+    let mant = (bits & 0x03ff) as u64;
+    if exp == 0 {
+        if mant == 0 {
+            if sign < 0.0 { -0.0 } else { 0.0 }
+        } else {
+            sign * (mant as f64) * 2.0_f64.powi(-24)
+        }
+    } else if exp == 31 {
+        if mant == 0 {
+            sign * f64::INFINITY
+        } else {
+            f64::NAN
+        }
+    } else {
+        sign * (1.0 + (mant as f64) / 1024.0) * 2.0_f64.powi(exp - 15)
     }
 }
 
@@ -366,6 +430,18 @@ pub fn cbor_encode(val: &CborValue, out: &mut Vec<u8>) {
         CborValue::Bool(false) => out.push(0xf4),
         CborValue::Bool(true) => out.push(0xf5),
         CborValue::Null => out.push(0xf6),
+        CborValue::Float(bits) => {
+            out.push(0xfb);
+            out.extend_from_slice(&bits.to_be_bytes());
+        }
+        CborValue::Simple(v) => {
+            if *v < 24 {
+                out.push((7 << 5) | *v);
+            } else {
+                out.push(0xf8);
+                out.push(*v);
+            }
+        }
     }
 }
 
@@ -767,6 +843,15 @@ impl CashuPaymentRequest {
                     }
                     _ => return Err("creqA 'nut10' must be a map".into()),
                 },
+                "nutroot" => match v {
+                    CborValue::Null => {}
+                    _ => {
+                        return Err(
+                            "Unsupported NUT-18 'nutroot' (v3 spending condition) in payment request"
+                                .into(),
+                        );
+                    }
+                },
                 _ => {}
             }
         }
@@ -858,6 +943,12 @@ impl CashuPaymentRequest {
                 0x0a => {
                     req.supported_methods
                         .push(decode_nut26_supported_method(&value)?);
+                }
+                0x0b => {
+                    return Err(
+                        "Unsupported NUT-26 TLV tag 0x0b ('nutroot' v3 spending condition) in payment request"
+                            .into(),
+                    );
                 }
                 _ => {}
             }
@@ -1563,5 +1654,126 @@ mod tests {
     fn cashu_payment_request_serde_omits_none_fields() {
         let json = serde_json::to_value(CashuPaymentRequest::default()).unwrap();
         assert_eq!(json, serde_json::json!({}));
+    }
+
+    #[test]
+    fn creqa_and_creqb_fail_closed_on_unsupported_nutroot() {
+        // creqA with non-null "nutroot" map must be rejected fail-closed.
+        let mut cbor = Vec::new();
+        cbor_encode(
+            &CborValue::Map(vec![
+                (CborValue::Text("a".into()), CborValue::Unsigned(100)),
+                (CborValue::Text("u".into()), CborValue::Text("sat".into())),
+                (
+                    CborValue::Text("nutroot".into()),
+                    CborValue::Map(vec![(
+                        CborValue::Text("k".into()),
+                        CborValue::Text(format!("02{}", "11".repeat(32))),
+                    )]),
+                ),
+            ]),
+            &mut cbor,
+        );
+        let creqa_nutroot = format!(
+            "{CREQ_A_PREFIX}{}",
+            GeneralPurpose::new(&alphabet::URL_SAFE, GeneralPurposeConfig::new()).encode(&cbor)
+        );
+        let err = CashuPaymentRequest::from_str(&creqa_nutroot).unwrap_err();
+        assert!(err.contains("nutroot"), "unexpected creqA error: {err}");
+
+        // Explicit CBOR null for "nutroot" is ignored as absent.
+        let mut cbor_null = Vec::new();
+        cbor_encode(
+            &CborValue::Map(vec![
+                (CborValue::Text("a".into()), CborValue::Unsigned(100)),
+                (CborValue::Text("u".into()), CborValue::Text("sat".into())),
+                (CborValue::Text("nutroot".into()), CborValue::Null),
+            ]),
+            &mut cbor_null,
+        );
+        let creqa_null = format!(
+            "{CREQ_A_PREFIX}{}",
+            GeneralPurpose::new(&alphabet::URL_SAFE, GeneralPurposeConfig::new())
+                .encode(&cbor_null)
+        );
+        let ok_null = CashuPaymentRequest::from_str(&creqa_null).expect("null nutroot is absent");
+        assert_eq!(ok_null.amount, Some(100));
+
+        // creqb1 with NUT-26 TLV tag 0x0b (nutroot) must fail closed.
+        let mut tlv = Vec::new();
+        write_tlv(&mut tlv, 0x02, &100u64.to_be_bytes()).unwrap();
+        write_tlv(&mut tlv, 0x03, &[0x00]).unwrap();
+        // Minimal nutroot sub-TLV: sub-tag 0x01 + 33-byte receiver key.
+        let mut sub = Vec::new();
+        let mut key_bytes = vec![0x02];
+        key_bytes.extend_from_slice(&[0x11; 32]);
+        write_tlv(&mut sub, 0x01, &key_bytes).unwrap();
+        write_tlv(&mut tlv, 0x0b, &sub).unwrap();
+        let hrp = Hrp::parse_unchecked(CREQ_B_HRP);
+        let creqb_nutroot = bech32::encode::<Bech32m>(hrp, &tlv).unwrap();
+        let err_b = CashuPaymentRequest::from_str(&creqb_nutroot).unwrap_err();
+        assert!(err_b.contains("nutroot"), "unexpected creqb error: {err_b}");
+    }
+
+    #[test]
+    fn creqa_rejects_cbor_floats_and_non_null_simple_values_instead_of_stripping_fields() {
+        // Verify CBOR float16/float32/float64 and 1-byte simple decoding produce distinct variants.
+        let f16_1_5 = cbor_decode(&[0xf9, 0x3e, 0x00]).expect("float16 1.5");
+        assert_eq!(f16_1_5.as_f64(), Some(1.5));
+        let mut f32_bytes = vec![0xfa];
+        f32_bytes.extend_from_slice(&100.5f32.to_be_bytes());
+        assert_eq!(
+            cbor_decode(&f32_bytes).expect("float32").as_f64(),
+            Some(100.5)
+        );
+        let mut f64_bytes = vec![0xfb];
+        f64_bytes.extend_from_slice(&100.5f64.to_be_bytes());
+        assert_eq!(
+            cbor_decode(&f64_bytes).expect("float64").as_f64(),
+            Some(100.5)
+        );
+        assert_eq!(
+            cbor_decode(&[0xf8, 0x20]).expect("simple(32)"),
+            CborValue::Simple(32)
+        );
+        assert_eq!(
+            cbor_decode(&[0xf7]).expect("undefined"),
+            CborValue::Simple(23)
+        );
+
+        // Build raw CBOR maps with `{ <key>: <raw_major7_bytes> }` for float16, float32, float64,
+        // 1-byte simple(32), and undefined(23) across `"a"` and `"nut10"`.
+        let major7_values: Vec<Vec<u8>> = vec![
+            vec![0xf9, 0x3e, 0x00],
+            f32_bytes,
+            f64_bytes,
+            vec![0xf8, 0x20],
+            vec![0xf7],
+        ];
+        for key in ["a", "nut10", "nutroot"] {
+            for raw_val in &major7_values {
+                let mut cbor = Vec::new();
+                cbor_encode_head(&mut cbor, 5, 1); // 1-entry map
+                cbor_encode(&CborValue::Text(key.into()), &mut cbor);
+                cbor.extend_from_slice(raw_val);
+                let creqa = format!("{CREQ_A_PREFIX}{}", URL_SAFE.encode(&cbor));
+                assert!(
+                    CashuPaymentRequest::from_str(&creqa).is_err(),
+                    "creqA with key '{key}' and raw major-7 {raw_val:02x?} must be rejected"
+                );
+            }
+        }
+
+        // Explicit CBOR null (0xf6) for optional fields continues to succeed.
+        let mut null_cbor = Vec::new();
+        cbor_encode_head(&mut null_cbor, 5, 2);
+        cbor_encode(&CborValue::Text("a".into()), &mut null_cbor);
+        null_cbor.push(0xf6);
+        cbor_encode(&CborValue::Text("nut10".into()), &mut null_cbor);
+        null_cbor.push(0xf6);
+        let creqa_null = format!("{CREQ_A_PREFIX}{}", URL_SAFE.encode(&null_cbor));
+        let parsed = CashuPaymentRequest::from_str(&creqa_null).expect("explicit null accepted");
+        assert_eq!(parsed.amount, None);
+        assert_eq!(parsed.nut10, None);
     }
 }

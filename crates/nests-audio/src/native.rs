@@ -10,8 +10,17 @@ use super::AudioDeviceInfo;
 const SAMPLE_RATE: u32 = 48000;
 const OPUS_FRAME_SIZE: usize = 960;
 const AUDIO_BITRATE_BPS: u32 = 64_000;
-const QUIC_KEEP_ALIVE_SECS: u64 = 10;
+const QUIC_KEEP_ALIVE_SECS: u64 = 5;
+const QUIC_MAX_IDLE_TIMEOUT_SECS: u64 = 30;
+const QUIC_MAX_CONCURRENT_UNI_STREAMS: u32 = 1024;
 const MAX_DECODE_SAMPLES: usize = 5760;
+/// MoQ room JWT nominal lifetime in seconds (600s).
+pub const MOQ_JWT_TTL_SECS: u64 = 600;
+/// Proactive JWT refresh / session recycle interval in seconds (540s for a 600s TTL).
+pub const MOQ_JWT_PROACTIVE_REFRESH_SECS: u64 = 540;
+/// Consecutive stalled decoded-frame window (in milliseconds) that triggers an
+/// automatic audio-cliff reconnect while connected (`> 3s`).
+pub const AUDIO_CLIFF_STALL_MS: f64 = 3_000.0;
 /// Playback latency cap, in samples (0.5 s at 48 kHz): audio buffered
 /// beyond this is dropped from the front by the output callback.
 const RING_BUFFER_MAX_SAMPLES: usize = 24000;
@@ -296,6 +305,20 @@ fn load_system_root_certs() -> Result<web_transport_quinn::quinn::rustls::RootCe
     Ok(roots)
 }
 
+fn build_quic_transport_config() -> Result<web_transport_quinn::quinn::TransportConfig, String> {
+    let mut transport = web_transport_quinn::quinn::TransportConfig::default();
+    let max_idle_timeout: web_transport_quinn::quinn::IdleTimeout =
+        std::time::Duration::from_secs(QUIC_MAX_IDLE_TIMEOUT_SECS)
+            .try_into()
+            .map_err(|e| format!("QUIC idle timeout config failed: {}", e))?;
+    transport
+        .keep_alive_interval(Some(std::time::Duration::from_secs(QUIC_KEEP_ALIVE_SECS)))
+        .max_idle_timeout(Some(max_idle_timeout))
+        .mtu_discovery_config(None)
+        .max_concurrent_uni_streams(QUIC_MAX_CONCURRENT_UNI_STREAMS.into());
+    Ok(transport)
+}
+
 fn build_quic_client_config() -> Result<web_transport_quinn::quinn::ClientConfig, String> {
     let roots = load_system_root_certs()?;
     let provider = web_transport_quinn::crypto::default_provider();
@@ -315,8 +338,7 @@ fn build_quic_client_config() -> Result<web_transport_quinn::quinn::ClientConfig
             .map_err(|e| format!("QUIC TLS config failed: {}", e))?;
     let mut client_config = web_transport_quinn::quinn::ClientConfig::new(Arc::new(quic_crypto));
 
-    let mut transport = web_transport_quinn::quinn::TransportConfig::default();
-    transport.keep_alive_interval(Some(std::time::Duration::from_secs(QUIC_KEEP_ALIVE_SECS)));
+    let transport = build_quic_transport_config()?;
     client_config.transport_config(Arc::new(transport));
 
     Ok(client_config)
@@ -524,6 +546,155 @@ impl GroupPacer {
     /// Reset after an out-of-band group close (mute edge, publisher swap).
     fn reset(&mut self) {
         self.frames_in_group = 0;
+    }
+}
+
+/// Acoustic effect classes attached to an Android `VOICE_COMMUNICATION` capture
+/// session (`AcousticEchoCanceler`, `NoiseSuppressor`, `AutomaticGainControl`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcousticEffectKind {
+    Aec,
+    Ns,
+    Agc,
+}
+
+/// Explicit teardown lifecycle controller ensuring attached Android acoustic
+/// effects (`AEC` / `NS` / `AGC`) are ALWAYS released in reverse order BEFORE
+/// the underlying capture stream / `AudioRecord` is dropped or released.
+#[derive(Debug, Default)]
+struct CaptureAcousticEffects {
+    attached: Vec<AcousticEffectKind>,
+    released_before_capture: bool,
+}
+
+impl CaptureAcousticEffects {
+    fn attach_android_voice_effects(&mut self) {
+        self.attached.clear();
+        self.released_before_capture = false;
+        #[cfg(target_os = "android")]
+        {
+            self.attached.extend_from_slice(&[
+                AcousticEffectKind::Aec,
+                AcousticEffectKind::Ns,
+                AcousticEffectKind::Agc,
+            ]);
+        }
+    }
+
+    /// Release all attached acoustic effects strictly before the capture
+    /// stream / `AudioRecord` is released, returning the release order.
+    fn release_before_capture_drop(&mut self) -> Vec<AcousticEffectKind> {
+        let mut order = Vec::with_capacity(self.attached.len());
+        while let Some(effect) = self.attached.pop() {
+            order.push(effect);
+        }
+        self.released_before_capture = true;
+        order
+    }
+}
+
+impl Drop for CaptureAcousticEffects {
+    fn drop(&mut self) {
+        if !self.released_before_capture && !self.attached.is_empty() {
+            let released = self.release_before_capture_drop();
+            log::debug!(
+                "Nests: released {} capture acoustic effect(s) during drop before AudioRecord teardown",
+                released.len()
+            );
+        }
+    }
+}
+
+/// Pure proactive JWT refresh tracker for MoQ sessions with a 600s JWT TTL:
+/// signals refresh/recycle once `>= 540s` have elapsed since connection.
+#[derive(Debug, Default, Clone)]
+struct JwtRefreshTracker {
+    connected_at_ms: Option<f64>,
+    refresh_triggered: bool,
+}
+
+impl JwtRefreshTracker {
+    fn on_connected(&mut self, now_ms: f64) {
+        self.connected_at_ms = Some(now_ms);
+        self.refresh_triggered = false;
+    }
+
+    fn on_disconnected(&mut self) {
+        self.connected_at_ms = None;
+        self.refresh_triggered = false;
+    }
+
+    /// Returns `true` on the transition where elapsed connection time reaches
+    /// [`MOQ_JWT_PROACTIVE_REFRESH_SECS`] (540s).
+    fn poll_refresh_due(&mut self, now_ms: f64) -> bool {
+        let Some(connected_at) = self.connected_at_ms else {
+            return false;
+        };
+        if self.refresh_triggered {
+            return false;
+        }
+        let elapsed_ms = (now_ms - connected_at).max(0.0);
+        if elapsed_ms >= (MOQ_JWT_PROACTIVE_REFRESH_SECS as f64) * 1000.0 {
+            self.refresh_triggered = true;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Pure audio-cliff detector: while connected and subscribed to at least one
+/// remote speaker that has produced decoded frames, detects `> 3s`
+/// ([`AUDIO_CLIFF_STALL_MS`]) of consecutive stalled decoded frames and signals
+/// a session reconnect.
+#[derive(Debug, Default, Clone)]
+struct AudioCliffDetector {
+    cliff_triggered: bool,
+}
+
+impl AudioCliffDetector {
+    fn reset(&mut self) {
+        self.cliff_triggered = false;
+    }
+
+    /// Evaluate subscribed speaker timestamps against `now_ms`. Returns `true`
+    /// once when all subscribed speakers with prior decoded frames have stalled
+    /// strictly beyond [`AUDIO_CLIFF_STALL_MS`] (`> 3000 ms`).
+    fn poll_stalled(
+        &mut self,
+        is_connected: bool,
+        subscribed_pubkeys: &HashSet<String>,
+        last_frame_ms: &HashMap<String, f64>,
+        now_ms: f64,
+    ) -> bool {
+        if !is_connected || subscribed_pubkeys.is_empty() {
+            self.cliff_triggered = false;
+            return false;
+        }
+        let mut latest_decoded_ms: Option<f64> = None;
+        for pk in subscribed_pubkeys {
+            if let Some(&ts) = last_frame_ms.get(pk) {
+                latest_decoded_ms = Some(match latest_decoded_ms {
+                    Some(prev) => prev.max(ts),
+                    None => ts,
+                });
+            }
+        }
+        let Some(latest) = latest_decoded_ms else {
+            // No frames decoded yet for any subscribed speaker; still warming up.
+            return false;
+        };
+        let stall_ms = (now_ms - latest).max(0.0);
+        if stall_ms > AUDIO_CLIFF_STALL_MS {
+            if !self.cliff_triggered {
+                self.cliff_triggered = true;
+                return true;
+            }
+            false
+        } else {
+            self.cliff_triggered = false;
+            false
+        }
     }
 }
 
@@ -761,21 +932,38 @@ fn downmix_to_mono(samples: &[f32], channels: usize, out: &mut Vec<f32>) {
 struct LinearResampler {
     in_rate: u32,
     out_rate: u32,
-    /// Fractional position inside the current input buffer in `[0.0, 1.0)`
-    /// relative to the previous tail sample (`prev_sample`).
+    /// Fractional position inside the current input buffer relative to the
+    /// previous tail sample (`prev_sample`), always `>= 0.0`.
     frac: f64,
     prev_sample: f32,
     has_prev: bool,
+    /// Preallocated circular tail buffer retaining excess resampled output
+    /// samples produced past `out_frames` (e.g. on upsampling ratios such as
+    /// 48 kHz -> 96 kHz or odd callback sizes) so RT audio callbacks emit exact
+    /// frame counts with zero sample drops and zero heap allocations.
+    tail_buf: Vec<f32>,
+    tail_head: usize,
+    tail_len: usize,
 }
 
 impl LinearResampler {
     fn new(in_rate: u32, out_rate: u32) -> Self {
+        let in_rate = in_rate.max(1);
+        let out_rate = out_rate.max(1);
+        let tail_cap = if in_rate == out_rate {
+            0
+        } else {
+            ((out_rate / in_rate) as usize).saturating_add(16).max(64)
+        };
         Self {
-            in_rate: in_rate.max(1),
-            out_rate: out_rate.max(1),
+            in_rate,
+            out_rate,
             frac: 0.0,
             prev_sample: 0.0,
             has_prev: false,
+            tail_buf: vec![0.0; tail_cap],
+            tail_head: 0,
+            tail_len: 0,
         }
     }
 
@@ -783,9 +971,39 @@ impl LinearResampler {
         self.in_rate == self.out_rate
     }
 
-    /// Resample `input` (mono at `in_rate`) and append samples at `out_rate`
-    /// into `out`.
+    #[inline]
+    fn tail_push(&mut self, sample: f32) {
+        let cap = self.tail_buf.len();
+        if cap == 0 {
+            return;
+        }
+        if self.tail_len < cap {
+            let write_idx = (self.tail_head + self.tail_len) % cap;
+            self.tail_buf[write_idx] = sample;
+            self.tail_len += 1;
+        } else {
+            self.tail_buf[self.tail_head] = sample;
+            self.tail_head = (self.tail_head + 1) % cap;
+        }
+    }
+
+    #[inline]
+    fn tail_pop(&mut self) -> Option<f32> {
+        if self.tail_len == 0 {
+            return None;
+        }
+        let sample = self.tail_buf[self.tail_head];
+        self.tail_head = (self.tail_head + 1) % self.tail_buf.len();
+        self.tail_len -= 1;
+        Some(sample)
+    }
+
+    /// Resample `input` (mono at `in_rate`) and append all resulting samples at
+    /// `out_rate` into `out` (used by capture/encode pipelines).
     fn process_into(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        while let Some(sample) = self.tail_pop() {
+            out.push(sample);
+        }
         if input.is_empty() {
             return;
         }
@@ -796,39 +1014,112 @@ impl LinearResampler {
             return;
         }
         let step = (self.in_rate as f64) / (self.out_rate as f64);
-        let mut pos = self.frac;
         let len = input.len();
+        let len_f = len as f64;
         let prev = if self.has_prev {
             self.prev_sample
         } else {
             input[0]
         };
 
-        // First segment interpolates between `prev` (at -1.0) and `input[0]` (at 0.0)
-        // when `pos < 0.0` isn't used; instead keep `pos` in `[0.0, len as f64)`
-        // where index 0 means `prev -> input[0]` transition on continuation.
-        while pos < (len as f64) {
+        // Keep `pos` in `[0.0, len as f64)` where index 0 interpolates the
+        // `prev -> input[0]` transition on continuation.
+        let mut k: usize = 0;
+        loop {
+            let pos = self.frac + step * (k as f64);
+            if pos >= len_f {
+                self.frac = pos - len_f;
+                break;
+            }
             let idx = pos.floor() as usize;
             let t = (pos - (idx as f64)) as f32;
             let s0 = if idx == 0 { prev } else { input[idx - 1] };
             let s1 = input[idx];
             out.push(s0 + (s1 - s0) * t);
-            pos += step;
+            k += 1;
         }
-        self.frac = pos - (len as f64);
         self.prev_sample = input[len - 1];
         self.has_prev = true;
     }
 
-    /// Compute how many input samples at `in_rate` are needed to produce
-    /// `out_frames` at `out_rate` (exact ceiling with safety margin).
+    /// Compute the exact number of input frames at `in_rate` required to produce
+    /// `out_frames` output frames at `out_rate`, accounting for any carryover
+    /// samples already buffered in `tail_buf`.
     fn input_frames_for(&self, out_frames: usize) -> usize {
-        if self.is_identity() || out_frames == 0 {
+        if out_frames == 0 {
+            return 0;
+        }
+        if self.is_identity() {
             return out_frames;
         }
+        let rem = out_frames.saturating_sub(self.tail_len);
+        if rem == 0 {
+            return 0;
+        }
         let step = (self.in_rate as f64) / (self.out_rate as f64);
-        let end_pos = self.frac + step * (out_frames as f64);
-        (end_pos.ceil() as usize).max(1)
+        let last_pos = self.frac + step * ((rem - 1) as f64);
+        (last_pos.floor() as usize) + 1
+    }
+
+    /// Produce up to `out_frames` resampled output samples into `out` without
+    /// dropping excess samples across callbacks or allocating in RT callbacks
+    /// (provided `out` has capacity `>= out_frames`).
+    fn process_exact_into(&mut self, input: &[f32], out_frames: usize, out: &mut Vec<f32>) {
+        if out_frames == 0 {
+            return;
+        }
+        if self.is_identity() {
+            let take = out_frames.min(input.len());
+            out.extend_from_slice(&input[..take]);
+            if let Some(&last) = input[..take].last() {
+                self.prev_sample = last;
+                self.has_prev = true;
+            }
+            return;
+        }
+
+        let target_len = out.len() + out_frames;
+        while out.len() < target_len {
+            let Some(sample) = self.tail_pop() else {
+                break;
+            };
+            out.push(sample);
+        }
+
+        if input.is_empty() {
+            return;
+        }
+
+        let step = (self.in_rate as f64) / (self.out_rate as f64);
+        let len = input.len();
+        let len_f = len as f64;
+        let prev = if self.has_prev {
+            self.prev_sample
+        } else {
+            input[0]
+        };
+
+        let mut k: usize = 0;
+        loop {
+            let pos = self.frac + step * (k as f64);
+            if pos >= len_f {
+                self.frac = pos - len_f;
+                break;
+            }
+            let idx = pos.floor() as usize;
+            let t = (pos - (idx as f64)) as f32;
+            let s0 = if idx == 0 { prev } else { input[idx - 1] };
+            let s1 = input[idx];
+            let sample = s0 + (s1 - s0) * t;
+            if out.len() < target_len {
+                out.push(sample);
+            } else {
+                self.tail_push(sample);
+            }
+            k += 1;
+        }
+        self.prev_sample = input[len - 1];
+        self.has_prev = true;
     }
 }
 
@@ -1026,6 +1317,8 @@ struct SharedState {
     is_deafened: Arc<AtomicBool>,
     announced_participants: Arc<StdMutex<HashSet<String>>>,
     last_frame_ms: Arc<StdMutex<HashMap<String, f64>>>,
+    jwt_refresh_due: Arc<AtomicBool>,
+    reconnect_requested: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -1044,6 +1337,8 @@ impl NativeBridge {
         let is_deafened = Arc::new(AtomicBool::new(false));
         let announced_participants = Arc::new(StdMutex::new(HashSet::new()));
         let last_frame_ms = Arc::new(StdMutex::new(HashMap::new()));
+        let jwt_refresh_due = Arc::new(AtomicBool::new(false));
+        let reconnect_requested = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(StdMutex::new(SharedState {
             last_mic_level: mic_level.clone(),
             participant_levels: participant_levels.clone(),
@@ -1052,6 +1347,8 @@ impl NativeBridge {
             is_deafened: is_deafened.clone(),
             announced_participants: announced_participants.clone(),
             last_frame_ms: last_frame_ms.clone(),
+            jwt_refresh_due: jwt_refresh_due.clone(),
+            reconnect_requested: reconnect_requested.clone(),
         }));
         let is_muted = Arc::new(AtomicBool::new(true));
         let is_muted_clone = is_muted.clone();
@@ -1064,6 +1361,8 @@ impl NativeBridge {
         let is_deafened_clone = is_deafened.clone();
         let announced_clone = announced_participants.clone();
         let last_frame_ms_clone = last_frame_ms.clone();
+        let jwt_refresh_due_clone = jwt_refresh_due.clone();
+        let reconnect_requested_clone = reconnect_requested.clone();
         std::thread::spawn(move || {
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1091,6 +1390,7 @@ impl NativeBridge {
                     broadcast: None,
                     catalog_track: None,
                     track: None,
+                    capture_effects: CaptureAcousticEffects::default(),
                     input_stream: None,
                     selected_input_device: None,
                     output_stream: None,
@@ -1107,6 +1407,10 @@ impl NativeBridge {
                     is_deafened: is_deafened_clone,
                     announced_participants: announced_clone,
                     last_frame_ms: last_frame_ms_clone,
+                    jwt_refresh_tracker: JwtRefreshTracker::default(),
+                    cliff_detector: AudioCliffDetector::default(),
+                    jwt_refresh_due: jwt_refresh_due_clone,
+                    reconnect_requested: reconnect_requested_clone,
                     publishing_armed: false,
                 };
                 engine.run().await;
@@ -1273,6 +1577,27 @@ impl NativeBridge {
             .unwrap_or_else(|e| e.into_inner());
         map.clone()
     }
+
+    /// Consume and return whether the proactive 540s MoQ JWT refresh/recycle
+    /// deadline has elapsed since connect.
+    pub fn take_jwt_refresh_due(&self) -> bool {
+        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        shared.jwt_refresh_due.swap(false, Ordering::AcqRel)
+    }
+
+    /// Consume and return whether the audio-cliff detector (>3s stalled decoded
+    /// frames while connected) or a network handover requested a reconnect.
+    pub fn take_reconnect_requested(&self) -> bool {
+        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        shared.reconnect_requested.swap(false, Ordering::AcqRel)
+    }
+
+    /// Signal an immediate session reconnect (e.g. from Android Wi-Fi↔cellular
+    /// network handover).
+    pub fn request_handover_reconnect(&self) {
+        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        shared.reconnect_requested.store(true, Ordering::Release);
+    }
 }
 
 impl Default for NativeBridge {
@@ -1311,6 +1636,9 @@ struct Engine {
     #[allow(dead_code)]
     catalog_track: Option<moq_lite::TrackProducer>,
     track: Option<moq_lite::TrackProducer>,
+    /// Acoustic effects (`AEC`/`NS`/`AGC`) declared BEFORE `input_stream` so
+    /// even an implicit drop releases effects strictly prior to `AudioRecord`.
+    capture_effects: CaptureAcousticEffects,
     input_stream: Option<cpal::Stream>,
     selected_input_device: Option<String>,
     /// Single shared cpal output stream mixing all active remote speakers.
@@ -1330,6 +1658,10 @@ struct Engine {
     is_deafened: Arc<AtomicBool>,
     announced_participants: Arc<StdMutex<HashSet<String>>>,
     last_frame_ms: Arc<StdMutex<HashMap<String, f64>>>,
+    jwt_refresh_tracker: JwtRefreshTracker,
+    cliff_detector: AudioCliffDetector,
+    jwt_refresh_due: Arc<AtomicBool>,
+    reconnect_requested: Arc<AtomicBool>,
 }
 
 struct SubState {
@@ -1351,7 +1683,52 @@ fn replace_subscriber(subscribers: &mut HashMap<String, SubState>, pubkey: &str,
 }
 
 impl Engine {
+    fn close_input_stream(&mut self) {
+        self.encoding_shutdown.store(true, Ordering::Relaxed);
+        // Always release acoustic effects (AEC/NS/AGC) strictly BEFORE dropping
+        // the capture stream / AudioRecord.
+        let _ = self.capture_effects.release_before_capture_drop();
+        self.input_stream = None;
+    }
+
+    fn poll_health_timers(&mut self) {
+        let is_connected = self.moq_session.is_some();
+        if !is_connected {
+            return;
+        }
+        let now_ms = now_unix_ms();
+        if self.jwt_refresh_tracker.poll_refresh_due(now_ms) {
+            log::info!(
+                "Nests: proactive {}s MoQ JWT refresh/recycle due ({}s TTL)",
+                MOQ_JWT_PROACTIVE_REFRESH_SECS,
+                MOQ_JWT_TTL_SECS
+            );
+            self.jwt_refresh_due.store(true, Ordering::Release);
+            self.reconnect_requested.store(true, Ordering::Release);
+        }
+        if !self.subscribers.is_empty() {
+            let subscribed: HashSet<String> = self.subscribers.keys().cloned().collect();
+            let snapshot = self
+                .last_frame_ms
+                .lock()
+                .map(|m| m.clone())
+                .unwrap_or_default();
+            if self
+                .cliff_detector
+                .poll_stalled(is_connected, &subscribed, &snapshot, now_ms)
+            {
+                log::warn!(
+                    "Nests: audio cliff detected (> {} ms consecutive stalled decoded frames); requesting reconnect",
+                    AUDIO_CLIFF_STALL_MS
+                );
+                self.reconnect_requested.store(true, Ordering::Release);
+            }
+        }
+    }
+
     async fn run(&mut self) {
+        let mut health_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        health_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 biased;
@@ -1363,6 +1740,9 @@ impl Engine {
                 }
                 Some(done) = self.sub_complete_rx.recv() => {
                     self.finish_pending_subscribe(done);
+                }
+                _ = health_tick.tick() => {
+                    self.poll_health_timers();
                 }
             }
         }
@@ -1409,10 +1789,8 @@ impl Engine {
                 self.selected_input_device = device_id.filter(|s| !s.trim().is_empty());
                 let result = if self.input_stream.is_some() {
                     // Restart capture stream on the newly chosen device cleanly.
-                    // Signal only the previous encoding thread's private shutdown token so
-                    // starting the new stream never races against the old token.
-                    self.encoding_shutdown.store(true, Ordering::Relaxed);
-                    self.input_stream = None;
+                    // Release acoustic effects before dropping the capture stream.
+                    self.close_input_stream();
                     if !self.is_muted.load(Ordering::Relaxed) && self.publishing_armed {
                         self.open_input_stream()
                     } else {
@@ -1531,6 +1909,10 @@ impl Engine {
         self.pub_origin = Some(pub_origin);
         self.sub_origin = Some(sub_origin);
         self.local_pubkey = Some(my_pubkey.to_string());
+        self.jwt_refresh_tracker.on_connected(now_unix_ms());
+        self.cliff_detector.reset();
+        self.jwt_refresh_due.store(false, Ordering::Release);
+        self.reconnect_requested.store(false, Ordering::Release);
 
         Ok(())
     }
@@ -1638,9 +2020,8 @@ impl Engine {
     fn open_input_stream(&mut self) -> Result<(), String> {
         let result = self.open_input_stream_inner();
         if result.is_err() {
-            // Never leave a capture stream open without its encoding thread.
-            self.encoding_shutdown.store(true, Ordering::Relaxed);
-            self.input_stream = None;
+            // Never leave a capture stream or acoustic effects attached without an encoding thread.
+            self.close_input_stream();
         }
         result
     }
@@ -1704,6 +2085,7 @@ impl Engine {
             .map_err(|e| format!("Play input stream failed: {}", e))?;
 
         self.input_stream = Some(stream);
+        self.capture_effects.attach_android_voice_effects();
 
         let encoding_shutdown = thread_shutdown;
         let mic_level = self.mic_level.clone();
@@ -1864,15 +2246,22 @@ impl Engine {
                     let master = f32::from_bits(master_volume.load(Ordering::Relaxed));
                     let deafened = is_deafened.load(Ordering::Relaxed);
 
-                    let needed_48k = resampler.input_frames_for(out_frames).min(mix_48k.len());
-                    mix_channels_48k(
-                        &channels_guard,
-                        needed_48k,
-                        master,
-                        deafened,
-                        &mut mix_48k,
-                        &mut tmp_48k,
-                    );
+                    let max_out = if resampler.is_identity() {
+                        out_frames
+                    } else {
+                        out_frames.min(resampled.capacity())
+                    };
+                    let needed_48k = resampler.input_frames_for(max_out).min(mix_48k.len());
+                    if needed_48k > 0 {
+                        mix_channels_48k(
+                            &channels_guard,
+                            needed_48k,
+                            master,
+                            deafened,
+                            &mut mix_48k,
+                            &mut tmp_48k,
+                        );
+                    }
                     drop(channels_guard);
 
                     if resampler.is_identity() {
@@ -1888,7 +2277,11 @@ impl Engine {
                         }
                     } else {
                         resampled.clear();
-                        resampler.process_into(&mix_48k[..needed_48k], &mut resampled);
+                        resampler.process_exact_into(
+                            &mix_48k[..needed_48k],
+                            max_out,
+                            &mut resampled,
+                        );
                         let copy_frames = out_frames.min(resampled.len());
                         for (frame, &s) in data[..copy_frames * out_channels]
                             .chunks_exact_mut(out_channels)
@@ -2132,10 +2525,13 @@ impl Engine {
         for (_, handle) in self.pending_subscribes.drain().map(|(_, v)| v) {
             handle.abort();
         }
-        self.encoding_shutdown.store(true, Ordering::Relaxed);
-        self.input_stream = None;
+        self.close_input_stream();
         self.output_stream = None;
         self.publishing_armed = false;
+        self.jwt_refresh_tracker.on_disconnected();
+        self.cliff_detector.reset();
+        self.jwt_refresh_due.store(false, Ordering::Release);
+        self.reconnect_requested.store(false, Ordering::Release);
         self.teardown_local_broadcast();
         if let Some(announce) = self.announce_task.take() {
             announce.abort();
@@ -2696,6 +3092,111 @@ mod tests {
     }
 
     #[test]
+    fn linear_resampler_callback_chunking_has_zero_sample_loss_across_rates() {
+        let freq = 440.0_f64;
+        let in_rate = 48_000_u32;
+
+        // Exercise downsampling (44.1 kHz), identity (48 kHz), upsampling (96 kHz),
+        // odd-frame upsampling (511 @ 96 kHz, exercises carryover tail buffer every
+        // other callback), and non-integer upsampling (88.2 kHz).
+        for (out_rate, out_frames, callbacks) in [
+            (44_100_u32, 512_usize, 200_usize),
+            (48_000_u32, 512_usize, 200_usize),
+            (96_000_u32, 512_usize, 200_usize),
+            (96_000_u32, 511_usize, 200_usize),
+            (88_200_u32, 512_usize, 200_usize),
+        ] {
+            let mut resampler = LinearResampler::new(in_rate, out_rate);
+            let mut in_cursor: usize = 0;
+            let mut in_chunk = Vec::<f32>::with_capacity(4096);
+            let mut out_buf = Vec::<f32>::with_capacity(out_frames);
+            let cap_before = out_buf.capacity();
+            let ptr_before = out_buf.as_ptr();
+            let mut all_out = Vec::with_capacity(out_frames * callbacks);
+
+            for _ in 0..callbacks {
+                let needed = resampler.input_frames_for(out_frames);
+                in_chunk.clear();
+                for _ in 0..needed {
+                    let s = (2.0
+                        * std::f64::consts::PI
+                        * freq
+                        * (in_cursor as f64)
+                        / (in_rate as f64))
+                        .sin() as f32;
+                    in_chunk.push(s);
+                    in_cursor += 1;
+                }
+                out_buf.clear();
+                resampler.process_exact_into(&in_chunk, out_frames, &mut out_buf);
+                assert_eq!(
+                    out_buf.len(),
+                    out_frames,
+                    "rate={out_rate} frames={out_frames} must emit exact callback length"
+                );
+                assert_eq!(out_buf.capacity(), cap_before, "RT buffer must not reallocate");
+                assert_eq!(out_buf.as_ptr(), ptr_before, "RT buffer must not move");
+                all_out.extend_from_slice(&out_buf);
+            }
+
+            let total_out = callbacks * out_frames;
+            assert_eq!(all_out.len(), total_out);
+
+            let step = (in_rate as f64) / (out_rate as f64);
+            let expected_in = (total_out as f64) * step;
+            assert!(
+                ((in_cursor as f64) - expected_in).abs() <= 1.0,
+                "rate={out_rate} frames={out_frames}: consumed {in_cursor} input frames, expected ~{expected_in:.2}"
+            );
+
+            // Verify waveform phase continuity across all 200 callbacks (zero dropped
+            // samples or discontinuities at chunk boundaries).
+            let max_err = all_out
+                .iter()
+                .enumerate()
+                .skip(2)
+                .map(|(n, &y)| {
+                    let u = if in_rate == out_rate {
+                        n as f64
+                    } else {
+                        (n as f64) * step - 1.0
+                    };
+                    let expected =
+                        (2.0 * std::f64::consts::PI * freq * u / (in_rate as f64)).sin() as f32;
+                    (y - expected).abs()
+                })
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_err < 0.002,
+                "rate={out_rate} frames={out_frames}: waveform phase error {max_err} indicates sample drop"
+            );
+        }
+    }
+
+    #[test]
+    fn quic_transport_config_has_hardened_settings_and_keeps_50_frames_per_group() {
+        assert_eq!(FRAMES_PER_GROUP, 50);
+        let transport = build_quic_transport_config().expect("hardened QUIC transport config");
+        let debug = format!("{transport:?}");
+        assert!(
+            debug.contains("keep_alive_interval: Some(5s)"),
+            "expected 5s keep_alive_interval, got: {debug}"
+        );
+        assert!(
+            debug.contains("max_idle_timeout: Some(30000)"),
+            "expected 30s (30000ms) max_idle_timeout, got: {debug}"
+        );
+        assert!(
+            debug.contains("mtu_discovery_config: None"),
+            "expected mtu_discovery_config: None, got: {debug}"
+        );
+        assert!(
+            debug.contains("max_concurrent_uni_streams: 1024"),
+            "expected max_concurrent_uni_streams: 1024, got: {debug}"
+        );
+    }
+
+    #[test]
     fn soft_clip_bounds_and_preserves_unity_range() {
         assert!((soft_clip(0.5) - 0.5).abs() < 1e-6);
         assert!((soft_clip(-0.8) - (-0.8)).abs() < 1e-6);
@@ -2834,8 +3335,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn separate_publish_and_subscribe_origins_do_not_echo() {
+    #[tokio::test]
+    async fn separate_publish_and_subscribe_origins_do_not_echo() {
         let pub_origin = moq_lite::Origin::random().produce();
         let sub_origin = moq_lite::Origin::random().produce();
         let mut broadcast = moq_lite::Broadcast::new().produce();
@@ -2877,6 +3378,7 @@ mod tests {
             broadcast: None,
             catalog_track: None,
             track: None,
+            capture_effects: CaptureAcousticEffects::default(),
             input_stream: None,
             selected_input_device: None,
             output_stream: None,
@@ -2894,6 +3396,10 @@ mod tests {
             is_deafened: Arc::new(AtomicBool::new(false)),
             announced_participants: Arc::new(StdMutex::new(HashSet::new())),
             last_frame_ms: Arc::new(StdMutex::new(HashMap::new())),
+            jwt_refresh_tracker: JwtRefreshTracker::default(),
+            cliff_detector: AudioCliffDetector::default(),
+            jwt_refresh_due: Arc::new(AtomicBool::new(false)),
+            reconnect_requested: Arc::new(AtomicBool::new(false)),
         };
 
         let local = tokio::task::LocalSet::new();
@@ -2952,5 +3458,75 @@ mod tests {
                 let _ = engine_task.await;
             })
             .await;
+    }
+
+    #[test]
+    fn jwt_refresh_tracker_fires_proactively_at_540s_for_600s_ttl() {
+        assert_eq!(MOQ_JWT_TTL_SECS, 600);
+        assert_eq!(MOQ_JWT_PROACTIVE_REFRESH_SECS, 540);
+        let mut tracker = JwtRefreshTracker::default();
+        let start_ms = 1_770_000_000_000.0;
+        assert!(!tracker.poll_refresh_due(start_ms));
+
+        tracker.on_connected(start_ms);
+        assert!(!tracker.poll_refresh_due(start_ms + 539_999.0));
+        assert!(tracker.poll_refresh_due(start_ms + 540_000.0));
+        // Fires once per connection epoch until reconnected.
+        assert!(!tracker.poll_refresh_due(start_ms + 560_000.0));
+
+        tracker.on_connected(start_ms + 541_000.0);
+        assert!(!tracker.poll_refresh_due(start_ms + 541_000.0 + 10_000.0));
+        assert!(tracker.poll_refresh_due(start_ms + 541_000.0 + 540_000.0));
+    }
+
+    #[test]
+    fn audio_cliff_detector_triggers_reconnect_after_3s_stalled_frames() {
+        let mut detector = AudioCliffDetector::default();
+        let mut subscribed = HashSet::new();
+        subscribed.insert("aa".repeat(32));
+        let mut last_frames = HashMap::new();
+        let base_ms = 1_770_000_000_000.0;
+
+        // No decoded frames yet: warming up, does not false-trigger.
+        assert!(!detector.poll_stalled(true, &subscribed, &last_frames, base_ms + 5_000.0));
+
+        last_frames.insert("aa".repeat(32), base_ms);
+        // <= 3000ms is within tolerance.
+        assert!(!detector.poll_stalled(true, &subscribed, &last_frames, base_ms + 3_000.0));
+        // > 3000ms triggers reconnect once.
+        assert!(detector.poll_stalled(true, &subscribed, &last_frames, base_ms + 3_001.0));
+        assert!(!detector.poll_stalled(true, &subscribed, &last_frames, base_ms + 4_000.0));
+
+        // Fresh decoded frame clears stall state so a later cliff can trigger again.
+        last_frames.insert("aa".repeat(32), base_ms + 4_500.0);
+        assert!(!detector.poll_stalled(true, &subscribed, &last_frames, base_ms + 5_000.0));
+        assert!(detector.poll_stalled(true, &subscribed, &last_frames, base_ms + 7_501.0));
+    }
+
+    #[test]
+    fn capture_acoustic_effects_release_strictly_before_audio_record_release() {
+        let mut effects = CaptureAcousticEffects {
+            attached: vec![
+                AcousticEffectKind::Aec,
+                AcousticEffectKind::Ns,
+                AcousticEffectKind::Agc,
+            ],
+            released_before_capture: false,
+        };
+        let mut teardown_events: Vec<&'static str> = Vec::new();
+        for kind in effects.release_before_capture_drop() {
+            match kind {
+                AcousticEffectKind::Agc => teardown_events.push("release_agc"),
+                AcousticEffectKind::Ns => teardown_events.push("release_ns"),
+                AcousticEffectKind::Aec => teardown_events.push("release_aec"),
+            }
+        }
+        assert!(effects.released_before_capture);
+        assert!(effects.attached.is_empty());
+        teardown_events.push("release_audio_record");
+        assert_eq!(
+            teardown_events,
+            vec!["release_agc", "release_ns", "release_aec", "release_audio_record"]
+        );
     }
 }

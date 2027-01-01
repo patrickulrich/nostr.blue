@@ -5,7 +5,6 @@
 //! links never leak IP or metadata to third-party origins before the user
 //! explicitly clicks them.
 
-use nostrblue_protocol::CompactSortExt;
 use crate::routes::Route;
 use crate::stores::profiles;
 use crate::utils::truncate_pubkey;
@@ -15,7 +14,6 @@ use nostrblue_protocol::parsing::nostr_entities::clean_url_trailing_punctuation;
 use nostrblue_protocol::validation::safe_external_href;
 use std::sync::LazyLock;
 use regex::Regex;
-use std::collections::{BTreeMap, HashSet};
 
 /// Quick-reaction emojis shared across NIP-17 DMs and Marmot MLS groups.
 pub const QUICK_REACTIONS: &[&str] = &["❤️", "👍", "😂", "🔥", "⚡", "🙏"];
@@ -127,10 +125,13 @@ pub fn tokenize_chat_text(input: &str) -> Vec<ChatSegment> {
 
 /// Deduplicate `(sender_hex, emoji)` reactions and return `(emoji, count, reacted_by_me)`
 /// sorted deterministically by count descending then emoji.
+#[cfg(test)]
 pub fn aggregate_reaction_counts(
     entries: &[(String, String)],
     our_pubkey_hex: &str,
 ) -> Vec<(String, usize, bool)> {
+    use nostrblue_protocol::CompactSortExt;
+    use std::collections::{BTreeMap, HashSet};
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut counts: BTreeMap<String, (usize, bool)> = BTreeMap::new();
     for (sender, emoji) in entries {

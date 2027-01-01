@@ -256,6 +256,71 @@ pub async fn ensure_connected_with_capabilities(
     .await
 }
 
+/// Maximum number of caller-supplied `extra_urls` accepted by
+/// [`ensure_gossip_relays_connected_bounded`] to prevent unbounded pool growth
+/// and outbound connection fan-out from untrusted hints.
+pub const MAX_SPECIALTY_EXTRA_URLS: usize = 6;
+
+/// Validate that a specialty/gossip relay URL is safe to dial:
+/// - Allows the active E2E local test relay (`is_active_e2e_relay_url`).
+/// - Rejects loopback, RFC1918, link-local, cloud metadata, IPv4-mapped private IPv6,
+///   and embedded credentials (`is_connectable_public_relay_url` / `is_public_relay_url`).
+/// - Requires `wss://` on clearnet; allows `ws://*.onion` / `wss://*.onion` only when
+///   `is_native_proxy_configured()` is true.
+pub(crate) fn is_valid_specialty_relay_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    super::coverage::is_connectable_public_relay_url(trimmed)
+}
+
+/// Filter, validate, deduplicate, and bound untrusted `extra_urls` (capped at
+/// `max_extra`), then append built-in `default_urls` while honoring E2E isolation
+/// and user relay blocklists.
+pub(crate) fn collect_bounded_gossip_relay_urls(
+    default_urls: &[&str],
+    extra_urls: &[String],
+    max_extra: usize,
+) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut urls: Vec<String> = Vec::new();
+    let mut accepted_extra = 0usize;
+    for u in extra_urls {
+        if accepted_extra >= max_extra {
+            break;
+        }
+        let trimmed = u.trim();
+        if trimmed.is_empty()
+            || is_blocked_by_e2e(trimmed)
+            || super::is_relay_blocked(trimmed)
+            || !is_valid_specialty_relay_url(trimmed)
+        {
+            continue;
+        }
+        let lower = trimmed.trim_end_matches('/').to_ascii_lowercase();
+        if seen.insert(lower) {
+            urls.push(trimmed.to_string());
+            accepted_extra += 1;
+        }
+    }
+    for &u in default_urls {
+        let trimmed = u.trim();
+        if trimmed.is_empty()
+            || is_blocked_by_e2e(trimmed)
+            || super::is_relay_blocked(trimmed)
+            || !is_valid_specialty_relay_url(trimmed)
+        {
+            continue;
+        }
+        let lower = trimmed.trim_end_matches('/').to_ascii_lowercase();
+        if seen.insert(lower) {
+            urls.push(trimmed.to_string());
+        }
+    }
+    urls
+}
+
 /// Bounded variant of [`ensure_connected_with_capabilities`] for specialty
 /// discovery relays where stalling 30s on an offline host degrades UX.
 pub async fn ensure_connected_with_capabilities_bounded(
@@ -264,8 +329,13 @@ pub async fn ensure_connected_with_capabilities_bounded(
     caps: Option<RelayCapabilities>,
     timeout: Duration,
 ) -> bool {
+    let relay_url = relay_url.trim();
     if is_blocked_by_e2e(relay_url) {
         log::debug!("E2E mode: skipping external specialty relay {}", relay_url);
+        return false;
+    }
+    if !is_valid_specialty_relay_url(relay_url) {
+        log::warn!("Rejecting non-public or insecure specialty relay URL: {}", relay_url);
         return false;
     }
     let Ok(url) = RelayUrl::parse(relay_url) else {
@@ -309,32 +379,20 @@ pub async fn ensure_connected_with_capabilities_bounded(
 
 /// Shared bounded parallel connector for `GOSSIP`-only specialty discovery relay sets.
 ///
-/// Honors both E2E relay isolation and user relay blocklists (`is_relay_blocked`).
+/// Honors E2E relay isolation, user relay blocklists (`is_relay_blocked`),
+/// public/TLS URL validation (`is_valid_specialty_relay_url`), and the
+/// [`MAX_SPECIALTY_EXTRA_URLS`] bound on caller-supplied `extra_urls`.
 pub async fn ensure_gossip_relays_connected_bounded(
     client: &Client,
     default_urls: &[&str],
     extra_urls: &[String],
     timeout: Duration,
 ) -> Vec<RelayUrl> {
-    let mut seen = std::collections::HashSet::new();
-    let mut urls: Vec<String> = Vec::new();
-    for u in extra_urls
-        .iter()
-        .map(String::as_str)
-        .chain(default_urls.iter().copied())
-    {
-        let trimmed = u.trim();
-        if trimmed.is_empty()
-            || is_blocked_by_e2e(trimmed)
-            || super::is_relay_blocked(trimmed)
-        {
-            continue;
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        if seen.insert(lower) {
-            urls.push(trimmed.to_string());
-        }
-    }
+    let urls = collect_bounded_gossip_relay_urls(
+        default_urls,
+        extra_urls,
+        MAX_SPECIALTY_EXTRA_URLS,
+    );
     let futs: Vec<_> = urls
         .into_iter()
         .map(|u| async move {
@@ -1338,5 +1396,60 @@ mod tests {
             false,
         );
         assert_eq!(e2e, vec!["ws://127.0.0.1:8080".to_string()]);
+    }
+
+    #[test]
+    fn test_specialty_relay_validation_rejects_ssrf_and_cleartext() {
+        for bad in [
+            "",
+            "ws://127.0.0.1:8080",
+            "wss://127.0.0.1:8080",
+            "wss://169.254.169.254",
+            "ws://10.0.0.1",
+            "wss://192.168.1.5",
+            "wss://[::ffff:127.0.0.1]",
+            "wss://[::ffff:169.254.169.254]",
+            "wss://localhost.",
+            "wss://printer.local",
+            "ws://public.example",
+            "wss://user:pass@relay.example.com",
+            "http://relay.example.com",
+            "not-a-url",
+        ] {
+            assert!(
+                !is_valid_specialty_relay_url(bad),
+                "expected specialty relay validator to reject {bad}"
+            );
+        }
+        assert!(is_valid_specialty_relay_url("wss://relay.example.com"));
+        assert!(is_valid_specialty_relay_url("wss://thecitadel.nostr1.com/"));
+    }
+
+    #[test]
+    fn test_collect_bounded_gossip_relay_urls_caps_and_filters_extra_urls() {
+        let mut extras = vec![
+            "ws://127.0.0.1:8080".to_string(),
+            "wss://169.254.169.254".to_string(),
+            "ws://10.0.0.1".to_string(),
+            "wss://[::ffff:127.0.0.1]".to_string(),
+            "ws://public.example".to_string(),
+        ];
+        for i in 1..=10 {
+            extras.push(format!("wss://hint-{i}.example.com"));
+        }
+        // Duplicate with trailing slash should not consume an extra slot.
+        extras.insert(6, "wss://hint-1.example.com/".to_string());
+
+        let defaults = &["wss://thecitadel.nostr1.com", "wss://theforest.nostr1.com"];
+        let selected = collect_bounded_gossip_relay_urls(defaults, &extras, MAX_SPECIALTY_EXTRA_URLS);
+
+        // Exactly 6 valid extras + 2 defaults.
+        assert_eq!(selected.len(), MAX_SPECIALTY_EXTRA_URLS + defaults.len());
+        for i in 1..=MAX_SPECIALTY_EXTRA_URLS {
+            assert!(selected.contains(&format!("wss://hint-{i}.example.com")));
+        }
+        assert!(!selected.contains(&"wss://hint-7.example.com".to_string()));
+        assert!(selected.contains(&"wss://thecitadel.nostr1.com".to_string()));
+        assert!(selected.contains(&"wss://theforest.nostr1.com".to_string()));
     }
 }

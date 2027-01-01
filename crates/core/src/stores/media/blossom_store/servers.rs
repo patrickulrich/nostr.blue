@@ -188,6 +188,14 @@ pub fn get_servers() -> Vec<String> {
     BLOSSOM_SERVERS.resolve().data().read().clone()
 }
 
+/// Non-reactive snapshot of configured Blossom servers (safe in async/event handlers).
+pub fn peek_servers() -> Vec<String> {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return vec![DEFAULT_SERVER.to_string()];
+    }
+    BLOSSOM_SERVERS.resolve().data().peek().clone()
+}
+
 /// Move a server to the primary (index 0) slot.
 pub fn set_as_preferred(url: &str) {
     let store = BLOSSOM_SERVERS.resolve();
@@ -275,7 +283,7 @@ pub async fn fetch_user_servers() -> Result<Vec<String>, String> {
         set_servers(local.clone());
     }
 
-    let client = match nostr_client::get_client() {
+    let db_client = match nostr_client::get_client() {
         Some(c) => c,
         None => {
             *SERVERS_LOADED.write() = true;
@@ -296,7 +304,7 @@ pub async fn fetch_user_servers() -> Result<Vec<String>, String> {
         .limit(1);
 
     let mut db_found_servers: Option<Vec<String>> = None;
-    if let Ok(db_events) = client.database().query(filter.clone()).await
+    if let Ok(db_events) = db_client.database().query(filter.clone()).await
         && let Some(event) = db_events.into_iter().max_by_key(|e| e.created_at)
     {
         let servers = parse_server_tags(&event.tags);
@@ -317,7 +325,21 @@ pub async fn fetch_user_servers() -> Result<Vec<String>, String> {
         "blossom_store::fetch_user_servers",
     )
     .await;
+    if !auth_store::session_current(session_gen) {
+        return Ok(get_servers());
+    }
+    // Re-fetch `get_client()` AFTER `wait_for_user_relays` (R7) so a client
+    // rebuild during the wait never leaves this fetch on a shut-down handle.
+    let Some(client) = nostr_client::get_client() else {
+        *SERVERS_LOADED.write() = true;
+        return Ok(db_found_servers
+            .or(cached_local)
+            .unwrap_or_else(|| vec![DEFAULT_SERVER.to_string()]));
+    };
     nostr_client::ensure_relays_ready(&client).await;
+    if !auth_store::session_current(session_gen) {
+        return Ok(get_servers());
+    }
 
     match crate::stores::nostr_client::fetch_newest_with_quorum(
         &client,

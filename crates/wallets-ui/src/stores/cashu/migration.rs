@@ -26,7 +26,7 @@ use nostr::types::url::Url;
 
 use super::init::publish_wallet_snapshot_event;
 use super::internal::{
-    clear_seed_cache, derive_wallet_seed, ensure_mint_in_engine, init_multi_mint_wallet,
+    cached_wallet_seed, clear_seed_cache, ensure_mint_in_engine, init_multi_mint_wallet,
     inject_nip60_proofs_to_cdk, remember_wallet_seed,
 };
 use super::keyset::{fetch_mint_keysets, nut02_fee_from_ppk};
@@ -96,13 +96,12 @@ pub fn detect_legacy_conversion_case() -> Option<LegacyWalletCase> {
         return None;
     }
     let stage = *CONVERSION_STAGE.peek();
-    if stage == ConversionStage::Completed {
-        return None;
-    }
     let schema = *FUNDS_SCHEMA_VERSION.peek();
-    let has_unified = onboarding::load_funds_mnemonic().is_some();
+    let unified_mnemonic = onboarding::load_funds_mnemonic();
+    let has_unified = unified_mnemonic.is_some();
     #[cfg(feature = "mostro")]
-    let has_mostro = crate::lifecycle::mostro_key_sync_port().is_some_and(|p| p.has_dedicated_mostro_mnemonic());
+    let has_mostro = crate::lifecycle::mostro_key_sync_port()
+        .is_some_and(|p| p.has_dedicated_mostro_mnemonic());
     #[cfg(not(feature = "mostro"))]
     let has_mostro = false;
     let has_cashu = WALLET_STATE
@@ -114,13 +113,22 @@ pub fn detect_legacy_conversion_case() -> Option<LegacyWalletCase> {
     // Funds Recovery Phrase (`D3`) so upgrading `FUNDS_SCHEMA_V2 -> V3` or
     // initializing a 24-word Scruple phrase never hides an unconverted Cashu wallet.
     let cashu_matches_unified = match (
-        super::internal::cached_wallet_seed(),
-        onboarding::load_funds_mnemonic()
-            .and_then(|m| onboarding::derive_cashu_nut13_seed(&m).ok()),
+        cached_wallet_seed(),
+        unified_mnemonic
+            .as_deref()
+            .and_then(|m| onboarding::derive_cashu_nut13_seed(m).ok()),
     ) {
         (Some(active_seed), Some(unified_seed)) => *active_seed == unified_seed,
         _ => schema >= FUNDS_SCHEMA_V2 && has_unified,
     };
+
+    // If a prior conversion completed AND either no Cashu wallet exists or its
+    // active seed still matches the current unified phrase, conversion is complete.
+    // When the unified phrase was later upgraded (e.g., 12-word V2 -> 24-word V3),
+    // `cashu_matches_unified` is `false` so the user can convert onto the new phrase.
+    if stage == ConversionStage::Completed && (!has_cashu || cashu_matches_unified) {
+        return None;
+    }
 
     // Already on schema v2/v3 with a unified phrase matching the active Cashu seed.
     if schema >= FUNDS_SCHEMA_V2
@@ -517,6 +525,65 @@ pub async fn sweep_legacy_mint_now(mint_url: &str) -> Result<SwapResult, String>
         }))
 }
 
+/// Resolve the authoritative BIP-39 phrase and effective starting stage for
+/// legacy Cashu wallet conversion (`P0-10`).
+///
+/// - For an interrupted in-progress conversion (`Archived`, `LocalMigrated`, or
+///   `NostrUpdated`), **strictly enforces** the Stage-1 vaulted phrase stored in
+///   secure storage: fails closed if missing or if a caller supplies a
+///   mismatched phrase, preventing random mnemonic generation from desyncing
+///   `kind:17375`/`kind:10019` from the vaulted Funding Key.
+/// - For `ConversionStage::Completed` (e.g., a later V2→V3 Funding Key upgrade),
+///   treats the effective starting stage as `ConversionStage::None` so Stages
+///   1–4 all run cleanly.
+fn resolve_conversion_phrase(
+    current_stage: ConversionStage,
+    caller_phrase: &str,
+    vaulted_phrase: Option<&str>,
+) -> Result<(crate::utils::zeroize_string::ZeroizeString, ConversionStage), String> {
+    match current_stage {
+        ConversionStage::None | ConversionStage::Completed => {
+            let valid = onboarding::validate_funds_mnemonic(caller_phrase)?;
+            Ok((valid, ConversionStage::None))
+        }
+        ConversionStage::Archived
+        | ConversionStage::LocalMigrated
+        | ConversionStage::NostrUpdated => {
+            let raw_vaulted = vaulted_phrase.ok_or_else(|| {
+                "Cannot resume interrupted wallet conversion: Stage-1 vaulted recovery phrase is missing from secure storage."
+                    .to_string()
+            })?;
+            let valid_vaulted = onboarding::validate_funds_mnemonic(raw_vaulted)?;
+            if !caller_phrase.trim().is_empty() {
+                let valid_caller = onboarding::validate_funds_mnemonic(caller_phrase)?;
+                if valid_caller != valid_vaulted {
+                    return Err(
+                        "Cannot resume interrupted wallet conversion with a different recovery phrase. Resuming must use the Stage-1 vaulted recovery phrase."
+                            .to_string(),
+                    );
+                }
+            }
+            Ok((valid_vaulted, current_stage))
+        }
+    }
+}
+
+/// Resume an interrupted legacy Cashu wallet conversion (`Archived`,
+/// `LocalMigrated`, or `NostrUpdated`) strictly using the Stage-1 vaulted
+/// recovery phrase from secure storage.
+pub async fn resume_legacy_wallet_conversion(
+    opt_in_fee_mints: Vec<String>,
+) -> Result<ConversionReport, String> {
+    let stage = *CONVERSION_STAGE.peek();
+    if !matches!(
+        stage,
+        ConversionStage::Archived | ConversionStage::LocalMigrated | ConversionStage::NostrUpdated
+    ) {
+        return Err("No interrupted wallet conversion is in progress to resume.".to_string());
+    }
+    run_legacy_wallet_conversion("", opt_in_fee_mints).await
+}
+
 /// Run the 4-stage crash-safe conversion from a legacy Cashu wallet onto the
 /// unified 12/24-word BIP-39 `funds_mnemonic`.
 ///
@@ -527,7 +594,20 @@ pub async fn run_legacy_wallet_conversion(
     funds_mnemonic: &str,
     opt_in_fee_mints: Vec<String>,
 ) -> Result<ConversionReport, String> {
-    let valid_phrase = onboarding::validate_funds_mnemonic(funds_mnemonic)?;
+    let initial_stage = *CONVERSION_STAGE.peek();
+    let vaulted_phrase = if matches!(
+        initial_stage,
+        ConversionStage::Archived | ConversionStage::LocalMigrated | ConversionStage::NostrUpdated
+    ) {
+        onboarding::try_load_funds_mnemonic()?
+    } else {
+        None
+    };
+    let (valid_phrase, effective_stage) = resolve_conversion_phrase(
+        initial_stage,
+        funds_mnemonic,
+        vaulted_phrase.as_deref(),
+    )?;
     let new_seed = onboarding::derive_cashu_nut13_seed(&valid_phrase)?;
     let new_p2pk_privkey = onboarding::derive_cashu_p2pk_privkey_hex(&valid_phrase)?;
     let new_seed_hex: String = new_seed.iter().map(|b| format!("{b:02x}")).collect();
@@ -564,9 +644,23 @@ pub async fn run_legacy_wallet_conversion(
         );
     }
 
-    // Ensure every unspent CDK proof is durably backed up to NIP-60 kind 7375
-    // before touching any local database.
-    let _ = sync_orphaned_cdk_proofs_to_nostr().await;
+    // Fail closed: every unspent CDK proof MUST be durably backed up to NIP-60
+    // kind 7375 before touching or switching any local database.
+    if !cashu_cdk_bridge::is_wallet_engine_ready() {
+        return Err(
+            "Cashu engine is not ready. Wait for wallet initialization before converting."
+                .to_string(),
+        );
+    }
+    let orphan_sync = sync_orphaned_cdk_proofs_to_nostr()
+        .await
+        .map_err(|e| format!("Cannot start wallet conversion until local proofs sync to Nostr: {e}"))?;
+    if !orphan_sync.errors.is_empty() {
+        return Err(format!(
+            "Cannot start wallet conversion: failed to back up orphaned local proofs to Nostr ({}). Please retry when online.",
+            orphan_sync.errors.join("; ")
+        ));
+    }
 
     let wallet_snapshot = WALLET_STATE
         .peek()
@@ -581,14 +675,17 @@ pub async fn run_legacy_wallet_conversion(
     let old_balance_sats = sat_balance_from_partitions(&pre_by_mint_unit);
 
     // ── Stage 1: Archive Legacy Keys First (Never Overwrite Before Archival) ─
-    let current_stage = *CONVERSION_STAGE.peek();
-    if current_stage == ConversionStage::None {
+    if effective_stage == ConversionStage::None {
         let old_privkey = wallet_snapshot.privkey.clone();
-        let old_seed_hex = derive_wallet_seed()
-            .await
-            .ok()
+        let old_seed_hex = cached_wallet_seed()
             .map(|s| s.iter().map(|b| format!("{b:02x}")).collect::<String>());
-        onboarding::archive_legacy_cashu_keys(old_privkey.as_deref(), old_seed_hex.as_deref())?;
+        let old_privkey_to_archive = old_privkey
+            .as_deref()
+            .filter(|pk| !pk.eq_ignore_ascii_case(&new_p2pk_privkey));
+        let old_seed_to_archive = old_seed_hex
+            .as_deref()
+            .filter(|seed| !seed.eq_ignore_ascii_case(&new_seed_hex));
+        onboarding::archive_legacy_cashu_keys(old_privkey_to_archive, old_seed_to_archive)?;
         onboarding::store_funds_mnemonic(&valid_phrase)?;
         crate::platform::secure_storage::flush_web_vault()
             .await
@@ -859,5 +956,47 @@ mod tests {
         let missing_usd = vec![post_tokens[0].clone()];
         let post_missing_usd = group_spendable_proofs_by_mint_unit(&missing_usd);
         assert!(verify_migration_balance_invariants(&pre, &post_missing_usd, &fees).is_err());
+    }
+
+    #[test]
+    fn resolve_conversion_phrase_enforces_stage1_vaulted_phrase_and_handles_v2_to_v3_completed() {
+        let phrase_a = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let phrase_b = "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong";
+
+        for resume_stage in [
+            ConversionStage::Archived,
+            ConversionStage::LocalMigrated,
+            ConversionStage::NostrUpdated,
+        ] {
+            // Mismatched caller phrase MUST fail closed.
+            let err = resolve_conversion_phrase(resume_stage, phrase_b, Some(phrase_a))
+                .expect_err("mismatched phrase on resume must fail closed");
+            assert!(err.contains("Stage-1 vaulted recovery phrase"), "got: {err}");
+
+            // Missing Stage-1 vaulted phrase MUST fail closed.
+            let err_missing = resolve_conversion_phrase(resume_stage, phrase_a, None)
+                .expect_err("missing vaulted phrase on resume must fail closed");
+            assert!(err_missing.contains("missing from secure storage"), "got: {err_missing}");
+
+            // Matching phrase or empty resume sentinel resolves strictly to vaulted Phrase_A.
+            let (resolved_match, eff_stage) =
+                resolve_conversion_phrase(resume_stage, phrase_a, Some(phrase_a))
+                    .expect("matching phrase must resume");
+            assert_eq!(&*resolved_match, phrase_a);
+            assert_eq!(eff_stage, resume_stage);
+
+            let (resolved_sentinel, eff_stage_2) =
+                resolve_conversion_phrase(resume_stage, "", Some(phrase_a))
+                    .expect("empty resume sentinel must load vaulted phrase");
+            assert_eq!(&*resolved_sentinel, phrase_a);
+            assert_eq!(eff_stage_2, resume_stage);
+        }
+
+        // ConversionStage::Completed (e.g. V2 -> V3 upgrade) starts fresh at Stage 1 (`None`).
+        let (resolved_v3, eff_v3) =
+            resolve_conversion_phrase(ConversionStage::Completed, phrase_b, Some(phrase_a))
+                .expect("Completed stage must allow fresh V2->V3 conversion");
+        assert_eq!(&*resolved_v3, phrase_b);
+        assert_eq!(eff_v3, ConversionStage::None);
     }
 }

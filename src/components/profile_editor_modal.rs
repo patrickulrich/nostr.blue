@@ -1,11 +1,14 @@
 use std::collections::BTreeMap;
 
 use crate::components::icons::{
-    AlertTriangleIcon, BchIcon, CheckCircleIcon, EditIcon, PlusIcon, XIcon,
+    AlertTriangleIcon, BchIcon, BoltIcon, CheckCircleIcon, ChevronDownIcon, ChevronUpIcon,
+    EditIcon, PlusIcon, XIcon,
 };
 use crate::components::MediaUploader;
 use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
-use crate::stores::{auth_store, nostr_client, payto_targets_cache, profiles, publish_queue};
+use crate::stores::{
+    auth_store, bolt12_store, nostr_client, payto_targets_cache, profiles, publish_queue,
+};
 use crate::utils::nips::{nip39, nipa3::PayToTarget};
 use dioxus::prelude::*;
 use nostr::event::{EventBuilder, Kind};
@@ -14,9 +17,110 @@ use nostr::nips::nip01::Metadata;
 use nostrblue_protocol::bch_tips::{
     build_legacy_bch_address_tags, normalize_cashaddr, strip_cashaddr_prefix,
 };
+use nostrblue_protocol::nip99_commerce::format_sats_exact;
+use nostrblue_protocol::nips::bolt12;
 use crate::components::modal::DialogTitle;
 use crate::components::Modal;
 use crate::components::modal::ModalSize;
+
+/// Maximum length for the kind-0 `pronouns` custom metadata field.
+const MAX_PRONOUNS_LEN: usize = 32;
+
+/// Validate and resolve the optional `lud06` (bech32 LNURL-pay) field.
+///
+/// Preserves untouched existing values verbatim, clears only when explicitly
+/// emptied, and validates the `lnurl1…` prefix and bech32 structure on edits.
+fn validate_lud06_input(raw: &str, original: Option<&str>) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let prev_trimmed = original.map(str::trim).unwrap_or("");
+    if trimmed == prev_trimmed {
+        return Ok(original
+            .map(str::to_string)
+            .filter(|s| !s.trim().is_empty()));
+    }
+    if !trimmed.to_ascii_lowercase().starts_with("lnurl1") {
+        return Err("Invalid LNURL (lud06): expected a string starting with lnurl1…".to_string());
+    }
+    crate::services::payments::lnurl::decode_lud06(trimmed).map_err(|_| {
+        "Invalid LNURL (lud06): must be a valid bech32-encoded lnurl1… string".to_string()
+    })?;
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Apply the `pronouns` field onto `custom` metadata while preserving every
+/// unrelated unknown kind-0 field.
+fn apply_pronouns_to_custom(
+    custom: &mut BTreeMap<String, serde_json::Value>,
+    raw_pronouns: &str,
+    original_pronouns: &str,
+) -> Result<String, String> {
+    let trimmed = raw_pronouns.trim();
+    if trimmed.len() > MAX_PRONOUNS_LEN {
+        return Err(format!(
+            "Pronouns must be {MAX_PRONOUNS_LEN} characters or fewer."
+        ));
+    }
+    let changed = trimmed != original_pronouns.trim();
+    if !trimmed.is_empty() {
+        custom.insert(
+            "pronouns".to_string(),
+            serde_json::Value::String(trimmed.to_string()),
+        );
+    } else if changed {
+        custom.remove("pronouns");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validate, canonicalize, and append a mainnet BOLT12 offer (`lno1…`) into
+/// an in-progress `kind:10058` offer list while rejecting duplicates.
+fn add_validated_bolt12_offer(existing: &mut Vec<String>, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a BOLT12 offer starting with lno1…".to_string());
+    }
+    let canonical = bolt12::canonicalize_mainnet_bolt12_offer(trimmed)?;
+    if existing
+        .iter()
+        .any(|item| item.eq_ignore_ascii_case(&canonical))
+    {
+        return Err("This BOLT12 offer is already in your list.".to_string());
+    }
+    existing.push(canonical.clone());
+    Ok(canonical)
+}
+
+/// Format a compact human-readable amount badge for a decoded BOLT12 offer.
+fn format_bolt12_offer_badge(offer: &str) -> String {
+    match bolt12::decode_bolt12_offer(offer) {
+        Ok(summary) => {
+            if let Some(msats) = summary.amount_msat {
+                if msats.is_multiple_of(1_000) {
+                    format_sats_exact(msats / 1_000)
+                } else {
+                    format!("{msats} msat")
+                }
+            } else if let (Some(curr), Some(raw_amt)) = (summary.currency, summary.raw_amount) {
+                format!("{raw_amt} {curr}")
+            } else {
+                "Amountless".to_string()
+            }
+        }
+        Err(_) => "Offer".to_string(),
+    }
+}
+
+/// Shorten a long `lno1…` string for compact list display.
+fn shorten_bolt12_offer(offer: &str) -> String {
+    if offer.is_ascii() && offer.len() > 36 {
+        format!("{}…{}", &offer[..20], &offer[offer.len() - 12..])
+    } else {
+        offer.to_string()
+    }
+}
 
 /// One editable row in the payment-addresses section.
 #[derive(Clone, Debug, PartialEq)]
@@ -37,14 +141,25 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
     let open = use_signal(|| true);
     let mut name = use_signal(String::new);
     let mut display_name = use_signal(String::new);
+    let mut pronouns = use_signal(String::new);
+    let mut original_pronouns = use_signal(String::new);
     let mut about = use_signal(String::new);
     let mut picture = use_signal(String::new);
     let mut banner = use_signal(String::new);
     let mut website = use_signal(String::new);
     let mut nip05 = use_signal(String::new);
     let mut lud16 = use_signal(String::new);
+    let mut lud06 = use_signal(String::new);
+    let mut original_lud06 = use_signal(|| Option::<String>::None);
     let mut clink_offer_input = use_signal(String::new);
     let mut original_clink_offer = use_signal(String::new);
+    let mut bolt12_offers = use_signal(Vec::<String>::new);
+    let mut original_bolt12_offers = use_signal(Vec::<String>::new);
+    let mut new_bolt12_offer_input = use_signal(String::new);
+    let mut bolt12_input_error = use_signal(|| None::<String>);
+    let mut bolt12_section_open = use_signal(|| false);
+    let mut saving_bolt12_only = use_signal(|| false);
+    let mut bolt12_save_status = use_signal(|| None::<Result<String, String>>);
     let mut bch_address_input = use_signal(String::new);
     let mut original_bch_address = use_signal(String::new);
     let mut sync_legacy_bch = use_signal(|| true);
@@ -80,16 +195,20 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
             .map(|r| format!("{}\x1f{}", r.payto_type, r.address))
             .collect::<Vec<_>>()
             .join("\0");
+        let bolt12_joined = bolt12_offers.read().join("\0");
         calculate_multi_hash(&[
             &name.read(),
             &display_name.read(),
+            &pronouns.read(),
             &about.read(),
             &picture.read(),
             &banner.read(),
             &website.read(),
             &nip05.read(),
             &lud16.read(),
+            &lud06.read(),
             &clink_offer_input.read(),
+            &bolt12_joined,
             &bch_address_input.read(),
             bot,
             &bday,
@@ -120,6 +239,8 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                             website.set(profile.website.unwrap_or_default());
                             nip05.set(profile.nip05.unwrap_or_default());
                             lud16.set(profile.lud16.unwrap_or_default());
+                            lud06.set(profile.lud06.clone().unwrap_or_default());
+                            original_lud06.set(profile.lud06.clone());
                             if let Some(ref offer) = profile.clink_offer {
                                 clink_offer_input.set(offer.clone());
                                 original_clink_offer.set(offer.clone());
@@ -130,8 +251,18 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                             if let Some(ref raw_json) = profile.raw_metadata_json
                                 && let Ok(parsed_meta) = Metadata::from_json(raw_json)
                             {
+                                let loaded_pronouns = parsed_meta
+                                    .custom
+                                    .get("pronouns")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.trim().to_string())
+                                    .unwrap_or_default();
+                                pronouns.set(loaded_pronouns.clone());
+                                original_pronouns.set(loaded_pronouns);
                                 original_custom_metadata.set(parsed_meta.custom);
                             } else {
+                                pronouns.set(String::new());
+                                original_pronouns.set(String::new());
                                 original_custom_metadata.set(BTreeMap::new());
                             }
                             if let Some(ref kind0_bch) = profile.bch_address
@@ -255,6 +386,42 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                     }
                 }
             });
+            // Load BOLT12 Offer List (NIP-B1 kind:10058) in parallel; seeded
+            // from cache and refreshed from the user's relays.
+            new_bolt12_offer_input.set(String::new());
+            bolt12_input_error.set(None);
+            bolt12_save_status.set(None);
+            saving_bolt12_only.set(false);
+            spawn(async move {
+                if let Some(pubkey) = auth_store::get_pubkey() {
+                    if let Some(cached) = bolt12_store::peek_cached_bolt12_offers(&pubkey)
+                        && *modal_session.read() == session
+                    {
+                        let was_clean = !*unsaved.is_dirty.peek();
+                        if !cached.is_empty() {
+                            bolt12_section_open.set(true);
+                        }
+                        bolt12_offers.set(cached.clone());
+                        original_bolt12_offers.set(cached);
+                        if was_clean {
+                            unsaved.mark_saved(*content_hash.read());
+                        }
+                    }
+                    let refreshed = bolt12_store::refresh_recipient_bolt12_offers(&pubkey).await;
+                    if *modal_session.read() != session {
+                        return;
+                    }
+                    let was_clean = !*unsaved.is_dirty.peek();
+                    if !refreshed.is_empty() {
+                        bolt12_section_open.set(true);
+                    }
+                    bolt12_offers.set(refreshed.clone());
+                    original_bolt12_offers.set(refreshed);
+                    if was_clean {
+                        unsaved.mark_saved(*content_hash.read());
+                    }
+                }
+            });
         } else {
             unsaved.mark_saved(*content_hash.peek());
         }
@@ -282,6 +449,25 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
             let prev_clink = original_clink_offer.read().trim().to_string();
             let clink_changed = normalized_clink.as_deref().unwrap_or("") != prev_clink.as_str();
 
+            let pending_bolt12 = new_bolt12_offer_input.peek().trim().to_string();
+            let mut resolved_bolt12_offers = bolt12_offers.peek().clone();
+            if !pending_bolt12.is_empty() {
+                match add_validated_bolt12_offer(&mut resolved_bolt12_offers, &pending_bolt12) {
+                    Ok(_) => {
+                        bolt12_offers.set(resolved_bolt12_offers.clone());
+                        new_bolt12_offer_input.set(String::new());
+                        bolt12_input_error.set(None);
+                    }
+                    Err(msg) => {
+                        bolt12_section_open.set(true);
+                        bolt12_input_error.set(Some(msg.clone()));
+                        error.set(Some(msg));
+                        saving.set(false);
+                        return;
+                    }
+                }
+            }
+
             let bch_raw = bch_address_input.read().trim().to_string();
             let normalized_bch = if bch_raw.is_empty() {
                 None
@@ -299,14 +485,42 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
             let prev_bch = original_bch_address.read().trim().to_string();
             let bch_changed = normalized_bch.as_deref().unwrap_or("") != prev_bch.as_str();
 
+            let lud06_input = lud06.peek().clone();
+            let orig_lud06 = original_lud06.peek().clone();
+            let validated_lud06 = match validate_lud06_input(&lud06_input, orig_lud06.as_deref()) {
+                Ok(val) => val,
+                Err(msg) => {
+                    error.set(Some(msg));
+                    saving.set(false);
+                    return;
+                }
+            };
+            let pronouns_input = pronouns.peek().clone();
+            let orig_pronouns = original_pronouns.peek().clone();
+
             let mut metadata = Metadata::new()
                 .name(name.read().clone())
                 .display_name(display_name.read().clone())
                 .about(about.read().clone())
                 .nip05(nip05.read().clone())
                 .lud16(lud16.read().clone());
+            if let Some(ref resolved_lud06) = validated_lud06 {
+                metadata = metadata.lud06(resolved_lud06.clone());
+            }
             // Preserve all unknown/third-party custom fields from existing `kind:0`.
-            metadata.custom = original_custom_metadata.read().clone();
+            metadata.custom = original_custom_metadata.peek().clone();
+            let saved_pronouns = match apply_pronouns_to_custom(
+                &mut metadata.custom,
+                &pronouns_input,
+                &orig_pronouns,
+            ) {
+                Ok(p) => p,
+                Err(msg) => {
+                    error.set(Some(msg));
+                    saving.set(false);
+                    return;
+                }
+            };
             if let Ok(url) = nostr::types::url::Url::parse(&picture.read().clone()) {
                 metadata = metadata.picture(url);
             }
@@ -369,9 +583,13 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
             } else if bch_changed {
                 metadata.custom.remove("bch_address");
             }
+            let saved_custom_metadata = metadata.custom.clone();
             match nostr_client::publish_metadata_with_extra_tags(metadata, extra_tags).await {
                 Ok(_) => {
                     log::info!("Profile updated successfully");
+                    original_pronouns.set(saved_pronouns);
+                    original_lud06.set(validated_lud06);
+                    original_custom_metadata.set(saved_custom_metadata);
                     let mut identity_errors: Vec<String> = Vec::new();
                     let mut identities_to_publish: Vec<Identity> = Vec::new();
                     if !github_proof.read().is_empty() {
@@ -482,6 +700,22 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                                     original_payto.set(payto_targets);
                                 }
                                 Err(e) => identity_errors.push(e),
+                            }
+                        }
+                        let orig_bolt12 = original_bolt12_offers.peek().clone();
+                        if resolved_bolt12_offers != orig_bolt12 {
+                            match bolt12_store::publish_bolt12_offer_list(
+                                resolved_bolt12_offers.clone(),
+                            )
+                            .await
+                            {
+                                Ok(_) => {
+                                    original_bolt12_offers.set(resolved_bolt12_offers.clone());
+                                    bolt12_save_status.set(None);
+                                }
+                                Err(e) => {
+                                    identity_errors.push(format!("BOLT12 Offers: {e}"));
+                                }
                             }
                         }
                         if bch_changed && (sync_legacy || normalized_bch.is_none()) {
@@ -705,6 +939,22 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                 }
                 div {
                     label { class: "block text-sm font-medium text-foreground mb-2",
+                        "Pronouns"
+                    }
+                    input {
+                        class: "w-full px-4 py-2 border border-border rounded-lg bg-background text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:border-transparent",
+                        r#type: "text",
+                        maxlength: "32",
+                        placeholder: "e.g. she/her, he/him, they/them",
+                        value: "{pronouns}",
+                        oninput: move |evt| pronouns.set(evt.value()),
+                    }
+                    p { class: "text-[11px] text-muted-foreground mt-1",
+                        "Optional pronouns displayed beside your name (stored in kind:0 metadata)."
+                    }
+                }
+                div {
+                    label { class: "block text-sm font-medium text-foreground mb-2",
                         "About"
                     }
                     textarea {
@@ -751,6 +1001,35 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                         oninput: move |evt| lud16.set(evt.value()),
                     }
                 }
+                {
+                    let lud06_val = lud06.read().clone();
+                    let lud06_trimmed = lud06_val.trim();
+                    let lud06_prefix_invalid = !lud06_trimmed.is_empty()
+                        && !lud06_trimmed.to_ascii_lowercase().starts_with("lnurl1");
+                    rsx! {
+                        div {
+                            label { class: "block text-sm font-medium text-foreground mb-2",
+                                "LNURL (lud06)"
+                            }
+                            input {
+                                class: "w-full px-4 py-2 border border-border rounded-lg bg-background text-foreground font-mono text-xs placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:border-transparent",
+                                r#type: "text",
+                                placeholder: "lnurl1…",
+                                value: "{lud06}",
+                                oninput: move |evt| lud06.set(evt.value()),
+                            }
+                            if lud06_prefix_invalid {
+                                p { class: "text-[11px] text-destructive mt-1",
+                                    "LNURL (lud06) must start with lnurl1…"
+                                }
+                            } else {
+                                p { class: "text-[11px] text-muted-foreground mt-1",
+                                    "Optional bech32 LNURL-pay endpoint (fallback when Lightning Address is unset)."
+                                }
+                            }
+                        }
+                    }
+                }
                 div {
                     label { class: "block text-sm font-medium text-foreground mb-2",
                         "CLINK Payment Offer (noffer1…)"
@@ -764,6 +1043,207 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                     }
                     p { class: "text-[11px] text-muted-foreground mt-1",
                         "Optional static CLINK Offer advertised in your Nostr profile (kind:0 JSON + clink_offer tag)."
+                    }
+                }
+                {
+                    let current_bolt12_offers = bolt12_offers.read().clone();
+                    let orig_bolt12_offers = original_bolt12_offers.read().clone();
+                    let bolt12_is_open = *bolt12_section_open.read();
+                    let bolt12_dirty = current_bolt12_offers != orig_bolt12_offers
+                        || !new_bolt12_offer_input.read().trim().is_empty();
+                    let offer_count = current_bolt12_offers.len();
+                    let offer_count_label = if offer_count == 1 {
+                        "1 offer".to_string()
+                    } else {
+                        format!("{offer_count} offers")
+                    };
+                    rsx! {
+                        div { class: "rounded-xl border border-amber-500/25 bg-amber-500/5 overflow-hidden",
+                            button {
+                                r#type: "button",
+                                class: "w-full px-3.5 py-3 flex items-center justify-between gap-2 text-left hover:bg-amber-500/10 transition cursor-pointer",
+                                onclick: move |_| {
+                                    let open_now = *bolt12_section_open.peek();
+                                    bolt12_section_open.set(!open_now);
+                                },
+                                div { class: "flex items-center gap-2 min-w-0",
+                                    BoltIcon { class: "w-4 h-4 text-amber-500 shrink-0".to_string() }
+                                    span { class: "text-sm font-medium text-foreground truncate",
+                                        "BOLT12 Offers (kind:10058)"
+                                    }
+                                    span { class: "text-[11px] font-medium px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 shrink-0",
+                                        "{offer_count_label}"
+                                    }
+                                }
+                                if bolt12_is_open {
+                                    ChevronUpIcon { class: "w-4 h-4 text-muted-foreground shrink-0".to_string() }
+                                } else {
+                                    ChevronDownIcon { class: "w-4 h-4 text-muted-foreground shrink-0".to_string() }
+                                }
+                            }
+                            if bolt12_is_open {
+                                div { class: "px-3.5 pb-3.5 pt-1 space-y-2.5 border-t border-amber-500/20",
+                                    p { class: "text-[11px] text-muted-foreground",
+                                        "Publish reusable Bitcoin mainnet BOLT12 offers (lno1…) so NIP-B1 zaps and Lightning wallets can pay you directly."
+                                    }
+                                    if !current_bolt12_offers.is_empty() {
+                                        div { class: "space-y-1.5",
+                                            for offer in current_bolt12_offers.iter() {
+                                                {
+                                                    let offer_str = offer.clone();
+                                                    let offer_remove = offer.clone();
+                                                    let short = shorten_bolt12_offer(&offer_str);
+                                                    let badge = format_bolt12_offer_badge(&offer_str);
+                                                    let desc = bolt12::decode_bolt12_offer(&offer_str)
+                                                        .ok()
+                                                        .and_then(|s| s.description);
+                                                    rsx! {
+                                                        div {
+                                                            key: "{offer_str}",
+                                                            class: "flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border border-border bg-background/80",
+                                                            div { class: "min-w-0 flex-1 space-y-0.5",
+                                                                div { class: "flex items-center gap-2 min-w-0",
+                                                                    span {
+                                                                        class: "font-mono text-xs text-foreground truncate",
+                                                                        title: "{offer_str}",
+                                                                        "{short}"
+                                                                    }
+                                                                    span { class: "text-[10px] font-medium px-1.5 py-0.5 rounded bg-muted text-muted-foreground shrink-0",
+                                                                        "{badge}"
+                                                                    }
+                                                                }
+                                                                if let Some(d) = desc {
+                                                                    p { class: "text-[11px] text-muted-foreground truncate",
+                                                                        "{d}"
+                                                                    }
+                                                                }
+                                                            }
+                                                            button {
+                                                                r#type: "button",
+                                                                class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer shrink-0",
+                                                                title: "Remove BOLT12 offer",
+                                                                aria_label: "Remove BOLT12 offer",
+                                                                onclick: move |_| {
+                                                                    let target = offer_remove.clone();
+                                                                    bolt12_offers.with_mut(|list| {
+                                                                        list.retain(|item| !item.eq_ignore_ascii_case(&target));
+                                                                    });
+                                                                    bolt12_save_status.set(None);
+                                                                },
+                                                                XIcon { class: "w-3.5 h-3.5".to_string() }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    div { class: "flex items-center gap-2",
+                                        input {
+                                            class: "flex-1 min-w-0 px-3 py-2 border border-border rounded-lg bg-background text-foreground font-mono text-xs placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-amber-500 focus:border-transparent",
+                                            r#type: "text",
+                                            placeholder: "lno1…",
+                                            value: "{new_bolt12_offer_input}",
+                                            oninput: move |evt| {
+                                                new_bolt12_offer_input.set(evt.value());
+                                                bolt12_input_error.set(None);
+                                                bolt12_save_status.set(None);
+                                            },
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "inline-flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-semibold border border-amber-500/35 bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25 transition cursor-pointer shrink-0",
+                                            onclick: move |_| {
+                                                let raw = new_bolt12_offer_input.peek().clone();
+                                                let mut next = bolt12_offers.peek().clone();
+                                                match add_validated_bolt12_offer(&mut next, &raw) {
+                                                    Ok(_) => {
+                                                        bolt12_offers.set(next);
+                                                        new_bolt12_offer_input.set(String::new());
+                                                        bolt12_input_error.set(None);
+                                                        bolt12_save_status.set(None);
+                                                    }
+                                                    Err(msg) => {
+                                                        bolt12_input_error.set(Some(msg));
+                                                    }
+                                                }
+                                            },
+                                            PlusIcon { class: "w-3.5 h-3.5".to_string() }
+                                            "Add"
+                                        }
+                                    }
+                                    if let Some(err_msg) = bolt12_input_error.read().as_ref() {
+                                        p { class: "text-[11px] text-destructive",
+                                            "{err_msg}"
+                                        }
+                                    }
+                                    if let Some(status) = bolt12_save_status.read().as_ref() {
+                                        match status {
+                                            Ok(msg) => rsx! {
+                                                p { class: "text-[11px] text-emerald-600 dark:text-emerald-400",
+                                                    "{msg}"
+                                                }
+                                            },
+                                            Err(msg) => rsx! {
+                                                p { class: "text-[11px] text-destructive",
+                                                    "{msg}"
+                                                }
+                                            },
+                                        }
+                                    }
+                                    if bolt12_dirty {
+                                        div { class: "flex items-center justify-between gap-2 pt-1",
+                                            span { class: "text-[11px] text-muted-foreground",
+                                                "Saved with Profile, or publish now:"
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                class: "px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-white transition cursor-pointer shrink-0",
+                                                disabled: *saving_bolt12_only.read() || *saving.read(),
+                                                onclick: move |_| {
+                                                    let pending = new_bolt12_offer_input.peek().trim().to_string();
+                                                    let mut list = bolt12_offers.peek().clone();
+                                                    if !pending.is_empty() {
+                                                        match add_validated_bolt12_offer(&mut list, &pending) {
+                                                            Ok(_) => {
+                                                                bolt12_offers.set(list.clone());
+                                                                new_bolt12_offer_input.set(String::new());
+                                                                bolt12_input_error.set(None);
+                                                            }
+                                                            Err(msg) => {
+                                                                bolt12_input_error.set(Some(msg));
+                                                                return;
+                                                            }
+                                                        }
+                                                    }
+                                                    saving_bolt12_only.set(true);
+                                                    bolt12_save_status.set(None);
+                                                    spawn(async move {
+                                                        match bolt12_store::publish_bolt12_offer_list(list.clone()).await {
+                                                            Ok(_) => {
+                                                                original_bolt12_offers.set(list);
+                                                                bolt12_save_status.set(Some(Ok(
+                                                                    "BOLT12 Offer List (kind:10058) published.".to_string(),
+                                                                )));
+                                                            }
+                                                            Err(e) => {
+                                                                bolt12_save_status.set(Some(Err(e)));
+                                                            }
+                                                        }
+                                                        saving_bolt12_only.set(false);
+                                                    });
+                                                },
+                                                if *saving_bolt12_only.read() {
+                                                    "Publishing…"
+                                                } else {
+                                                    "Save Offers"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 {
@@ -1175,5 +1655,103 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pronouns_updates_and_preserves_unknown_custom_fields() {
+        let mut custom = BTreeMap::new();
+        custom.insert(
+            "custom_vendor_field".to_string(),
+            serde_json::Value::String("keep-me".to_string()),
+        );
+
+        let saved = apply_pronouns_to_custom(&mut custom, "  they/them  ", "").unwrap();
+        assert_eq!(saved, "they/them");
+        assert_eq!(
+            custom.get("pronouns"),
+            Some(&serde_json::Value::String("they/them".to_string()))
+        );
+        assert_eq!(
+            custom.get("custom_vendor_field"),
+            Some(&serde_json::Value::String("keep-me".to_string()))
+        );
+
+        // Explicit clear removes `pronouns` while keeping unrelated keys.
+        let cleared = apply_pronouns_to_custom(&mut custom, "   ", "they/them").unwrap();
+        assert_eq!(cleared, "");
+        assert!(!custom.contains_key("pronouns"));
+        assert_eq!(
+            custom.get("custom_vendor_field"),
+            Some(&serde_json::Value::String("keep-me".to_string()))
+        );
+
+        // Rejects excessively long pronouns.
+        assert!(apply_pronouns_to_custom(&mut custom, &"a".repeat(33), "").is_err());
+    }
+
+    #[test]
+    fn lud06_validates_prefix_preserves_untouched_and_clears_when_emptied() {
+        let valid_lnurl = crate::services::payments::lnurl::encode_lnurl_bech32(
+            Some("alice@example.com"),
+            None,
+        )
+        .expect("encoded lnurl");
+
+        // Valid new value succeeds.
+        assert_eq!(
+            validate_lud06_input(&valid_lnurl, None).unwrap(),
+            Some(valid_lnurl.clone())
+        );
+
+        // Untouched existing value is preserved verbatim.
+        assert_eq!(
+            validate_lud06_input(&valid_lnurl, Some(&valid_lnurl)).unwrap(),
+            Some(valid_lnurl.clone())
+        );
+
+        // Explicit clear removes lud06.
+        assert_eq!(
+            validate_lud06_input("   ", Some(&valid_lnurl)).unwrap(),
+            None
+        );
+
+        // Non-lnurl1 prefix is rejected.
+        assert!(validate_lud06_input("https://example.com/lnurl", None).is_err());
+        assert!(validate_lud06_input("lnbc1234", None).is_err());
+        // Bad bech32 checksum starting with lnurl1 is rejected.
+        assert!(validate_lud06_input("lnurl1notvalidbech32", None).is_err());
+    }
+
+    #[test]
+    fn bolt12_offer_editor_validates_deduplicates_and_formats() {
+        const AMOUNTLESS_OFFER: &str =
+            "lno1pgx9getnwss8vetrw3hhyuckyypwa3eyt44h6txtxquqh7lz5djge4afgfjn7k4rgrkuag0jsd5xvxg";
+        const FIXED_AMOUNT_OFFER: &str =
+            "lno1pqpzwyq2p32x2um5ypmx2cm5dae8x93pqthvwfzadd7jejes8q9lhc4rvjxd022zv5l44g6qah82ru5rdpnpj";
+
+        let mut offers = Vec::new();
+        assert!(add_validated_bolt12_offer(&mut offers, "   ").is_err());
+        assert!(add_validated_bolt12_offer(&mut offers, "lnbc1notanoffer").is_err());
+
+        let added = add_validated_bolt12_offer(&mut offers, &AMOUNTLESS_OFFER.to_uppercase())
+            .expect("uppercase mainnet offer canonicalizes");
+        assert_eq!(added, AMOUNTLESS_OFFER);
+        assert_eq!(offers.len(), 1);
+        assert_eq!(format_bolt12_offer_badge(&added), "Amountless");
+        assert!(shorten_bolt12_offer(&added).contains('…'));
+
+        // Case-insensitive duplicate rejected.
+        assert!(add_validated_bolt12_offer(&mut offers, AMOUNTLESS_OFFER).is_err());
+
+        // Second distinct offer accepted.
+        let fixed = add_validated_bolt12_offer(&mut offers, FIXED_AMOUNT_OFFER)
+            .expect("fixed offer accepted");
+        assert_eq!(offers.len(), 2);
+        assert_ne!(format_bolt12_offer_badge(&fixed), "Amountless");
     }
 }

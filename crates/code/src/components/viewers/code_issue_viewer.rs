@@ -14,7 +14,8 @@ use crate::components::{
 };
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::services::git_hosting::bounties::{
-    cancel_bounty, claim_bounty, fetch_bounties_for_issue, release_bounty,
+    cancel_bounty, claim_bounty, fetch_bounties_for_issue, mark_bounty_paid_after_ambiguous,
+    release_bounty, reopen_ambiguous_bounty_to_claimed,
 };
 use crate::services::git_hosting::{
     fetch_comments_by_id, fetch_issue, fetch_repository, publish_comment_by_id,
@@ -93,6 +94,47 @@ pub fn CodeIssueViewer(note_id: String) -> Element {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BountyRecoveryAction {
+    ConfirmPaid,
+    ReopenClaimed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingBountyRecovery {
+    bounty_eid: String,
+    amount_sats: u64,
+    claimer_pubkey: String,
+    action: BountyRecoveryAction,
+}
+
+impl BountyRecoveryAction {
+    fn modal_title(self) -> &'static str {
+        match self {
+            Self::ConfirmPaid => "Confirm Bounty Paid",
+            Self::ReopenClaimed => "Reopen Bounty to Claimed",
+        }
+    }
+
+    fn confirm_label(self) -> &'static str {
+        match self {
+            Self::ConfirmPaid => "Confirm Paid",
+            Self::ReopenClaimed => "Reopen to Claimed",
+        }
+    }
+
+    fn modal_message(self, amount_sats: u64) -> String {
+        match self {
+            Self::ConfirmPaid => format!(
+                "Confirm that you verified the {amount_sats} sat payment settled in your wallet? This publishes a final Paid status to relays."
+            ),
+            Self::ReopenClaimed => format!(
+                "Reopen this {amount_sats} sat bounty to Claimed? Only proceed after confirming in your wallet that no payment was sent. Once reopened, you can retry payment or cancel the bounty."
+            ),
+        }
+    }
+}
+
 #[component]
 fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> Element {
     let has_signer = *nostr_client::HAS_SIGNER.read();
@@ -116,6 +158,8 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
     let mut is_saving_labels = use_signal(|| false);
     let mut pending_cancel_bounty = use_signal(|| None::<(String, u64)>);
     let mut is_cancelling_bounty = use_signal(|| false);
+    let mut pending_recovery_bounty = use_signal(|| None::<PendingBountyRecovery>);
+    let mut is_recovering_bounty = use_signal(|| false);
 
     let pk_for_req = issue.pubkey.clone();
     use_effect(use_reactive(&pk_for_req, move |pk| {
@@ -163,6 +207,8 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
         bounties_error.set(None);
         bounties_loading.set(true);
         show_bounty_form.set(false);
+        pending_cancel_bounty.set(None);
+        pending_recovery_bounty.set(None);
         let generation = bounties_gen.bump();
         spawn(async move {
             match fetch_bounties_for_issue(&id).await {
@@ -655,6 +701,11 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
                                                                         }
                                                                         Err(e) => {
                                                                             bounty_error.set(Some(format!("Failed to release bounty: {e}")));
+                                                                            if let Ok(refreshed) = fetch_bounties_for_issue(&i).await
+                                                                                && bounties_gen.current() == gen_before
+                                                                            {
+                                                                                bounties.set(refreshed);
+                                                                            }
                                                                         }
                                                                     }
                                                                     claiming_bounty.set(None);
@@ -662,6 +713,61 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
                                                             }
                                                         },
                                                         if !has_instant_wallet { "Connect Lightning Wallet to Release" } else { "Release Payment" }
+                                                    }
+                                                }
+                                                if is_bounty_owner && bounty_status == BountyStatus::Paying {
+                                                    div { class: "p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/20 space-y-2",
+                                                        p { class: "text-xs text-amber-700 dark:text-amber-300",
+                                                            "Payment status is unconfirmed. Check your wallet history, then confirm as paid or reopen to retry or cancel."
+                                                        }
+                                                        if let Some(paying_claimer) = bounty.claimer.as_deref().filter(|s| !s.is_empty()) {
+                                                            div { class: "flex flex-col gap-1.5",
+                                                                button {
+                                                                    r#type: "button",
+                                                                    class: "w-full px-3 py-1.5 text-xs bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-500/20 rounded-lg hover:bg-emerald-500/20 transition disabled:opacity-50 cursor-pointer",
+                                                                    disabled: *is_recovering_bounty.read() || *is_cancelling_bounty.read() || claiming_bounty.read().is_some(),
+                                                                    onclick: {
+                                                                        let b_eid = bounty_eid.clone();
+                                                                        let amount = bounty_amount;
+                                                                        let c_pk = paying_claimer.to_string();
+                                                                        move |_| {
+                                                                            bounty_error.set(None);
+                                                                            pending_recovery_bounty.set(Some(PendingBountyRecovery {
+                                                                                bounty_eid: b_eid.clone(),
+                                                                                amount_sats: amount,
+                                                                                claimer_pubkey: c_pk.clone(),
+                                                                                action: BountyRecoveryAction::ConfirmPaid,
+                                                                            }));
+                                                                        }
+                                                                    },
+                                                                    "Confirm Paid"
+                                                                }
+                                                                button {
+                                                                    r#type: "button",
+                                                                    class: "w-full px-3 py-1.5 text-xs bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30 rounded-lg hover:bg-amber-500/25 transition disabled:opacity-50 cursor-pointer",
+                                                                    disabled: *is_recovering_bounty.read() || *is_cancelling_bounty.read() || claiming_bounty.read().is_some(),
+                                                                    onclick: {
+                                                                        let b_eid = bounty_eid.clone();
+                                                                        let amount = bounty_amount;
+                                                                        let c_pk = paying_claimer.to_string();
+                                                                        move |_| {
+                                                                            bounty_error.set(None);
+                                                                            pending_recovery_bounty.set(Some(PendingBountyRecovery {
+                                                                                bounty_eid: b_eid.clone(),
+                                                                                amount_sats: amount,
+                                                                                claimer_pubkey: c_pk.clone(),
+                                                                                action: BountyRecoveryAction::ReopenClaimed,
+                                                                            }));
+                                                                        }
+                                                                    },
+                                                                    "Reopen to Claimed"
+                                                                }
+                                                            }
+                                                        } else {
+                                                            p { class: "text-xs text-muted-foreground",
+                                                                "Missing claimer pubkey on Paying bounty event."
+                                                            }
+                                                        }
                                                     }
                                                 }
                                                 if is_bounty_owner
@@ -746,6 +852,91 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
                             on_cancel: move |_| {
                                 if !*is_cancelling_bounty.peek() {
                                     pending_cancel_bounty.set(None);
+                                }
+                            },
+                        }
+                    }
+
+                    if let Some(recovery) = pending_recovery_bounty.read().clone() {
+                        ConfirmModal {
+                            title: recovery.action.modal_title().to_string(),
+                            message: recovery.action.modal_message(recovery.amount_sats),
+                            confirm_text: Some(recovery.action.confirm_label().to_string()),
+                            cancel_text: Some("Back".to_string()),
+                            destructive: recovery.action == BountyRecoveryAction::ReopenClaimed,
+                            busy: *is_recovering_bounty.read(),
+                            on_confirm: {
+                                let i_hex = issue_id.clone();
+                                let naddr = issue.repository_naddr.clone();
+                                move |_| {
+                                    if *is_recovering_bounty.peek() {
+                                        return;
+                                    }
+                                    is_recovering_bounty.set(true);
+                                    bounty_error.set(None);
+                                    let bounty_hex = recovery.bounty_eid.clone();
+                                    let amount_sats = recovery.amount_sats;
+                                    let claimer_pk = recovery.claimer_pubkey.clone();
+                                    let action = recovery.action;
+                                    let i_hex = i_hex.clone();
+                                    let naddr = naddr.clone();
+                                    let gen_before = bounties_gen.current();
+                                    spawn(async move {
+                                        let action_res: Result<nostr::event::EventId, String> = async {
+                                            let b_id = nostr::event::EventId::from_hex(&bounty_hex)
+                                                .map_err(|e| format!("Invalid bounty ID: {e}"))?;
+                                            let i_id = nostr::event::EventId::from_hex(&i_hex)
+                                                .map_err(|e| format!("Invalid issue ID: {e}"))?;
+                                            let repo_coord = crate::utils::nip34::decode_naddr(&naddr).ok();
+                                            match action {
+                                                BountyRecoveryAction::ConfirmPaid => {
+                                                    mark_bounty_paid_after_ambiguous(
+                                                        b_id,
+                                                        i_id,
+                                                        &claimer_pk,
+                                                        amount_sats,
+                                                        repo_coord.as_ref(),
+                                                    )
+                                                    .await
+                                                }
+                                                BountyRecoveryAction::ReopenClaimed => {
+                                                    reopen_ambiguous_bounty_to_claimed(
+                                                        b_id,
+                                                        i_id,
+                                                        &claimer_pk,
+                                                        amount_sats,
+                                                        repo_coord.as_ref(),
+                                                    )
+                                                    .await
+                                                }
+                                            }
+                                        }
+                                        .await;
+                                        if let Ok(refreshed) = fetch_bounties_for_issue(&i_hex).await
+                                            && bounties_gen.current() == gen_before
+                                        {
+                                            bounties.set(refreshed);
+                                        }
+                                        pending_recovery_bounty.set(None);
+                                        match action_res {
+                                            Ok(_) => {
+                                                bounty_error.set(None);
+                                            }
+                                            Err(e) => {
+                                                let verb = match action {
+                                                    BountyRecoveryAction::ConfirmPaid => "confirm bounty payment",
+                                                    BountyRecoveryAction::ReopenClaimed => "reopen bounty",
+                                                };
+                                                bounty_error.set(Some(format!("Failed to {verb}: {e}")));
+                                            }
+                                        }
+                                        is_recovering_bounty.set(false);
+                                    });
+                                }
+                            },
+                            on_cancel: move |_| {
+                                if !*is_recovering_bounty.peek() {
+                                    pending_recovery_bounty.set(None);
                                 }
                             },
                         }
@@ -926,5 +1117,25 @@ fn LoadingSkeleton() -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bounty_recovery_action_copy_and_amounts() {
+        assert_eq!(BountyRecoveryAction::ConfirmPaid.confirm_label(), "Confirm Paid");
+        assert!(BountyRecoveryAction::ConfirmPaid
+            .modal_message(5000)
+            .contains("5000 sat"));
+        assert_eq!(
+            BountyRecoveryAction::ReopenClaimed.confirm_label(),
+            "Reopen to Claimed"
+        );
+        assert!(BountyRecoveryAction::ReopenClaimed
+            .modal_message(2500)
+            .contains("2500 sat"));
     }
 }

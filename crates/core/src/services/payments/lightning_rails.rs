@@ -62,10 +62,14 @@ pub fn evaluate_clink_debit(
         return None;
     }
     let active = crate::stores::clink_store::active_debit_entry_tracked();
+    let has_signer = *crate::stores::nostr_client::HAS_SIGNER.read();
     let readiness = match active {
-        Some(entry) => RailReadiness::Ready {
+        Some(entry) if has_signer => RailReadiness::Ready {
             balance: None,
             subtitle: format!("CLINK Debit ({}) · Remote balance", entry.alias),
+        },
+        Some(_) => RailReadiness::Incompatible {
+            reason: "Sign in with a Nostr signer to use CLINK Debit".to_string(),
         },
         None => RailReadiness::NeedsSetup {
             action_label: "Connect CLINK Debit".to_string(),

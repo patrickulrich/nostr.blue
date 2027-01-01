@@ -84,12 +84,16 @@ crates/marmot-wasm/target/
 /public/bch-worker.js
 /public/bch-sdk/
 crates/bch-wasm/target/
+/public/btc-worker.js
+/public/btc-sdk/
+crates/btc-wasm/target/
 /public/cashu-worker.js
 /public/cashu-sdk/
 crates/cashu-wasm/target/
 crates/spark-wasm/target/
 vendor/ndk-context/target/
 scripts/cldr-cache/
+**/__pycache__/
 
 # Local design/working docs — kept out of the repo (except tracked UI design system, docs/guide, and docs/specs)
 /docs/*

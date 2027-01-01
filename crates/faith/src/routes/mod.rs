@@ -66,6 +66,7 @@ struct LoadedDailyVerse {
     verses: Vec<u32>,
     text: String,
     reflection_count: usize,
+    allows_derivatives: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -518,20 +519,21 @@ fn FaithTodayPanel(
                 format!("{book_name} {ch}:{v_start} ({trans})")
             };
 
-            let text = match bible_store::load_chapter(&trans, &book_id, ch).await {
-                Ok(resp) => {
-                    let mut parts = Vec::new();
-                    for c in &resp.chapter.content {
-                        if let ChapterContent::Verse { number, content } = c
-                            && verses.contains(number)
-                        {
-                            parts.push(verse_to_plain_text(content));
+            let (text, allows_derivatives) =
+                match bible_store::load_chapter_plain_text(&trans, &book_id, ch).await {
+                    Ok(resp) => {
+                        let mut parts = Vec::new();
+                        for c in &resp.chapter.content {
+                            if let ChapterContent::Verse { number, content } = c
+                                && verses.contains(number)
+                            {
+                                parts.push(verse_to_plain_text(content));
+                            }
                         }
+                        (parts.join(" "), resp.translation.allows_derivatives())
                     }
-                    parts.join(" ")
-                }
-                Err(_) => String::new(),
-            };
+                    Err(_) => (String::new(), true),
+                };
 
             let ext_ids = vec![nip84::bible_verse_i_tag(&book_id, ch, v_start)];
             let refl_count =
@@ -548,6 +550,7 @@ fn FaithTodayPanel(
                     verses,
                     text,
                     reflection_count: refl_count,
+                    allows_derivatives,
                 }));
                 loading_bible_daily.set(false);
             }
@@ -731,19 +734,21 @@ fn FaithTodayPanel(
                                     HighlighterIcon { class: "w-4 h-4 text-amber-600 dark:text-amber-400".to_string() }
                                     "Highlight & Reflect"
                                 }
-                                button {
-                                    r#type: "button",
-                                    class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-background/80 hover:bg-background border border-border text-xs sm:text-sm font-medium text-foreground transition",
-                                    onclick: move |_| {
-                                        card_target.set(Some((
-                                            text_for_card.clone(),
-                                            ref_for_card.clone(),
-                                            url_for_card.clone(),
-                                            false,
-                                        )));
-                                    },
-                                    ImageAltIcon { class: "w-4 h-4".to_string() }
-                                    "Verse Card"
+                                if votd.allows_derivatives {
+                                    button {
+                                        r#type: "button",
+                                        class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-background/80 hover:bg-background border border-border text-xs sm:text-sm font-medium text-foreground transition",
+                                        onclick: move |_| {
+                                            card_target.set(Some((
+                                                text_for_card.clone(),
+                                                ref_for_card.clone(),
+                                                url_for_card.clone(),
+                                                false,
+                                            )));
+                                        },
+                                        ImageAltIcon { class: "w-4 h-4".to_string() }
+                                        "Verse Card"
+                                    }
                                 }
                             }
                         }

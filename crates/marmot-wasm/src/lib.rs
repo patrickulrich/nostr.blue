@@ -79,3 +79,103 @@ pub fn marmot_wasm_call(request_json: String) -> Result<String, JsValue> {
     serde_json::to_string(&resp)
         .map_err(|e| JsValue::from_str(&format!("Failed serializing Marmot worker response: {e}")))
 }
+
+/// Derive the canonical 8-byte hex `server_key_id` for a `1,216`-byte
+/// hex-encoded `XWingDraft06` (`0x647a`) push server KEM public key.
+#[wasm_bindgen]
+pub fn marmot_push_v2_derive_server_key_id(server_kem_pk_hex: String) -> Result<String, JsValue> {
+    nostrblue_marmot::push_v2::derive_server_key_id_hex(&server_kem_pk_hex)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Encrypt a platform device token (`"apns"` or `"fcm"`) into a JSON object
+/// containing the base64-encoded `2,170`-byte `EncryptedTokenV2` chunk and its
+/// derived `server_key_id_hex`.
+#[wasm_bindgen]
+pub fn marmot_push_v2_encrypt_token(
+    platform: String,
+    token_utf8: String,
+    server_config_json: String,
+) -> Result<String, JsValue> {
+    let plat = nostrblue_marmot::push_v2::PushPlatformV2::parse_strict(&platform)
+        .map_err(|e| JsValue::from_str(&e))?;
+    let cfg: nostrblue_marmot::push_v2::PushServerKemConfig =
+        serde_json::from_str(&server_config_json)
+            .map_err(|e| JsValue::from_str(&format!("Invalid PushServerKemConfig JSON: {e}")))?;
+    let validated = cfg.validate().map_err(|e| JsValue::from_str(&e))?;
+    let chunk = nostrblue_marmot::push_v2::encrypt_token_v2(plat, token_utf8.as_bytes(), &cfg)
+        .map_err(|e| JsValue::from_str(&e))?;
+    let encoded_chunk = nostrblue_marmot::push_v2::encode_trigger_rumor_content_v2(&[chunk])
+        .map_err(|e| JsValue::from_str(&e))?;
+    let mut key_id_hex = String::with_capacity(16);
+    for b in validated.server_key_id {
+        use std::fmt::Write as _;
+        let _ = write!(&mut key_id_hex, "{b:02x}");
+    }
+    serde_json::to_string(&serde_json::json!({
+        "encrypted_token_b64": encoded_chunk,
+        "server_key_id_hex": key_id_hex,
+        "chunk_bytes": nostrblue_marmot::push_v2::MIP05_V2_CHUNK_BYTES,
+    }))
+    .map_err(|e| JsValue::from_str(&format!("Failed serializing encrypted token result: {e}")))
+}
+
+/// Build `8 + 1` CSPRNG-padded anonymous NIP-59 `kind 1059` gift wraps
+/// (wrapping `kind 446` rumors tagged `[["v", "marmot-push-v2"]]`) from a JSON
+/// array of base64-encoded `2,170`-byte `EncryptedTokenV2` chunks.
+#[wasm_bindgen]
+pub fn marmot_push_v2_build_trigger_gift_wraps(
+    server_pubkey_hex: String,
+    chunks_b64_json: String,
+    now_secs: u64,
+) -> Result<String, JsValue> {
+    let encoded_chunks: Vec<String> = serde_json::from_str(&chunks_b64_json)
+        .map_err(|e| JsValue::from_str(&format!("Invalid chunks_b64_json: {e}")))?;
+    let mut chunks = Vec::with_capacity(encoded_chunks.len());
+    for item in &encoded_chunks {
+        let decoded = nostrblue_marmot::push_v2::decode_trigger_rumor_content_v2(item)
+            .map_err(|e| JsValue::from_str(&e))?;
+        if decoded.len() != 1 {
+            return Err(JsValue::from_str(
+                "Each chunk entry must decode to exactly one 2170-byte EncryptedTokenV2",
+            ));
+        }
+        chunks.push(decoded[0]);
+    }
+    let wraps = nostrblue_marmot::push_v2::build_padded_trigger_gift_wraps_v2(
+        &server_pubkey_hex,
+        &chunks,
+        now_secs,
+    )
+    .map_err(|e| JsValue::from_str(&e))?;
+    let jsons: Vec<String> = wraps.iter().map(|ev| ev.as_json()).collect();
+    serde_json::to_string(&jsons)
+        .map_err(|e| JsValue::from_str(&format!("Failed serializing trigger gift wraps: {e}")))
+}
+
+/// Evaluate MIP-05 anti-downgrade and `pending_confirmation` gossip policy
+/// inside the Marmot WASM worker.
+#[wasm_bindgen]
+pub fn marmot_push_v2_check_group_policy(
+    ciphersuite_id: u16,
+    requires_0x8011: bool,
+    pending_confirmation: bool,
+    is_disbanded: bool,
+    is_removed: bool,
+) -> Result<String, JsValue> {
+    let v1_allowed =
+        nostrblue_marmot::push_v2::is_v1_token_allowed_for_group(ciphersuite_id, requires_0x8011);
+    let gossip_res = nostrblue_marmot::push_v2::ensure_gossip_allowed_for_group(
+        pending_confirmation,
+        is_disbanded,
+        is_removed,
+    );
+    serde_json::to_string(&serde_json::json!({
+        "v1_allowed": v1_allowed,
+        "gossip_allowed": gossip_res.is_ok(),
+        "gossip_reason": gossip_res.err(),
+        "capability_ext": nostrblue_marmot::push_v2::PUSH_NOTIFICATIONS_V2_CAPABILITY,
+        "kem_id": nostrblue_marmot::push_v2::XWING_DRAFT06_KEM_ID,
+    }))
+    .map_err(|e| JsValue::from_str(&format!("Failed serializing group push policy: {e}")))
+}

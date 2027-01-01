@@ -116,6 +116,83 @@ fn dispatch_control_frame(
     }
 }
 
+/// Process non-event control frames from `ClientNotification::Message` in a
+/// single shared path across native and wasm32 loops:
+/// - `EOSE`: record activity & notify frame subscribers
+/// - `CLOSED`: notify frame subscribers, extract adaptive per-lane hints
+///   (`retry-after`, dynamic `max_limit`/`max_filters`, `disallowed_kinds`),
+///   and stamp refusal skip-list (including unprefixed refusal frames)
+/// - `NOTICE`: forward adaptive limits, `retry-after`, and kind hints into `refusal`
+/// - `AUTH` / `OK`: track NIP-42 handshake & Event-lane adaptive feedback
+fn handle_relay_control_message(
+    inner: &Mutex<DispatcherInner>,
+    relay_url: &RelayUrl,
+    message: &RelayMessage<'_>,
+) {
+    match message {
+        RelayMessage::EndOfStoredEvents(sub_id) => {
+            crate::stores::eose_tracker::EoseTracker::record_eose(relay_url, sub_id);
+            dispatch_control_frame(inner, sub_id, SubFrame::Eose(relay_url.clone()));
+        }
+        RelayMessage::Closed {
+            subscription_id,
+            message,
+        } => {
+            dispatch_control_frame(
+                inner,
+                subscription_id,
+                SubFrame::Closed {
+                    relay_url: relay_url.clone(),
+                    message: message.to_string(),
+                },
+            );
+            let feedback = crate::stores::relay::refusal::record_relay_feedback(
+                relay_url,
+                crate::stores::relay::refusal::CommandLane::Req,
+                message,
+            );
+            if !feedback.is_adaptable_only()
+                && crate::stores::relay::refusal::is_refusal_message(message)
+            {
+                crate::stores::relay::refusal::mark_refused(relay_url, message);
+            }
+        }
+        RelayMessage::Notice(message) => {
+            let _ = crate::stores::relay::refusal::record_notice_feedback(relay_url, message);
+        }
+        RelayMessage::Auth { .. } => {
+            if crate::services::admission_policy::is_auto_approved_for_auth(relay_url) {
+                crate::stores::relay::refusal::mark_auth_in_flight(relay_url);
+            }
+        }
+        RelayMessage::Ok {
+            event_id,
+            status: true,
+            ..
+        } => {
+            if crate::stores::relay::refusal::clear_auth_in_flight_for_event(relay_url, *event_id)
+            {
+                crate::stores::relay::refusal::clear_relay_refusal(relay_url);
+                log::debug!("NIP-42 AUTH completed on {relay_url}; cleared refusal stamp");
+            }
+        }
+        RelayMessage::Ok {
+            event_id,
+            status: false,
+            message,
+        } => {
+            let _ = crate::stores::relay::refusal::record_relay_feedback(
+                relay_url,
+                crate::stores::relay::refusal::CommandLane::Event,
+                message,
+            );
+            let _ =
+                crate::stores::relay::refusal::clear_auth_in_flight_for_event(relay_url, *event_id);
+        }
+        _ => {}
+    }
+}
+
 /// Forward a deduplicated event to both `subscribers` and `frame_subscribers`.
 fn dispatch_event(
     inner: &Mutex<DispatcherInner>,
@@ -356,87 +433,11 @@ impl NotificationDispatcher {
                                         ControlFlow::Event(subscription_id, relay_url, event)
                                     }
                                     Some(ClientNotification::Message { relay_url, message }) => {
-                                        if let RelayMessage::EndOfStoredEvents(sub_id) =
-                                            message.as_ref()
-                                        {
-                                            crate::stores::eose_tracker::EoseTracker::record_eose(
-                                                &relay_url,
-                                                sub_id,
-                                            );
-                                            dispatch_control_frame(
-                                                &inner,
-                                                sub_id,
-                                                SubFrame::Eose(relay_url.clone()),
-                                            );
-                                        }
-                                        // F1: refusal skip-list & per-relay rate gate.
-                                        if let RelayMessage::Closed {
-                                            subscription_id,
-                                            message,
-                                        } = message.as_ref()
-                                        {
-                                            dispatch_control_frame(
-                                                &inner,
-                                                subscription_id,
-                                                SubFrame::Closed {
-                                                    relay_url: relay_url.clone(),
-                                                    message: message.to_string(),
-                                                },
-                                            );
-                                            crate::stores::relay::refusal::record_learned_hint_from_message(
-                                                &relay_url,
-                                                message,
-                                            );
-                                            if crate::stores::relay::refusal::is_refusal_message(
-                                                message,
-                                            ) {
-                                                crate::stores::relay::refusal::mark_refused(
-                                                    &relay_url,
-                                                    message,
-                                                );
-                                            }
-                                        }
-                                        // NIP-42: track the relay's auth
-                                        // handshake ONLY for auto-approved
-                                        // relays so an unapproved relay's AUTH
-                                        // challenge never suppresses refusal
-                                        // tracking. Interactive approvals mark
-                                        // auth-in-flight upon user approval.
-                                        match message.as_ref() {
-                                            RelayMessage::Auth { .. } => {
-                                                if crate::services::admission_policy::is_auto_approved_for_auth(&relay_url) {
-                                                    crate::stores::relay::refusal::mark_auth_in_flight(&relay_url);
-                                                }
-                                            }
-                                            RelayMessage::Ok {
-                                                event_id,
-                                                status: true,
-                                                ..
-                                            } => {
-                                                if crate::stores::relay::refusal::clear_auth_in_flight_for_event(
-                                                    &relay_url,
-                                                    *event_id,
-                                                ) {
-                                                    crate::stores::relay::refusal::clear_relay_refusal(&relay_url);
-                                                    log::debug!("NIP-42 AUTH completed on {relay_url}; cleared refusal stamp");
-                                                }
-                                            }
-                                            RelayMessage::Ok {
-                                                event_id,
-                                                status: false,
-                                                message,
-                                            } => {
-                                                crate::stores::relay::refusal::record_learned_hint_from_message(
-                                                    &relay_url,
-                                                    message,
-                                                );
-                                                let _ = crate::stores::relay::refusal::clear_auth_in_flight_for_event(
-                                                    &relay_url,
-                                                    *event_id,
-                                                );
-                                            }
-                                            _ => {}
-                                        }
+                                        handle_relay_control_message(
+                                            &inner,
+                                            &relay_url,
+                                            message.as_ref(),
+                                        );
                                         // Events already persisted to the local DB
                                         // (replayed REQ results after a reconnect,
                                         // refresh fetches) surface ONLY as raw
@@ -631,78 +632,7 @@ impl NotificationDispatcher {
                         // Route them through the same fan-out (deduped) or
                         // subscribers miss them.
                         Some(ClientNotification::Message { relay_url, message }) => {
-                            if let RelayMessage::EndOfStoredEvents(sub_id) = message.as_ref() {
-                                crate::stores::eose_tracker::EoseTracker::record_eose(
-                                    &relay_url,
-                                    sub_id,
-                                );
-                                dispatch_control_frame(
-                                    &inner,
-                                    sub_id,
-                                    SubFrame::Eose(relay_url.clone()),
-                                );
-                            }
-                            // F1: refusal skip-list & per-relay rate gate.
-                            if let RelayMessage::Closed {
-                                subscription_id,
-                                message,
-                            } = message.as_ref()
-                            {
-                                dispatch_control_frame(
-                                    &inner,
-                                    subscription_id,
-                                    SubFrame::Closed {
-                                        relay_url: relay_url.clone(),
-                                        message: message.to_string(),
-                                    },
-                                );
-                                crate::stores::relay::refusal::record_learned_hint_from_message(
-                                    &relay_url,
-                                    message,
-                                );
-                                if crate::stores::relay::refusal::is_refusal_message(message) {
-                                    crate::stores::relay::refusal::mark_refused(
-                                        &relay_url,
-                                        message,
-                                    );
-                                }
-                            }
-                            // NIP-42 auth handshake tracking (see the native loop).
-                            match message.as_ref() {
-                                RelayMessage::Auth { .. } => {
-                                    if crate::services::admission_policy::is_auto_approved_for_auth(&relay_url) {
-                                        crate::stores::relay::refusal::mark_auth_in_flight(&relay_url);
-                                    }
-                                }
-                                RelayMessage::Ok {
-                                    event_id,
-                                    status: true,
-                                    ..
-                                } => {
-                                    if crate::stores::relay::refusal::clear_auth_in_flight_for_event(
-                                        &relay_url,
-                                        *event_id,
-                                    ) {
-                                        crate::stores::relay::refusal::clear_relay_refusal(&relay_url);
-                                        log::debug!("NIP-42 AUTH completed on {relay_url}; cleared refusal stamp");
-                                    }
-                                }
-                                RelayMessage::Ok {
-                                    event_id,
-                                    status: false,
-                                    message,
-                                } => {
-                                    crate::stores::relay::refusal::record_learned_hint_from_message(
-                                        &relay_url,
-                                        message,
-                                    );
-                                    let _ = crate::stores::relay::refusal::clear_auth_in_flight_for_event(
-                                        &relay_url,
-                                        *event_id,
-                                    );
-                                }
-                                _ => {}
-                            }
+                            handle_relay_control_message(&inner, &relay_url, message.as_ref());
                             if let RelayMessage::Event { subscription_id, event } =
                                 message.as_ref()
                             {
@@ -988,5 +918,42 @@ mod tests {
                 .is_none(),
             "distinct standalone Client must fall back to direct notifications"
         );
+    }
+
+    #[test]
+    fn handle_relay_control_message_forwards_closed_and_notice_frames() {
+        let active = Arc::new(Client::default());
+        let sub_id = SubscriptionId::new("control-test-sub");
+        let dispatcher = NotificationDispatcher {
+            inner: Arc::new(Mutex::new(DispatcherInner {
+                next_id: 0,
+                subscribers: HashMap::new(),
+                frame_subscribers: HashMap::new(),
+                active_client_ptr: client_identity_ptr(&active),
+                active_client: Some(Arc::downgrade(&active)),
+                active_generation: 1,
+            })),
+        };
+        let (_guard, mut rx) = dispatcher
+            .subscribe_frames(&active, sub_id.clone())
+            .expect("frame subscriber registered");
+
+        let relay_url = RelayUrl::parse("wss://control-frame.example.com").unwrap();
+        let closed = RelayMessage::closed(sub_id.clone(), "unauthorized: members only");
+        handle_relay_control_message(&dispatcher.inner, &relay_url, &closed);
+        match rx.try_recv() {
+            Ok(SubFrame::Closed {
+                relay_url: got_url,
+                message,
+            }) => {
+                assert_eq!(got_url, relay_url);
+                assert_eq!(message, "unauthorized: members only");
+            }
+            other => panic!("expected SubFrame::Closed, got {other:?}"),
+        }
+
+        // NOTICE frames are processed without panicking or breaking subscriptions.
+        let notice = RelayMessage::notice("slow down; retry-after 1500");
+        handle_relay_control_message(&dispatcher.inner, &relay_url, &notice);
     }
 }

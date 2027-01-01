@@ -235,6 +235,29 @@ fn logout_cart_keys_to_delete(account: Option<&str>, last_active_key: Option<Str
     keys
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_native_blob_map<T: serde::de::DeserializeOwned>(
+    blob_key: &str,
+    lookup: crate::platform::secure_storage::BlobLookup,
+) -> Result<std::collections::HashMap<String, T>, String> {
+    match lookup {
+        crate::platform::secure_storage::BlobLookup::NotFound => {
+            Ok(std::collections::HashMap::new())
+        }
+        crate::platform::secure_storage::BlobLookup::Error(e) => Err(format!(
+            "Shop encrypted storage load failed ({blob_key}): {e}"
+        )),
+        crate::platform::secure_storage::BlobLookup::Found(json) => {
+            if json.trim().is_empty() {
+                return Ok(std::collections::HashMap::new());
+            }
+            serde_json::from_str(&json).map_err(|e| {
+                format!("Shop encrypted storage corrupted ({blob_key}): {e}")
+            })
+        }
+    }
+}
+
 /// Cross-platform per-account orders, rumor log, receipts & encrypted presets database.
 #[derive(Debug)]
 pub struct ShopDatabase {
@@ -250,13 +273,13 @@ pub struct ShopDatabase {
     #[cfg(not(target_arch = "wasm32"))]
     consumed_proofs_blob_key: String,
     #[cfg(not(target_arch = "wasm32"))]
-    orders: std::sync::Mutex<std::collections::HashMap<String, ShopOrder>>,
+    orders: tokio::sync::Mutex<std::collections::HashMap<String, ShopOrder>>,
     #[cfg(not(target_arch = "wasm32"))]
-    rumors: std::sync::Mutex<std::collections::HashMap<String, PersistedOrderRumor>>,
+    rumors: tokio::sync::Mutex<std::collections::HashMap<String, PersistedOrderRumor>>,
     #[cfg(not(target_arch = "wasm32"))]
-    receipts: std::sync::Mutex<std::collections::HashMap<String, PersistedShopReceipt>>,
+    receipts: tokio::sync::Mutex<std::collections::HashMap<String, PersistedShopReceipt>>,
     #[cfg(not(target_arch = "wasm32"))]
-    consumed_proofs: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    consumed_proofs: tokio::sync::Mutex<std::collections::HashMap<String, String>>,
 }
 
 // IndexedDB's connection on wasm32 is single-threaded; sharing it behind an Arc
@@ -301,19 +324,14 @@ impl ShopDatabase {
             let consumed_proofs_blob_key =
                 format!("{NATIVE_CONSUMED_PROOFS_BLOB_PREFIX}:{scope}");
 
+            // Fail CLOSED on any secure_storage read error or corrupted JSON so a locked
+            // keyring / transient I/O error can NEVER initialize an empty map that would
+            // overwrite orders, rumors, receipts, or consumed_proofs on the next write.
             let raw_orders_map: std::collections::HashMap<String, ShopOrder> =
-                match crate::platform::secure_storage::lookup_blob(&orders_blob_key).await {
-                    crate::platform::secure_storage::BlobLookup::Found(json) => {
-                        serde_json::from_str(&json).unwrap_or_default()
-                    }
-                    crate::platform::secure_storage::BlobLookup::NotFound => {
-                        std::collections::HashMap::new()
-                    }
-                    crate::platform::secure_storage::BlobLookup::Error(e) => {
-                        log::warn!("Shop encrypted storage load failed ({orders_blob_key}): {e}");
-                        std::collections::HashMap::new()
-                    }
-                };
+                decode_native_blob_map(
+                    &orders_blob_key,
+                    crate::platform::secure_storage::lookup_blob(&orders_blob_key).await,
+                )?;
             // Transparently re-key any legacy bare `order_id` rows under composite keys
             // while keeping the newest revision on duplicate entries.
             let mut orders_map: std::collections::HashMap<String, ShopOrder> =
@@ -331,20 +349,10 @@ impl ShopDatabase {
             }
 
             let raw_rumors_map: std::collections::HashMap<String, PersistedOrderRumor> =
-                match crate::platform::secure_storage::lookup_blob(&rumors_blob_key).await {
-                    crate::platform::secure_storage::BlobLookup::Found(json) => {
-                        serde_json::from_str(&json).unwrap_or_default()
-                    }
-                    crate::platform::secure_storage::BlobLookup::NotFound => {
-                        std::collections::HashMap::new()
-                    }
-                    crate::platform::secure_storage::BlobLookup::Error(e) => {
-                        log::warn!(
-                            "Shop encrypted rumor log load failed ({rumors_blob_key}): {e}"
-                        );
-                        std::collections::HashMap::new()
-                    }
-                };
+                decode_native_blob_map(
+                    &rumors_blob_key,
+                    crate::platform::secure_storage::lookup_blob(&rumors_blob_key).await,
+                )?;
             let mut rumors_map: std::collections::HashMap<String, PersistedOrderRumor> =
                 std::collections::HashMap::with_capacity(raw_rumors_map.len());
             for rumor in raw_rumors_map.into_values() {
@@ -353,37 +361,16 @@ impl ShopDatabase {
             }
 
             let receipts_map: std::collections::HashMap<String, PersistedShopReceipt> =
-                match crate::platform::secure_storage::lookup_blob(&receipts_blob_key).await {
-                    crate::platform::secure_storage::BlobLookup::Found(json) => {
-                        serde_json::from_str(&json).unwrap_or_default()
-                    }
-                    crate::platform::secure_storage::BlobLookup::NotFound => {
-                        std::collections::HashMap::new()
-                    }
-                    crate::platform::secure_storage::BlobLookup::Error(e) => {
-                        log::warn!(
-                            "Shop encrypted receipts load failed ({receipts_blob_key}): {e}"
-                        );
-                        std::collections::HashMap::new()
-                    }
-                };
+                decode_native_blob_map(
+                    &receipts_blob_key,
+                    crate::platform::secure_storage::lookup_blob(&receipts_blob_key).await,
+                )?;
 
             let consumed_proofs_map: std::collections::HashMap<String, String> =
-                match crate::platform::secure_storage::lookup_blob(&consumed_proofs_blob_key).await
-                {
-                    crate::platform::secure_storage::BlobLookup::Found(json) => {
-                        serde_json::from_str(&json).unwrap_or_default()
-                    }
-                    crate::platform::secure_storage::BlobLookup::NotFound => {
-                        std::collections::HashMap::new()
-                    }
-                    crate::platform::secure_storage::BlobLookup::Error(e) => {
-                        log::warn!(
-                            "Shop consumed proofs load failed ({consumed_proofs_blob_key}): {e}"
-                        );
-                        std::collections::HashMap::new()
-                    }
-                };
+                decode_native_blob_map(
+                    &consumed_proofs_blob_key,
+                    crate::platform::secure_storage::lookup_blob(&consumed_proofs_blob_key).await,
+                )?;
 
             log::info!(
                 "Shop encrypted native storage initialized for scope {scope} ({} orders, {} rumors, {} receipts, {} consumed proofs)",
@@ -398,10 +385,10 @@ impl ShopDatabase {
                 rumors_blob_key,
                 receipts_blob_key,
                 consumed_proofs_blob_key,
-                orders: std::sync::Mutex::new(orders_map),
-                rumors: std::sync::Mutex::new(rumors_map),
-                receipts: std::sync::Mutex::new(receipts_map),
-                consumed_proofs: std::sync::Mutex::new(consumed_proofs_map),
+                orders: tokio::sync::Mutex::new(orders_map),
+                rumors: tokio::sync::Mutex::new(rumors_map),
+                receipts: tokio::sync::Mutex::new(receipts_map),
+                consumed_proofs: tokio::sync::Mutex::new(consumed_proofs_map),
             })
         }
     }
@@ -443,26 +430,27 @@ impl ShopDatabase {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let json = {
-                let mut guard = self.orders.lock().unwrap_or_else(|e| e.into_inner());
-                if !legacy_key.is_empty()
-                    && legacy_key != key
-                    && guard.get(legacy_key).is_some_and(|old| {
-                        order_matches_scope(
-                            old,
-                            &order.order_id,
-                            &order.buyer_pubkey,
-                            &order.merchant_pubkey,
-                        )
-                    })
-                {
-                    guard.remove(legacy_key);
-                }
-                guard.insert(key, order.clone());
-                serde_json::to_string(&*guard)
-                    .map_err(|e| format!("Failed to serialize shop orders: {e}"))?
-            };
-            crate::platform::secure_storage::set_blob(&self.orders_blob_key, &json).await
+            let mut guard = self.orders.lock().await;
+            let mut next = guard.clone();
+            if !legacy_key.is_empty()
+                && legacy_key != key
+                && next.get(legacy_key).is_some_and(|old| {
+                    order_matches_scope(
+                        old,
+                        &order.order_id,
+                        &order.buyer_pubkey,
+                        &order.merchant_pubkey,
+                    )
+                })
+            {
+                next.remove(legacy_key);
+            }
+            next.insert(key, order.clone());
+            let json = serde_json::to_string(&next)
+                .map_err(|e| format!("Failed to serialize shop orders: {e}"))?;
+            crate::platform::secure_storage::set_blob(&self.orders_blob_key, &json).await?;
+            *guard = next;
+            Ok(())
         }
     }
 
@@ -494,7 +482,7 @@ impl ShopDatabase {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let guard = self.orders.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self.orders.lock().await;
             if let Some(found) = guard.get(&key) {
                 return Ok(Some(found.clone()));
             }
@@ -540,21 +528,22 @@ impl ShopDatabase {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let json = {
-                let mut guard = self.orders.lock().unwrap_or_else(|e| e.into_inner());
-                guard.remove(&key);
-                if !legacy_key.is_empty()
-                    && legacy_key != key
-                    && guard.get(legacy_key).is_some_and(|old| {
-                        order_matches_scope(old, order_id, buyer_pubkey, merchant_pubkey)
-                    })
-                {
-                    guard.remove(legacy_key);
-                }
-                serde_json::to_string(&*guard)
-                    .map_err(|e| format!("Failed to serialize shop orders: {e}"))?
-            };
-            crate::platform::secure_storage::set_blob(&self.orders_blob_key, &json).await
+            let mut guard = self.orders.lock().await;
+            let mut next = guard.clone();
+            next.remove(&key);
+            if !legacy_key.is_empty()
+                && legacy_key != key
+                && next.get(legacy_key).is_some_and(|old| {
+                    order_matches_scope(old, order_id, buyer_pubkey, merchant_pubkey)
+                })
+            {
+                next.remove(legacy_key);
+            }
+            let json = serde_json::to_string(&next)
+                .map_err(|e| format!("Failed to serialize shop orders: {e}"))?;
+            crate::platform::secure_storage::set_blob(&self.orders_blob_key, &json).await?;
+            *guard = next;
+            Ok(())
         }
     }
 
@@ -566,7 +555,7 @@ impl ShopDatabase {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let guard = self.orders.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self.orders.lock().await;
             Ok(deduplicate_orders_by_composite_key(guard.values().cloned()))
         }
     }
@@ -587,13 +576,14 @@ impl ShopDatabase {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let json = {
-                let mut guard = self.rumors.lock().unwrap_or_else(|e| e.into_inner());
-                guard.insert(record_key, rumor.clone());
-                serde_json::to_string(&*guard)
-                    .map_err(|e| format!("Failed to serialize shop order rumors: {e}"))?
-            };
-            crate::platform::secure_storage::set_blob(&self.rumors_blob_key, &json).await
+            let mut guard = self.rumors.lock().await;
+            let mut next = guard.clone();
+            next.insert(record_key, rumor.clone());
+            let json = serde_json::to_string(&next)
+                .map_err(|e| format!("Failed to serialize shop order rumors: {e}"))?;
+            crate::platform::secure_storage::set_blob(&self.rumors_blob_key, &json).await?;
+            *guard = next;
+            Ok(())
         }
     }
 
@@ -606,7 +596,7 @@ impl ShopDatabase {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let guard = self.rumors.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self.rumors.lock().await;
             Ok(guard.contains_key(&record_key))
         }
     }
@@ -628,7 +618,7 @@ impl ShopDatabase {
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let guard = self.rumors.lock().unwrap_or_else(|e| e.into_inner());
+                let guard = self.rumors.lock().await;
                 guard
                     .values()
                     .filter(|r| r.order_key.trim() == target)
@@ -650,7 +640,7 @@ impl ShopDatabase {
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let guard = self.rumors.lock().unwrap_or_else(|e| e.into_inner());
+                let guard = self.rumors.lock().await;
                 guard.values().cloned().collect()
             }
         };
@@ -680,17 +670,18 @@ impl ShopDatabase {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let json = {
-                let mut guard = self.rumors.lock().unwrap_or_else(|e| e.into_inner());
-                let before = guard.len();
-                guard.retain(|_, r| r.order_key.trim() != target);
-                if guard.len() == before {
-                    return Ok(());
-                }
-                serde_json::to_string(&*guard)
-                    .map_err(|e| format!("Failed to serialize shop order rumors: {e}"))?
-            };
-            crate::platform::secure_storage::set_blob(&self.rumors_blob_key, &json).await
+            let mut guard = self.rumors.lock().await;
+            let mut next = guard.clone();
+            let before = next.len();
+            next.retain(|_, r| r.order_key.trim() != target);
+            if next.len() == before {
+                return Ok(());
+            }
+            let json = serde_json::to_string(&next)
+                .map_err(|e| format!("Failed to serialize shop order rumors: {e}"))?;
+            crate::platform::secure_storage::set_blob(&self.rumors_blob_key, &json).await?;
+            *guard = next;
+            Ok(())
         }
     }
 
@@ -704,13 +695,14 @@ impl ShopDatabase {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let json = {
-                let mut guard = self.receipts.lock().unwrap_or_else(|e| e.into_inner());
-                guard.insert(receipt.id.clone(), receipt.clone());
-                serde_json::to_string(&*guard)
-                    .map_err(|e| format!("Failed to serialize shop receipts: {e}"))?
-            };
-            crate::platform::secure_storage::set_blob(&self.receipts_blob_key, &json).await
+            let mut guard = self.receipts.lock().await;
+            let mut next = guard.clone();
+            next.insert(receipt.id.clone(), receipt.clone());
+            let json = serde_json::to_string(&next)
+                .map_err(|e| format!("Failed to serialize shop receipts: {e}"))?;
+            crate::platform::secure_storage::set_blob(&self.receipts_blob_key, &json).await?;
+            *guard = next;
+            Ok(())
         }
     }
 
@@ -725,7 +717,7 @@ impl ShopDatabase {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let guard = self.receipts.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self.receipts.lock().await;
             let mut list: Vec<PersistedShopReceipt> = guard.values().cloned().collect();
             list.sort_compact_by_key(|r| std::cmp::Reverse(r.paid_at));
             Ok(list)
@@ -740,13 +732,14 @@ impl ShopDatabase {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let json = {
-                let mut guard = self.receipts.lock().unwrap_or_else(|e| e.into_inner());
-                guard.remove(receipt_id);
-                serde_json::to_string(&*guard)
-                    .map_err(|e| format!("Failed to serialize shop receipts: {e}"))?
-            };
-            crate::platform::secure_storage::set_blob(&self.receipts_blob_key, &json).await
+            let mut guard = self.receipts.lock().await;
+            let mut next = guard.clone();
+            next.remove(receipt_id);
+            let json = serde_json::to_string(&next)
+                .map_err(|e| format!("Failed to serialize shop receipts: {e}"))?;
+            crate::platform::secure_storage::set_blob(&self.receipts_blob_key, &json).await?;
+            *guard = next;
+            Ok(())
         }
     }
 
@@ -848,10 +841,7 @@ impl ShopDatabase {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let guard = self
-                .consumed_proofs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let guard = self.consumed_proofs.lock().await;
             Ok(guard.get(fingerprint).cloned())
         }
     }
@@ -871,16 +861,15 @@ impl ShopDatabase {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let json = {
-                let mut guard = self
-                    .consumed_proofs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                guard.insert(fingerprint.to_string(), order_id.to_string());
-                serde_json::to_string(&*guard)
-                    .map_err(|e| format!("Failed to serialize consumed shop proofs: {e}"))?
-            };
-            crate::platform::secure_storage::set_blob(&self.consumed_proofs_blob_key, &json).await
+            let mut guard = self.consumed_proofs.lock().await;
+            let mut next = guard.clone();
+            next.insert(fingerprint.to_string(), order_id.to_string());
+            let json = serde_json::to_string(&next)
+                .map_err(|e| format!("Failed to serialize consumed shop proofs: {e}"))?;
+            crate::platform::secure_storage::set_blob(&self.consumed_proofs_blob_key, &json)
+                .await?;
+            *guard = next;
+            Ok(())
         }
     }
 }
@@ -1007,5 +996,40 @@ mod tests {
         // Only delete `:guest` when neither explicit pubkey nor tracked key is present.
         let guest_only = logout_cart_keys_to_delete(None, None);
         assert_eq!(guest_only, vec![format!("{CART_STORAGE_PREFIX}:guest")]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn decode_native_blob_map_fails_closed_on_error_and_corruption() {
+        use crate::platform::secure_storage::BlobLookup;
+
+        let empty: std::collections::HashMap<String, String> =
+            decode_native_blob_map("shop:orders:test", BlobLookup::NotFound).unwrap();
+        assert!(empty.is_empty());
+
+        let blank: std::collections::HashMap<String, String> =
+            decode_native_blob_map("shop:orders:test", BlobLookup::Found("   ".into())).unwrap();
+        assert!(blank.is_empty());
+
+        let valid: std::collections::HashMap<String, String> = decode_native_blob_map(
+            "shop:proofs:test",
+            BlobLookup::Found(r#"{"ln:abc":"v2:b:m:o1"}"#.into()),
+        )
+        .unwrap();
+        assert_eq!(valid.get("ln:abc").map(String::as_str), Some("v2:b:m:o1"));
+
+        // BlobLookup::Error MUST fail closed (never silently return an empty map!)
+        let io_err = decode_native_blob_map::<String>(
+            "shop:proofs:test",
+            BlobLookup::Error("keyring locked".into()),
+        );
+        assert!(io_err.is_err());
+
+        // Corrupted JSON MUST fail closed (never silently wipe durable records!)
+        let corrupt = decode_native_blob_map::<String>(
+            "shop:orders:test",
+            BlobLookup::Found("{not valid json".into()),
+        );
+        assert!(corrupt.is_err());
     }
 }

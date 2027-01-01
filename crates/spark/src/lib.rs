@@ -35,6 +35,7 @@ pub use blob_store::{InMemorySparkBlobStore, SparkBlobStore};
 pub use engine::{derive_identity_pubkey_hex, SparkWalletEngine};
 pub use error::{SparkError, SparkResult};
 pub use models::{
+    format_claim_deferred_max_fee, parse_claim_deferred_max_fee, resolve_maturity_cap_claim_result,
     SparkCheckRecoverFundsResult, SparkClaimDepositQuote, SparkClaimDepositQuoteOption,
     SparkCooperativeRecoveryFailure, SparkDepositMaxFee, SparkEventSummary, SparkExitStateExport,
     SparkExitStateImportResult, SparkExitTxStatus, SparkInitConfig, SparkLightningAddress,

@@ -178,16 +178,32 @@ pub fn set_favorite_relays_user_configured(is_user_list: bool) {
     FAVORITE_RELAYS_IS_USER_LIST.store(is_user_list, Ordering::SeqCst);
 }
 
-/// True if `urls` matches the exact historical default search relay set
-/// (ignoring trailing slashes and order).
-pub fn is_legacy_default_search_relays(urls: &[String]) -> bool {
-    if urls.len() != LEGACY_DEFAULT_SEARCH_RELAYS.len() {
+fn matches_relay_url_set(urls: &[String], expected: &[&str]) -> bool {
+    if urls.is_empty() || expected.is_empty() {
         return false;
     }
     let norm = |s: &str| s.trim().trim_end_matches('/').to_ascii_lowercase();
     let got: HashSet<String> = urls.iter().map(|u| norm(u)).collect();
-    let legacy: HashSet<String> = LEGACY_DEFAULT_SEARCH_RELAYS.iter().map(|u| norm(u)).collect();
-    got == legacy
+    let want: HashSet<String> = expected.iter().map(|u| norm(u)).collect();
+    got == want
+}
+
+/// True if `urls` matches the exact historical default search relay set
+/// (ignoring trailing slashes, ASCII case, and order).
+pub fn is_legacy_default_search_relays(urls: &[String]) -> bool {
+    matches_relay_url_set(urls, LEGACY_DEFAULT_SEARCH_RELAYS)
+}
+
+/// True if `urls` matches the current hardcoded default search relay set
+/// (ignoring trailing slashes, ASCII case, and order).
+pub fn is_default_search_relays(urls: &[String]) -> bool {
+    matches_relay_url_set(urls, DEFAULT_SEARCH_RELAYS)
+}
+
+/// True if `urls` matches the hardcoded default favorite relay set
+/// (ignoring trailing slashes, ASCII case, and order).
+pub fn is_default_favorite_relays(urls: &[String]) -> bool {
+    matches_relay_url_set(urls, DEFAULT_FAVORITE_RELAYS)
 }
 
 /// Default search relays to use when no kind 10007 is found

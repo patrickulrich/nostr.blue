@@ -8,8 +8,15 @@ use super::model::{DownloadItem, DownloadSettings, DownloadStatus, MediaKind};
 use crate::stores::audio::music_player::MusicTrack;
 use dioxus::prelude::*;
 use dioxus_stores::Store;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const SETTINGS_KEY: &str = "downloads_settings";
+
+/// Process-global mirror of `DownloadSettings::wifi_only`, defaulting to `true`
+/// (fail-closed) so `DownloadsRuntimePort::is_wifi_only()` works safely before
+/// the Dioxus runtime mounts and across Activity recreation.
+static WIFI_ONLY_PREF: AtomicBool = AtomicBool::new(true);
+static WIFI_ONLY_HYDRATED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug, PartialEq, Store)]
 pub struct DownloadsState {
@@ -55,29 +62,50 @@ pub struct DownloadedCollection {
 
 /// Boot-time initialization. On native opens pooled SQLite WAL v2 and hydrates
 /// the store; on web loads settings and hydrates the browser OPFS manifest.
+///
+/// Safe to call before the Dioxus runtime launches (e.g. from native
+/// `lifecycle_wiring::register_all()`): persisted preferences and SQLite are
+/// initialized immediately, while reactive `GlobalStore` writes and
+/// runtime-bound loaders run once a Dioxus runtime is active.
 pub fn init_downloads() {
-    load_settings_into_store();
+    let settings = hydrate_settings_from_storage();
     #[cfg(feature = "native")]
     {
         if let Err(e) = super::db::init_db() {
             log::error!("Failed to initialize downloads database: {}", e);
         }
-        super::manager::spawn_loader();
     }
-    #[cfg(feature = "web")]
-    {
+    if dioxus::core::Runtime::try_current().is_some() {
+        DOWNLOADS.write().settings = settings;
+        #[cfg(feature = "native")]
+        super::manager::spawn_loader();
+        #[cfg(feature = "web")]
         super::web_media::spawn_web_loader();
     }
 }
 
-fn load_settings_into_store() {
+fn hydrate_settings_from_storage() -> DownloadSettings {
     let settings = crate::platform::storage::get::<DownloadSettings>(SETTINGS_KEY)
         .unwrap_or_default();
-    DOWNLOADS.write().settings = settings;
+    WIFI_ONLY_PREF.store(settings.wifi_only, Ordering::Release);
+    WIFI_ONLY_HYDRATED.store(true, Ordering::Release);
+    settings
+}
+
+/// Read the active `wifi_only` policy without requiring a mounted Dioxus
+/// runtime. Lazily hydrates from device storage if not yet loaded, defaulting
+/// to `true` (fail-closed).
+pub fn current_wifi_only() -> bool {
+    if !WIFI_ONLY_HYDRATED.load(Ordering::Acquire) {
+        return hydrate_settings_from_storage().wifi_only;
+    }
+    WIFI_ONLY_PREF.load(Ordering::Acquire)
 }
 
 #[cfg(feature = "native")]
 pub fn save_settings(settings: DownloadSettings) {
+    WIFI_ONLY_PREF.store(settings.wifi_only, Ordering::Release);
+    WIFI_ONLY_HYDRATED.store(true, Ordering::Release);
     if let Err(e) = crate::platform::storage::set(SETTINGS_KEY, &settings) {
         log::warn!("Failed to persist download settings: {}", e);
     }

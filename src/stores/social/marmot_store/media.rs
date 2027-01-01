@@ -171,15 +171,43 @@ pub async fn send_group_media(
 
 pub(super) fn is_pubkey_blocked_in_cache(pubkey: &str, fail_closed_when_unloaded: bool) -> bool {
     if dioxus::core::Runtime::try_current().is_none() {
-        return false;
+        return fail_closed_when_unloaded;
     }
     if let Some(entry) = nostr_client::MUTE_LIST_CACHE.peek().as_ref() {
         return nostr_client::is_user_blocked_cached(pubkey, &entry.blocked_users)
-            .unwrap_or(false);
+            .unwrap_or(fail_closed_when_unloaded);
     }
     if fail_closed_when_unloaded {
         nostr_client::ensure_mute_list_hydrated();
         return true;
+    }
+    false
+}
+
+/// Returns `true` when any cached message in the group carrying an `imeta` tag
+/// bound to `ciphertext_sha256` was authored by a blocked sender (`P2-40`).
+pub(super) fn attachment_sender_is_blocked(
+    cached_msgs: &[DecryptedMarmotMessage],
+    ciphertext_sha256: &str,
+    is_blocked: impl Fn(&str) -> bool,
+) -> bool {
+    let target = ciphertext_sha256.trim().to_ascii_lowercase();
+    if target.is_empty() {
+        return false;
+    }
+    for msg in cached_msgs {
+        let carries_attachment = msg.tags.iter().any(|tag| {
+            tag.first().map(String::as_str) == Some("imeta")
+                && tag
+                    .iter()
+                    .any(|field| field.to_ascii_lowercase().contains(&target))
+        });
+        if carries_attachment
+            && !msg.sender_pubkey_hex.is_empty()
+            && is_blocked(&msg.sender_pubkey_hex)
+        {
+            return true;
+        }
     }
     false
 }
@@ -248,7 +276,19 @@ pub async fn fetch_and_decrypt_group_media_bytes(
     attachment: &nostrblue_protocol::marmot_media::MarmotMediaAttachment,
 ) -> Result<Vec<u8>, String> {
     ensure_initialized_async().await?;
-    let _allowed_group = group_allows_remote_media_fetch(mls_group_id_hex)?;
+    let allowed_group = group_allows_remote_media_fetch(mls_group_id_hex)?;
+
+    // For `>= 3`-member groups (after `pending_confirmation` & 1:1 checks above),
+    // also enforce per-message blocked-author zero-fetch protection before touching
+    // cache or network (`P2-40`).
+    let cached_msgs = peek_group_messages(mls_group_id_hex);
+    if allowed_group.members.len() >= 3
+        && attachment_sender_is_blocked(&cached_msgs, &attachment.ciphertext_sha256, |pk| {
+            is_pubkey_blocked_in_cache(pk, true)
+        })
+    {
+        return Err("Refusing to fetch remote media from a blocked sender".to_string());
+    }
 
     let cache_key = (
         mls_group_id_hex.to_string(),
@@ -293,7 +333,6 @@ pub async fn fetch_and_decrypt_group_media_bytes(
     // 1. Prioritize the target message's own cached `media_secret_hex` FIRST
     //    (matching by attachment `ciphertext_sha256`) so decryption succeeds in
     //    one AEAD attempt even after epoch forks or anchor pruning.
-    let cached_msgs = peek_group_messages(mls_group_id_hex);
     for msg in &cached_msgs {
         if let Some(ref secret_hex) = msg.media_secret_hex
             && msg.tags.iter().any(|tag| {
@@ -566,6 +605,68 @@ pub(crate) fn sanitize_encrypted_media_mime(raw: &str) -> &'static str {
         "audio/flac" => "audio/flac",
         "application/pdf" => "application/pdf",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_msg(sender: &str, hash: &str) -> DecryptedMarmotMessage {
+        DecryptedMarmotMessage {
+            event_id: "11".repeat(32),
+            outer_event_id: "22".repeat(32),
+            mls_group_id_hex: "aa".repeat(32),
+            nostr_group_id_hex: "bb".repeat(32),
+            sender_pubkey_hex: sender.to_string(),
+            kind: KIND_INNER_CHAT_RUMOR,
+            tags: vec![vec![
+                "imeta".to_string(),
+                format!("x {hash}"),
+                "url https://blossom.example/blob".to_string(),
+            ]],
+            content: String::new(),
+            created_at: 1_700_000_000,
+            epoch: 1,
+            expires_at: None,
+            retention_seconds: 0,
+            moderation_grant: None,
+            invalidated: false,
+            origin_commit_id: None,
+            media_secret_hex: None,
+        }
+    }
+
+    #[test]
+    fn p2_40_is_pubkey_blocked_in_cache_fails_closed_off_runtime() {
+        let pk = "cc".repeat(32);
+        assert!(
+            is_pubkey_blocked_in_cache(&pk, true),
+            "off-runtime block check must fail closed when fail_closed_when_unloaded is true"
+        );
+        assert!(
+            !is_pubkey_blocked_in_cache(&pk, false),
+            "fail-open callers still receive false off-runtime"
+        );
+    }
+
+    #[test]
+    fn p2_40_attachment_sender_is_blocked_detects_blocked_author_in_group() {
+        let hash = "deadbeef".repeat(8);
+        let mallory = "dd".repeat(32);
+        let alice = "ee".repeat(32);
+        let msgs = vec![
+            sample_msg(&alice, &"00".repeat(32)),
+            sample_msg(&mallory, &hash.to_ascii_uppercase()),
+        ];
+
+        assert!(attachment_sender_is_blocked(&msgs, &hash, |pk| {
+            pk.eq_ignore_ascii_case(&mallory)
+        }));
+        assert!(!attachment_sender_is_blocked(&msgs, &hash, |pk| {
+            pk.eq_ignore_ascii_case(&alice)
+        }));
+        assert!(!attachment_sender_is_blocked(&msgs, "", |_| true));
     }
 }
 

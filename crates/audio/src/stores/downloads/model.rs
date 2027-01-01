@@ -397,7 +397,7 @@ pub fn safe_component(raw: &str) -> String {
     let sanitized: String = raw
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
                 c
             } else {
                 '_'
@@ -431,8 +431,17 @@ mod tests {
         let a = safe_component("rss-podcast:https://example.com/feed.xml:guid#1");
         let b = safe_component("rss-podcast:https://example.com/feed.xml:guid#1");
         assert_eq!(a, b);
-        assert!(!a.contains(':') && !a.contains('/') && !a.contains('#'));
+        assert!(!a.contains(':') && !a.contains('/') && !a.contains('#') && !a.contains('.'));
         assert!(a.len() > 16);
+    }
+
+    #[test]
+    fn test_safe_component_strips_consecutive_dots() {
+        for raw in ["ep..1", "a..b", "...", "part...2", "../secret"] {
+            let out = safe_component(raw);
+            assert!(!out.contains(".."), "{raw} -> {out} must not contain '..'");
+            assert!(!out.contains('.'), "{raw} -> {out} must not contain '.'");
+        }
     }
 
     #[test]

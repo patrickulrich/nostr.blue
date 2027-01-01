@@ -146,20 +146,43 @@ async fn clear_pending_cashu_token(account_key: &str) {
 }
 
 #[cfg(feature = "direct_digital_payments")]
-async fn persist_routstr_api_key_detached(new_key: String, base_url: Option<String>) {
+fn peek_account_key() -> String {
+    crate::stores::ai_chat_store::account_key_for_pubkey(
+        crate::stores::auth_store::AUTH_STATE
+            .peek()
+            .pubkey
+            .as_deref(),
+    )
+}
+
+#[cfg(feature = "direct_digital_payments")]
+async fn persist_routstr_api_key_detached(
+    new_key: String,
+    base_url: Option<String>,
+    session_gen: u64,
+) {
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return;
+    }
     let mut next = crate::stores::ai_provider_store::load_provider_state()
         .await
         .unwrap_or_else(|_| {
             crate::stores::ai_provider_store::load_cached_provider_state().unwrap_or_default()
         });
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return;
+    }
     next.routstr_api_key = Some(new_key);
     if next.routstr_base_url.is_none() && base_url.is_some() {
         next.routstr_base_url = base_url;
     }
-    if let Err(e) = crate::stores::ai_provider_store::cache_provider_state(&next) {
+    if let Err(e) =
+        crate::stores::ai_provider_store::cache_provider_state_for_session(&next, session_gen)
+    {
         log::warn!("Failed caching detached Routstr API key: {e}");
+        return;
     }
-    crate::stores::ai_provider_store::schedule_provider_state_save(next);
+    crate::stores::ai_provider_store::schedule_provider_state_save_for_session(next, session_gen);
 }
 
 #[cfg(feature = "direct_digital_payments")]
@@ -262,7 +285,7 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
     let mut nodes_error = use_signal(|| None::<String>);
     let mut show_directory = use_signal(|| false);
     let mut balance = use_signal(|| None::<RoutstrBalance>);
-    let balance_loading = use_signal(|| false);
+    let mut balance_loading = use_signal(|| false);
     let mut balance_error = use_signal(|| None::<String>);
     let mut history_entries = use_signal(Vec::<RoutstrHistoryEntry>::new);
     let mut history_loading = use_signal(|| false);
@@ -340,6 +363,8 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
     let mut refund_error = use_signal(|| None::<String>);
     let mut last_loaded_pair = use_signal(|| (None::<String>, None::<String>));
     let request_generation = use_stale_guard();
+    let history_guard = use_stale_guard();
+    let key_save_guard = use_stale_guard();
 
     let current_api_key = state.read().routstr_api_key.clone();
     let current_base_url = state.read().routstr_base_url.clone();
@@ -353,26 +378,63 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
         }
     });
 
-    // Reload account-scoped persisted refund/invoice when the active Nostr account changes.
-    #[cfg(feature = "direct_digital_payments")]
+    // Reset all local Routstr form/balance/history/payment signals and reload
+    // account-scoped persisted state when the active Nostr account changes.
     {
         let mut last_account_key = use_signal(crate::stores::ai_chat_store::current_account_key);
         use_effect(move || {
             let account_key = crate::stores::ai_chat_store::current_account_key();
             if *last_account_key.peek() != account_key {
+                #[cfg(feature = "direct_digital_payments")]
                 last_account_key.set(account_key.clone());
-                topup_invoice.set(load_pending_routstr_invoice("topup", &account_key));
-                topup_poll_paused.set(false);
-                refund_result.set(load_pending_routstr_refund(&account_key));
-                refund_copied.set(false);
-                let next_bolt11 = load_pending_recovery_bolt11(&account_key);
-                recover_bolt11_input.set(next_bolt11.clone().unwrap_or_default());
-                saved_recovery_bolt11.set(next_bolt11);
-                #[cfg(feature = "cashu")]
+                #[cfg(not(feature = "direct_digital_payments"))]
+                last_account_key.set(account_key);
+                request_generation.bump();
+                history_guard.bump();
+                key_save_guard.bump();
+                api_key_input.set(String::new());
+                key_saving.set(false);
+                key_error.set(None);
+                node_url_input.set(String::new());
+                node_url_error.set(None);
+                balance.set(None);
+                balance_loading.set(false);
+                balance_error.set(None);
+                history_entries.set(Vec::new());
+                history_loading.set(false);
+                history_error.set(None);
+                show_history.set(false);
+                last_loaded_pair.set((None, None));
+                #[cfg(feature = "direct_digital_payments")]
                 {
-                    pending_cashu_token.set(load_pending_cashu_token(&account_key));
-                    pending_cashu_copied.set(false);
-                    pending_cashu_error.set(None);
+                    topup_invoice.set(load_pending_routstr_invoice("topup", &account_key));
+                    topup_poll_paused.set(false);
+                    topup_checking.set(false);
+                    topup_loading.set(false);
+                    topup_error.set(None);
+                    cashu_token_input.set(String::new());
+                    cashu_loading.set(false);
+                    cashu_error.set(None);
+                    cashu_success.set(None);
+                    refund_result.set(load_pending_routstr_refund(&account_key));
+                    refund_copied.set(false);
+                    refund_loading.set(false);
+                    refund_error.set(None);
+                    let next_bolt11 = load_pending_recovery_bolt11(&account_key);
+                    recover_bolt11_input.set(next_bolt11.clone().unwrap_or_default());
+                    saved_recovery_bolt11.set(next_bolt11);
+                    recover_loading.set(false);
+                    recover_error.set(None);
+                    recover_success.set(None);
+                    #[cfg(feature = "cashu")]
+                    {
+                        wallet_fund_loading.set(false);
+                        wallet_claim_loading.set(false);
+                        pending_cashu_token.set(load_pending_cashu_token(&account_key));
+                        pending_cashu_copied.set(false);
+                        pending_cashu_action_loading.set(false);
+                        pending_cashu_error.set(None);
+                    }
                 }
             }
         });
@@ -453,7 +515,8 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                     attempts = 0;
                     continue;
                 }
-                let account_key = crate::stores::ai_chat_store::current_account_key();
+                let account_key = peek_account_key();
+                let session_gen = crate::stores::auth_store::session_generation();
                 let base_url = state.peek().routstr_base_url.clone();
                 if let Ok(status) = routstr::get_lightning_invoice_status_with_base(
                     base_url.as_deref(),
@@ -461,24 +524,34 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                 )
                 .await
                 {
+                    if !crate::stores::auth_store::session_current(session_gen) {
+                        continue;
+                    }
                     if status.status.as_deref() == Some("paid") {
                         clear_pending_routstr_invoice("topup", &account_key).await;
                         clear_pending_recovery_bolt11(&account_key).await;
+                        if !crate::stores::auth_store::session_current(session_gen) {
+                            continue;
+                        }
                         saved_recovery_bolt11.set(None);
                         topup_invoice.set(None);
                         topup_poll_paused.set(false);
                         topup_error.set(None);
                         attempts = 0;
                         last_invoice_id = None;
-                        let api_key = state.read().routstr_api_key.clone();
+                        let api_key = state.peek().routstr_api_key.clone();
                         if let Some(key) = api_key.as_deref()
                             && let Ok(result) =
                                 routstr::get_balance_with_base(base_url.as_deref(), key).await
+                            && crate::stores::auth_store::session_current(session_gen)
                         {
                             balance.set(Some(result));
                         }
                     } else if status.status.as_deref() == Some("expired") {
                         clear_pending_routstr_invoice("topup", &account_key).await;
+                        if !crate::stores::auth_store::session_current(session_gen) {
+                            continue;
+                        }
                         topup_error.set(Some(
                             "Invoice expired. Please create a new invoice.".to_string(),
                         ));
@@ -559,16 +632,21 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                         class: "inline-flex items-center gap-1.5 rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-medium hover:bg-accent transition cursor-pointer",
                         disabled: *nodes_loading.read(),
                         onclick: move |_| {
-                            let next_open = !*show_directory.read();
+                            let next_open = !*show_directory.peek();
                             show_directory.set(next_open);
-                            if next_open && discovered_nodes.read().is_empty() {
+                            if next_open && discovered_nodes.peek().is_empty() {
+                                let session_gen = crate::stores::auth_store::session_generation();
                                 nodes_loading.set(true);
                                 nodes_error.set(None);
                                 spawn(async move {
                                     let filter = Filter::new()
                                         .kind(Kind::Custom(ROUTSTR_PROVIDER_ANNOUNCEMENT_KIND))
                                         .limit(40);
-                                    match nostr_client::fetch(filter, nostr_client::FetchProfile::Std).await {
+                                    let outcome = nostr_client::fetch(filter, nostr_client::FetchProfile::Std).await;
+                                    if !crate::stores::auth_store::session_current(session_gen) {
+                                        return;
+                                    }
+                                    match outcome {
                                         Ok(events) => {
                                             let mut by_key = std::collections::BTreeMap::<(String, String), RoutstrNodeListing>::new();
                                             for ev in events {
@@ -611,9 +689,9 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                         r#type: "button",
                         class: "rounded-lg bg-primary px-3.5 py-2 text-xs font-medium text-primary-foreground hover:bg-primary/90 transition cursor-pointer",
                         onclick: move |_| {
-                            let raw = node_url_input.read().trim().to_string();
+                            let raw = node_url_input.peek().trim().to_string();
                             if raw.is_empty() {
-                                let mut next = state.read().clone();
+                                let mut next = state.peek().clone();
                                 next.routstr_base_url = None;
                                 save.call((next, None));
                                 node_url_error.set(None);
@@ -621,7 +699,7 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                             }
                             match routstr::validate_routstr_base_url(&raw) {
                                 Ok(normalized) => {
-                                    let mut next = state.read().clone();
+                                    let mut next = state.peek().clone();
                                     next.routstr_base_url = Some(normalized.clone());
                                     node_url_input.set(normalized);
                                     node_url_error.set(None);
@@ -637,7 +715,7 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                             r#type: "button",
                             class: "rounded-lg border border-border px-3 py-2 text-xs text-muted-foreground hover:bg-accent transition cursor-pointer",
                             onclick: move |_| {
-                                let mut next = state.read().clone();
+                                let mut next = state.peek().clone();
                                 next.routstr_base_url = None;
                                 node_url_input.set(String::new());
                                 node_url_error.set(None);
@@ -702,7 +780,7 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                                             onclick: move |_| {
                                                                 match routstr::validate_routstr_base_url(&ep) {
                                                                     Ok(norm) => {
-                                                                        let mut next = state.read().clone();
+                                                                        let mut next = state.peek().clone();
                                                                         next.routstr_base_url = Some(norm.clone());
                                                                         node_url_input.set(norm);
                                                                         node_url_error.set(None);
@@ -724,7 +802,7 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                                             onclick: move |_| {
                                                                 match routstr::validate_routstr_base_url(&onion_ep) {
                                                                     Ok(norm) => {
-                                                                        let mut next = state.read().clone();
+                                                                        let mut next = state.peek().clone();
                                                                         next.routstr_base_url = Some(norm.clone());
                                                                         node_url_input.set(norm);
                                                                         node_url_error.set(None);
@@ -840,7 +918,7 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                         class: "rounded-lg border border-border bg-background px-3 py-1.5 text-xs font-medium transition hover:bg-accent cursor-pointer",
                                         onclick: move |_| {
                                             let token = refund_result
-                                                .read()
+                                                .peek()
                                                 .as_ref()
                                                 .and_then(|r| r.token.clone())
                                                 .unwrap_or_default();
@@ -1009,7 +1087,7 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                                                             next.routstr_api_key = Some(new_key);
                                                                             save.call((next, None));
                                                                         } else {
-                                                                            persist_routstr_api_key_detached(new_key, base_url).await;
+                                                                            persist_routstr_api_key_detached(new_key, base_url, session_gen).await;
                                                                             toast_api.success(
                                                                                 "Routstr API key created from saved Cashu token.".to_string(),
                                                                                 ToastOptions::new().duration(Duration::from_secs(4)),
@@ -1167,14 +1245,16 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                     class: "rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 disabled:opacity-60 cursor-pointer",
                                     disabled: *key_saving.read() || api_key_input.read().trim().is_empty(),
                                     onclick: move |_| {
-                                        let input = api_key_input.read().trim().to_string();
+                                        let input = api_key_input.peek().trim().to_string();
                                         if input.is_empty() {
                                             key_error.set(Some(KEY_INPUT_EMPTY_ERR.to_string()));
                                             return;
                                         }
+                                        let stamp = key_save_guard.bump();
+                                        let session_gen = crate::stores::auth_store::session_generation();
                                         key_saving.set(true);
                                         key_error.set(None);
-                                        let base_url = state.read().routstr_base_url.clone();
+                                        let base_url = state.peek().routstr_base_url.clone();
                                         spawn(async move {
                                             #[cfg(feature = "direct_digital_payments")]
                                             let final_key = if input.starts_with("cashu") {
@@ -1186,8 +1266,12 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                                 {
                                                     Ok(key) => key,
                                                     Err(err) => {
-                                                        key_error.set(Some(err));
-                                                        key_saving.set(false);
+                                                        if !key_save_guard.is_stale(stamp)
+                                                            && crate::stores::auth_store::session_current(session_gen)
+                                                        {
+                                                            key_error.set(Some(err));
+                                                            key_saving.set(false);
+                                                        }
                                                         return;
                                                     }
                                                 }
@@ -1199,7 +1283,12 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                                 let _ = base_url;
                                                 input
                                             };
-                                            let mut next_state = state.read().clone();
+                                            if key_save_guard.is_stale(stamp)
+                                                || !crate::stores::auth_store::session_current(session_gen)
+                                            {
+                                                return;
+                                            }
+                                            let mut next_state = state.peek().clone();
                                             next_state.routstr_api_key = Some(final_key);
                                             save.call((next_state, None));
                                             api_key_input.set(String::new());
@@ -1316,7 +1405,7 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                                                             next.routstr_api_key = Some(new_key);
                                                                             save.call((next, None));
                                                                         } else {
-                                                                            persist_routstr_api_key_detached(new_key, base_url).await;
+                                                                            persist_routstr_api_key_detached(new_key, base_url, session_gen).await;
                                                                             toast_api.success(
                                                                                 format!("Created Routstr API key funded with {amount} sats."),
                                                                                 ToastOptions::new().duration(Duration::from_secs(4)),
@@ -1472,7 +1561,7 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                                                         *w = Some("Recovered Routstr API key!".to_string());
                                                                     }
                                                                 } else {
-                                                                    persist_routstr_api_key_detached(recovered_key, base).await;
+                                                                    persist_routstr_api_key_detached(recovered_key, base, session_gen).await;
                                                                     toast_api.success(
                                                                         "Recovered Routstr API key!".to_string(),
                                                                         ToastOptions::new().duration(Duration::from_secs(4)),
@@ -1535,15 +1624,23 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                     r#type: "button",
                                     class: "rounded-lg border border-border px-3 py-1.5 text-xs transition hover:bg-accent cursor-pointer",
                                     onclick: move |_| {
-                                        let next = !*show_history.read();
+                                        let next = !*show_history.peek();
                                         show_history.set(next);
                                         if next {
-                                            let key = state.read().routstr_api_key.clone().unwrap_or_default();
-                                            let base = state.read().routstr_base_url.clone();
+                                            let key = state.peek().routstr_api_key.clone().unwrap_or_default();
+                                            let base = state.peek().routstr_base_url.clone();
+                                            let stamp = history_guard.bump();
+                                            let session_gen = crate::stores::auth_store::session_generation();
                                             history_loading.set(true);
                                             history_error.set(None);
                                             spawn(async move {
-                                                match routstr::get_balance_history(base.as_deref(), &key).await {
+                                                let outcome = routstr::get_balance_history(base.as_deref(), &key).await;
+                                                if history_guard.is_stale(stamp)
+                                                    || !crate::stores::auth_store::session_current(session_gen)
+                                                {
+                                                    return;
+                                                }
+                                                match outcome {
                                                     Ok(entries) => history_entries.set(entries),
                                                     Err(err) => history_error.set(Some(err)),
                                                 }
@@ -1558,15 +1655,16 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                     class: "inline-flex items-center gap-1 rounded-lg border border-border px-3 py-1.5 text-xs transition hover:bg-accent disabled:opacity-60 cursor-pointer",
                                     disabled: *balance_loading.read(),
                                     onclick: move |_| {
-                                        let key = state.read().routstr_api_key.clone().unwrap_or_default();
-                                        let base = state.read().routstr_base_url.clone();
+                                        let key = state.peek().routstr_api_key.clone().unwrap_or_default();
+                                        let base = state.peek().routstr_base_url.clone();
+                                        let stamp = request_generation.bump();
                                         load_routstr_balance(
                                             balance,
                                             balance_loading,
                                             balance_error,
                                             base,
                                             key,
-                                            None,
+                                            Some((request_generation, stamp)),
                                         );
                                     },
                                     RefreshIcon { class: if *balance_loading.read() { "w-3 h-3 animate-spin".to_string() } else { "w-3 h-3".to_string() } }
@@ -1813,16 +1911,17 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                             class: "rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 disabled:opacity-60 cursor-pointer",
                                             disabled: *topup_loading.read(),
                                             onclick: move |_| {
-                                                let amount = match topup_amount.read().trim().parse::<u64>() {
+                                                let amount = match topup_amount.peek().trim().parse::<u64>() {
                                                     Ok(a) if a > 0 => a,
                                                     _ => {
                                                         topup_error.set(Some("Enter a valid amount in sats".to_string()));
                                                         return;
                                                     }
                                                 };
-                                                let api_key = state.read().routstr_api_key.clone().unwrap_or_default();
-                                                let base = state.read().routstr_base_url.clone();
-                                                let account_key = crate::stores::ai_chat_store::current_account_key();
+                                                let api_key = state.peek().routstr_api_key.clone().unwrap_or_default();
+                                                let base = state.peek().routstr_base_url.clone();
+                                                let account_key = peek_account_key();
+                                                let session_gen = crate::stores::auth_store::session_generation();
                                                 topup_error.set(None);
                                                 topup_loading.set(true);
                                                 spawn(async move {
@@ -1836,15 +1935,24 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                                     {
                                                         Ok(invoice) => {
                                                             save_pending_routstr_invoice("topup", &account_key, &invoice).await;
+                                                            if !crate::stores::auth_store::session_current(session_gen) {
+                                                                return;
+                                                            }
                                                             if let Some(ref bolt11) = invoice.bolt11 {
                                                                 saved_recovery_bolt11.set(Some(bolt11.clone()));
                                                             }
                                                             topup_poll_paused.set(false);
                                                             topup_invoice.set(Some(invoice));
                                                         }
-                                                        Err(err) => topup_error.set(Some(err)),
+                                                        Err(err) => {
+                                                            if crate::stores::auth_store::session_current(session_gen) {
+                                                                topup_error.set(Some(err));
+                                                            }
+                                                        }
                                                     }
-                                                    topup_loading.set(false);
+                                                    if crate::stores::auth_store::session_current(session_gen) {
+                                                        topup_loading.set(false);
+                                                    }
                                                 });
                                             },
                                             if *topup_loading.read() { "Creating..." } else { "Create Invoice" }
@@ -1867,11 +1975,12 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                                 class: "rounded-lg border border-border px-3 py-1.5 text-xs transition hover:bg-accent disabled:opacity-60 cursor-pointer",
                                                 disabled: *topup_checking.read(),
                                                 onclick: move |_| {
-                                                    let Some(inv) = topup_invoice.read().clone() else {
+                                                    let Some(inv) = topup_invoice.peek().clone() else {
                                                         return;
                                                     };
-                                                    let account_key = crate::stores::ai_chat_store::current_account_key();
-                                                    let base = state.read().routstr_base_url.clone();
+                                                    let account_key = peek_account_key();
+                                                    let base = state.peek().routstr_base_url.clone();
+                                                    let session_gen = crate::stores::auth_store::session_generation();
                                                     topup_checking.set(true);
                                                     topup_error.set(None);
                                                     spawn(async move {
@@ -1882,19 +1991,30 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                                         .await
                                                         {
                                                             Ok(status) => {
+                                                                if !crate::stores::auth_store::session_current(session_gen) {
+                                                                    return;
+                                                                }
                                                                 if status.status.as_deref() == Some("paid") {
                                                                     clear_pending_routstr_invoice("topup", &account_key).await;
                                                                     clear_pending_recovery_bolt11(&account_key).await;
+                                                                    if !crate::stores::auth_store::session_current(session_gen) {
+                                                                        return;
+                                                                    }
                                                                     saved_recovery_bolt11.set(None);
                                                                     topup_invoice.set(None);
                                                                     topup_poll_paused.set(false);
-                                                                    if let Some(key) = state.read().routstr_api_key.clone().as_deref()
+                                                                    let api_key = state.peek().routstr_api_key.clone();
+                                                                    if let Some(key) = api_key.as_deref()
                                                                         && let Ok(result) = routstr::get_balance_with_base(base.as_deref(), key).await
+                                                                        && crate::stores::auth_store::session_current(session_gen)
                                                                     {
                                                                         balance.set(Some(result));
                                                                     }
                                                                 } else if status.status.as_deref() == Some("expired") {
                                                                     clear_pending_routstr_invoice("topup", &account_key).await;
+                                                                    if !crate::stores::auth_store::session_current(session_gen) {
+                                                                        return;
+                                                                    }
                                                                     topup_invoice.set(None);
                                                                     topup_poll_paused.set(false);
                                                                     topup_error.set(Some("Invoice expired. Please create a new invoice.".to_string()));
@@ -1903,9 +2023,15 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                                                     topup_error.set(Some("Invoice is still pending payment.".to_string()));
                                                                 }
                                                             }
-                                                            Err(err) => topup_error.set(Some(err)),
+                                                            Err(err) => {
+                                                                if crate::stores::auth_store::session_current(session_gen) {
+                                                                    topup_error.set(Some(err));
+                                                                }
+                                                            }
                                                         }
-                                                        topup_checking.set(false);
+                                                        if crate::stores::auth_store::session_current(session_gen) {
+                                                            topup_checking.set(false);
+                                                        }
                                                     });
                                                 },
                                                 if *topup_checking.read() { "Checking..." } else { "Check Payment Status" }
@@ -1914,7 +2040,7 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                                 r#type: "button",
                                                 class: "rounded-lg border border-border px-3 py-1.5 text-xs text-muted-foreground transition hover:bg-accent cursor-pointer",
                                                 onclick: move |_| {
-                                                    let account_key = crate::stores::ai_chat_store::current_account_key();
+                                                    let account_key = peek_account_key();
                                                     topup_invoice.set(None);
                                                     topup_poll_paused.set(false);
                                                     topup_error.set(None);
@@ -1952,27 +2078,33 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                         class: "rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 disabled:opacity-60 cursor-pointer",
                                         disabled: *cashu_loading.read() || cashu_token_input.read().trim().is_empty(),
                                         onclick: move |_| {
-                                            let token = cashu_token_input.read().trim().to_string();
+                                            let token = cashu_token_input.peek().trim().to_string();
                                             if token.is_empty() {
                                                 return;
                                             }
-                                            let api_key = state.read().routstr_api_key.clone().unwrap_or_default();
-                                            let base = state.read().routstr_base_url.clone();
+                                            let api_key = state.peek().routstr_api_key.clone().unwrap_or_default();
+                                            let base = state.peek().routstr_base_url.clone();
+                                            let session_gen = crate::stores::auth_store::session_generation();
                                             cashu_loading.set(true);
                                             spawn(async move {
-                                                match routstr::topup_with_cashu_with_base(base.as_deref(), &api_key, &token).await {
+                                                let outcome = routstr::topup_with_cashu_with_base(base.as_deref(), &api_key, &token).await;
+                                                if !crate::stores::auth_store::session_current(session_gen) {
+                                                    return;
+                                                }
+                                                match outcome {
                                                     Ok(result) => {
                                                         let sats = result.msats.map(|m| m / 1000).unwrap_or(0);
                                                         cashu_success.set(Some(format!("Added {sats} sats")));
                                                         cashu_error.set(None);
                                                         cashu_token_input.set(String::new());
+                                                        let stamp = request_generation.bump();
                                                         load_routstr_balance(
                                                             balance,
                                                             balance_loading,
                                                             balance_error,
                                                             base,
                                                             api_key,
-                                                            None,
+                                                            Some((request_generation, stamp)),
                                                         );
                                                     }
                                                     Err(err) => cashu_error.set(Some(err)),
@@ -1996,7 +2128,7 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                         onclick: move |_| {
                                             let api_key = state.peek().routstr_api_key.clone().unwrap_or_default();
                                             let base = state.peek().routstr_base_url.clone();
-                                            let account_key = crate::stores::ai_chat_store::current_account_key();
+                                            let account_key = peek_account_key();
                                             let session_gen = crate::stores::auth_store::session_generation();
                                             let toast_api = toast;
                                             refund_loading.set(true);
@@ -2081,16 +2213,31 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                     }
 
                     // Replace key
-                    div { class: "pt-2",
+                    div { class: "pt-2 space-y-1.5",
+                        {
+                            #[cfg(feature = "direct_digital_payments")]
+                            const REPLACE_KEY_NOTE: &str = "Note: Routstr API keys have no server-side revocation. If this key may be compromised, drain its remaining balance via Withdraw / Refund above before replacing it.";
+                            #[cfg(not(feature = "direct_digital_payments"))]
+                            const REPLACE_KEY_NOTE: &str = "Note: Routstr API keys have no server-side revocation. If this key may be compromised, drain its remaining balance via Refund on your Routstr node before replacing it.";
+                            rsx! {
+                                p { class: "text-xs text-muted-foreground", "{REPLACE_KEY_NOTE}" }
+                            }
+                        }
                         button {
                             r#type: "button",
                             class: "text-xs text-muted-foreground hover:text-foreground transition cursor-pointer",
                             onclick: move |_| {
-                                let mut next_state = state.read().clone();
+                                let mut next_state = state.peek().clone();
                                 next_state.routstr_api_key = None;
                                 save.call((next_state, None));
+                                request_generation.bump();
+                                history_guard.bump();
                                 balance.set(None);
                                 balance_error.set(None);
+                                history_entries.set(Vec::new());
+                                history_error.set(None);
+                                show_history.set(false);
+                                last_loaded_pair.set((None, None));
                                 #[cfg(feature = "direct_digital_payments")]
                                 {
                                     topup_invoice.set(None);
@@ -2098,7 +2245,7 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                     topup_error.set(None);
                                     cashu_success.set(None);
                                     cashu_error.set(None);
-                                    let account_key = crate::stores::ai_chat_store::current_account_key();
+                                    let account_key = peek_account_key();
                                     spawn(async move {
                                         clear_pending_routstr_invoice("topup", &account_key).await;
                                     });
@@ -2121,6 +2268,7 @@ fn load_routstr_balance(
     api_key: String,
     request_generation: Option<(StaleGuard, u64)>,
 ) {
+    let session_gen = crate::stores::auth_store::session_generation();
     if let Ok(mut w) = balance_loading.try_write() {
         *w = true;
     }
@@ -2129,9 +2277,10 @@ fn load_routstr_balance(
     }
     spawn(async move {
         let current = || {
-            request_generation
-                .as_ref()
-                .is_none_or(|(signal, generation)| signal.current() == *generation)
+            crate::stores::auth_store::session_current(session_gen)
+                && request_generation
+                    .as_ref()
+                    .is_none_or(|(signal, generation)| !signal.is_stale(*generation))
         };
         match routstr::get_balance_with_base(base_url.as_deref(), &api_key).await {
             Ok(result) => {

@@ -97,27 +97,40 @@ pub async fn fetch_group_full(
     relay_url: &str,
     group_id: &str,
 ) -> std::result::Result<Group, String> {
-    fetch_group_full_opts(relay_url, group_id, false).await
+    fetch_group_full_opts(relay_url, group_id, false, None).await
 }
 
 pub async fn fetch_group_full_fresh(
     relay_url: &str,
     group_id: &str,
 ) -> std::result::Result<Group, String> {
-    fetch_group_full_opts(relay_url, group_id, true).await
+    fetch_group_full_opts(relay_url, group_id, true, None).await
 }
 
 async fn fetch_group_full_opts(
     relay_url: &str,
     group_id: &str,
     force_refresh: bool,
+    session_gen: Option<u64>,
 ) -> std::result::Result<Group, String> {
+    let session_ok = || {
+        session_gen.is_none_or(crate::stores::auth_store::session_current)
+    };
+    if !session_ok() {
+        return Err("Account session changed".to_string());
+    }
     if !force_refresh && let Some(cached) = get_cached_group(relay_url, group_id) {
         return Ok(cached);
     }
     let client = ensure_group_relay(relay_url).await?;
+    if !session_ok() {
+        return Err("Account session changed".to_string());
+    }
     let url = RelayUrl::parse(relay_url).map_err(|e| format!("Invalid relay URL: {e}"))?;
     let relay_pk = crate::stores::relay::nip11_info::fetch_relay_signing_pubkey(relay_url).await;
+    if !session_ok() {
+        return Err("Account session changed".to_string());
+    }
     let filter = group_metadata_filter(group_id, relay_pk);
     let events = crate::stores::nostr_client::fetch_with_client(
         &client,
@@ -126,6 +139,9 @@ async fn fetch_group_full_opts(
     )
     .await
     .map_err(|e| format!("Failed to fetch group metadata: {e}"))?;
+    if !session_ok() {
+        return Err("Account session changed".to_string());
+    }
 
     let newest_meta = select_newest_relay_event(
         events.iter().filter(|e| e.kind.as_u16() == KIND_GROUP_METADATA),
@@ -303,6 +319,7 @@ pub async fn check_membership_status(
     group_id: &str,
     user_pubkey: &str,
 ) -> std::result::Result<GroupMembershipStatus, String> {
+    let session_gen = crate::stores::auth_store::session_generation();
     let admins = get_cached_admins(relay_url, group_id);
     if let Some(admin) = admins
         .iter()
@@ -320,8 +337,14 @@ pub async fn check_membership_status(
         return Ok(GroupMembershipStatus::Member);
     }
     let client = ensure_group_relay(relay_url).await?;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
     let url = RelayUrl::parse(relay_url).map_err(|e| format!("Invalid relay URL: {e}"))?;
     let relay_pk = crate::stores::relay::nip11_info::fetch_relay_signing_pubkey(relay_url).await;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
     let admin_pks: HashSet<String> = admins
         .iter()
         .map(|a| a.pubkey.to_ascii_lowercase())
@@ -345,6 +368,9 @@ pub async fn check_membership_status(
     )
     .await
     .map_err(|e| format!("Failed to check membership: {e}"))?;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
     let authorized_events: Vec<NostrEvent> = events
         .into_iter()
         .filter(|e| is_authorized_moderation_event(e, relay_pk, &admin_pks))
@@ -395,9 +421,73 @@ fn relay_answered(snapshot: &[RelayActivity], now: &[RelayActivity]) -> bool {
     })
 }
 
+fn commit_user_group_relays_if_current(
+    session_gen: u64,
+    relay_servers: &[String],
+) -> std::result::Result<(), String> {
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
+    if dioxus::core::Runtime::try_current().is_some() {
+        *USER_GROUP_RELAYS.write() = relay_servers.to_vec();
+    }
+    Ok(())
+}
+
+fn clear_user_group_relays_if_current(session_gen: u64) -> std::result::Result<(), String> {
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
+    if dioxus::core::Runtime::try_current().is_some() {
+        USER_GROUP_RELAYS.write().clear();
+    }
+    Ok(())
+}
+
+fn approve_user_group_auth_relays_if_current(
+    session_gen: u64,
+    list_full: &UserGroupsList,
+) -> std::result::Result<(), String> {
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
+    for (relay_url, _) in &list_full.groups {
+        crate::services::admission_policy::approve_auth_relay(relay_url);
+    }
+    for relay_url in &list_full.relay_servers {
+        crate::services::admission_policy::approve_auth_relay(relay_url);
+    }
+    Ok(())
+}
+
+fn finish_user_groups_loading_if_current(session_gen: u64) {
+    if crate::stores::auth_store::session_current(session_gen)
+        && dioxus::core::Runtime::try_current().is_some()
+    {
+        *GROUPS_LOADING.write() = false;
+        *GROUP_INITIALIZED.write() = true;
+    }
+}
+
+fn commit_user_groups_if_current(
+    session_gen: u64,
+    groups: &[Group],
+) -> std::result::Result<(), String> {
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
+    cache_groups(groups);
+    if dioxus::core::Runtime::try_current().is_some() {
+        *GROUPS_LOADING.write() = false;
+        *GROUP_INITIALIZED.write() = true;
+    }
+    Ok(())
+}
+
 /// Fetch the signed-in user's NIP-51 `kind:10009` list including BOTH public
 /// `group` / `r` tags AND NIP-44 encrypted private items in `.content`.
 pub async fn fetch_user_groups_list_full() -> std::result::Result<UserGroupsList, String> {
+    let session_gen = crate::stores::auth_store::session_generation();
     let client =
         crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
     let pubkey = crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
@@ -408,6 +498,9 @@ pub async fn fetch_user_groups_list_full() -> std::result::Result<UserGroupsList
         .limit(1);
 
     let snapshot = relay_activity(&client).await;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
     if snapshot.is_empty() {
         return Err("No relay is connected, so the groups list could not be checked".to_string());
     }
@@ -418,30 +511,38 @@ pub async fn fetch_user_groups_list_full() -> std::result::Result<UserGroupsList
     )
     .await
     .map_err(|e| format!("Failed to fetch groups list: {e}"))?;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
 
     if let Some(event) = events.into_iter().max_by_key(|event| event.created_at) {
         let mut parsed = parse_user_groups_full_from_event(&event);
         // Decrypt optional NIP-44 private items in `.content` (`[["group", id, relay], ["r", url]]`)
         if !event.content.trim().is_empty()
+            && dioxus::core::Runtime::try_current().is_some()
             && *crate::stores::nostr_client::HAS_SIGNER.peek()
-            && let Ok(private_tags) =
-                crate::utils::self_encrypt::decrypt_from_self_signer::<Vec<Vec<String>>>(
-                    &event.content,
-                )
-                .await
         {
-            merge_raw_tag_tuples(&mut parsed, &private_tags);
+            let decrypted = crate::utils::self_encrypt::decrypt_from_self_signer::<Vec<Vec<String>>>(
+                &event.content,
+            )
+            .await;
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return Err("Account session changed".to_string());
+            }
+            if let Ok(private_tags) = decrypted {
+                merge_raw_tag_tuples(&mut parsed, &private_tags);
+            }
         }
-        if dioxus::core::Runtime::try_current().is_some() {
-            *USER_GROUP_RELAYS.write() = parsed.relay_servers.clone();
-        }
+        commit_user_group_relays_if_current(session_gen, &parsed.relay_servers)?;
         return Ok(parsed);
     }
 
-    if relay_answered(&snapshot, &relay_activity(&client).await) {
-        if dioxus::core::Runtime::try_current().is_some() {
-            USER_GROUP_RELAYS.write().clear();
-        }
+    let after_snapshot = relay_activity(&client).await;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
+    if relay_answered(&snapshot, &after_snapshot) {
+        clear_user_group_relays_if_current(session_gen)?;
         Ok(UserGroupsList::default())
     } else {
         Err("Relays did not answer, so it is unknown whether a groups list exists".to_string())
@@ -450,29 +551,36 @@ pub async fn fetch_user_groups_list_full() -> std::result::Result<UserGroupsList
 
 pub async fn fetch_user_groups() -> std::result::Result<Vec<Group>, String> {
     use futures::stream::StreamExt;
-    *GROUPS_LOADING.write() = true;
-    let list_full = {
-        let result = fetch_user_groups_list_full().await;
-        *GROUPS_LOADING.write() = false;
-        *GROUP_INITIALIZED.write() = true;
-        result?
+    let session_gen = crate::stores::auth_store::session_generation();
+    if dioxus::core::Runtime::try_current().is_some() {
+        *GROUPS_LOADING.write() = true;
+    }
+    let list_full = match fetch_user_groups_list_full().await {
+        Ok(list) => {
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return Err("Account session changed".to_string());
+            }
+            list
+        }
+        Err(e) => {
+            finish_user_groups_loading_if_current(session_gen);
+            return Err(e);
+        }
     };
-    for (relay_url, _) in &list_full.groups {
-        crate::services::admission_policy::approve_auth_relay(relay_url);
-    }
-    for relay_url in &list_full.relay_servers {
-        crate::services::admission_policy::approve_auth_relay(relay_url);
-    }
+    approve_user_group_auth_relays_if_current(session_gen, &list_full)?;
     let mut groups: Vec<Group> = futures::stream::iter(list_full.groups.iter())
-        .map(|(relay_url, group_id)| fetch_group_full(relay_url, group_id))
+        .map(|(relay_url, group_id)| {
+            fetch_group_full_opts(relay_url, group_id, false, Some(session_gen))
+        })
         .buffer_unordered(4)
         .filter_map(|result| async move { result.ok() })
         .collect()
         .await;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
     groups.sort_compact_by_key(|g| std::cmp::Reverse(g.created_at));
-    cache_groups(&groups);
-    *GROUPS_LOADING.write() = false;
-    *GROUP_INITIALIZED.write() = true;
+    commit_user_groups_if_current(session_gen, &groups)?;
     log::info!("Fetched {} user groups", groups.len());
     Ok(groups)
 }
@@ -673,5 +781,108 @@ mod user_groups_list_tests {
             None,
             &HashSet::from([admin.public_key().to_hex()])
         ));
+    }
+
+    #[test]
+    fn stale_session_blocks_group_relays_cache_loading_and_auth_relay_approval() {
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
+            let stale_relay = "wss://stale-group-isolation-p157.example";
+            let stale_gid = "private-group-p157-stale";
+            let current_relay = "wss://current-group-isolation-p157.example";
+            let current_gid = "private-group-p157-current";
+
+            USER_GROUP_RELAYS.write().clear();
+            *GROUPS_LOADING.write() = true;
+            *GROUP_INITIALIZED.write() = false;
+
+            let current_gen = crate::stores::auth_store::session_generation();
+            let stale_gen = current_gen.wrapping_add(1);
+
+            let stale_list = UserGroupsList {
+                groups: vec![(stale_relay.to_string(), stale_gid.to_string())],
+                relay_servers: vec![stale_relay.to_string()],
+            };
+            let stale_group = Group {
+                id: stale_gid.to_string(),
+                relay_url: stale_relay.to_string(),
+                name: Some("Account A Private Group".to_string()),
+                about: None,
+                picture: None,
+                banner: None,
+                is_private: true,
+                is_restricted: true,
+                is_hidden: true,
+                is_closed: true,
+                supported_kinds: None,
+                has_livekit: false,
+                parent_id: None,
+                child_ids: Vec::new(),
+                created_at: 1_700_000_000,
+                event: None,
+                relay_verified: false,
+            };
+
+            assert!(commit_user_group_relays_if_current(stale_gen, &stale_list.relay_servers).is_err());
+            assert!(USER_GROUP_RELAYS.peek().is_empty());
+
+            assert!(approve_user_group_auth_relays_if_current(stale_gen, &stale_list).is_err());
+            assert!(
+                !crate::services::admission_policy::is_tier1_auto_approved(
+                    &RelayUrl::parse(stale_relay).unwrap()
+                ),
+                "stale session must not approve Account A's private NIP-42 relay"
+            );
+
+            finish_user_groups_loading_if_current(stale_gen);
+            assert!(*GROUPS_LOADING.peek());
+            assert!(!*GROUP_INITIALIZED.peek());
+
+            assert!(commit_user_groups_if_current(stale_gen, &[stale_group]).is_err());
+            assert!(get_cached_group(stale_relay, stale_gid).is_none());
+            assert!(*GROUPS_LOADING.peek());
+            assert!(!*GROUP_INITIALIZED.peek());
+
+            // Stale clear must not wipe Account B's populated USER_GROUP_RELAYS.
+            let current_list = UserGroupsList {
+                groups: vec![(current_relay.to_string(), current_gid.to_string())],
+                relay_servers: vec![current_relay.to_string()],
+            };
+            assert!(
+                commit_user_group_relays_if_current(current_gen, &current_list.relay_servers)
+                    .is_ok()
+            );
+            assert_eq!(*USER_GROUP_RELAYS.peek(), vec![current_relay.to_string()]);
+            assert!(clear_user_group_relays_if_current(stale_gen).is_err());
+            assert_eq!(*USER_GROUP_RELAYS.peek(), vec![current_relay.to_string()]);
+
+            let current_group = Group {
+                id: current_gid.to_string(),
+                relay_url: current_relay.to_string(),
+                name: Some("Account B Group".to_string()),
+                about: None,
+                picture: None,
+                banner: None,
+                is_private: true,
+                is_restricted: false,
+                is_hidden: false,
+                is_closed: false,
+                supported_kinds: None,
+                has_livekit: false,
+                parent_id: None,
+                child_ids: Vec::new(),
+                created_at: 1_700_000_010,
+                event: None,
+                relay_verified: false,
+            };
+            assert!(commit_user_groups_if_current(current_gen, &[current_group]).is_ok());
+            assert!(get_cached_group(current_relay, current_gid).is_some());
+            assert!(!*GROUPS_LOADING.peek());
+            assert!(*GROUP_INITIALIZED.peek());
+
+            reset_account_state();
+        });
     }
 }

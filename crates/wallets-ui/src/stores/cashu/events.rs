@@ -255,9 +255,10 @@ fn is_verified_token_event(event: &nostr::event::Event, expected_pubkey: &Public
 /// On first run or after reset, fetches all events to build initial state.
 pub async fn fetch_tokens() -> Result<(), String> {
     use std::collections::HashSet;
+    let session_gen = auth_store::session_generation();
     let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
     let client = nostr_client::NOSTR_CLIENT
-        .read()
+        .peek()
         .as_ref()
         .ok_or("Client not initialized")?
         .clone();
@@ -266,6 +267,9 @@ pub async fn fetch_tokens() -> Result<(), String> {
     let sync_state = if engine_ready {
         match super::engine_client::load_extra_json::<SyncState>("sync_state").await {
             Ok(Some(state)) => {
+                if !auth_store::session_current(session_gen) {
+                    return Ok(());
+                }
                 *SYNC_STATE.write() = Some(state.clone());
                 Some(state)
             }
@@ -278,6 +282,9 @@ pub async fn fetch_tokens() -> Result<(), String> {
     } else {
         SYNC_STATE.peek().clone()
     };
+    if !auth_store::session_current(session_gen) {
+        return Ok(());
+    }
     let last_sync_ts = sync_state.as_ref().map(|s| s.last_token_sync).unwrap_or(0);
     // Cold-start safety: if in-memory WALLET_TOKENS is empty (or has no real
     // NIP-60 event IDs yet), force a full kind-7375 sync so prior token event
@@ -295,6 +302,9 @@ pub async fn fetch_tokens() -> Result<(), String> {
         log::info!("Fetching token events (full sync)");
     }
     nostr_client::ensure_relays_ready(&client).await;
+    if !auth_store::session_current(session_gen) {
+        return Ok(());
+    }
     let deletion_filter = if is_incremental {
         Filter::new()
             .author(pubkey)
@@ -311,6 +321,9 @@ pub async fn fetch_tokens() -> Result<(), String> {
     )
     .await
     {
+        if !auth_store::session_current(session_gen) {
+            return Ok(());
+        }
         for del_event in deletion_events {
             if !is_verified_deletion_event(&del_event, &pubkey) {
                 log::warn!(
@@ -352,6 +365,9 @@ pub async fn fetch_tokens() -> Result<(), String> {
     .await
     {
         Ok(events) => {
+            if !auth_store::session_current(session_gen) {
+                return Ok(());
+            }
             let signer = crate::stores::signer::get_signer()
                 .ok_or("No signer available")?
                 .as_nostr_signer();
@@ -372,6 +388,9 @@ pub async fn fetch_tokens() -> Result<(), String> {
                 std::collections::HashMap::new();
             let mut deleted_via_del_field = HashSet::new();
             for event in &events {
+                if !auth_store::session_current(session_gen) {
+                    return Ok(());
+                }
                 if deleted_event_ids.contains(&event.id.to_hex()) {
                     continue;
                 }
@@ -384,6 +403,9 @@ pub async fn fetch_tokens() -> Result<(), String> {
                 .await
                 {
                     Ok(decrypted) => {
+                        if !auth_store::session_current(session_gen) {
+                            return Ok(());
+                        }
                         if let Ok(token_event) = serde_json::from_str::<TokenEventData>(&decrypted) {
                             for del_event_id in &token_event.del {
                                 deleted_via_del_field.insert(del_event_id.clone());
@@ -512,6 +534,9 @@ pub async fn fetch_tokens() -> Result<(), String> {
                         local_spent_secrets.insert(sec);
                     }
                 }
+            }
+            if !auth_store::session_current(session_gen) {
+                return Ok(());
             }
             let existing_tokens = WALLET_TOKENS.resolve().data().peek().clone();
             // Mints currently holding an operation lock must not be overwritten by a
@@ -656,12 +681,19 @@ pub async fn fetch_tokens() -> Result<(), String> {
                     .unwrap_or(0),
                 known_token_event_ids: known_ids,
             };
+            if !auth_store::session_current(session_gen) {
+                return Ok(());
+            }
             *SYNC_STATE.write() = Some(new_sync_state.clone());
             if crate::stores::cashu_cdk_bridge::is_wallet_engine_ready()
+                && auth_store::session_current(session_gen)
                 && let Err(e) =
                     super::engine_client::save_extra_json("sync_state", &new_sync_state).await
             {
                 log::warn!("Failed to persist sync state to localstore: {}", e);
+            }
+            if !auth_store::session_current(session_gen) {
+                return Ok(());
             }
             rebuild_proof_event_map();
             Ok(())

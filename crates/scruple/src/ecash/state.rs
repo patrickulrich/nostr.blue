@@ -234,6 +234,44 @@ impl PersistedCompactNote {
     }
 }
 
+/// Spend-lock mode persisted on a [`PendingReceiveRecord`] so crash recovery
+/// (`recover_pending_with_options`) replays HTLC claims/refunds and P2PK refunds
+/// with the correct witness mode instead of failing under `ReceiveLockMode::Plain`.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum PendingReceiveMode {
+    #[default]
+    Plain,
+    HtlcClaim {
+        #[serde(with = "hex32")]
+        preimage: Hash32,
+    },
+    Refund,
+    P2pkRefund,
+}
+
+impl Drop for PendingReceiveMode {
+    fn drop(&mut self) {
+        if let Self::HtlcClaim { preimage } = self {
+            preimage.zeroize();
+        }
+    }
+}
+
+impl std::fmt::Debug for PendingReceiveMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Plain => write!(f, "Plain"),
+            Self::HtlcClaim { .. } => f
+                .debug_struct("HtlcClaim")
+                .field("preimage", &"<redacted>")
+                .finish(),
+            Self::Refund => write!(f, "Refund"),
+            Self::P2pkRefund => write!(f, "P2pkRefund"),
+        }
+    }
+}
+
 /// Write-ahead persisted record for an in-flight `receive` swap-on-receipt.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingReceiveRecord {
@@ -253,6 +291,9 @@ pub struct PendingReceiveRecord {
     pub bind_digest: Option<Hash32>,
     #[serde(default)]
     pub recovery_hints: Vec<RecoveryHintEnvelope>,
+    /// Lock-spend mode used when initiating this receive (defaults to `Plain` for legacy records).
+    #[serde(default)]
+    pub mode: PendingReceiveMode,
 }
 
 /// Write-ahead persisted record for an in-flight eCash -> L1 melt.

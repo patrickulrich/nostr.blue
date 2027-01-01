@@ -527,13 +527,42 @@ pub fn take_pending_seek() -> Option<f64> {
     val
 }
 
-/// Play a track (resets any stale radio fallback streams and playback errors).
+fn default_stop_at_end_for_track(track: &MusicTrack) -> bool {
+    matches!(
+        track.source,
+        TrackSource::Bible { .. } | TrackSource::Quran { .. }
+    )
+}
+
+fn resolve_stop_at_end(track: &MusicTrack, explicit: Option<bool>) -> bool {
+    explicit.unwrap_or_else(|| default_stop_at_end_for_track(track))
+}
+
+/// Play a track (resets any stale radio fallback streams, `stop_at_end`, and playback errors).
 pub fn play_track(
     track: MusicTrack,
     playlist: Option<Vec<MusicTrack>>,
     index_override: Option<usize>,
 ) {
-    play_track_internal(track, playlist, index_override, Vec::new(), false, None);
+    play_track_internal(track, playlist, index_override, Vec::new(), false, None, None);
+}
+
+/// Play a track while setting `stop_at_end` atomically inside the same state transition.
+pub fn play_track_with_stop_at_end(
+    track: MusicTrack,
+    playlist: Option<Vec<MusicTrack>>,
+    index_override: Option<usize>,
+    stop_at_end: bool,
+) {
+    play_track_internal(
+        track,
+        playlist,
+        index_override,
+        Vec::new(),
+        false,
+        None,
+        Some(stop_at_end),
+    );
 }
 
 /// Play a track starting at an exact offset in seconds (race-free on Web, Desktop, and Android).
@@ -551,7 +580,31 @@ pub fn play_track_at(
     } else {
         Some(0.0)
     };
-    play_track_internal(track, playlist, index_override, Vec::new(), false, clamped);
+    play_track_internal(track, playlist, index_override, Vec::new(), false, clamped, None);
+}
+
+/// Play a track at an exact offset while setting `stop_at_end` atomically.
+pub fn play_track_at_with_stop_at_end(
+    track: MusicTrack,
+    playlist: Option<Vec<MusicTrack>>,
+    index_override: Option<usize>,
+    start_secs: f64,
+    stop_at_end: bool,
+) {
+    let clamped = if start_secs.is_finite() && start_secs > 0.0 {
+        Some(start_secs)
+    } else {
+        Some(0.0)
+    };
+    play_track_internal(
+        track,
+        playlist,
+        index_override,
+        Vec::new(),
+        false,
+        clamped,
+        Some(stop_at_end),
+    );
 }
 
 /// Atomically play a radio station with unified stream ranking, HLS metadata,
@@ -595,7 +648,43 @@ pub fn play_radio_station_in_queue(
     } else {
         (None, None)
     };
-    play_track_internal(track, playlist, index, candidates, all_http_only, None);
+    play_track_internal(track, playlist, index, candidates, all_http_only, None, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_track_start_state(
+    state: &mut MusicPlayerState,
+    track: &MusicTrack,
+    playlist: Vec<MusicTrack>,
+    index: usize,
+    available_streams: Vec<PlaybackStreamCandidate>,
+    all_streams_http_only: bool,
+    start_pos: Option<f64>,
+    stop_at_end: bool,
+) {
+    state.current_track = Some(track.clone());
+    state.playlist = playlist;
+    state.current_index = index;
+    state.is_playing = true;
+    state.is_visible = true;
+    state.view_mode = PlayerViewMode::Bar;
+    state.current_time = start_pos.unwrap_or(0.0);
+    state.pending_seek_secs = start_pos;
+    state.now_playing = None;
+    state.playback_error = None;
+    state.available_streams = available_streams;
+    state.current_stream_index = 0;
+    state.all_streams_http_only = all_streams_http_only;
+    state.paused_at_secs = None;
+    state.clip_stop_at_secs = None;
+    state.stop_at_end = stop_at_end;
+    if state.active_markers_track_id.as_deref() != Some(track.id.as_str()) {
+        state.active_markers_track_id = None;
+        state.active_markers.clear();
+    }
+    if state.shuffle_enabled {
+        state.shuffle_order = rebuild_shuffle_order(state.playlist.len(), index);
+    }
 }
 
 fn play_track_internal(
@@ -605,6 +694,7 @@ fn play_track_internal(
     available_streams: Vec<PlaybackStreamCandidate>,
     all_streams_http_only: bool,
     explicit_start_secs: Option<f64>,
+    stop_at_end_override: Option<bool>,
 ) {
     // Mutable only for the native resolver rewrite below.
     #[allow(unused_mut)]
@@ -621,39 +711,28 @@ fn play_track_internal(
         crate::stores::downloads::sync::cache_track(&track);
     }
     let start_pos = explicit_start_secs.filter(|s| s.is_finite() && *s > 0.0);
+    let effective_stop_at_end = resolve_stop_at_end(&track, stop_at_end_override);
     {
         let mut state = MUSIC_PLAYER.write();
         let playlist = playlist_opt.unwrap_or_else(|| vec![track.clone()]);
         let index = index_override
             .unwrap_or_else(|| playlist.iter().position(|t| t.id == track.id).unwrap_or(0));
-        state.current_track = Some(track.clone());
-        state.playlist = playlist;
-        state.current_index = index;
-        state.is_playing = true;
-        state.is_visible = true;
-        state.view_mode = PlayerViewMode::Bar;
-        state.current_time = start_pos.unwrap_or(0.0);
-        state.pending_seek_secs = start_pos;
-        state.now_playing = None;
-        state.playback_error = None;
-        state.available_streams = available_streams;
-        state.current_stream_index = 0;
-        state.all_streams_http_only = all_streams_http_only;
-        state.paused_at_secs = None;
-        state.clip_stop_at_secs = None;
-        if state.active_markers_track_id.as_deref() != Some(track.id.as_str()) {
-            state.active_markers_track_id = None;
-            state.active_markers.clear();
-        }
+        apply_track_start_state(
+            &mut state,
+            &track,
+            playlist,
+            index,
+            available_streams,
+            all_streams_http_only,
+            start_pos,
+            effective_stop_at_end,
+        );
         *nostrblue_core::lifecycle::AUDIO_PLAYER_CHROME.write() =
             nostrblue_core::lifecycle::AudioPlayerChrome {
                 player_mounted: true,
                 bar_active: true,
                 zap_dialog_open: state.show_zap_dialog,
             };
-        if state.shuffle_enabled {
-            state.shuffle_order = rebuild_shuffle_order(state.playlist.len(), index);
-        }
         #[cfg(feature = "mobile_platform")]
         {
             let start_ms = start_pos.map(|s| (s * 1000.0).round() as u64);
@@ -810,6 +889,27 @@ pub fn play_or_toggle_track(
         toggle_play();
     } else {
         play_track(track, playlist, index_override);
+    }
+}
+
+pub fn play_or_toggle_track_with_stop_at_end(
+    track: MusicTrack,
+    playlist: Option<Vec<MusicTrack>>,
+    index_override: Option<usize>,
+    stop_at_end: bool,
+) {
+    let should_toggle = {
+        let state = MUSIC_PLAYER.peek();
+        state
+            .current_track
+            .as_ref()
+            .map(|current| current.id == track.id)
+            .unwrap_or(false)
+    };
+    if should_toggle {
+        toggle_play();
+    } else {
+        play_track_with_stop_at_end(track, playlist, index_override, stop_at_end);
     }
 }
 
@@ -1447,20 +1547,17 @@ mod transport_command_tests {
         assert!(transport_flips_playback(TransportCommand::Toggle, true));
     }
 }
-/// Play next track in playlist
-pub fn next_track() {
-    let mut state = MUSIC_PLAYER.write();
+#[derive(Debug, PartialEq, Eq)]
+enum NextTrackTransition {
+    Noop,
+    ReplayCurrent,
+    StoppedAtEnd,
+    AdvanceTo(usize),
+}
+
+fn advance_next_track_state(state: &mut MusicPlayerState) -> NextTrackTransition {
     if state.playlist.is_empty() {
-        return;
-    }
-    if state.sleep_timer == SleepTimerState::EndOfTrack {
-        state.sleep_timer = SleepTimerState::Off;
-        restore_pre_fade_volume(&mut state);
-        state.is_playing = false;
-        #[cfg(feature = "mobile_platform")]
-        let _ = android_media::pause();
-        mark_queue_dirty();
-        return;
+        return NextTrackTransition::Noop;
     }
     state.clip_stop_at_secs = None;
     state.active_markers_track_id = None;
@@ -1470,28 +1567,14 @@ pub fn next_track() {
             state.current_time = 0.0;
             state.is_playing = true;
             state.replay_seq = state.replay_seq.wrapping_add(1);
-            if let Some(track) = state.current_track.clone() {
-                spawn(async move {
-                    publish_music_status(&track).await;
-                });
-            }
-            mark_queue_dirty();
-            return;
+            return NextTrackTransition::ReplayCurrent;
         }
         LoopMode::None if state.stop_at_end && state.current_index >= state.playlist.len() - 1 => {
             state.is_playing = false;
             state.is_visible = false;
             state.current_track = None;
-            *nostrblue_core::lifecycle::AUDIO_PLAYER_CHROME.write() =
-                nostrblue_core::lifecycle::AudioPlayerChrome {
-                    player_mounted: false,
-                    bar_active: false,
-                    zap_dialog_open: state.show_zap_dialog,
-                };
-            #[cfg(feature = "mobile_platform")]
-            let _ = android_media::stop();
-            mark_queue_dirty();
-            return;
+            state.stop_at_end = false;
+            return NextTrackTransition::StoppedAtEnd;
         }
         LoopMode::None | LoopMode::Queue => {}
     }
@@ -1519,12 +1602,57 @@ pub fn next_track() {
         state.current_index = (state.current_index + 1) % state.playlist.len();
         state.current_index
     } else {
-        mark_queue_dirty();
-        return;
+        return NextTrackTransition::Noop;
     };
     state.current_track = state.playlist.get(next_idx).cloned();
     state.is_playing = true;
     state.current_time = 0.0;
+    NextTrackTransition::AdvanceTo(next_idx)
+}
+
+/// Play next track in playlist
+pub fn next_track() {
+    let mut state = MUSIC_PLAYER.write();
+    if state.playlist.is_empty() {
+        return;
+    }
+    if state.sleep_timer == SleepTimerState::EndOfTrack {
+        state.sleep_timer = SleepTimerState::Off;
+        restore_pre_fade_volume(&mut state);
+        state.is_playing = false;
+        #[cfg(feature = "mobile_platform")]
+        let _ = android_media::pause();
+        mark_queue_dirty();
+        return;
+    }
+    match advance_next_track_state(&mut state) {
+        NextTrackTransition::Noop => {
+            mark_queue_dirty();
+            return;
+        }
+        NextTrackTransition::ReplayCurrent => {
+            if let Some(track) = state.current_track.clone() {
+                spawn(async move {
+                    publish_music_status(&track).await;
+                });
+            }
+            mark_queue_dirty();
+            return;
+        }
+        NextTrackTransition::StoppedAtEnd => {
+            *nostrblue_core::lifecycle::AUDIO_PLAYER_CHROME.write() =
+                nostrblue_core::lifecycle::AudioPlayerChrome {
+                    player_mounted: false,
+                    bar_active: false,
+                    zap_dialog_open: state.show_zap_dialog,
+                };
+            #[cfg(feature = "mobile_platform")]
+            let _ = android_media::stop();
+            mark_queue_dirty();
+            return;
+        }
+        NextTrackTransition::AdvanceTo(_) => {}
+    }
     if let Some(track) = state.current_track.clone() {
         log::info!("Next track: {}", track.title);
         #[cfg(feature = "mobile_platform")]
@@ -1820,16 +1948,21 @@ pub fn seek_to(time: f64) {
 pub fn set_duration(duration: f64) {
     *MUSIC_PLAYER.resolve().duration().write() = duration;
 }
-/// Close/hide the player
-pub fn close_player() {
-    let mut state = MUSIC_PLAYER.write();
+fn apply_close_player_state(state: &mut MusicPlayerState) {
     state.is_visible = false;
     state.is_playing = false;
     state.view_mode = PlayerViewMode::Bar;
     state.active_sheet = ActivePlayerSheet::None;
     state.sleep_timer = SleepTimerState::Off;
     state.clip_stop_at_secs = None;
-    restore_pre_fade_volume(&mut state);
+    state.stop_at_end = false;
+    restore_pre_fade_volume(state);
+}
+
+/// Close/hide the player
+pub fn close_player() {
+    let mut state = MUSIC_PLAYER.write();
+    apply_close_player_state(&mut state);
     *nostrblue_core::lifecycle::AUDIO_PLAYER_CHROME.write() =
         nostrblue_core::lifecycle::AudioPlayerChrome {
             player_mounted: false,
@@ -2501,5 +2634,97 @@ mod init_guard_tests {
             ..MusicPlayerState::default()
         };
         assert!(!should_restore_persisted_queue(&playing));
+    }
+
+    fn scripture_track(id: &str) -> MusicTrack {
+        let mut t = dummy_track(id);
+        t.source = TrackSource::Bible {
+            translation: "BSB".to_string(),
+            book: "GEN".to_string(),
+            chapter: 1,
+            reader: "gilbert".to_string(),
+        };
+        t.is_podcast = true;
+        t
+    }
+
+    #[test]
+    fn stop_at_end_resets_on_regular_playback_and_close_player() {
+        let mut state = MusicPlayerState::default();
+        let bible = scripture_track("bible-gen-1");
+        let stop = resolve_stop_at_end(&bible, Some(true));
+        assert!(stop);
+        apply_track_start_state(
+            &mut state,
+            &bible,
+            vec![bible.clone()],
+            0,
+            Vec::new(),
+            false,
+            None,
+            stop,
+        );
+        assert!(state.stop_at_end);
+
+        // Starting a subsequent regular music track resets stop_at_end to false
+        // so advancing past the last track in LoopMode::None wraps instead of closing.
+        let m1 = dummy_track("music-1");
+        let m2 = dummy_track("music-2");
+        let music_stop = resolve_stop_at_end(&m2, None);
+        assert!(!music_stop);
+        apply_track_start_state(
+            &mut state,
+            &m2,
+            vec![m1.clone(), m2.clone()],
+            1,
+            Vec::new(),
+            false,
+            None,
+            music_stop,
+        );
+        assert!(!state.stop_at_end);
+        assert_eq!(
+            advance_next_track_state(&mut state),
+            NextTrackTransition::AdvanceTo(0)
+        );
+        assert!(state.is_visible);
+        assert_eq!(
+            state.current_track.as_ref().map(|t| t.id.as_str()),
+            Some("music-1")
+        );
+
+        // Closing the player after scripture playback also clears stop_at_end.
+        apply_track_start_state(
+            &mut state,
+            &bible,
+            vec![bible.clone()],
+            0,
+            Vec::new(),
+            false,
+            None,
+            true,
+        );
+        assert!(state.stop_at_end);
+        apply_close_player_state(&mut state);
+        assert!(!state.stop_at_end);
+
+        // Natural end on the last track when stop_at_end == true hides player and clears flag.
+        apply_track_start_state(
+            &mut state,
+            &bible,
+            vec![bible.clone()],
+            0,
+            Vec::new(),
+            false,
+            None,
+            true,
+        );
+        assert_eq!(
+            advance_next_track_state(&mut state),
+            NextTrackTransition::StoppedAtEnd
+        );
+        assert!(!state.is_visible);
+        assert!(state.current_track.is_none());
+        assert!(!state.stop_at_end);
     }
 }

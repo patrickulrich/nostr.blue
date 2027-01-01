@@ -491,12 +491,30 @@ pub async fn create_rich_highlight(
     Ok(event)
 }
 
+/// Whether an async `fetch_user_highlights` result should still be written into
+/// `USER_HIGHLIGHTS` after awaiting relay I/O.
+pub(crate) fn should_apply_user_highlights(
+    captured_gen: u64,
+    current_gen: u64,
+    active_pubkey: Option<&str>,
+    target_pubkey_hex: &str,
+) -> bool {
+    captured_gen == current_gen
+        && active_pubkey.is_some_and(|pk| pk.eq_ignore_ascii_case(target_pubkey_hex))
+}
+
 pub async fn fetch_user_highlights(
     pubkey: &nostr_sdk::prelude::PublicKey,
 ) -> StdResult<Vec<QuranHighlight>, String> {
+    let session_gen = crate::stores::auth_store::session_generation();
+    let target_hex = pubkey.to_hex();
     let all_highlights = nip84::fetch_user_highlights(pubkey).await?;
     let highlights = nip84::filter_quran_highlights(all_highlights);
-    *USER_HIGHLIGHTS.write() = highlights.clone();
+    let current_gen = crate::stores::auth_store::session_generation();
+    let active_pk = crate::stores::auth_store::get_pubkey();
+    if should_apply_user_highlights(session_gen, current_gen, active_pk.as_deref(), &target_hex) {
+        *USER_HIGHLIGHTS.write() = highlights.clone();
+    }
     Ok(highlights)
 }
 
@@ -516,7 +534,7 @@ pub async fn fetch_surah_highlights(
     .await
     {
         Ok(highlights) => {
-            if *LATEST_REQUESTED_HIGHLIGHT_SURAH.read() == surah {
+            if *LATEST_REQUESTED_HIGHLIGHT_SURAH.peek() == surah {
                 *CURRENT_SURAH_HIGHLIGHTS.write() = highlights.clone();
             }
             Ok(highlights)
@@ -810,4 +828,19 @@ pub fn clear_store() {
     *LOADING_EDITIONS.write() = false;
     *LATEST_REQUESTED_HIGHLIGHT_SURAH.write() = 0;
     *QURAN_STORE_INITIALIZED.write() = false;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_highlights_guard_rejects_stale_session_and_account_mismatch() {
+        let alice = "1111111111111111111111111111111111111111111111111111111111111111";
+        let bob = "2222222222222222222222222222222222222222222222222222222222222222";
+        assert!(should_apply_user_highlights(9, 9, Some(alice), alice));
+        assert!(!should_apply_user_highlights(9, 10, Some(alice), alice));
+        assert!(!should_apply_user_highlights(9, 9, None, alice));
+        assert!(!should_apply_user_highlights(9, 9, Some(bob), alice));
+    }
 }

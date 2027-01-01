@@ -127,6 +127,8 @@ pub fn PublicationViewer(naddr: String) -> Element {
                         .first()
                         .map(|r| r.address.clone());
                     let auto_upd = root_tree.root.auto_update;
+                    let root_seen_on = root_tree.root.seen_on.clone();
+                    let root_author_hex = root_tree.root.event.pubkey.to_hex();
                     let initial_refs: Vec<_> = root_tree
                         .root
                         .section_addresses
@@ -140,8 +142,13 @@ pub fn PublicationViewer(naddr: String) -> Element {
 
                     // Non-blocking batched hydration of the opening chapters.
                     if !initial_refs.is_empty()
-                        && let Ok(loaded) =
-                            publication_store::fetch_sections_batch(&initial_refs, auto_upd).await
+                        && let Ok(loaded) = publication_store::fetch_sections_batch_with_fallback(
+                            &initial_refs,
+                            auto_upd,
+                            &root_seen_on,
+                            Some(&root_author_hex),
+                        )
+                        .await
                         && !load_guard.is_stale(stamp)
                     {
                         let mut guard_tree = tree.write();
@@ -191,8 +198,18 @@ pub fn PublicationViewer(naddr: String) -> Element {
                 let token = sec_guard.bump();
                 section_loading.write().insert(addr.clone());
                 let addr_c = addr.clone();
+                let parent_seen_on = t_snap.parent_seen_on_for(&addr);
+                let root_author_hex = t_snap.root.event.pubkey.to_hex();
                 spawn(async move {
-                    match publication_store::fetch_single_section(&sref, auto_upd, false).await {
+                    match publication_store::fetch_single_section_with_fallback(
+                        &sref,
+                        auto_upd,
+                        false,
+                        &parent_seen_on,
+                        Some(&root_author_hex),
+                    )
+                    .await
+                    {
                         Ok(Some(sec)) => {
                             let resolved_a_tag = sec.a_tag.clone();
                             {
@@ -244,9 +261,16 @@ pub fn PublicationViewer(naddr: String) -> Element {
                     })
                     .collect();
                 if !prefetch_refs.is_empty() {
+                    let parent_seen_on = t_snap.root.seen_on.clone();
+                    let root_author_hex = t_snap.root.event.pubkey.to_hex();
                     spawn(async move {
-                        if let Ok(prefetched) =
-                            publication_store::fetch_sections_batch(&prefetch_refs, auto_upd).await
+                        if let Ok(prefetched) = publication_store::fetch_sections_batch_with_fallback(
+                            &prefetch_refs,
+                            auto_upd,
+                            &parent_seen_on,
+                            Some(&root_author_hex),
+                        )
+                        .await
                             && !prefetched.is_empty()
                         {
                             let mut guard_tree = tree.write();
@@ -292,8 +316,16 @@ pub fn PublicationViewer(naddr: String) -> Element {
                 return;
             }
             let auto_upd = t_snap.root.auto_update;
+            let parent_seen_on = t_snap.root.seen_on.clone();
+            let root_author_hex = t_snap.root.event.pubkey.to_hex();
             spawn(async move {
-                if let Ok(loaded) = publication_store::fetch_sections_batch(&missing, auto_upd).await
+                if let Ok(loaded) = publication_store::fetch_sections_batch_with_fallback(
+                    &missing,
+                    auto_upd,
+                    &parent_seen_on,
+                    Some(&root_author_hex),
+                )
+                .await
                     && !loaded.is_empty()
                 {
                     let mut guard_tree = tree.write();
@@ -898,8 +930,24 @@ pub fn PublicationViewer(naddr: String) -> Element {
                                                                         relay_hint: hint_c,
                                                                         event_id: None,
                                                                     };
+                                                                    let parent_seen_on = tree
+                                                                        .peek()
+                                                                        .as_ref()
+                                                                        .map(|t| t.parent_seen_on_for(&sref.address))
+                                                                        .unwrap_or_default();
+                                                                    let parent_author = tree
+                                                                        .peek()
+                                                                        .as_ref()
+                                                                        .map(|t| t.root.event.pubkey.to_hex());
                                                                     if let Ok(Some(latest)) =
-                                                                        publication_store::fetch_single_section(&sref, auto_upd_for_latest, true).await
+                                                                        publication_store::fetch_single_section_with_fallback(
+                                                                            &sref,
+                                                                            auto_upd_for_latest,
+                                                                            true,
+                                                                            &parent_seen_on,
+                                                                            parent_author.as_deref(),
+                                                                        )
+                                                                        .await
                                                                     {
                                                                         let mut guard_tree = tree.write();
                                                                         if let Some(ref mut t) = *guard_tree {

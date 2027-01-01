@@ -41,8 +41,14 @@ pub(crate) fn should_apply_current_fetch(
 
 /// Invalidate any in-flight current-location fetch so its late completion
 /// cannot overwrite loading or error state after switching cities or logging out.
+/// Uses a runtime-free atomic counter so it is always safe outside a Dioxus runtime.
 pub fn invalidate_in_flight_fetches() {
     WEATHER_FETCH_GEN.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Current monotonic weather fetch generation (runtime-free atomic).
+pub(crate) fn current_fetch_gen() -> u64 {
+    WEATHER_FETCH_GEN.load(Ordering::SeqCst)
 }
 
 /// Evict cached weather payload for a removed location from both memory and storage.
@@ -84,10 +90,14 @@ pub fn init_from_cache() {
 }
 
 pub async fn fetch_weather_for_location(loc: &SavedLocation) -> Result<WeatherData, String> {
+    let gen_before = current_fetch_gen();
     let data = fetch_all_weather(loc.lat, loc.lon).await?;
-    // Do not resurrect cached payloads for a location that was removed (or logged out)
-    // while the network request was in flight.
-    if dioxus::core::Runtime::try_current().is_some() && !location_store::has_location(&loc.id) {
+    // Do not resurrect cached payloads after a logout, account switch, city switch,
+    // or location removal while the network request was in flight.
+    if current_fetch_gen() != gen_before {
+        return Ok(data);
+    }
+    if dioxus::core::Runtime::try_current().is_none() || !location_store::has_location(&loc.id) {
         return Ok(data);
     }
     let key = format!("{}{}", WEATHER_CACHE_KEY_PREFIX, loc.id);
@@ -101,7 +111,7 @@ pub async fn fetch_weather_for_location(loc: &SavedLocation) -> Result<WeatherDa
 }
 
 pub async fn fetch_weather_for_current_location() -> Result<(), String> {
-    let loc = location_store::get_selected().ok_or("No location selected")?;
+    let loc = location_store::get_selected_peek().ok_or("No location selected")?;
     let fetch_gen = WEATHER_FETCH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let target_id = loc.id.clone();
     *WEATHER_LOADING.write() = true;
@@ -111,7 +121,7 @@ pub async fn fetch_weather_for_current_location() -> Result<(), String> {
         Ok(_) => {
             if should_apply_current_fetch(
                 fetch_gen,
-                WEATHER_FETCH_GEN.load(Ordering::SeqCst),
+                current_fetch_gen(),
                 &target_id,
                 location_store::get_selected_id().as_deref(),
             ) {
@@ -122,7 +132,7 @@ pub async fn fetch_weather_for_current_location() -> Result<(), String> {
         Err(e) => {
             if should_apply_current_fetch(
                 fetch_gen,
-                WEATHER_FETCH_GEN.load(Ordering::SeqCst),
+                current_fetch_gen(),
                 &target_id,
                 location_store::get_selected_id().as_deref(),
             ) {
@@ -534,5 +544,20 @@ mod tests {
         assert!(WEATHER_ERROR.peek().is_none());
         assert!(!*WEATHER_LOADING.peek());
         assert!(WEATHER_FETCH_GEN.load(Ordering::SeqCst) > gen_before);
+    }
+
+    #[test]
+    fn weather_fetch_gen_invalidation_works_outside_dioxus_runtime() {
+        assert!(dioxus::core::Runtime::try_current().is_none());
+        let captured = current_fetch_gen();
+        invalidate_in_flight_fetches();
+        let after = current_fetch_gen();
+        assert!(after > captured);
+        assert!(!should_apply_current_fetch(
+            captured,
+            after,
+            "gps",
+            Some("gps"),
+        ));
     }
 }

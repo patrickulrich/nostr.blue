@@ -29,7 +29,8 @@ use crate::lifecycle::{
 };
 use crate::route_paths;
 use crate::services::bible_api::{
-    active_verse_for_time_with_numbers, format_selected_verses_reference, start_time_for_verse,
+    active_verse_for_time_with_numbers, fetch_chapter_by_api_link,
+    format_selected_verses_reference, start_time_for_verse, validate_bible_api_url,
     verse_to_plain_text, AudioTimingsResponse, AudioTimingsSource, ChapterFootnote,
     ChapterResponse,
 };
@@ -567,6 +568,9 @@ pub fn FaithBibleChapter(
         use_callback(move |_: ()| {
             let (trans_ai, book_ai, chapter, _, _) = ctx.borrow().clone();
             if let Some(Ok(ref data)) = *chapter_data.read() {
+                if !data.translation.allows_ai_processing() {
+                    return;
+                }
                 let verses = selected_verses.read().clone();
                 if verses.is_empty() {
                     return;
@@ -693,23 +697,77 @@ pub fn FaithBibleChapter(
                     chapter,
                     verses.first().copied(),
                 );
+                let mut share_excerpt = text_parts.join(" ");
+                if let Some(notice) = data.translation.attribution_notice() {
+                    share_excerpt.push_str(&format!("\n\n— {notice}"));
+                }
                 actions.share(ShareTarget::content(
                     reference,
                     url,
                     ShareKind::BibleVerse,
                     None,
-                    Some(text_parts.join(" ")),
+                    Some(share_excerpt),
                 ));
             }
         })
     };
+
+    let on_verse_card_cb = {
+        let ctx = bible_ctx_ref.clone();
+        use_callback(move |_: ()| {
+            let (trans_for_card, _, chapter, _, _) = ctx.borrow().clone();
+            if let Some(Ok(ref data)) = *chapter_data.read() {
+                if !data.translation.allows_derivatives() {
+                    return;
+                }
+                let verses = selected_verses.read().clone();
+                if verses.is_empty() {
+                    return;
+                }
+                let verse_text_map = build_verse_text_map(&data.chapter.content);
+                let text_parts: Vec<String> = verses
+                    .iter()
+                    .filter_map(|v| verse_text_map.get(v).cloned())
+                    .collect();
+                let reference = format_selected_verses_reference(
+                    &data.book.common_name,
+                    chapter,
+                    &verses,
+                    &trans_for_card,
+                );
+                verse_card_target.set(Some((text_parts.join(" "), reference)));
+            }
+        })
+    };
+
+    // Resolve active translation license permissions for AI, verse cards, and sharing notices
+    let active_translation = chapter_data
+        .read()
+        .as_ref()
+        .and_then(|r| r.as_ref().ok().map(|d| d.translation.clone()))
+        .or_else(|| {
+            bible_store::ALL_TRANSLATIONS
+                .read()
+                .iter()
+                .find(|t| t.id == translation)
+                .cloned()
+        });
+    #[cfg(feature = "ai_chat")]
+    let allows_ai = active_translation
+        .as_ref()
+        .is_none_or(|t| t.allows_ai_processing());
+    let allows_derivatives = active_translation
+        .as_ref()
+        .is_none_or(|t| t.allows_derivatives());
+    let license_notice = active_translation
+        .as_ref()
+        .and_then(|t| t.license_restriction_summary());
 
     // Clones for handlers
     let trans_for_copy = translation.clone();
     let trans_for_audio = translation.clone();
     let book_for_audio = book.clone();
     let trans_for_hl = translation.clone();
-    let trans_for_card = translation.clone();
     let trans_for_reflections = translation.clone();
     let trans_for_picker = translation.clone();
     let book_for_picker = book.clone();
@@ -736,7 +794,10 @@ pub fn FaithBibleChapter(
                 &verses,
                 &trans_for_copy,
             );
-            let full_text = format!("{}\n\u{2014} {reference}", text_parts.join(" "));
+            let mut full_text = format!("{}\n\u{2014} {reference}", text_parts.join(" "));
+            if let Some(notice) = data.translation.attribution_notice() {
+                full_text.push_str(&format!("\n{notice}"));
+            }
             let toast_c = toast;
             spawn(async move {
                 if let Err(e) = crate::platform::clipboard::copy_to_clipboard(&full_text).await {
@@ -1166,6 +1227,13 @@ pub fn FaithBibleChapter(
                                         }
                                     }
 
+                                    // Translation license / attribution notice
+                                    if let Some(ref notice) = license_notice {
+                                        p { class: "mt-6 pt-3 border-t border-border/50 text-xs text-muted-foreground",
+                                            "{notice}"
+                                        }
+                                    }
+
                                     // Bottom Prev / Next Chapter Navigation
                                     div { class: "mt-10 pt-6 border-t border-border flex items-center justify-between gap-3",
                                         if let Some(ref prev_link) = data.previous_chapter_api_link {
@@ -1286,7 +1354,7 @@ pub fn FaithBibleChapter(
                     on_ask_ai: {
                         #[cfg(feature = "ai_chat")]
                         {
-                            Some(on_ask_ai_cb)
+                            allows_ai.then_some(on_ask_ai_cb)
                         }
                         #[cfg(not(feature = "ai_chat"))]
                         {
@@ -1335,26 +1403,7 @@ pub fn FaithBibleChapter(
                         show_compare_modal.set(true);
                     },
                     on_listen_here: listen_from_here_target.is_some().then_some(on_listen_here_cb),
-                    on_verse_card: move |_| {
-                        if let Some(Ok(ref data)) = *chapter_data.read() {
-                            let verses = selected_verses.read().clone();
-                            if verses.is_empty() {
-                                return;
-                            }
-                            let verse_text_map = build_verse_text_map(&data.chapter.content);
-                            let text_parts: Vec<String> = verses
-                                .iter()
-                                .filter_map(|v| verse_text_map.get(v).cloned())
-                                .collect();
-                            let reference = format_selected_verses_reference(
-                                &data.book.common_name,
-                                chapter,
-                                &verses,
-                                &trans_for_card,
-                            );
-                            verse_card_target.set(Some((text_parts.join(" "), reference)));
-                        }
-                    },
+                    on_verse_card: allows_derivatives.then_some(on_verse_card_cb),
                     on_share: is_authenticated.then_some(on_share_cb),
                     on_clear: clear_selection,
                 }
@@ -1574,7 +1623,6 @@ fn play_chapter_audio_at(
         &url,
     );
     if let Some(port) = lifecycle::playback_port() {
-        port.set_stop_at_end(true);
         if let Some(secs) = start_secs {
             port.play_track_at(track, None, None, secs);
         } else {
@@ -1610,7 +1658,12 @@ fn build_bible_track(
             reader: reader.to_string(),
         },
         is_podcast: true,
+        stop_at_end: true,
     }
+}
+
+pub(crate) fn validate_bible_prefetch_url(next_api_link: &str) -> Option<String> {
+    validate_bible_api_url(next_api_link)
 }
 
 fn spawn_prefetch_bible_audio(
@@ -1622,41 +1675,37 @@ fn spawn_prefetch_bible_audio(
     if depth == 0 {
         return;
     }
+    if validate_bible_prefetch_url(&next_api_link).is_none() {
+        log::warn!("Skipping untrusted Bible audio prefetch link: {next_api_link}");
+        return;
+    }
     spawn(async move {
-        let url = if next_api_link.starts_with("http") {
-            next_api_link.clone()
-        } else {
-            format!("https://bible.helloao.org{next_api_link}")
-        };
-        match crate::platform::http::get_with_timeout(&url, "prefetch the next chapter").await {
-            Ok(resp) => match resp.json::<ChapterResponse>().await {
-                Ok(data) => {
-                    if let Some(ref audio_links) = data.this_chapter_audio_links
-                        && let Some(mp3_url) = audio_links.get(&reader)
-                    {
-                        let track = build_bible_track(
-                            &translation,
-                            &data.book.id,
-                            &data.book.common_name,
-                            data.chapter.number,
-                            &reader,
-                            mp3_url,
+        match fetch_chapter_by_api_link(&next_api_link).await {
+            Ok(data) => {
+                if let Some(ref audio_links) = data.this_chapter_audio_links
+                    && let Some(mp3_url) = audio_links.get(&reader)
+                {
+                    let track = build_bible_track(
+                        &translation,
+                        &data.book.id,
+                        &data.book.common_name,
+                        data.chapter.number,
+                        &reader,
+                        mp3_url,
+                    );
+                    if let Some(port) = lifecycle::playback_port() {
+                        port.append_to_queue(vec![track]);
+                    }
+                    if let Some(ref next_link) = data.next_chapter_api_link {
+                        spawn_prefetch_bible_audio(
+                            next_link.clone(),
+                            reader.clone(),
+                            translation.clone(),
+                            depth - 1,
                         );
-                        if let Some(port) = lifecycle::playback_port() {
-                            port.append_to_queue(vec![track]);
-                        }
-                        if let Some(ref next_link) = data.next_chapter_api_link {
-                            spawn_prefetch_bible_audio(
-                                next_link.clone(),
-                                reader.clone(),
-                                translation.clone(),
-                                depth - 1,
-                            );
-                        }
                     }
                 }
-                Err(e) => log::warn!("Failed to parse prefetched chapter: {e}"),
-            },
+            }
             Err(e) => log::warn!("Failed to prefetch next chapter: {e}"),
         }
     });
@@ -1824,5 +1873,21 @@ mod footnote_tests {
         assert!(content
             .iter()
             .any(|vc| matches!(vc, VerseContent::FootnoteRef(r) if r.note_id == 0)));
+    }
+
+    #[test]
+    fn bible_prefetch_url_rejects_foreign_origins_and_protocol_relative_tricks() {
+        assert_eq!(
+            validate_bible_prefetch_url("/api/BSB/JHN/4.json").as_deref(),
+            Some("https://bible.helloao.org/api/BSB/JHN/4.json")
+        );
+        assert_eq!(
+            validate_bible_prefetch_url("https://bible.helloao.org/api/BSB/JHN/4.json").as_deref(),
+            Some("https://bible.helloao.org/api/BSB/JHN/4.json")
+        );
+        assert_eq!(validate_bible_prefetch_url("//evil.example/api/BSB/JHN/4.json"), None);
+        assert_eq!(validate_bible_prefetch_url("@evil.example/api/BSB/JHN/4.json"), None);
+        assert_eq!(validate_bible_prefetch_url("http://bible.helloao.org/api/BSB/JHN/4.json"), None);
+        assert_eq!(validate_bible_prefetch_url("https://evil.example/api/BSB/JHN/4.json"), None);
     }
 }

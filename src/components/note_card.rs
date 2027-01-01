@@ -1,13 +1,15 @@
 use crate::components::SensitiveGuard;
 use crate::components::UserAvatar;
 use crate::components::icons::{
-    BchIcon, BlueskyIcon, BookmarkIcon, ExternalLinkIcon, GlobeIcon, LockIcon,
-    MastodonIcon, MessageCircleIcon, Repeat2Icon, RssIcon, ScrupleIcon, ZapIcon,
+    AlertTriangleIcon, BchIcon, BlueskyIcon, BookmarkIcon, CheckCircleIcon, ChevronDownIcon,
+    ChevronRightIcon, ClockIcon, ExternalLinkIcon, GlobeIcon, LockIcon, MastodonIcon,
+    MessageCircleIcon, Repeat2Icon, RssIcon, ScrupleIcon, ZapIcon,
 };
 use crate::components::{
-    ConfirmModal, EditStatus, ExternalContentList, HiddenPostBanner, NoteMenu, ReactionButton,
-    ReplyComposer, RichContent, ZapModal,
+    ConfirmModal, EditStatus, ExternalContentList, HiddenPostBanner, NoteMenu, QuickZapButton,
+    ReactionButton, ReplyComposer, RichContent, ZapModal,
 };
+use nostrblue_shared_ui::components::ReadAloudButton;
 use crate::hooks::use_reaction::{reaction_emoji_from_counts, use_reaction_with_batch};
 use crate::hooks::{ReactionEmoji, UseReaction};
 use crate::hooks::use_global_interaction::{
@@ -19,7 +21,7 @@ use crate::stores::bookmarks;
 use crate::stores::edit_cache;
 use crate::stores::nostr_client::{delete_repost, publish_repost, HAS_SIGNER};
 use crate::utils::{
-    format_relative_time_or, format_sats_compact, is_valid_http_url, nip48, nip73, truncate_pubkey,
+    format_relative_time_or, is_valid_http_url, nip48, nip73, truncate_pubkey,
 };
 use crate::utils::nip36;
 use dioxus::prelude::*;
@@ -46,74 +48,182 @@ pub(crate) enum NoteModal {
     UndoRepostConfirm,
 }
 
-/// Resolved NIP-10/NIP-22 reply target for the compact 3-zone
-/// `"Replying to @name"` header.
+/// Resolved NIP-10 / NIP-22 reply or comment target for the compact
+/// `"Replying to @name"` / `"Commenting on ..."` context header.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ReplyTarget {
-    pub parent_id: EventId,
-    pub parent_author_hint: Option<PublicKey>,
-    pub relay_hint: Option<String>,
+pub(crate) enum ReplyTarget {
+    Event {
+        parent_id: EventId,
+        parent_author_hint: Option<PublicKey>,
+        relay_hint: Option<String>,
+    },
+    Coordinate {
+        coordinate: nostr::nips::nip01::Coordinate,
+        relay_hint: Option<String>,
+    },
+    External {
+        content: nostr::nips::nip73::ExternalContentId,
+        hint: Option<String>,
+    },
 }
 
-/// Extract the direct parent event and best-known parent author from a reply
-/// note's NIP-10 `e`/`p` tags (or NIP-22 lowercase `e` tag on comments).
+/// Extract a deduplicated NIP-14 `subject` header for `kind 1` notes.
 ///
-/// Priority:
+/// Returns `None` when the event is not `Kind::TextNote`, carries no non-empty
+/// `subject` tag, or repeats the subject verbatim as the body / first line.
+pub(crate) fn extract_nip14_subject(
+    kind: Kind,
+    tags: &[nostr::event::Tag],
+    content: &str,
+) -> Option<String> {
+    if kind != Kind::TextNote {
+        return None;
+    }
+    let subject = tags
+        .iter()
+        .find(|t| t.kind() == "subject")
+        .and_then(|t| t.content())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+
+    let body_trimmed = content.trim();
+    if body_trimmed.eq_ignore_ascii_case(subject) {
+        return None;
+    }
+    if let Some(first_line) = body_trimmed.lines().find(|l| !l.trim().is_empty()) {
+        let cleaned = first_line
+            .trim()
+            .trim_start_matches('#')
+            .trim()
+            .trim_end_matches(':')
+            .trim();
+        if cleaned.eq_ignore_ascii_case(subject) {
+            return None;
+        }
+    }
+    Some(subject.to_string())
+}
+
+/// Event kinds natively rendered as plain text/markdown via `RichContent` inside `NoteCard`.
+/// Other non-specialized kinds route to `UnknownKindCard`.
+pub(crate) fn is_plain_note_kind(kind: u16) -> bool {
+    matches!(kind, 1 | 9 | 11 | 12 | 42 | 1111 | 9802 | 30023 | 30818)
+}
+
+/// Extract the direct parent event, addressable coordinate, or external NIP-73
+/// resource from a reply/comment's NIP-10 `e`/`p` or NIP-22 tags.
+///
+/// For `Kind::Comment`, uses `nostr::nips::nip22::{extract_parent, extract_root}`
+/// (with a fallback scan of `Nip22Tag` when external clients omit `k`/`K`),
+/// handling event (`e`/`E`), addressable (`a`/`A`), and external (`i`/`I`) targets.
+///
+/// For `Kind::TextNote`, follows NIP-10 priority:
 /// 1. Explicit NIP-10 `"reply"` marked `e` tag
 /// 2. Explicit NIP-10 `"root"` marked `e` tag (direct reply to thread root)
 /// 3. Legacy positional `e` tags (ignoring `"mention"`): last positional `e` tag
-///
-/// Parent author prefers the 5th element (`pubkey`) of the matched `e` tag,
-/// falling back to the last `p` tag that differs from `event.pubkey` (or the
-/// sole `p` tag for self-replies).
 pub(crate) fn extract_reply_target(event: &NostrEvent) -> Option<ReplyTarget> {
     if !matches!(event.kind, Kind::TextNote | Kind::Comment) {
         return None;
     }
 
-    // NIP-22 Kind::Comment uses lowercase `e` / `p` for direct parent and
-    // uppercase `E` / `P` for root scope (never NIP-10 positional markers).
     if event.kind == Kind::Comment {
-        let mut parent_e: Option<(EventId, Option<PublicKey>, Option<String>)> = None;
-        let mut root_e: Option<(EventId, Option<PublicKey>, Option<String>)> = None;
+        use nostr::nips::nip22::{extract_parent, extract_root, CommentTarget, Nip22Tag};
+
         let mut parent_p: Option<PublicKey> = None;
         let mut root_p: Option<PublicKey> = None;
         for tag in event.tags.iter() {
             let s = tag.as_slice();
-            let Some(k) = s.first().map(String::as_str) else {
-                continue;
-            };
-            match k {
-                "e" if parent_e.is_none() => {
-                    if let Some(id) = s.get(1).and_then(|v| EventId::from_hex(v).ok()) {
-                        let relay = s.get(2).filter(|r| !r.trim().is_empty()).cloned();
-                        let pk = s.get(3).and_then(|v| PublicKey::from_hex(v).ok());
-                        parent_e = Some((id, pk, relay));
-                    }
-                }
-                "E" if root_e.is_none() => {
-                    if let Some(id) = s.get(1).and_then(|v| EventId::from_hex(v).ok()) {
-                        let relay = s.get(2).filter(|r| !r.trim().is_empty()).cloned();
-                        let pk = s.get(3).and_then(|v| PublicKey::from_hex(v).ok());
-                        root_e = Some((id, pk, relay));
-                    }
-                }
-                "p" if parent_p.is_none() => {
+            match s.first().map(String::as_str) {
+                Some("p") if parent_p.is_none() => {
                     parent_p = s.get(1).and_then(|v| PublicKey::from_hex(v).ok());
                 }
-                "P" if root_p.is_none() => {
+                Some("P") if root_p.is_none() => {
                     root_p = s.get(1).and_then(|v| PublicKey::from_hex(v).ok());
                 }
                 _ => {}
             }
         }
-        let (parent_id, tag_author, relay_hint) = parent_e.or(root_e)?;
-        let parent_author_hint = tag_author.or(parent_p).or(root_p);
-        return Some(ReplyTarget {
-            parent_id,
-            parent_author_hint,
-            relay_hint,
-        });
+
+        if let Some(target) = extract_parent(event).or_else(|| extract_root(event)) {
+            return Some(match target {
+                CommentTarget::Event {
+                    id,
+                    relay_hint,
+                    pubkey_hint,
+                    ..
+                } => ReplyTarget::Event {
+                    parent_id: id,
+                    parent_author_hint: pubkey_hint.or(parent_p).or(root_p),
+                    relay_hint: relay_hint.map(|u| u.to_string()),
+                },
+                CommentTarget::Coordinate {
+                    address,
+                    relay_hint,
+                } => ReplyTarget::Coordinate {
+                    coordinate: address.into_owned(),
+                    relay_hint: relay_hint.map(|u| u.to_string()),
+                },
+                CommentTarget::External { content, hint } => ReplyTarget::External {
+                    content: content.into_owned(),
+                    hint: hint.map(|u| u.to_string()),
+                },
+            });
+        }
+
+        // Fallback when a NIP-22 comment omits `k`/`K` tags: parse raw NIP-22
+        // tags directly, preferring lowercase parent tags over uppercase root tags.
+        let mut lower_target: Option<ReplyTarget> = None;
+        let mut upper_target: Option<ReplyTarget> = None;
+        for tag in event.tags.iter() {
+            let Ok(parsed) = Nip22Tag::try_from(tag) else {
+                continue;
+            };
+            match parsed {
+                Nip22Tag::Event {
+                    id,
+                    relay_hint,
+                    public_key,
+                    uppercase,
+                } => {
+                    let slot = if uppercase { &mut upper_target } else { &mut lower_target };
+                    if slot.is_none() {
+                        *slot = Some(ReplyTarget::Event {
+                            parent_id: id,
+                            parent_author_hint: public_key.or(parent_p).or(root_p),
+                            relay_hint: relay_hint.map(|u| u.to_string()),
+                        });
+                    }
+                }
+                Nip22Tag::Coordinate {
+                    coordinate,
+                    relay_hint,
+                    uppercase,
+                } => {
+                    let slot = if uppercase { &mut upper_target } else { &mut lower_target };
+                    if slot.is_none() {
+                        *slot = Some(ReplyTarget::Coordinate {
+                            coordinate,
+                            relay_hint: relay_hint.map(|u| u.to_string()),
+                        });
+                    }
+                }
+                Nip22Tag::ExternalContent {
+                    content,
+                    hint,
+                    uppercase,
+                } => {
+                    let slot = if uppercase { &mut upper_target } else { &mut lower_target };
+                    if slot.is_none() {
+                        *slot = Some(ReplyTarget::External {
+                            content,
+                            hint: hint.map(|u| u.to_string()),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        return lower_target.or(upper_target);
     }
 
     let mut marked_reply: Option<(EventId, Option<PublicKey>, Option<String>)> = None;
@@ -178,7 +288,7 @@ pub(crate) fn extract_reply_target(event: &NostrEvent) -> Option<ReplyTarget> {
         }
     });
 
-    Some(ReplyTarget {
+    Some(ReplyTarget::Event {
         parent_id,
         parent_author_hint,
         relay_hint,
@@ -300,6 +410,8 @@ pub fn NoteCard(props: NoteCardProps) -> Element {
     let mut reply_count = use_signal(|| 0usize);
     let mut repost_count = use_signal(|| 0usize);
     let mut zap_amount_sats = use_signal(|| 0u64);
+    let mut bolt12_zap_sats = use_signal(|| 0u64);
+    let mut onchain_zap_sats = use_signal(|| 0u64);
     let mut scruple_tip_grains = use_signal(|| 0u64);
     let mut is_scruple_tipped = use_signal(|| false);
     let mut bch_tip_sats = use_signal(|| 0u64);
@@ -418,6 +530,8 @@ pub fn NoteCard(props: NoteCardProps) -> Element {
                     reply_count.set(counts.replies);
                     repost_count.set(counts.reposts);
                     zap_amount_sats.set(counts.zap_amount_sats);
+                    bolt12_zap_sats.set(counts.bolt12_zap_sats);
+                    onchain_zap_sats.set(counts.onchain_zap_sats);
                     scruple_tip_grains.set(counts.scruple_tip_grains);
                     bch_tip_sats.set(counts.bch_tip_sats);
                 } else {
@@ -434,6 +548,12 @@ pub fn NoteCard(props: NoteCardProps) -> Element {
                     }
                     if counts.zap_amount_sats > *zap_amount_sats.peek() {
                         zap_amount_sats.set(counts.zap_amount_sats);
+                    }
+                    if counts.bolt12_zap_sats > *bolt12_zap_sats.peek() {
+                        bolt12_zap_sats.set(counts.bolt12_zap_sats);
+                    }
+                    if counts.onchain_zap_sats > *onchain_zap_sats.peek() {
+                        onchain_zap_sats.set(counts.onchain_zap_sats);
                     }
                     if counts.scruple_tip_grains > *scruple_tip_grains.peek() {
                         scruple_tip_grains.set(counts.scruple_tip_grains);
@@ -465,6 +585,7 @@ pub fn NoteCard(props: NoteCardProps) -> Element {
         },
     ));
     let event_id_for_global = event_id.clone();
+    let mut report_collapse_revealed = use_signal(|| false);
     let content_filter = crate::hooks::use_content_filter_with_reposter(
         event_id.clone(),
         author_pubkey.clone(),
@@ -481,9 +602,25 @@ pub fn NoteCard(props: NoteCardProps) -> Element {
         cached_muted_words.clone(),
     );
     let timestamp = format_relative_time_or(created_at.as_secs(), "just now");
+    let topic_name = (event.kind == Kind::Comment)
+        .then(|| extract_topic_name_from_event(&event))
+        .flatten();
     let reply_target = show_reply_context
         .then(|| extract_reply_target(event.as_ref()))
-        .flatten();
+        .flatten()
+        .filter(|target| {
+            // Avoid duplicating a topic header when TopicBadgeLazy already renders it.
+            if topic_name.is_some()
+                && let ReplyTarget::External { content, .. } = target
+            {
+                return !is_topic_external_content(content);
+            }
+            true
+        });
+    let rendered_external_target = match &reply_target {
+        Some(ReplyTarget::External { content, .. }) => Some(content.clone()),
+        _ => None,
+    };
     let nav = use_navigator();
     let event_route_nav = crate::utils::route_for_kind::route_for_event(&event);
     let is_hidden = content_filter.hidden();
@@ -501,6 +638,8 @@ pub fn NoteCard(props: NoteCardProps) -> Element {
                 reply_count,
                 repost_count,
                 zap_amount_sats,
+                bolt12_zap_sats,
+                onchain_zap_sats,
                 scruple_tip_grains,
                 bch_tip_sats,
                 is_reposted,
@@ -647,6 +786,7 @@ pub fn NoteCard(props: NoteCardProps) -> Element {
                                     fetch_on_mount: false,
                                     compact: true,
                                 }
+                                NoteOtsBadge { event_id: event_id.clone() }
                             }
                             NoteMenu {
                                 author_pubkey: author_pubkey.clone(),
@@ -658,19 +798,9 @@ pub fn NoteCard(props: NoteCardProps) -> Element {
                             ReplyContextLine { target }
                         }
                         // Topic badge for kind 1111 posts with NIP-73 hashtag
-                        {
-                            if event.kind == Kind::Comment {
-                                if let Some(topic_name) = extract_topic_name_from_event(&event) {
-                                    rsx! {
-                                        div { class: "mb-1",
-                                            crate::routes::social_spaces_split::TopicBadgeLazy { topic: topic_name }
-                                        }
-                                    }
-                                } else {
-                                    rsx! {}
-                                }
-                            } else {
-                                rsx! {}
+                        if let Some(topic_name) = topic_name {
+                            div { class: "mb-1",
+                                crate::routes::social_spaces_split::TopicBadgeLazy { topic: topic_name }
                             }
                         }
                         {
@@ -679,8 +809,16 @@ pub fn NoteCard(props: NoteCardProps) -> Element {
                                 .map(|e| e.edited_content.clone())
                                 .unwrap_or_else(|| content.clone());
                             let display_tags: Vec<nostr::event::Tag> = if let Some(ref ei) = edit_info {
-                                let mut merged: Vec<nostr::event::Tag> =
-                                    event.tags.iter().cloned().collect();
+                                let edit_has_cw = ei
+                                    .edited_tags
+                                    .iter()
+                                    .any(|t| t.kind() == "content-warning");
+                                let mut merged: Vec<nostr::event::Tag> = event
+                                    .tags
+                                    .iter()
+                                    .filter(|t| !(edit_has_cw && t.kind() == "content-warning"))
+                                    .cloned()
+                                    .collect();
                                 for tag in ei.edited_tags.iter() {
                                     if !merged.contains(tag) {
                                         merged.push(tag.clone());
@@ -690,7 +828,11 @@ pub fn NoteCard(props: NoteCardProps) -> Element {
                             } else {
                                 event.tags.iter().cloned().collect()
                             };
-                            let content_warning = nip36::get_content_warning(&event.tags);
+                            let display_tags_set =
+                                nostr::event::Tags::from_list(display_tags.clone());
+                            let content_warning = nip36::get_content_warning(&display_tags_set);
+                            let nip14_subject =
+                                extract_nip14_subject(event.kind, &display_tags, &display_content);
                             let kind_num = event.kind.as_u16();
                             let specialized_card: Option<Element> = match kind_num {
                                 31922 | 31923 => crate::utils::nip52::parse_calendar_event(&event)
@@ -855,18 +997,83 @@ pub fn NoteCard(props: NoteCardProps) -> Element {
                                             }
                                         }
                                     }
-                                    SensitiveGuard {
-                                        reason: content_warning,
-                                        if let Some(card) = specialized_card {
-                                            {card}
+                                    {
+                                        let report_threshold = {
+                                            use crate::stores::settings_store::AppSettingsStoreExt;
+                                            *crate::stores::settings_store::SETTINGS
+                                                .resolve()
+                                                .follow_report_collapse_threshold()
+                                                .read()
+                                        };
+                                        let follow_reports = if report_threshold > 0 {
+                                            crate::stores::social::wot_store::follow_reports_for_event(&event_id)
                                         } else {
-                                            RichContent {
-                                                content: display_content,
-                                                tags: display_tags,
-                                                collapsible,
-                                                interactive_media: true,
-                                                author_pubkey: Some(author_pubkey.clone()),
-                                                ancestor_event_ids: vec![event_id.clone()],
+                                            Vec::new()
+                                        };
+                                        let should_collapse_reports =
+                                            nostrblue_protocol::anti_spam::should_auto_collapse_reported(
+                                                follow_reports.len(),
+                                                report_threshold,
+                                            ) && !*report_collapse_revealed.read();
+                                        if should_collapse_reports {
+                                            let report_count = follow_reports.len();
+                                            let primary_reason = follow_reports
+                                                .first()
+                                                .map(|r| r.report_type.clone())
+                                                .unwrap_or_else(|| "other".to_string());
+                                            rsx! {
+                                                div {
+                                                    class: "rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2.5 text-xs text-destructive flex items-center justify-between gap-2",
+                                                    onclick: move |e: MouseEvent| e.stop_propagation(),
+                                                    div { class: "flex items-center gap-2 min-w-0",
+                                                        AlertTriangleIcon { class: "w-4 h-4 shrink-0".to_string() }
+                                                        span { class: "truncate",
+                                                            if report_count == 1 {
+                                                                "Collapsed: reported by 1 follow ({primary_reason})"
+                                                            } else {
+                                                                "Collapsed: reported by {report_count} follows ({primary_reason})"
+                                                            }
+                                                        }
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "px-2.5 py-1 rounded border border-destructive/40 bg-background/80 hover:bg-background text-foreground font-medium shrink-0 transition cursor-pointer",
+                                                        onclick: move |e: MouseEvent| {
+                                                            e.stop_propagation();
+                                                            report_collapse_revealed.set(true);
+                                                        },
+                                                        "Show anyway"
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            rsx! {
+                                                SensitiveGuard {
+                                                    reason: content_warning,
+                                                    if let Some(card) = specialized_card {
+                                                        {card}
+                                                    } else if !is_plain_note_kind(kind_num) {
+                                                        UnknownKindCard {
+                                                            kind_num,
+                                                            content: display_content,
+                                                            tags: display_tags,
+                                                        }
+                                                    } else {
+                                                        if let Some(subject) = nip14_subject {
+                                                            h3 { class: "font-semibold text-base text-foreground mb-1 break-words",
+                                                                "{subject}"
+                                                            }
+                                                        }
+                                                        RichContent {
+                                                            content: display_content,
+                                                            tags: display_tags,
+                                                            collapsible,
+                                                            interactive_media: true,
+                                                            author_pubkey: Some(author_pubkey.clone()),
+                                                            ancestor_event_ids: vec![event_id.clone()],
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -874,14 +1081,16 @@ pub fn NoteCard(props: NoteCardProps) -> Element {
                             }
                         }
                         {
-                            let external_contents = nip73::extract_external_content(&event);
+                            let external_contents: Vec<_> = nip73::extract_external_content(&event)
+                                .into_iter()
+                                .filter(|(content, _)| {
+                                    rendered_external_target.as_ref() != Some(content)
+                                })
+                                .map(|(content, hint)| (content, hint.map(|u| u.to_string())))
+                                .collect();
                             if !external_contents.is_empty() {
-                                let contents_for_display: Vec<_> = external_contents
-                                    .into_iter()
-                                    .map(|(content, hint)| (content, hint.map(|u| u.to_string())))
-                                    .collect();
                                 rsx! {
-                                    ExternalContentList { contents: contents_for_display, compact: true }
+                                    ExternalContentList { contents: external_contents, compact: true }
                                 }
                             } else {
                                 rsx! {}
@@ -902,6 +1111,8 @@ pub fn NoteCard(props: NoteCardProps) -> Element {
                             reply_count,
                             repost_count,
                             zap_amount_sats,
+                            bolt12_zap_sats,
+                            onchain_zap_sats,
                             scruple_tip_grains,
                             bch_tip_sats,
                             is_reposted,
@@ -941,6 +1152,8 @@ struct LocalCounts {
     replies: usize,
     reposts: usize,
     zap_amount_sats: u64,
+    bolt12_zap_sats: u64,
+    onchain_zap_sats: u64,
     scruple_tip_grains: u64,
     bch_tip_sats: u64,
     is_reposted: bool,
@@ -956,6 +1169,8 @@ enum CountWrite {
     Reply(usize),
     Repost(usize),
     Zap(u64),
+    Bolt12Zap(u64),
+    OnchainZap(u64),
     ScrupleTip(u64),
     BchTip(u64),
     Reposted(bool),
@@ -992,6 +1207,12 @@ fn plan_count_writes(
             }
             if current.zap_amount_sats != c.zap_amount_sats {
                 writes.push(CountWrite::Zap(c.zap_amount_sats));
+            }
+            if current.bolt12_zap_sats != c.bolt12_zap_sats {
+                writes.push(CountWrite::Bolt12Zap(c.bolt12_zap_sats));
+            }
+            if current.onchain_zap_sats != c.onchain_zap_sats {
+                writes.push(CountWrite::OnchainZap(c.onchain_zap_sats));
             }
             if current.scruple_tip_grains != c.scruple_tip_grains {
                 writes.push(CountWrite::ScrupleTip(c.scruple_tip_grains));
@@ -1037,6 +1258,12 @@ fn plan_count_writes(
             if current.zap_amount_sats != 0 {
                 writes.push(CountWrite::Zap(0));
             }
+            if current.bolt12_zap_sats != 0 {
+                writes.push(CountWrite::Bolt12Zap(0));
+            }
+            if current.onchain_zap_sats != 0 {
+                writes.push(CountWrite::OnchainZap(0));
+            }
             if current.scruple_tip_grains != 0 {
                 writes.push(CountWrite::ScrupleTip(0));
             }
@@ -1077,6 +1304,8 @@ fn NoteGlobalCountsSync(
     reply_count: Signal<usize>,
     repost_count: Signal<usize>,
     zap_amount_sats: Signal<u64>,
+    bolt12_zap_sats: Signal<u64>,
+    onchain_zap_sats: Signal<u64>,
     scruple_tip_grains: Signal<u64>,
     bch_tip_sats: Signal<u64>,
     is_reposted: Signal<bool>,
@@ -1091,6 +1320,8 @@ fn NoteGlobalCountsSync(
     let mut reply_count = reply_count;
     let mut repost_count = repost_count;
     let mut zap_amount_sats = zap_amount_sats;
+    let mut bolt12_zap_sats = bolt12_zap_sats;
+    let mut onchain_zap_sats = onchain_zap_sats;
     let mut scruple_tip_grains = scruple_tip_grains;
     let mut bch_tip_sats = bch_tip_sats;
     let mut is_reposted = is_reposted;
@@ -1109,6 +1340,8 @@ fn NoteGlobalCountsSync(
             replies: *reply_count.peek(),
             reposts: *repost_count.peek(),
             zap_amount_sats: *zap_amount_sats.peek(),
+            bolt12_zap_sats: *bolt12_zap_sats.peek(),
+            onchain_zap_sats: *onchain_zap_sats.peek(),
             scruple_tip_grains: *scruple_tip_grains.peek(),
             bch_tip_sats: *bch_tip_sats.peek(),
             is_reposted: *is_reposted.peek(),
@@ -1122,6 +1355,8 @@ fn NoteGlobalCountsSync(
                 CountWrite::Reply(v) => reply_count.set(v),
                 CountWrite::Repost(v) => repost_count.set(v),
                 CountWrite::Zap(v) => zap_amount_sats.set(v),
+                CountWrite::Bolt12Zap(v) => bolt12_zap_sats.set(v),
+                CountWrite::OnchainZap(v) => onchain_zap_sats.set(v),
                 CountWrite::ScrupleTip(v) => scruple_tip_grains.set(v),
                 CountWrite::BchTip(v) => bch_tip_sats.set(v),
                 CountWrite::Reposted(v) => is_reposted.set(v),
@@ -1306,6 +1541,7 @@ fn NoteModals(
                     target_kind: Some(event.kind.as_u16()),
                     initial_asset: open_bch.then_some(crate::services::payments::asset::PaymentAsset::BchSats),
                     zap_splits: nostrblue_protocol::zap_splits::parse_zap_splits(event.tags.as_slice()),
+                    zap_split_recipients: nostrblue_protocol::zap_splits::parse_zap_split_recipients(event.tags.as_slice()),
                     zapraiser_target_sats: nostrblue_protocol::zap_splits::parse_zapraiser_sats(event.tags.as_slice()),
                     zapraiser_raised_sats: *zap_amount_sats.read(),
                     on_close: move |_| {
@@ -1464,20 +1700,293 @@ fn NoteAuthorIdentityLine(
     }
 }
 
-/// Compact 3-zone `"Replying to @name"` header for reply-bearing feeds:
+/// Isolated O(1) OpenTimestamps verification badge leaf for `NoteCard`.
+/// Renders only when this event has a cached `Verified` or `Pending` verdict.
+#[component]
+fn NoteOtsBadge(event_id: String) -> Element {
+    let Some(verdict) = crate::stores::social::ots_store::get_ots_verdict_tracked(&event_id) else {
+        return rsx! {};
+    };
+    match verdict {
+        crate::stores::social::ots_store::OtsVerdict::Verified {
+            block_height,
+            block_hash,
+            ..
+        } => {
+            let mempool_base = crate::stores::settings_store::get_mempool_endpoint()
+                .trim_end_matches("/api")
+                .trim_end_matches('/')
+                .to_string();
+            let valid_hash =
+                block_hash.len() == 64 && block_hash.bytes().all(|b| b.is_ascii_hexdigit());
+            if valid_hash && is_valid_http_url(&mempool_base) {
+                rsx! {
+                    a {
+                        href: "{mempool_base}/block/{block_hash}",
+                        target: "_blank",
+                        rel: "noopener noreferrer",
+                        onclick: move |e: MouseEvent| e.stop_propagation(),
+                        class: "inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/20 transition",
+                        title: "Verified OpenTimestamps Bitcoin block #{block_height}",
+                        CheckCircleIcon { class: "w-3 h-3".to_string() }
+                        "BTC #{block_height}"
+                    }
+                }
+            } else {
+                rsx! {
+                    span {
+                        class: "inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30",
+                        title: "Verified OpenTimestamps Bitcoin block #{block_height}",
+                        CheckCircleIcon { class: "w-3 h-3".to_string() }
+                        "BTC #{block_height}"
+                    }
+                }
+            }
+        }
+        crate::stores::social::ots_store::OtsVerdict::Pending { .. } => rsx! {
+            span {
+                class: "inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[11px] font-medium bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30",
+                title: "OpenTimestamps proof pending Bitcoin confirmation",
+                ClockIcon { class: "w-3 h-3".to_string() }
+                "OTS Pending"
+            }
+        },
+        _ => rsx! {},
+    }
+}
+
+/// Clean fallback card for unrecognized or unparsed event kinds (NIP-31 `alt`,
+/// content summary, defining-NIP link, and collapsible raw tags).
+#[component]
+fn UnknownKindCard(
+    kind_num: u16,
+    content: String,
+    tags: Vec<nostr::event::Tag>,
+) -> Element {
+    let mut show_tags = use_signal(|| false);
+    let alt_text = tags
+        .iter()
+        .find(|t| t.kind() == "alt")
+        .and_then(|t| t.content())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let spec = nostrblue_protocol::nips_registry::registry::find_spec_for_kind(kind_num);
+    let trimmed_content = content.trim();
+    let summary = if trimmed_content.is_empty() {
+        None
+    } else if trimmed_content.chars().count() > 280 {
+        let truncated: String = trimmed_content.chars().take(280).collect();
+        Some(format!("{truncated}…"))
+    } else {
+        Some(trimmed_content.to_string())
+    };
+    let tag_count = tags.len();
+
+    rsx! {
+        div {
+            class: "rounded-xl border border-border bg-muted/30 p-3 space-y-2 text-sm",
+            onclick: move |e: MouseEvent| e.stop_propagation(),
+            div { class: "flex items-center justify-between gap-2 flex-wrap",
+                span { class: "inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-muted text-foreground font-mono text-xs font-medium border border-border",
+                    "Kind {kind_num}"
+                }
+                if let Some(spec_entry) = spec {
+                    Link {
+                        to: Route::NipDetail { nip_id: spec_entry.route_id() },
+                        class: "inline-flex items-center gap-1 text-xs text-primary hover:underline font-medium",
+                        "{spec_entry.badge()}: {spec_entry.title}"
+                    }
+                }
+            }
+            if let Some(alt) = alt_text {
+                p { class: "text-sm text-foreground break-words", "{alt}" }
+            } else if summary.is_none() {
+                p { class: "text-xs text-muted-foreground italic",
+                    "Unsupported event kind without a NIP-31 summary."
+                }
+            }
+            if let Some(body) = summary {
+                p { class: "text-xs text-muted-foreground whitespace-pre-wrap break-words line-clamp-4 font-mono bg-background/60 rounded-lg px-2.5 py-2 border border-border/60",
+                    "{body}"
+                }
+            }
+            if tag_count > 0 {
+                div { class: "pt-0.5",
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition",
+                        onclick: move |e: MouseEvent| {
+                            e.stop_propagation();
+                            let next = !*show_tags.peek();
+                            show_tags.set(next);
+                        },
+                        if *show_tags.read() {
+                            ChevronDownIcon { class: "w-3.5 h-3.5".to_string() }
+                            "Hide raw tags ({tag_count})"
+                        } else {
+                            ChevronRightIcon { class: "w-3.5 h-3.5".to_string() }
+                            "Show raw tags ({tag_count})"
+                        }
+                    }
+                    if *show_tags.read() {
+                        div { class: "mt-2 max-h-48 overflow-y-auto rounded-lg border border-border bg-background/80 p-2 space-y-1 font-mono text-[11px] text-muted-foreground",
+                            for (idx, tag) in tags.iter().enumerate() {
+                                div {
+                                    key: "{idx}",
+                                    class: "break-all",
+                                    "{serde_json::to_string(tag.as_slice()).unwrap_or_default()}"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Compact context header for replies and NIP-22 comments targeting events,
+/// addressable coordinates (`a`/`A`), or NIP-73 external resources (`i`/`I`).
+#[component]
+fn ReplyContextLine(target: ReplyTarget) -> Element {
+    match target {
+        ReplyTarget::Event {
+            parent_id,
+            parent_author_hint,
+            relay_hint,
+        } => rsx! {
+            ReplyEventContextLine {
+                parent_id,
+                parent_author_hint,
+                relay_hint,
+            }
+        },
+        ReplyTarget::Coordinate {
+            coordinate,
+            relay_hint,
+        } => rsx! {
+            ReplyCoordinateContextLine {
+                coordinate,
+                relay_hint,
+            }
+        },
+        ReplyTarget::External { content, hint } => {
+            let label = nip73::get_display_name(&content);
+            let external_href = hint
+                .as_deref()
+                .filter(|u| is_valid_http_url(u))
+                .map(str::to_string)
+                .or_else(|| {
+                    nip73::get_explorer_url(&content).filter(|u| is_valid_http_url(u))
+                });
+            rsx! {
+                div { class: "flex items-center gap-1 text-xs text-muted-foreground mb-1 flex-wrap",
+                    span { "Commenting on" }
+                    match &content {
+                        nostr::nips::nip73::ExternalContentId::Hashtag(tag) => rsx! {
+                            Link {
+                                to: Route::TopicFeed { topic: tag.clone() },
+                                onclick: move |e: MouseEvent| e.stop_propagation(),
+                                class: "text-primary hover:underline font-medium",
+                                "{label}"
+                            }
+                        },
+                        _ => {
+                            if let Some(href) = external_href {
+                                rsx! {
+                                    a {
+                                        href: "{href}",
+                                        target: "_blank",
+                                        rel: "noopener noreferrer",
+                                        onclick: move |e: MouseEvent| e.stop_propagation(),
+                                        class: "text-primary hover:underline font-medium inline-flex items-center gap-1",
+                                        "{label}"
+                                        ExternalLinkIcon { class: "w-3 h-3 opacity-70".to_string() }
+                                    }
+                                }
+                            } else {
+                                rsx! {
+                                    span { class: "font-medium text-foreground/80", "{label}" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn ReplyCoordinateContextLine(
+    coordinate: nostr::nips::nip01::Coordinate,
+    relay_hint: Option<String>,
+) -> Element {
+    let author_hex = coordinate.public_key.to_hex();
+    let author_meta = crate::hooks::use_author_metadata(author_hex.clone());
+    let author_name = author_meta
+        .read()
+        .as_ref()
+        .and_then(crate::stores::profiles::display_name_or_name)
+        .unwrap_or_else(|| truncate_pubkey(&author_hex));
+    let naddr = {
+        let relays: Vec<nostr::types::RelayUrl> = relay_hint
+            .as_deref()
+            .and_then(|u| nostr::types::RelayUrl::parse(u).ok())
+            .into_iter()
+            .collect();
+        nostr::nips::nip19::Nip19Coordinate::new(coordinate.clone(), relays)
+            .to_bech32()
+            .ok()
+    };
+    let label = if coordinate.identifier.trim().is_empty() {
+        format!("kind {}", coordinate.kind.as_u16())
+    } else {
+        coordinate.identifier.clone()
+    };
+
+    rsx! {
+        div { class: "flex items-center gap-1 text-xs text-muted-foreground mb-1 flex-wrap",
+            if let Some(addr) = naddr {
+                Link {
+                    to: Route::AddressViewer { address: addr },
+                    onclick: move |e: MouseEvent| e.stop_propagation(),
+                    class: "hover:underline hover:text-foreground transition-colors",
+                    "Commenting on {label}"
+                }
+            } else {
+                span { "Commenting on {label}" }
+            }
+            span { "by" }
+            Link {
+                to: Route::AddressViewer {
+                    address: crate::utils::nips::nip19_urls::profile_route_id(&author_hex),
+                },
+                onclick: move |e: MouseEvent| e.stop_propagation(),
+                class: "text-primary hover:underline font-medium",
+                "@{author_name}"
+            }
+        }
+    }
+}
+
+/// Compact 3-zone `"Replying to @name"` header for event-targeted replies:
 /// - `"Replying to"` links directly to the parent thread event (`stop_propagation`).
 /// - `"@name"` links directly to the parent author's `npub` profile (`stop_propagation`).
 /// - Clicking anywhere else on the card navigates directly to the shown reply itself.
 #[component]
-fn ReplyContextLine(target: ReplyTarget) -> Element {
-    let parent_id = target.parent_id;
+fn ReplyEventContextLine(
+    parent_id: EventId,
+    parent_author_hint: Option<PublicKey>,
+    relay_hint: Option<String>,
+) -> Element {
     let cached_parent = crate::stores::event_cache::get_note(&parent_id);
     let mut acquired: Signal<Option<EventId>> = use_signal(|| None);
 
     // If the parent author wasn't carried in tags and the parent note isn't
     // already cached, acquire it via the shared `EVENT_REF_FINDER` coalescer.
-    let need_parent_lookup = target.parent_author_hint.is_none() && cached_parent.is_none();
-    let relay_hint = target.relay_hint.clone();
+    let need_parent_lookup = parent_author_hint.is_none() && cached_parent.is_none();
     use_effect(use_reactive!(|parent_id, need_parent_lookup| {
         if !need_parent_lookup {
             return;
@@ -1506,7 +2015,7 @@ fn ReplyContextLine(target: ReplyTarget) -> Element {
     let resolved_author_hex = cached_parent
         .as_ref()
         .map(|entity| entity.event.pubkey.to_hex())
-        .or_else(|| target.parent_author_hint.map(|pk| pk.to_hex()));
+        .or_else(|| parent_author_hint.map(|pk| pk.to_hex()));
 
     let parent_author_meta =
         crate::hooks::use_author_metadata(resolved_author_hex.clone().unwrap_or_default());
@@ -1562,6 +2071,8 @@ fn NoteActionBar(
     reply_count: Signal<usize>,
     repost_count: Signal<usize>,
     zap_amount_sats: Signal<u64>,
+    bolt12_zap_sats: Signal<u64>,
+    onchain_zap_sats: Signal<u64>,
     scruple_tip_grains: Signal<u64>,
     bch_tip_sats: Signal<u64>,
     is_reposted: Signal<bool>,
@@ -1580,6 +2091,8 @@ fn NoteActionBar(
     let mut is_reposted = is_reposted;
     let mut user_repost_id = user_repost_id;
     let mut repost_count = repost_count;
+    let mut zap_amount_sats = zap_amount_sats;
+    let mut is_zapped = is_zapped;
     let mut is_bookmarking = is_bookmarking;
     let is_protected = event.is_protected();
     let repost_button_class = if *is_reposted.read() {
@@ -1738,62 +2251,138 @@ fn NoteActionBar(
                                 "Repost"
                             }
                         }
-                        button {
-                            r#type: "button",
-                            class: "w-full px-3 py-2 text-left hover:bg-accent text-sm flex items-center gap-2",
-                            onclick: move |e: MouseEvent| {
-                                e.stop_propagation();
-                                show_repost_menu.set(false);
-                                let nevent_str = crate::utils::nips::nip19_urls::note_route_id_with_kind(
-                                    &event.id.to_hex(),
-                                    Some(&event.pubkey.to_hex()),
-                                    Some(event.kind),
-                                );
-                                nav.push(Route::NoteNew {
-                                    quote: Some(nevent_str),
-                                });
-                            },
-                            crate::components::icons::ChatDotsIcon { class: "h-4 w-4".to_string() }
-                            "Quote"
+                        {
+                            let event_for_quote = event.clone();
+                            rsx! {
+                                button {
+                                    r#type: "button",
+                                    class: "w-full px-3 py-2 text-left hover:bg-accent text-sm flex items-center gap-2",
+                                    onclick: move |e: MouseEvent| {
+                                        e.stop_propagation();
+                                        show_repost_menu.set(false);
+                                        let nevent_str = crate::utils::nips::nip19_urls::note_route_id_with_kind(
+                                            &event_for_quote.id.to_hex(),
+                                            Some(&event_for_quote.pubkey.to_hex()),
+                                            Some(event_for_quote.kind),
+                                        );
+                                        nav.push(Route::NoteNew {
+                                            quote: Some(nevent_str),
+                                        });
+                                    },
+                                    crate::components::icons::ChatDotsIcon { class: "h-4 w-4".to_string() }
+                                    "Quote"
+                                }
+                            }
                         }
                     }
                 }
             }
             ReactionButton { reaction, has_signer }
             {
+                let author_pk_zap = event.pubkey.to_hex();
                 let has_lightning = author_metadata
                     .read()
                     .as_ref()
                     .and_then(|m| m.lud16.as_ref().or(m.lud06.as_ref()))
                     .is_some();
-                if has_lightning {
+                let parsed_zap_splits =
+                    nostrblue_protocol::zap_splits::parse_zap_splits(event.tags.as_slice());
+                let has_zap_splits = !parsed_zap_splits.is_empty()
+                    || !nostrblue_protocol::zap_splits::parse_zap_split_recipients(
+                        event.tags.as_slice(),
+                    )
+                    .is_empty();
+                let has_cached_payto = crate::stores::payto_targets_cache::peek_targets(&author_pk_zap)
+                    .is_some_and(|targets| !targets.is_empty());
+                let has_cached_bolt12 =
+                    crate::stores::bolt12_store::peek_cached_bolt12_offers(&author_pk_zap)
+                        .is_some_and(|offers| !offers.is_empty());
+                #[cfg(feature = "btc")]
+                let has_nip_bc_onchain =
+                    nostrblue_protocol::nips::nip_bc::derive_nostr_taproot_address(&author_pk_zap)
+                        .is_ok();
+                #[cfg(not(feature = "btc"))]
+                let has_nip_bc_onchain = false;
+                #[cfg(feature = "cashu")]
+                let has_cached_nutzap = crate::stores::cashu::nutzap_signals::get_cached_nutzap_info(
+                    &author_pk_zap,
+                )
+                .is_some_and(|info| !info.mints.is_empty());
+                #[cfg(not(feature = "cashu"))]
+                let has_cached_nutzap = false;
+                #[cfg(feature = "scruple")]
+                let has_cached_scruple =
+                    crate::stores::scruple::signals::peek_tip_config(&author_pk_zap).is_some();
+                #[cfg(not(feature = "scruple"))]
+                let has_cached_scruple = false;
+                let has_any_payment_rail = has_lightning
+                    || has_zap_splits
+                    || has_cached_payto
+                    || has_cached_bolt12
+                    || has_nip_bc_onchain
+                    || has_cached_nutzap
+                    || has_cached_scruple
+                    || *zap_amount_sats.read() > 0;
+                if has_any_payment_rail {
                     #[cfg(feature = "bch")]
                     let pk_prefetch = bch_author_pk_hex.clone();
+                    let meta_ref = author_metadata.read();
+                    let recipient_name = meta_ref
+                        .as_ref()
+                        .and_then(crate::stores::profiles::display_name_or_name)
+                        .unwrap_or_else(|| truncate_pubkey(&author_pk_zap));
+                    let lud16 = meta_ref.as_ref().and_then(|m| m.lud16.clone());
+                    let lud06 = meta_ref.as_ref().and_then(|m| m.lud06.clone());
+                    drop(meta_ref);
+                    let b12_sats = *bolt12_zap_sats.read();
+                    let onchain_sats = *onchain_zap_sats.read();
                     rsx! {
-                        button {
-                            r#type: "button",
-                            aria_label: "Zap note",
-                            title: "Zap",
-                            class: "{zap_button_class}",
-                            onmouseenter: move |_| {
-                                #[cfg(feature = "bch")]
-                                {
-                                    if crate::stores::bch::verifier::is_bch_verification_enabled()
-                                        && crate::stores::bch::peek_recipient_info(&pk_prefetch).is_none()
+                        div { class: "inline-flex items-center gap-1",
+                            QuickZapButton {
+                                recipient_pubkey: author_pk_zap.clone(),
+                                recipient_name,
+                                lud16,
+                                lud06,
+                                event_id: Some(event_id.clone()),
+                                target_kind: Some(event.kind.as_u16()),
+                                zap_splits: parsed_zap_splits,
+                                zap_amount_sats: *zap_amount_sats.read(),
+                                is_zapped: *is_zapped.read(),
+                                button_class: zap_button_class.to_string(),
+                                icon_class: "h-4 w-4".to_string(),
+                                count_class: "text-xs".to_string(),
+                                aria_label: "Zap note".to_string(),
+                                on_mouse_enter: move |_| {
+                                    #[cfg(feature = "bch")]
                                     {
-                                        crate::stores::bch::queue_bch_address_request(pk_prefetch.clone());
+                                        if crate::stores::bch::verifier::is_bch_verification_enabled()
+                                            && crate::stores::bch::peek_recipient_info(&pk_prefetch).is_none()
+                                        {
+                                            crate::stores::bch::queue_bch_address_request(pk_prefetch.clone());
+                                        }
                                     }
+                                },
+                                on_open_modal: move |_| {
+                                    active_modal.set(NoteModal::Zap);
+                                },
+                                on_quick_zap_success: move |sats: u64| {
+                                    is_zapped.set(true);
+                                    let next = zap_amount_sats.peek().saturating_add(sats);
+                                    zap_amount_sats.set(next);
+                                },
+                            }
+                            if b12_sats > 0 {
+                                span {
+                                    title: "{crate::utils::format_sats_compact(b12_sats)} sats via BOLT12",
+                                    class: "px-1 py-0.5 rounded bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[10px] font-medium leading-none select-none",
+                                    "BOLT12"
                                 }
-                            },
-                            onclick: move |e: MouseEvent| {
-                                e.stop_propagation();
-                                active_modal.set(NoteModal::Zap);
-                            },
-                            ZapIcon { class: "h-4 w-4".to_string(), filled: *is_zapped.read() }
-                            span { class: "text-xs",
-                                {
-                                    let amount = *zap_amount_sats.read();
-                                    if amount > 0 { format_sats_compact(amount) } else { "".to_string() }
+                            }
+                            if onchain_sats > 0 {
+                                span {
+                                    title: "{crate::utils::format_sats_compact(onchain_sats)} sats On-Chain BTC",
+                                    class: "px-1 py-0.5 rounded bg-orange-500/10 text-orange-700 dark:text-orange-300 text-[10px] font-medium leading-none select-none",
+                                    "On-Chain"
                                 }
                             }
                         }
@@ -1931,6 +2520,12 @@ fn NoteActionBar(
                     filled: is_bookmarked,
                 }
             }
+            if !event.content.trim().is_empty() {
+                ReadAloudButton {
+                    text: event.content.clone(),
+                    compact: true,
+                }
+            }
 
         }
     }
@@ -2005,6 +2600,18 @@ pub fn NoteCardSkeleton() -> Element {
                 }
             }
         }
+    }
+}
+
+fn is_topic_external_content(content: &nostr::nips::nip73::ExternalContentId) -> bool {
+    const LEGACY_TOPIC_URL_BASE: &str = "https://nostr.blue/topics/t/";
+    match content {
+        nostr::nips::nip73::ExternalContentId::Hashtag(_) => true,
+        nostr::nips::nip73::ExternalContentId::Url(url) => url
+            .as_str()
+            .strip_prefix(LEGACY_TOPIC_URL_BASE)
+            .is_some_and(|s| !s.trim_end_matches('/').is_empty()),
+        _ => false,
     }
 }
 
@@ -2187,6 +2794,38 @@ mod count_sync_tests {
     }
 
     #[test]
+    fn bolt12_and_onchain_zap_breakdowns_diff_and_reset_cleanly() {
+        let mut c = row(0, 0, 21_500);
+        c.bolt12_zap_sats = 500;
+        c.onchain_zap_sats = 21_000;
+        let current = LocalCounts::default();
+        assert_eq!(
+            plan_count_writes(&current, Some(&c)),
+            vec![
+                CountWrite::Zap(21_500),
+                CountWrite::Bolt12Zap(500),
+                CountWrite::OnchainZap(21_000),
+            ]
+        );
+
+        let synced = LocalCounts {
+            zap_amount_sats: 21_500,
+            bolt12_zap_sats: 500,
+            onchain_zap_sats: 21_000,
+            ..LocalCounts::default()
+        };
+        assert!(plan_count_writes(&synced, Some(&c)).is_empty());
+        assert_eq!(
+            plan_count_writes(&synced, None),
+            vec![
+                CountWrite::Zap(0),
+                CountWrite::Bolt12Zap(0),
+                CountWrite::OnchainZap(0),
+            ]
+        );
+    }
+
+    #[test]
     fn extract_reply_target_prefers_marked_reply_over_root_and_resolves_author() {
         use nostr::event::{EventBuilder, FinalizeEvent, Tag};
         use nostr::key::Keys;
@@ -2203,9 +2842,14 @@ mod count_sync_tests {
             .unwrap();
 
         let target = extract_reply_target(&reply).expect("should detect reply target");
-        assert_eq!(target.parent_id, parent_id);
-        assert_eq!(target.parent_author_hint, Some(parent_author));
-        assert_eq!(target.relay_hint.as_deref(), Some("wss://relay.example"));
+        assert_eq!(
+            target,
+            ReplyTarget::Event {
+                parent_id,
+                parent_author_hint: Some(parent_author),
+                relay_hint: Some("wss://relay.example".to_string()),
+            }
+        );
     }
 
     #[test]
@@ -2230,8 +2874,14 @@ mod count_sync_tests {
             .finalize(&author)
             .unwrap();
         let target = extract_reply_target(&direct_reply).expect("direct reply");
-        assert_eq!(target.parent_id, root_id);
-        assert_eq!(target.parent_author_hint, Some(other));
+        assert_eq!(
+            target,
+            ReplyTarget::Event {
+                parent_id: root_id,
+                parent_author_hint: Some(other),
+                relay_hint: None,
+            }
+        );
 
         // Legacy positional reply (2 unmarked e tags -> last is parent)
         let positional_reply = EventBuilder::new(Kind::TextNote, "legacy reply")
@@ -2241,7 +2891,96 @@ mod count_sync_tests {
             .finalize(&author)
             .unwrap();
         let pos_target = extract_reply_target(&positional_reply).expect("positional reply");
-        assert_eq!(pos_target.parent_id, mid_id);
-        assert_eq!(pos_target.parent_author_hint, Some(other));
+        assert_eq!(
+            pos_target,
+            ReplyTarget::Event {
+                parent_id: mid_id,
+                parent_author_hint: Some(other),
+                relay_hint: None,
+            }
+        );
+    }
+
+    #[test]
+    fn extract_reply_target_handles_nip22_coordinate_and_external_targets() {
+        use nostr::event::{EventBuilder, FinalizeEvent, Tag};
+        use nostr::key::Keys;
+        use nostr::nips::nip01::Coordinate;
+        use nostr::nips::nip73::ExternalContentId;
+
+        let author = Keys::generate();
+        let article_author = Keys::generate().public_key();
+        let coord = Coordinate::new(Kind::LongFormTextNote, article_author).identifier("hello-world");
+        let addr_str = format!("30023:{}:hello-world", article_author.to_hex());
+
+        let coord_comment = EventBuilder::new(Kind::Comment, "Great essay!")
+            .tag(Tag::custom("A", [addr_str.clone(), "wss://relay.example".to_string()]))
+            .tag(Tag::custom("K", ["30023"]))
+            .tag(Tag::custom("P", [article_author.to_hex()]))
+            .tag(Tag::custom("a", [addr_str, "wss://relay.example".to_string()]))
+            .tag(Tag::custom("k", ["30023"]))
+            .tag(Tag::custom("p", [article_author.to_hex()]))
+            .finalize(&author)
+            .unwrap();
+        assert_eq!(
+            extract_reply_target(&coord_comment),
+            Some(ReplyTarget::Coordinate {
+                coordinate: coord,
+                relay_hint: Some("wss://relay.example".to_string()),
+            })
+        );
+
+        let web_url = nostr::types::Url::parse("https://example.org/post").unwrap();
+        let ext_comment = EventBuilder::new(Kind::Comment, "Nice article!")
+            .tag(Tag::custom("I", [web_url.as_str()]))
+            .tag(Tag::custom("K", ["web"]))
+            .tag(Tag::custom("i", [web_url.as_str()]))
+            .tag(Tag::custom("k", ["web"]))
+            .finalize(&author)
+            .unwrap();
+        assert_eq!(
+            extract_reply_target(&ext_comment),
+            Some(ReplyTarget::External {
+                content: ExternalContentId::Url(web_url),
+                hint: None,
+            })
+        );
+    }
+
+    #[test]
+    fn extract_nip14_subject_renders_kind1_and_dedupes_body_and_skips_other_kinds() {
+        use nostr::event::Tag;
+        let subj_tag = Tag::custom("subject", ["Release Notes"]);
+
+        assert_eq!(
+            extract_nip14_subject(Kind::TextNote, std::slice::from_ref(&subj_tag), "Full details below"),
+            Some("Release Notes".to_string())
+        );
+        // Exact body match or matching first heading line is deduplicated.
+        assert_eq!(
+            extract_nip14_subject(Kind::TextNote, std::slice::from_ref(&subj_tag), "release notes"),
+            None
+        );
+        assert_eq!(
+            extract_nip14_subject(
+                Kind::TextNote,
+                std::slice::from_ref(&subj_tag),
+                "# Release Notes:\nBody text"
+            ),
+            None
+        );
+        // Non-kind-1 events do not render NIP-14 subject headers.
+        assert_eq!(
+            extract_nip14_subject(Kind::Comment, std::slice::from_ref(&subj_tag), "Comment body"),
+            None
+        );
+    }
+
+    #[test]
+    fn is_plain_note_kind_routes_unknown_kinds_to_unknown_kind_card() {
+        assert!(is_plain_note_kind(1));
+        assert!(is_plain_note_kind(1111));
+        assert!(!is_plain_note_kind(31990));
+        assert!(!is_plain_note_kind(9999));
     }
 }

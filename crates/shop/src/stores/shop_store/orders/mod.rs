@@ -305,26 +305,89 @@ pub fn get_seller_active_order_count() -> usize {
         .count()
 }
 
+/// Evaluate whether a consumed-proof owner lookup rejects `order_key_or_id` (fail-closed
+/// on storage error or unavailability).
+pub(crate) fn eval_consumed_proof_lookup_fail_closed(
+    lookup: std::result::Result<Option<String>, String>,
+    order_key_or_id: &str,
+) -> bool {
+    match lookup {
+        Ok(None) => false,
+        Ok(Some(owner)) => owner != order_key_or_id,
+        Err(_) => true,
+    }
+}
+
+/// Evaluate a scoped consumed-proof lookup against an order and the persisted order table,
+/// rejecting cross-buyer bare-`order_id` collisions and returning `MigrateLegacy` ONLY when
+/// a legacy bare `order_id` entry uniquely matches this exact `(order_id, buyer, merchant)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScopedProofCheckOutcome {
+    Allowed,
+    MigrateLegacyToScoped,
+    RejectedOrUnavailable,
+}
+
+pub(crate) fn evaluate_scoped_consumed_proof_owner(
+    owner: Option<&str>,
+    order: &ShopOrder,
+    all_orders: Option<&[ShopOrder]>,
+) -> ScopedProofCheckOutcome {
+    let Some(owner) = owner else {
+        return ScopedProofCheckOutcome::Allowed;
+    };
+    let scoped = composite_order_key_for_order(order);
+    if owner == scoped {
+        return ScopedProofCheckOutcome::Allowed;
+    }
+    // Legacy bare `order_id` entries (prior to composite `v2:` keys) are ONLY permitted to
+    // migrate when the durable order table proves THIS exact `(order_id, buyer, merchant)`
+    // is the sole recorded owner of that bare `order_id` — preventing cross-buyer replay.
+    if !owner.starts_with("v2:") && owner == order.order_id {
+        if let Some(orders) = all_orders {
+            let matching_id: Vec<&ShopOrder> = orders
+                .iter()
+                .filter(|o| o.order_id == order.order_id)
+                .collect();
+            if matching_id.len() == 1
+                && composite_order_key_for_order(matching_id[0]) == scoped
+            {
+                return ScopedProofCheckOutcome::MigrateLegacyToScoped;
+            }
+        }
+        return ScopedProofCheckOutcome::RejectedOrUnavailable;
+    }
+    ScopedProofCheckOutcome::RejectedOrUnavailable
+}
+
 /// Check whether a verified payment proof fingerprint has already been consumed by a
-/// different order (durable `ShopDatabase` check — never polluted by unverified claims).
+/// different order (durable `ShopDatabase` check — fails CLOSED whenever `SHOP_DB` is
+/// unavailable or errors so replays can never bypass verification).
 pub async fn is_proof_consumed_by_other_order(fingerprint: &str, order_key_or_id: &str) -> bool {
     let db = if dioxus::core::Runtime::try_current().is_some() {
         SHOP_DB.peek().clone()
     } else {
         None
     };
-    if let Some(db) = db.as_ref()
-        && let Ok(Some(owner)) = db.get_consumed_proof_owner(fingerprint).await
-        && owner != order_key_or_id
-    {
+    let Some(db) = db.as_ref() else {
+        log::warn!(
+            "Shop anti-replay DB unavailable while checking proof {fingerprint}; failing closed"
+        );
         return true;
+    };
+    let lookup = db.get_consumed_proof_owner(fingerprint).await;
+    if let Err(ref e) = lookup {
+        log::warn!(
+            "Shop anti-replay DB lookup error for proof {fingerprint} ({e}); failing closed"
+        );
     }
-    false
+    eval_consumed_proof_lookup_fail_closed(lookup, order_key_or_id)
 }
 
 /// Check whether a verified payment proof fingerprint has already been consumed by a
-/// different scoped `(order_id, buyer_pubkey, merchant_pubkey)` order (accepting migrated
-/// bare-`order_id` records that belong to this same order).
+/// different scoped `(order_id, buyer_pubkey, merchant_pubkey)` order.
+/// Fails CLOSED whenever `SHOP_DB` is unavailable/errors, and safely migrates legacy
+/// bare-`order_id` records ONLY when uniquely owned by this exact scoped order.
 pub(super) async fn is_proof_consumed_by_other_scoped_order(
     fingerprint: &str,
     order: &ShopOrder,
@@ -334,15 +397,49 @@ pub(super) async fn is_proof_consumed_by_other_scoped_order(
     } else {
         None
     };
-    let scoped = composite_order_key_for_order(order);
-    if let Some(db) = db.as_ref()
-        && let Ok(Some(owner)) = db.get_consumed_proof_owner(fingerprint).await
-        && owner != scoped
-        && owner != order.order_id
-    {
+    let Some(db) = db.as_ref() else {
+        log::warn!(
+            "Shop anti-replay DB unavailable for order {}; failing closed",
+            order.order_id
+        );
         return true;
+    };
+    let owner = match db.get_consumed_proof_owner(fingerprint).await {
+        Ok(owner) => owner,
+        Err(e) => {
+            log::warn!(
+                "Shop anti-replay DB read failed for order {} ({e}); failing closed",
+                order.order_id
+            );
+            return true;
+        }
+    };
+    let all_orders = if owner
+        .as_deref()
+        .is_some_and(|o| !o.starts_with("v2:") && o == order.order_id)
+    {
+        db.get_all_orders().await.ok()
+    } else {
+        None
+    };
+    match evaluate_scoped_consumed_proof_owner(
+        owner.as_deref(),
+        order,
+        all_orders.as_deref(),
+    ) {
+        ScopedProofCheckOutcome::Allowed => false,
+        ScopedProofCheckOutcome::MigrateLegacyToScoped => {
+            let scoped = composite_order_key_for_order(order);
+            if let Err(e) = db.record_consumed_proof(fingerprint, &scoped).await {
+                log::warn!(
+                    "Failed to migrate legacy consumed proof {fingerprint} to scoped key ({e}); failing closed"
+                );
+                return true;
+            }
+            false
+        }
+        ScopedProofCheckOutcome::RejectedOrUnavailable => true,
     }
-    false
 }
 
 /// Durably record a **verified** payment proof fingerprint against a scoped order key.
@@ -432,5 +529,72 @@ pub async fn add_buyer_order(mut order: ShopOrder) {
         } else {
             orders.insert(0, order);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_order(order_id: &str, buyer: &str, merchant: &str) -> ShopOrder {
+        ShopOrder {
+            order_id: order_id.to_string(),
+            buyer_pubkey: buyer.to_string(),
+            merchant_pubkey: merchant.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn consumed_proof_lookup_fails_closed_on_error_and_blocks_cross_buyer_legacy_bypass() {
+        // Storage lookup errors fail CLOSED (`true`)
+        assert!(eval_consumed_proof_lookup_fail_closed(
+            Err("keyring locked".into()),
+            "v2:a:m:ord-1"
+        ));
+        assert!(!eval_consumed_proof_lookup_fail_closed(Ok(None), "v2:a:m:ord-1"));
+        assert!(!eval_consumed_proof_lookup_fail_closed(
+            Ok(Some("v2:a:m:ord-1".into())),
+            "v2:a:m:ord-1"
+        ));
+        assert!(eval_consumed_proof_lookup_fail_closed(
+            Ok(Some("v2:b:m:ord-1".into())),
+            "v2:a:m:ord-1"
+        ));
+
+        let buyer_a = "11".repeat(32);
+        let buyer_b = "22".repeat(32);
+        let merchant = "33".repeat(32);
+        let order_a = mk_order("shared-id", &buyer_a, &merchant);
+        let order_b = mk_order("shared-id", &buyer_b, &merchant);
+        let scoped_a = composite_order_key_for_order(&order_a);
+
+        // Same composite key -> Allowed
+        assert_eq!(
+            evaluate_scoped_consumed_proof_owner(Some(&scoped_a), &order_a, None),
+            ScopedProofCheckOutcome::Allowed
+        );
+        // Different buyer with same bare order_id against composite owner -> Rejected
+        assert_eq!(
+            evaluate_scoped_consumed_proof_owner(Some(&scoped_a), &order_b, None),
+            ScopedProofCheckOutcome::RejectedOrUnavailable
+        );
+        // Legacy bare `order_id` owner with ONLY buyer_a stored -> safe migration for buyer_a,
+        // STRICT REJECTION for buyer_b (no cross-buyer `owner != order.order_id` bypass!)
+        let only_a = vec![order_a.clone()];
+        assert_eq!(
+            evaluate_scoped_consumed_proof_owner(Some("shared-id"), &order_a, Some(&only_a)),
+            ScopedProofCheckOutcome::MigrateLegacyToScoped
+        );
+        assert_eq!(
+            evaluate_scoped_consumed_proof_owner(Some("shared-id"), &order_b, Some(&only_a)),
+            ScopedProofCheckOutcome::RejectedOrUnavailable
+        );
+        // Ambiguous legacy bare `order_id` shared by two buyers -> BOTH rejected fail-closed
+        let both = vec![order_a.clone(), order_b.clone()];
+        assert_eq!(
+            evaluate_scoped_consumed_proof_owner(Some("shared-id"), &order_a, Some(&both)),
+            ScopedProofCheckOutcome::RejectedOrUnavailable
+        );
     }
 }
