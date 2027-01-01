@@ -325,67 +325,72 @@ window.hlsManager = window.hlsManager || {
         const isRadio = options && options.mode === 'radio';
         const isShortVod = options && options.mode === 'short-vod';
         const isVod = options && options.mode === 'vod';
-        const hls = new Hls(
-            isLiveVideo
+        const hlsBaseConfig = isLiveVideo
+            ? {
+                enableWorker: true,
+                lowLatencyMode: true,
+                backBufferLength: 30,
+                maxBufferLength: 30,
+                maxMaxBufferLength: 60,
+                manifestLoadingMaxRetry: 4,
+                manifestLoadingRetryDelay: 1000,
+                levelLoadingMaxRetry: 4,
+                levelLoadingRetryDelay: 1000,
+                fragLoadingMaxRetry: 4,
+                fragLoadingRetryDelay: 1000,
+                liveSyncDurationCount: 3,
+                liveMaxLatencyDurationCount: 8,
+            }
+            : isShortVod
                 ? {
                     enableWorker: true,
-                    lowLatencyMode: true,
-                    backBufferLength: 30,
-                    maxBufferLength: 30,
-                    maxMaxBufferLength: 60,
-                    manifestLoadingMaxRetry: 4,
-                    manifestLoadingRetryDelay: 1000,
-                    levelLoadingMaxRetry: 4,
-                    levelLoadingRetryDelay: 1000,
-                    fragLoadingMaxRetry: 4,
-                    fragLoadingRetryDelay: 1000,
-                    liveSyncDurationCount: 3,
-                    liveMaxLatencyDurationCount: 8,
+                    lowLatencyMode: false,
+                    backBufferLength: 10,
+                    maxBufferLength: 15,
+                    maxMaxBufferLength: 30,
+                    manifestLoadingMaxRetry: 2,
+                    manifestLoadingRetryDelay: 700,
+                    levelLoadingMaxRetry: 2,
+                    levelLoadingRetryDelay: 700,
+                    fragLoadingMaxRetry: 2,
+                    fragLoadingRetryDelay: 700,
                 }
-                : isShortVod
+                : isVod
                     ? {
                         enableWorker: true,
                         lowLatencyMode: false,
-                        backBufferLength: 10,
-                        maxBufferLength: 15,
-                        maxMaxBufferLength: 30,
+                        backBufferLength: 30,
+                        maxBufferLength: 45,
+                        maxMaxBufferLength: 90,
                         manifestLoadingMaxRetry: 2,
-                        manifestLoadingRetryDelay: 700,
+                        manifestLoadingRetryDelay: 1000,
                         levelLoadingMaxRetry: 2,
-                        levelLoadingRetryDelay: 700,
+                        levelLoadingRetryDelay: 1000,
                         fragLoadingMaxRetry: 2,
-                        fragLoadingRetryDelay: 700,
+                        fragLoadingRetryDelay: 1000,
                     }
-                    : isVod
-                        ? {
-                            enableWorker: true,
-                            lowLatencyMode: false,
-                            backBufferLength: 30,
-                            maxBufferLength: 45,
-                            maxMaxBufferLength: 90,
-                            manifestLoadingMaxRetry: 2,
-                            manifestLoadingRetryDelay: 1000,
-                            levelLoadingMaxRetry: 2,
-                            levelLoadingRetryDelay: 1000,
-                            fragLoadingMaxRetry: 2,
-                            fragLoadingRetryDelay: 1000,
-                        }
-                        : {
-                            enableWorker: true,
-                            lowLatencyMode: false,
-                            backBufferLength: 30,
-                            maxBufferLength: 60,
-                            maxMaxBufferLength: 120,
-                            // Bounded retries so offline HLS radio streams fail over quickly
-                            // into the player's fallback stream list instead of hanging.
-                            manifestLoadingMaxRetry: 1,
-                            levelLoadingMaxRetry: 1,
-                            fragLoadingMaxRetry: 1,
-                            // Radio stream optimizations
-                            liveSyncDurationCount: 3,
-                            liveMaxLatencyDurationCount: 10,
-                        }
-        );
+                    : {
+                        enableWorker: true,
+                        lowLatencyMode: false,
+                        backBufferLength: 30,
+                        maxBufferLength: 60,
+                        maxMaxBufferLength: 120,
+                        // Bounded retries so offline HLS radio streams fail over quickly
+                        // into the player's fallback stream list instead of hanging.
+                        manifestLoadingMaxRetry: 1,
+                        levelLoadingMaxRetry: 1,
+                        fragLoadingMaxRetry: 1,
+                        // Radio stream optimizations
+                        liveSyncDurationCount: 3,
+                        liveMaxLatencyDurationCount: 10,
+                    };
+        if (options && typeof options.authHeader === 'string' && options.authHeader.length > 0) {
+            const authVal = options.authHeader;
+            hlsBaseConfig.xhrSetup = (xhr) => {
+                xhr.setRequestHeader('Authorization', authVal);
+            };
+        }
+        const hls = new Hls(hlsBaseConfig);
         let recoveryAttempts = 0;
         let manifestReady = false;
         let consecutiveFragsLoaded = 0;

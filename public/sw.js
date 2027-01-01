@@ -2,6 +2,7 @@
 const CACHE_NAME = 'nostr-blue-v6';
 const NSITE_CACHE_NAME = 'nostr-blue-nsite-v2';
 const SHARE_CACHE_NAME = 'nostr-blue-share-v1';
+const VERTS_PREFETCH_CACHE_NAME = 'nostr-blue-verts-prefetch-v1';
 const SHARE_TTL_MS = 15 * 60 * 1000;
 const MAX_SHARE_BATCHES = 10;
 const MAX_SHARE_FILES = 20;
@@ -25,6 +26,7 @@ const ROOT_NETWORK_FIRST = new Set([
   '/webrtc-call.js',
   '/moq-nest.js',
   '/hls-manager.js',
+  '/verts-stage.js',
   '/google-drive.js',
   '/voice-recorder.js',
   '/spa-redirect.js',
@@ -485,7 +487,13 @@ self.addEventListener('activate', (event) => {
     caches.keys().then((keys) =>
       Promise.all(
         keys
-          .filter((k) => k !== CACHE_NAME && k !== NSITE_CACHE_NAME && k !== SHARE_CACHE_NAME)
+          .filter(
+            (k) =>
+              k !== CACHE_NAME &&
+              k !== NSITE_CACHE_NAME &&
+              k !== SHARE_CACHE_NAME &&
+              k !== VERTS_PREFETCH_CACHE_NAME
+          )
           .map((k) => {
             console.log('[SW] Removing old cache:', k);
             return caches.delete(k);

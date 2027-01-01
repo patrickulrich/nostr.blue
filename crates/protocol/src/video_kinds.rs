@@ -258,6 +258,46 @@ impl VideoSegment {
     }
 }
 
+/// Network throughput tier used to rank multi-rendition progressive MP4 tracks
+/// under [`PlaybackPreference::ShortLoop`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BandwidthTier {
+    /// `< 2.0 Mbps`: prefer `<= 480p` renditions to avoid startup stalls.
+    Low,
+    /// `2.0..4.0 Mbps`: prefer `<= 720p` renditions.
+    Medium,
+    /// `>= 4.0 Mbps`: pick the highest available resolution.
+    High,
+}
+
+/// Dedicated audio reference parsed from `["e", <event-id>, <relay-hint?>, "audio"]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoAudioRef {
+    pub event_id: String,
+    pub relay_hint: Option<String>,
+}
+
+/// Event-declared media provenance tags (ProofMode / C2PA / device attestation).
+///
+/// Strictly represents *event-declared* metadata; cryptographic verification is
+/// tracked separately via `cryptographically_verified`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VideoProvenanceMeta {
+    pub verification: Option<String>,
+    pub has_proofmode: bool,
+    pub has_c2pa: bool,
+    pub has_device_attestation: bool,
+    pub cryptographically_verified: bool,
+}
+
+/// One parsed WebVTT cue with plain XSS-safe text for custom subtitle overlays.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VttCue {
+    pub start_secs: f64,
+    pub end_secs: f64,
+    pub text: String,
+}
+
 /// Canonical parsed representation of a NIP-71 video event (kinds 21, 22, 34235, 34236).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ParsedVideo {
@@ -303,6 +343,14 @@ pub struct ParsedVideo {
     pub hashtags: Vec<String>,
     /// Optional NIP-36 content warning (`Some(reason)` where `reason` may be `None`).
     pub content_warning: Option<Option<String>>,
+    /// All NIP-32 `["l", label, "content-warning"]` labels (in tag order, deduped).
+    pub content_warning_labels: Vec<String>,
+    /// Dedicated `["e", id, relay, "audio"]` audio reference if declared.
+    pub audio_ref: Option<VideoAudioRef>,
+    /// Optional event-declared loop count (`["loops", "<n>"]`).
+    pub original_loops: Option<u64>,
+    /// Optional event-declared ProofMode / C2PA / device attestation metadata.
+    pub provenance: Option<VideoProvenanceMeta>,
     /// Timed-text caption/subtitle tracks (direct URLs + pending kind-39307 coords).
     pub captions: ResolvedCaptionTracks,
     /// Collaborator, audio, and inspiration credits.
@@ -689,6 +737,19 @@ pub fn select_video_tracks(
     raw_variants: Vec<VideoVariant>,
     pref: PlaybackPreference,
 ) -> (Option<VideoVariant>, Vec<PlaybackCandidate>) {
+    select_video_tracks_for_bandwidth(raw_variants, pref, None)
+}
+
+/// Bandwidth-aware variant selection: under [`PlaybackPreference::ShortLoop`],
+/// constrains preferred progressive MP4 short-edge resolution to `<= 480p` on
+/// [`BandwidthTier::Low`] and `<= 720p` on [`BandwidthTier::Medium`] when
+/// multi-resolution `imeta` entries are present, while preserving every
+/// remaining playable URL as a failover rung.
+pub fn select_video_tracks_for_bandwidth(
+    raw_variants: Vec<VideoVariant>,
+    pref: PlaybackPreference,
+    bandwidth: Option<BandwidthTier>,
+) -> (Option<VideoVariant>, Vec<PlaybackCandidate>) {
     let expanded = expand_variant_ladder(raw_variants);
     if expanded.is_empty() {
         return (None, Vec::new());
@@ -704,14 +765,35 @@ pub fn select_video_tracks(
         return (None, Vec::new());
     }
 
-    // Sort playable candidates: highest format score -> highest pixel count -> earliest tag order.
+    let max_preferred_height = match (pref, bandwidth) {
+        (PlaybackPreference::ShortLoop, Some(BandwidthTier::Low)) => Some(480u32),
+        (PlaybackPreference::ShortLoop, Some(BandwidthTier::Medium)) => Some(720u32),
+        _ => None,
+    };
+
+    // Sort playable candidates: highest format score -> bandwidth-appropriate resolution -> earliest tag order.
     let mut ranked = playable.clone();
     ranked.sort_compact_by(|(idx_a, a), (idx_b, b)| {
         let score_a = score_candidate(a, pref);
         let score_b = score_candidate(b, pref);
         score_b
             .cmp(&score_a)
-            .then_with(|| b.pixel_count().cmp(&a.pixel_count()))
+            .then_with(|| match max_preferred_height {
+                Some(cap) => {
+                    let h_a = a.dimensions.map(|(w, h)| w.min(h));
+                    let h_b = b.dimensions.map(|(w, h)| w.min(h));
+                    let fits_a = h_a.is_some_and(|h| h <= cap);
+                    let fits_b = h_b.is_some_and(|h| h <= cap);
+                    fits_b.cmp(&fits_a).then_with(|| {
+                        if fits_a && fits_b {
+                            b.pixel_count().cmp(&a.pixel_count())
+                        } else {
+                            a.pixel_count().cmp(&b.pixel_count())
+                        }
+                    })
+                }
+                None => b.pixel_count().cmp(&a.pixel_count()),
+            })
             .then_with(|| idx_a.cmp(idx_b))
     });
 
@@ -948,6 +1030,15 @@ fn build_video_naddr(kind: u16, pubkey: PublicKey, d_tag: &str, relay_hints: &[S
 
 /// Parse a NIP-71 video event into a canonical [`ParsedVideo`].
 pub fn parse_video_event(event: &Event, pref: PlaybackPreference) -> ParsedVideo {
+    parse_video_event_with_bandwidth(event, pref, None)
+}
+
+/// Bandwidth-aware variant of [`parse_video_event`] for adaptive MP4 rendition ranking.
+pub fn parse_video_event_with_bandwidth(
+    event: &Event,
+    pref: PlaybackPreference,
+    bandwidth: Option<BandwidthTier>,
+) -> ParsedVideo {
     let kind = event.kind.as_u16();
     let event_id = event.id.to_hex();
     let pubkey = event.pubkey.to_hex();
@@ -1093,6 +1184,10 @@ pub fn parse_video_event(event: &Event, pref: PlaybackPreference) -> ParsedVideo
     let mut series_coordinate: Option<String> = None;
     let mut hashtags: Vec<String> = Vec::new();
     let mut content_warning = nip36::get_content_warning(&event.tags);
+    let mut content_warning_labels: Vec<String> = Vec::new();
+    let mut audio_ref: Option<VideoAudioRef> = None;
+    let mut original_loops: Option<u64> = None;
+    let mut provenance = VideoProvenanceMeta::default();
 
     for tag in event.tags.iter() {
         let slice = tag.as_slice();
@@ -1242,10 +1337,15 @@ pub fn parse_video_event(event: &Event, pref: PlaybackPreference) -> ParsedVideo
                         .get(2)
                         .map(|s| s.trim().to_string())
                         .filter(|s| s.starts_with("wss://") || s.starts_with("ws://"));
+                    let lower = val.to_ascii_lowercase();
+                    if audio_ref.is_none() {
+                        audio_ref = Some(VideoAudioRef {
+                            event_id: lower.clone(),
+                            relay_hint: hint.clone(),
+                        });
+                    }
                     credits.push(VideoCredit {
-                        target: VideoCreditTarget::Event {
-                            event_id: val.to_ascii_lowercase(),
-                        },
+                        target: VideoCreditTarget::Event { event_id: lower },
                         label: "audio".to_string(),
                         relay_hint: hint,
                     });
@@ -1278,8 +1378,44 @@ pub fn parse_video_event(event: &Event, pref: PlaybackPreference) -> ParsedVideo
             "l" => {
                 // NIP-32 content-warning labels (`["l", "nudity", "content-warning"]`)
                 let ns = slice.get(2).map(|s| s.trim().to_ascii_lowercase());
-                if ns.as_deref() == Some("content-warning") && content_warning.is_none() {
-                    content_warning = Some(Some(val.to_string()));
+                if ns.as_deref() == Some("content-warning") {
+                    let label = val.trim().to_string();
+                    if !label.is_empty()
+                        && !content_warning_labels
+                            .iter()
+                            .any(|l| l.eq_ignore_ascii_case(&label))
+                    {
+                        content_warning_labels.push(label.clone());
+                    }
+                    if content_warning.is_none() {
+                        content_warning = Some((!label.is_empty()).then_some(label));
+                    }
+                }
+            }
+            "loops" => {
+                if original_loops.is_none() {
+                    original_loops = val.trim().parse::<u64>().ok().filter(|&n| n > 0);
+                }
+            }
+            "verification" => {
+                let v = val.trim();
+                if !v.is_empty() && provenance.verification.is_none() {
+                    provenance.verification = Some(v.to_string());
+                }
+            }
+            "proofmode" => {
+                if !val.trim().is_empty() {
+                    provenance.has_proofmode = true;
+                }
+            }
+            "c2pa" | "c2pa_manifest" => {
+                if !val.trim().is_empty() {
+                    provenance.has_c2pa = true;
+                }
+            }
+            "device_attestation" => {
+                if !val.trim().is_empty() {
+                    provenance.has_device_attestation = true;
                 }
             }
             "segment" => {
@@ -1334,7 +1470,8 @@ pub fn parse_video_event(event: &Event, pref: PlaybackPreference) -> ParsedVideo
         }
     }
 
-    let (chosen_opt, playback_candidates) = select_video_tracks(variants, pref);
+    let (chosen_opt, playback_candidates) =
+        select_video_tracks_for_bandwidth(variants, pref, bandwidth);
 
     let mut thumbnails = chosen_opt
         .as_ref()
@@ -1401,6 +1538,12 @@ pub fn parse_video_event(event: &Event, pref: PlaybackPreference) -> ParsedVideo
     let is_vertical = is_vertical_video(kind)
         || (!is_horizontal_video(kind) && dimensions.is_some_and(|(w, h)| h > w));
 
+    let provenance_opt = (provenance.verification.is_some()
+        || provenance.has_proofmode
+        || provenance.has_c2pa
+        || provenance.has_device_attestation)
+        .then_some(provenance);
+
     ParsedVideo {
         kind,
         event_id,
@@ -1430,6 +1573,10 @@ pub fn parse_video_event(event: &Event, pref: PlaybackPreference) -> ParsedVideo
         size_bytes,
         hashtags,
         content_warning,
+        content_warning_labels,
+        audio_ref,
+        original_loops,
+        provenance: provenance_opt,
         captions,
         credits,
         segments,
@@ -1437,6 +1584,89 @@ pub fn parse_video_event(event: &Event, pref: PlaybackPreference) -> ParsedVideo
         relay_hints,
         is_vertical,
     }
+}
+
+/// Heuristic detecting legacy 16:9-stretched transcodes (`1280x720` or `854x480`)
+/// of clips whose NIP-71 `dim` metadata declares an exact square (`W == H`).
+pub fn is_legacy_stretched_square_frame(
+    parsed: &ParsedVideo,
+    decoded_w: u32,
+    decoded_h: u32,
+) -> bool {
+    let Some((decl_w, decl_h)) = parsed.dimensions else {
+        return false;
+    };
+    if decl_w == 0 || decl_w != decl_h {
+        return false;
+    }
+    matches!((decoded_w, decoded_h), (1280, 720) | (854, 480))
+}
+
+/// Parse a WebVTT subtitle document into chronologically ordered plain-text cues,
+/// stripping HTML/VTT cue tags (`<i>`, `<c.color>`, timestamps) so custom
+/// subtitle overlays render safely without `innerHTML`.
+pub fn parse_webvtt_cues(raw: &str) -> Vec<VttCue> {
+    let mut cues = Vec::new();
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let mut idx = 0usize;
+
+    while idx < lines.len() {
+        let line = lines[idx].trim();
+        if let Some((start_raw, rest)) = line.split_once("-->") {
+            let end_token = rest.split_whitespace().next().unwrap_or("");
+            if let (Some(start_secs), Some(end_secs)) = (
+                parse_segment_timestamp(start_raw.trim()),
+                parse_segment_timestamp(end_token.trim()),
+            ) && end_secs > start_secs
+            {
+                idx += 1;
+                let mut text_lines = Vec::new();
+                while idx < lines.len() && !lines[idx].trim().is_empty() {
+                    let cleaned = strip_vtt_markup(lines[idx].trim());
+                    if !cleaned.is_empty() {
+                        text_lines.push(cleaned);
+                    }
+                    idx += 1;
+                }
+                if !text_lines.is_empty() {
+                    cues.push(VttCue {
+                        start_secs,
+                        end_secs,
+                        text: text_lines.join("\n"),
+                    });
+                }
+                continue;
+            }
+        }
+        idx += 1;
+    }
+
+    cues.sort_compact_by(|a, b| {
+        a.start_secs
+            .total_cmp(&b.start_secs)
+            .then_with(|| a.end_secs.total_cmp(&b.end_secs))
+    });
+    cues
+}
+
+fn strip_vtt_markup(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+        .trim()
+        .to_string()
 }
 
 /// Extract the primary playable video URL from an event for deduplication.
@@ -2223,5 +2453,110 @@ mod tests {
                 thumbnail: None,
             }
         );
+    }
+
+    #[test]
+    fn bandwidth_tier_ranks_short_loop_mp4_renditions() {
+        let variants = vec![
+            VideoVariant {
+                url: "https://cdn.example.com/1080.mp4".to_string(),
+                mime_type: Some("video/mp4".to_string()),
+                dimensions: Some((1080, 1920)),
+                ..Default::default()
+            },
+            VideoVariant {
+                url: "https://cdn.example.com/720.mp4".to_string(),
+                mime_type: Some("video/mp4".to_string()),
+                dimensions: Some((720, 1280)),
+                ..Default::default()
+            },
+            VideoVariant {
+                url: "https://cdn.example.com/480.mp4".to_string(),
+                mime_type: Some("video/mp4".to_string()),
+                dimensions: Some((480, 854)),
+                ..Default::default()
+            },
+        ];
+
+        let (low_best, _) = select_video_tracks_for_bandwidth(
+            variants.clone(),
+            PlaybackPreference::ShortLoop,
+            Some(BandwidthTier::Low),
+        );
+        assert_eq!(low_best.unwrap().url, "https://cdn.example.com/480.mp4");
+
+        let (med_best, _) = select_video_tracks_for_bandwidth(
+            variants.clone(),
+            PlaybackPreference::ShortLoop,
+            Some(BandwidthTier::Medium),
+        );
+        assert_eq!(med_best.unwrap().url, "https://cdn.example.com/720.mp4");
+
+        let (high_best, _) = select_video_tracks_for_bandwidth(
+            variants,
+            PlaybackPreference::ShortLoop,
+            Some(BandwidthTier::High),
+        );
+        assert_eq!(high_best.unwrap().url, "https://cdn.example.com/1080.mp4");
+    }
+
+    #[test]
+    fn parses_multi_nip32_cw_audio_loops_provenance_and_legacy_square() {
+        let audio_id = "a".repeat(64);
+        let ev = build_event(
+            VIDEO_VERTICAL,
+            "Square clip",
+            vec![
+                Tag::custom(
+                    "imeta",
+                    [
+                        "url https://cdn.example.com/clip.mp4",
+                        "m video/mp4",
+                        "dim 480x480",
+                    ],
+                ),
+                Tag::custom("l", ["flashing-lights", "content-warning"]),
+                Tag::custom("l", ["loud-audio", "content-warning"]),
+                Tag::custom("e", [audio_id.as_str(), "wss://relay.example.com", "audio"]),
+                Tag::custom("loops", ["2450"]),
+                Tag::custom("verification", ["verified_mobile"]),
+                Tag::custom("proofmode", ["pgp-bundle"]),
+                Tag::custom("c2pa", ["manifest-v1"]),
+            ],
+            1700000100,
+        );
+        let parsed = parse_video_event(&ev, PlaybackPreference::ShortLoop);
+        assert_eq!(
+            parsed.content_warning_labels,
+            vec!["flashing-lights".to_string(), "loud-audio".to_string()]
+        );
+        assert_eq!(
+            parsed.audio_ref,
+            Some(VideoAudioRef {
+                event_id: audio_id,
+                relay_hint: Some("wss://relay.example.com".to_string()),
+            })
+        );
+        assert_eq!(parsed.original_loops, Some(2450));
+        let prov = parsed.provenance.as_ref().expect("provenance");
+        assert_eq!(prov.verification.as_deref(), Some("verified_mobile"));
+        assert!(prov.has_proofmode);
+        assert!(prov.has_c2pa);
+        assert!(!prov.cryptographically_verified);
+
+        assert!(is_legacy_stretched_square_frame(&parsed, 1280, 720));
+        assert!(is_legacy_stretched_square_frame(&parsed, 854, 480));
+        assert!(!is_legacy_stretched_square_frame(&parsed, 480, 480));
+    }
+
+    #[test]
+    fn parse_webvtt_cues_strips_tags_and_sorts() {
+        let vtt = "WEBVTT\n\n00:00:03.000 --> 00:00:05.500 align:middle\n<i>Hello &amp; welcome</i>\n\n00:00:00.500 --> 00:00:02.000\n<c.yellow>First</c> line\nSecond line\n";
+        let cues = parse_webvtt_cues(vtt);
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].text, "First line\nSecond line");
+        assert!((cues[0].start_secs - 0.5).abs() < 0.001);
+        assert_eq!(cues[1].text, "Hello & welcome");
+        assert!((cues[1].end_secs - 5.5).abs() < 0.001);
     }
 }

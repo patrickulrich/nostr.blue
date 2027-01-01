@@ -153,13 +153,23 @@ pub async fn publish_repost(
 /// Looks up the repost's actual kind in the local DB when available so kind-16
 /// generic reposts emit `["k", "16"]` instead of hardcoded `"6"`.
 pub async fn delete_repost(repost_event_id: String) -> std::result::Result<(), String> {
+    delete_repost_with_fallback_kind(repost_event_id, nostr::event::Kind::Repost).await
+}
+
+/// Delete a repost event using NIP-09 Event Deletion, falling back to
+/// `fallback_kind` (e.g. `Kind::GenericRepost` for NIP-71 videos) when the
+/// repost event is not present in the local database.
+pub async fn delete_repost_with_fallback_kind(
+    repost_event_id: String,
+    fallback_kind: nostr::event::Kind,
+) -> std::result::Result<(), String> {
     let client = get_client().ok_or("Client not initialized")?;
     if !*HAS_SIGNER.read() {
         return Err("No signer attached. Cannot delete events.".to_string());
     }
     log::info!("Deleting repost: {}", repost_event_id);
-    let event_id =
-        nostr::event::EventId::parse(&repost_event_id).map_err(|e| format!("Invalid event ID: {}", e))?;
+    let event_id = nostr::event::EventId::parse(&repost_event_id)
+        .map_err(|e| format!("Invalid event ID: {}", e))?;
     let actual_kind = client
         .database()
         .event_by_id(&event_id)
@@ -167,7 +177,7 @@ pub async fn delete_repost(repost_event_id: String) -> std::result::Result<(), S
         .ok()
         .flatten()
         .map(|ev| ev.kind)
-        .unwrap_or(nostr::event::Kind::Repost);
+        .unwrap_or(fallback_kind);
     use nostr::nips::nip09::EventDeletionRequest;
     let request = EventDeletionRequest::new().id(event_id);
     let builder = request.into_event_builder().tag(nostr::event::Tag::custom(
@@ -182,7 +192,8 @@ pub async fn delete_repost(repost_event_id: String) -> std::result::Result<(), S
         crate::stores::publish_queue::types::QueueEventType::Repost,
         None,
         std::collections::HashMap::new(),
-    ).await;
+    )
+    .await;
     log::info!("Repost deletion queued");
     Ok(())
 }

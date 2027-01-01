@@ -525,6 +525,12 @@ fn delete_per_pubkey_cache_keys(pubkey: &str) {
         let _ = crate::platform::storage::delete(&format!(
             "nostr_blue_video_watch_pos_v1/{pk_lower}"
         ));
+        let _ = crate::platform::storage::delete(&format!(
+            "nostr_blue_verts_seen_v1/{pk_lower}"
+        ));
+        let _ = crate::platform::storage::delete(&format!(
+            "nostr_blue_verts_resume_v1/{pk_lower}"
+        ));
     }
     crate::stores::notifications::clear_checked_at_storage(pubkey);
     #[cfg(feature = "scripture")]
@@ -982,8 +988,10 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("crates/video-live/src/stores/live_store.rs", "FOLLOWING_LIVE_NESTS_LOADED", "crates/video-live/src/stores/live_store.rs"),
     ("crates/video-live/src/stores/live_store.rs", "FOLLOWING_LIVE_STREAMS", "crates/video-live/src/stores/live_store.rs"),
     ("crates/video-live/src/stores/video_store.rs", "BROKEN_VIDEO_REGISTRY", "crates/video-live/src/stores/video_store.rs"),
+    ("crates/video-live/src/stores/video_store.rs", "VERTS_EDIT_DRAFT_HANDOFF", "crates/video-live/src/stores/video_store.rs"),
     ("crates/video-live/src/stores/video_store.rs", "VERTS_PLAYLIST_HANDOFF", "crates/video-live/src/stores/video_store.rs"),
     ("crates/video-live/src/stores/video_store.rs", "VIDEO_OPEN_FEED_WOT_ONLY", "crates/video-live/src/stores/video_store.rs"),
+    ("crates/video-live/src/stores/verts_prefetch.rs", "VERTS_SLOT_OVERRIDE_URLS", "crates/video-live/src/stores/verts_prefetch.rs"),
     ("stores/stories_store/mod.rs", "STORIES", "stores/stories_store/mod.rs"),
     ("stores/stories_store/mod.rs", "STORIES_LOADED", "stores/stories_store/mod.rs"),
     ("stores/stories_store/receipts.rs", "DROPPED_BATCHES", "stores/stories_store/receipts.rs"),
@@ -2584,6 +2592,12 @@ mod tests {
         crate::stores::video_store::BROKEN_VIDEO_REGISTRY
             .resolve()
             .insert_entry("seed-broken-video".to_string(), 1_700_000_000);
+        nostrblue_video_live::stores::verts_prefetch::VERTS_SLOT_OVERRIDE_URLS
+            .resolve()
+            .insert_entry(
+                "https://cdn.example.com/seed.mp4".to_string(),
+                "blob:seed".to_string(),
+            );
     }
     fn stories_and_private_relays_cleared() -> bool {
         use crate::stores::entity_store::EntityStoreExt;
@@ -2601,8 +2615,13 @@ mod tests {
             && crate::stores::social::live_store::FOLLOWING_LIVE_NESTS.peek().is_empty()
             && !*crate::stores::social::live_store::FOLLOWING_LIVE_NESTS_LOADED.peek()
             && crate::stores::video_store::VERTS_PLAYLIST_HANDOFF.peek().is_none()
+            && crate::stores::video_store::VERTS_EDIT_DRAFT_HANDOFF.peek().is_none()
             && !*crate::stores::video_store::VIDEO_OPEN_FEED_WOT_ONLY.peek()
             && crate::stores::video_store::BROKEN_VIDEO_REGISTRY
+                .resolve()
+                .snapshot_entries()
+                .is_empty()
+            && nostrblue_video_live::stores::verts_prefetch::VERTS_SLOT_OVERRIDE_URLS
                 .resolve()
                 .snapshot_entries()
                 .is_empty()

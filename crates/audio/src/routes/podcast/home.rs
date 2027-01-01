@@ -47,11 +47,14 @@ pub fn PodcastHome() -> Element {
         let has_signer = *nostr_client::HAS_SIGNER.read();
         let relays_applied = *relay::USER_RELAYS_APPLIED.read();
         if client_ready && has_signer && relays_applied {
-            spawn(async move {
-                if let Err(e) = podcast_subscription::fetch_subscriptions().await {
-                    log::error!("Failed to fetch podcast subscriptions: {}", e);
-                }
-            });
+            let already_loading = podcast_subscription::PODCAST_SUBS.peek().loading;
+            if !already_loading {
+                spawn(async move {
+                    if let Err(e) = podcast_subscription::fetch_subscriptions().await {
+                        log::error!("Failed to fetch podcast subscriptions: {}", e);
+                    }
+                });
+            }
         }
     });
     rsx! {
@@ -775,22 +778,41 @@ fn RecentFromSubscriptions(props: RecentFromSubscriptionsProps) -> Element {
     let mut nostr_episodes = use_signal(|| None::<Vec<DisplayEpisode>>);
     let mut rss_loading = use_signal(|| true);
     let mut nostr_loading = use_signal(|| true);
+    let mut rss_error = use_signal(|| None::<String>);
+    let mut rss_retry = use_signal(|| 0u32);
     let rss_guard = crate::hooks::use_stale_guard();
     let nostr_guard = crate::hooks::use_stale_guard();
+    // Memoize stable subscription identities so background metadata hydration
+    // (`podcast_id`/`title`/`image`/`feed_url`) does not re-trigger fetches,
+    // while newly added/merged (`kind 10333`) subscriptions DO refresh Inbox.
+    let rss_lookup_keys = use_memo(move || {
+        let state = podcast_subscription::PODCAST_SUBS.read();
+        let mut numeric_only: Vec<u64> = Vec::new();
+        let mut guids: Vec<String> = Vec::new();
+        for sub in state.subscriptions.iter().filter(|s| s.is_rss()).take(50) {
+            if let Some(ref guid) = sub.podcast_guid {
+                guids.push(guid.clone());
+            } else if let Some(id) = sub.numeric_id() {
+                numeric_only.push(id);
+            }
+        }
+        (numeric_only, guids)
+    });
+    let nostr_coords_memo = use_memo(podcast_subscription::get_nostr_podcasts);
     use_effect(move || {
+        let _retry = *rss_retry.read();
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         let has_signer = *nostr_client::HAS_SIGNER.read();
         let subs_loaded = podcast_subscription::PODCAST_SUBS.read().loaded;
-        let subs_count = podcast_subscription::PODCAST_SUBS.read().subscriptions.len();
-        let _ = subs_count;
+        let (numeric_ids, guid_only) = rss_lookup_keys();
         if !client_initialized || !has_signer || !subs_loaded {
             return;
         }
         let token = rss_guard.bump();
         rss_loading.set(true);
+        rss_error.set(None);
         spawn(async move {
-            let subscriptions = podcast_subscription::get_rss_subscriptions();
-            if subscriptions.is_empty() {
+            if numeric_ids.is_empty() && guid_only.is_empty() {
                 if !rss_guard.is_stale(token) {
                     rss_episodes.set(Some(Vec::new()));
                     rss_loading.set(false);
@@ -798,15 +820,7 @@ fn RecentFromSubscriptions(props: RecentFromSubscriptionsProps) -> Element {
                 return;
             }
             let mut feeds_by_id: HashMap<u64, podcast_index::PodcastFeed> = HashMap::new();
-            let mut numeric_ids: Vec<u64> = Vec::new();
-            let mut guid_only: Vec<String> = Vec::new();
-            for sub in subscriptions.iter().take(50) {
-                if let Some(id) = sub.numeric_id() {
-                    numeric_ids.push(id);
-                } else if let Some(ref guid) = sub.podcast_guid {
-                    guid_only.push(guid.clone());
-                }
-            }
+            let mut fetch_err: Option<String> = None;
             let (id_feeds, guid_feeds) = futures::future::join(
                 futures::future::join_all(
                     numeric_ids
@@ -823,12 +837,27 @@ fn RecentFromSubscriptions(props: RecentFromSubscriptionsProps) -> Element {
                 },
             )
             .await;
-            for feed in id_feeds.into_iter().flatten() {
-                feeds_by_id.insert(feed.id, feed);
+            for res in id_feeds {
+                match res {
+                    Ok(feed) => {
+                        feeds_by_id.insert(feed.id, feed);
+                    }
+                    Err(e) if fetch_err.is_none() => fetch_err = Some(e),
+                    Err(_) => {}
+                }
             }
-            if let Ok(resolved) = guid_feeds {
-                for feed in resolved.into_values() {
-                    feeds_by_id.insert(feed.id, feed);
+            match guid_feeds {
+                Ok(resolved) => {
+                    podcast_subscription::cache_resolved_rss_feeds(&resolved);
+                    for feed in resolved.into_values() {
+                        feeds_by_id.insert(feed.id, feed);
+                    }
+                }
+                Err(e) => {
+                    log::warn!("Inbox batch GUID lookup failed: {}", e);
+                    if fetch_err.is_none() {
+                        fetch_err = Some(e);
+                    }
                 }
             }
             let feed_ids: Vec<u64> = feeds_by_id.keys().copied().collect();
@@ -856,32 +885,46 @@ fn RecentFromSubscriptions(props: RecentFromSubscriptionsProps) -> Element {
                     }
                 }
             }
-            if let Ok(episodes) = batch_eps_res {
-                for ep in &episodes {
-                    if let Some(feed_id) = ep.feed_id
-                        && let Some(feed) = feeds_by_id.get(&feed_id)
-                    {
-                        all_episodes.push(DisplayEpisode::from_podcast_index_episode(ep, feed));
+            match batch_eps_res {
+                Ok(episodes) => {
+                    for ep in &episodes {
+                        if let Some(feed_id) = ep.feed_id
+                            && let Some(feed) = feeds_by_id.get(&feed_id)
+                        {
+                            all_episodes.push(DisplayEpisode::from_podcast_index_episode(ep, feed));
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::warn!("Inbox episode batch fetch failed: {}", e);
+                    if fetch_err.is_none() {
+                        fetch_err = Some(e);
                     }
                 }
             }
             if !rss_guard.is_stale(token) {
+                if all_episodes.is_empty() {
+                    rss_error.set(fetch_err);
+                } else {
+                    rss_error.set(None);
+                }
                 rss_episodes.set(Some(all_episodes));
                 rss_loading.set(false);
             }
         });
     });
     use_effect(move || {
+        let _retry = *rss_retry.read();
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         let has_signer = *nostr_client::HAS_SIGNER.read();
         let subs_loaded = podcast_subscription::PODCAST_SUBS.read().loaded;
+        let nostr_coords = nostr_coords_memo();
         if !client_initialized || !has_signer || !subs_loaded {
             return;
         }
         let token = nostr_guard.bump();
         nostr_loading.set(true);
         spawn(async move {
-            let nostr_coords = podcast_subscription::get_nostr_podcasts();
             let mut all_episodes = Vec::new();
             let subscribed_pubkeys: Vec<String> = nostr_coords
                 .iter()
@@ -935,6 +978,21 @@ fn RecentFromSubscriptions(props: RecentFromSubscriptionsProps) -> Element {
             }
         };
     }
+    let client_ready = *nostr_client::CLIENT_INITIALIZED.read();
+    let has_signer = *nostr_client::HAS_SIGNER.read();
+    if client_ready && !has_signer {
+        return rsx! {
+            div { class: "text-center py-16 space-y-4",
+                div { class: "w-12 h-12 rounded-full bg-muted flex items-center justify-center mx-auto text-muted-foreground",
+                    icons::LockIcon { class: "w-6 h-6".to_string() }
+                }
+                h3 { class: "text-lg font-semibold", "Signer required for Podcast Inbox" }
+                p { class: "text-muted-foreground text-sm max-w-sm mx-auto",
+                    "Connect a signer to sync your Nostr subscriptions and fetch latest episodes from Podcast Index."
+                }
+            }
+        };
+    }
     let merged_episodes = {
         let mut all = Vec::new();
         if show_rss
@@ -954,14 +1012,38 @@ fn RecentFromSubscriptions(props: RecentFromSubscriptionsProps) -> Element {
     };
     let has_any_data = (show_rss && rss_episodes.read().is_some())
         || (show_nostr && nostr_episodes.read().is_some());
-    let client_ready = *nostr_client::CLIENT_INITIALIZED.read();
-    let has_signer = nostr_client::has_signer();
-    let subs_loading = podcast_subscription::PODCAST_SUBS.read().loading;
-    let subs_loaded = podcast_subscription::PODCAST_SUBS.read().loaded;
+    let relays_applied = *relay::USER_RELAYS_APPLIED.read();
+    let subs_state = podcast_subscription::PODCAST_SUBS.read();
+    let subs_loading = subs_state.loading;
+    let subs_loaded = subs_state.loaded;
+    let subs_error = subs_state.error.clone();
+    let subs_empty = subs_state.subscriptions.is_empty();
+    drop(subs_state);
+    if subs_loaded && subs_empty && let Some(err) = subs_error {
+        return rsx! {
+            div { class: "text-center py-14 space-y-3 rounded-2xl border border-border bg-card/60 px-4",
+                div { class: "w-12 h-12 rounded-full bg-destructive/10 text-destructive flex items-center justify-center mx-auto",
+                    icons::AlertTriangleIcon { class: "w-6 h-6".to_string() }
+                }
+                h3 { class: "text-base font-semibold", "Could not load podcast subscriptions" }
+                p { class: "text-muted-foreground text-xs max-w-md mx-auto", "{err}" }
+                button {
+                    r#type: "button",
+                    class: "px-4 py-2 rounded-lg text-xs font-medium bg-primary text-primary-foreground hover:bg-primary/90 transition cursor-pointer",
+                    onclick: move |_| {
+                        spawn(async move {
+                            let _ = podcast_subscription::fetch_subscriptions().await;
+                        });
+                    },
+                    "Retry"
+                }
+            }
+        };
+    }
     let is_initial_loading = !client_ready
-        || !has_signer
+        || !relays_applied
         || !subs_loaded
-        || subs_loading
+        || (subs_loading && subs_empty)
         || (show_rss && *rss_loading.read() && rss_episodes.read().is_none())
         || (show_nostr && *nostr_loading.read() && nostr_episodes.read().is_none() && !show_rss);
     let nostr_still_loading = show_nostr && (!client_ready || *nostr_loading.read());
@@ -975,6 +1057,26 @@ fn RecentFromSubscriptions(props: RecentFromSubscriptionsProps) -> Element {
         };
     }
     if merged_episodes.is_empty() {
+        if show_rss && let Some(err) = rss_error.read().clone() {
+            return rsx! {
+                div { class: "text-center py-14 space-y-3 rounded-2xl border border-border bg-card/60 px-4",
+                    div { class: "w-12 h-12 rounded-full bg-destructive/10 text-destructive flex items-center justify-center mx-auto",
+                        icons::AlertTriangleIcon { class: "w-6 h-6".to_string() }
+                    }
+                    h3 { class: "text-base font-semibold", "Could not load episodes from Podcast Index" }
+                    p { class: "text-muted-foreground text-xs max-w-md mx-auto", "{err}" }
+                    button {
+                        r#type: "button",
+                        class: "px-4 py-2 rounded-lg text-xs font-medium bg-primary text-primary-foreground hover:bg-primary/90 transition cursor-pointer",
+                        onclick: move |_| {
+                            let next = rss_retry.peek().wrapping_add(1);
+                            rss_retry.set(next);
+                        },
+                        "Retry"
+                    }
+                }
+            };
+        }
         let platform_msg = match props.platform.as_str() {
             "rss" => "RSS/Podcast 2.0",
             "nostr" => "Nostr",
@@ -1039,6 +1141,103 @@ fn LibraryTab(props: LibraryTabProps) -> Element {
     let show_rss = props.platform == "all" || props.platform == "rss";
     let show_nostr = props.platform == "all" || props.platform == "nostr";
     let mut show_downloads = use_signal(|| false);
+    let mut library_retry = use_signal(|| 0u32);
+    // Stable RSS identity memo so hydrating metadata (`podcast_id`/`title`/`image`/`feed_url`)
+    // never re-triggers the batched Podcast Index request.
+    let rss_lookup_keys = use_memo(move || {
+        let state = podcast_subscription::PODCAST_SUBS.read();
+        let mut numeric_only: Vec<u64> = Vec::new();
+        let mut guids: Vec<String> = Vec::new();
+        for sub in state.subscriptions.iter().filter(|s| s.is_rss()) {
+            if let Some(ref guid) = sub.podcast_guid {
+                guids.push(guid.clone());
+            } else if let Some(id) = sub.numeric_id() {
+                numeric_only.push(id);
+            }
+        }
+        (numeric_only, guids)
+    });
+    // Single batched Podcast Index resolution for ALL RSS subscriptions in Library
+    // (avoids N+1 concurrent NIP-98 signing calls on Android NIP-55 signers).
+    let resolved_rss_feeds = use_resource(move || {
+        let _retry = *library_retry.read();
+        let authenticated = auth_store::is_authenticated();
+        let client_ready = *nostr_client::CLIENT_INITIALIZED.read();
+        let has_signer = *nostr_client::HAS_SIGNER.read();
+        let subs_loaded = podcast_subscription::PODCAST_SUBS.read().loaded;
+        let (numeric_ids, guids) = rss_lookup_keys();
+        async move {
+            if !authenticated
+                || !client_ready
+                || !has_signer
+                || !subs_loaded
+                || (numeric_ids.is_empty() && guids.is_empty())
+            {
+                return Ok::<
+                    (
+                        HashMap<u64, podcast_index::PodcastFeed>,
+                        HashMap<String, podcast_index::PodcastFeed>,
+                    ),
+                    String,
+                >((HashMap::new(), HashMap::new()));
+            }
+            let mut by_id: HashMap<u64, podcast_index::PodcastFeed> = HashMap::new();
+            let mut by_guid: HashMap<String, podcast_index::PodcastFeed> = HashMap::new();
+            let mut first_err: Option<String> = None;
+
+            let (id_results, guid_result) = futures::future::join(
+                futures::future::join_all(numeric_ids.into_iter().map(|id| async move {
+                    (id, podcast_index::get_podcast_by_id(id).await)
+                })),
+                async {
+                    if guids.is_empty() {
+                        Ok(HashMap::new())
+                    } else {
+                        podcast_index::get_podcasts_batch_by_guid(&guids).await
+                    }
+                },
+            )
+            .await;
+
+            for (id, res) in id_results {
+                match res {
+                    Ok(feed) => {
+                        if let Some(ref g) = feed.podcast_guid {
+                            by_guid.insert(g.to_lowercase(), feed.clone());
+                        }
+                        by_id.insert(id, feed);
+                    }
+                    Err(e) if first_err.is_none() => first_err = Some(e),
+                    Err(_) => {}
+                }
+            }
+            match guid_result {
+                Ok(map) => {
+                    podcast_subscription::cache_resolved_rss_feeds(&map);
+                    for (g, feed) in map {
+                        if feed.id != 0 {
+                            by_id.insert(feed.id, feed.clone());
+                        }
+                        by_guid.insert(g.to_lowercase(), feed);
+                    }
+                }
+                Err(e) => {
+                    log::warn!("Library batch GUID lookup failed: {}", e);
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+            if by_id.is_empty()
+                && by_guid.is_empty()
+                && let Some(err) = first_err
+            {
+                return Err(err);
+            }
+            Ok((by_id, by_guid))
+        }
+    });
+
     let downloads_active = *show_downloads.read();
     if !is_authenticated {
         return rsx! {
@@ -1056,8 +1255,15 @@ fn LibraryTab(props: LibraryTabProps) -> Element {
             }
         };
     }
-    let all_subscriptions = podcast_subscription::get_subscriptions();
-    let is_loading = podcast_subscription::is_loading();
+    let client_ready = *nostr_client::CLIENT_INITIALIZED.read();
+    let has_signer = *nostr_client::HAS_SIGNER.read();
+    let relays_applied = *relay::USER_RELAYS_APPLIED.read();
+    let subs_state = podcast_subscription::PODCAST_SUBS.read();
+    let all_subscriptions = subs_state.subscriptions.clone();
+    let is_loading = subs_state.loading;
+    let subs_loaded = subs_state.loaded;
+    let subs_error = subs_state.error.clone();
+    drop(subs_state);
     let subscriptions: Vec<_> = all_subscriptions
         .into_iter()
         .filter(|sub| {
@@ -1070,7 +1276,12 @@ fn LibraryTab(props: LibraryTabProps) -> Element {
             }
         })
         .collect();
-    if is_loading {
+    let waiting_for_subs = has_signer
+        && (!client_ready
+            || !relays_applied
+            || !subs_loaded
+            || (is_loading && subscriptions.is_empty()));
+    if waiting_for_subs && !downloads_active {
         return rsx! {
             div { class: "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3",
                 for i in 0..8 {
@@ -1080,6 +1291,35 @@ fn LibraryTab(props: LibraryTabProps) -> Element {
         };
     }
     if subscriptions.is_empty() && !downloads_active {
+        if let Some(err) = subs_error {
+            return rsx! {
+                div { class: "space-y-4",
+                    div { class: "flex items-center justify-end",
+                        crate::components::downloads::DownloadedFilterChip {
+                            active: downloads_active,
+                            ontoggle: move |_| show_downloads.toggle(),
+                        }
+                    }
+                    div { class: "text-center py-14 space-y-3 rounded-2xl border border-border bg-card/60 px-4",
+                        div { class: "w-12 h-12 rounded-full bg-destructive/10 text-destructive flex items-center justify-center mx-auto",
+                            icons::AlertTriangleIcon { class: "w-6 h-6".to_string() }
+                        }
+                        h3 { class: "text-base font-semibold", "Could not load your podcast library" }
+                        p { class: "text-muted-foreground text-xs max-w-md mx-auto", "{err}" }
+                        button {
+                            r#type: "button",
+                            class: "px-4 py-2 rounded-lg text-xs font-medium bg-primary text-primary-foreground hover:bg-primary/90 transition cursor-pointer",
+                            onclick: move |_| {
+                                spawn(async move {
+                                    let _ = podcast_subscription::fetch_subscriptions().await;
+                                });
+                            },
+                            "Retry"
+                        }
+                    }
+                }
+            };
+        }
         let platform_msg = match props.platform.as_str() {
             "rss" => "RSS/Podcast 2.0",
             "nostr" => "Nostr",
@@ -1111,6 +1351,13 @@ fn LibraryTab(props: LibraryTabProps) -> Element {
             }
         };
     }
+    let rss_batch_snapshot = resolved_rss_feeds.read();
+    let rss_batch_loading = rss_batch_snapshot.is_none();
+    let (rss_by_id, rss_by_guid, rss_batch_error) = match rss_batch_snapshot.as_ref() {
+        Some(Ok((by_id, by_guid))) => (Some(by_id), Some(by_guid), None),
+        Some(Err(err)) => (None, None, Some(err.clone())),
+        None => (None, None, None),
+    };
     rsx! {
         div { class: "space-y-4",
             div { class: "flex items-center justify-between gap-2",
@@ -1118,6 +1365,25 @@ fn LibraryTab(props: LibraryTabProps) -> Element {
                 crate::components::downloads::DownloadedFilterChip {
                     active: downloads_active,
                     ontoggle: move |_| show_downloads.toggle(),
+                }
+            }
+            if !downloads_active && let Some(err) = rss_batch_error {
+                div { class: "p-3 rounded-xl border border-amber-500/30 bg-amber-500/10 flex items-center justify-between gap-3 text-xs",
+                    div { class: "min-w-0",
+                        div { class: "font-medium text-foreground",
+                            "Podcast Index metadata lookup failed"
+                        }
+                        div { class: "text-muted-foreground truncate", "{err}" }
+                    }
+                    button {
+                        r#type: "button",
+                        class: "px-3 py-1.5 rounded-lg bg-secondary hover:bg-accent text-foreground font-medium shrink-0 cursor-pointer",
+                        onclick: move |_| {
+                            let next = library_retry.peek().wrapping_add(1);
+                            library_retry.set(next);
+                        },
+                        "Retry"
+                    }
                 }
             }
             if downloads_active {
@@ -1132,8 +1398,22 @@ fn LibraryTab(props: LibraryTabProps) -> Element {
                                 .or_else(|| sub.podcast_id.map(|id| format!("id:{}", id)))
                                 .or_else(|| sub.nostr_coordinate.clone())
                                 .unwrap_or_else(|| sub.title.clone().unwrap_or_default());
+                            let prefetched_rss = sub
+                                .podcast_guid
+                                .as_deref()
+                                .and_then(|g| rss_by_guid.and_then(|m| m.get(&g.to_lowercase())))
+                                .or_else(|| {
+                                    sub.podcast_id
+                                        .and_then(|id| rss_by_id.and_then(|m| m.get(&id)))
+                                })
+                                .cloned();
                             rsx! {
-                                SubscribedPodcastRow { key: "{sub_key}", subscription: sub.clone() }
+                                SubscribedPodcastRow {
+                                    key: "{sub_key}",
+                                    subscription: sub.clone(),
+                                    prefetched_rss,
+                                    rss_batch_loading,
+                                }
                             }
                         }
                     }
@@ -1146,6 +1426,10 @@ fn LibraryTab(props: LibraryTabProps) -> Element {
 #[derive(Props, Clone, PartialEq)]
 struct SubscribedPodcastRowProps {
     subscription: podcast_subscription::PodcastSubscription,
+    #[props(default)]
+    prefetched_rss: Option<podcast_index::PodcastFeed>,
+    #[props(default = false)]
+    rss_batch_loading: bool,
 }
 /// Metadata loaded for a subscribed podcast (unified for RSS and Nostr)
 #[derive(Clone, Debug)]
@@ -1161,87 +1445,64 @@ enum SubscriptionMetadata {
 fn SubscribedPodcastRow(props: SubscribedPodcastRowProps) -> Element {
     let sub = props.subscription.clone();
     let is_nostr = sub.nostr_coordinate.is_some();
-    let podcast_data = use_resource(move || {
-        let podcast_id = sub.podcast_id;
-        let podcast_guid = sub.podcast_guid.clone();
-        let nostr_coord = sub.nostr_coordinate.clone();
+    let nostr_coord_for_fetch = sub.nostr_coordinate.clone();
+    // Only Nostr-native podcast rows query relays per row; RSS subscriptions are
+    // resolved in a single batched `get_podcasts_batch_by_guid` call in `LibraryTab`.
+    let nostr_data = use_resource(move || {
+        let nostr_coord = nostr_coord_for_fetch.clone();
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        let has_signer = nostr_client::has_signer();
         async move {
-            if podcast_id.is_some() || podcast_guid.is_some() {
-                if !client_initialized || !has_signer {
-                    return None;
-                }
-                if let Some(id) = podcast_id {
-                    match podcast_index::get_podcast_by_id(id).await {
-                        Ok(feed) => {
-                            return Some(SubscriptionMetadata::Rss(Box::new(feed)));
-                        }
-                        Err(e) => {
-                            log::warn!("Failed to fetch RSS podcast by ID {}: {}", id, e);
-                        }
-                    }
-                }
-                if let Some(ref guid) = podcast_guid {
-                    match podcast_index::get_podcast_by_guid(guid).await {
-                        Ok(feed) => {
-                            return Some(SubscriptionMetadata::Rss(Box::new(feed)));
-                        }
-                        Err(e) => {
-                            log::warn!("Failed to fetch RSS podcast by GUID {}: {}", guid, e);
-                            return None;
-                        }
-                    }
-                }
+            let coord = nostr_coord?;
+            if !client_initialized {
                 return None;
             }
-            if let Some(coord) = nostr_coord {
-                if !client_initialized {
-                    return None;
-                }
-                let parts: Vec<&str> = coord.split(':').collect();
-                if parts.len() >= 3 {
-                    let kind_num: u16 = match parts[0].parse() {
-                        Ok(k) => k,
-                        Err(_) => {
-                            log::warn!(
-                                "Invalid kind in coordinate '{}': could not parse '{}'",
-                                coord,
-                                parts[0]
-                            );
-                            return None;
-                        }
-                    };
-                    let pubkey_hex = parts[1];
-                    let d_tag = parts[2..].join(":");
-                    if let Ok(pubkey) = nostr::key::PublicKey::from_hex(pubkey_hex) {
-                        use nostr::filter::SingleLetterTag;
-                        let filter = Filter::new()
-                            .author(pubkey)
-                            .kind(Kind::from(kind_num))
-                            .custom_tag(SingleLetterTag::from_char('d').unwrap(), d_tag)
-                            .limit(1);
-                        if let Ok(events) =
-                            nostr_client::fetch_events_aggregated(filter, Duration::from_secs(5))
-                                .await
-                            && let Some(event) = events.into_iter().next()
-                                && let Ok(metadata) = podcast::parse_any_podcast_metadata(&event) {
-                                    return Some(SubscriptionMetadata::Nostr {
-                                        title: metadata.title,
-                                        image: metadata.image,
-                                        author: metadata.author,
-                                    });
-                                }
+            let parts: Vec<&str> = coord.split(':').collect();
+            if parts.len() >= 3 {
+                let kind_num: u16 = match parts[0].parse() {
+                    Ok(k) => k,
+                    Err(_) => {
+                        log::warn!(
+                            "Invalid kind in coordinate '{}': could not parse '{}'",
+                            coord,
+                            parts[0]
+                        );
+                        return None;
+                    }
+                };
+                let pubkey_hex = parts[1];
+                let d_tag = parts[2..].join(":");
+                if let Ok(pubkey) = nostr::key::PublicKey::from_hex(pubkey_hex) {
+                    use nostr::filter::SingleLetterTag;
+                    let filter = Filter::new()
+                        .author(pubkey)
+                        .kind(Kind::from(kind_num))
+                        .custom_tag(SingleLetterTag::from_char('d').unwrap(), d_tag)
+                        .limit(1);
+                    if let Ok(events) =
+                        nostr_client::fetch_events_aggregated(filter, Duration::from_secs(5)).await
+                        && let Some(event) = events.into_iter().next()
+                        && let Ok(metadata) = podcast::parse_any_podcast_metadata(&event)
+                    {
+                        return Some(SubscriptionMetadata::Nostr {
+                            title: metadata.title,
+                            image: metadata.image,
+                            author: metadata.author,
+                        });
                     }
                 }
-                return None;
             }
             None
         }
     });
-    let data = podcast_data.read();
-    let metadata = data.as_ref().and_then(|r| r.as_ref());
-    let (title, image, author) = match metadata {
+    let nostr_snapshot = nostr_data.read();
+    let metadata: Option<SubscriptionMetadata> = if let Some(ref feed) = props.prefetched_rss {
+        Some(SubscriptionMetadata::Rss(Box::new(feed.clone())))
+    } else if is_nostr {
+        nostr_snapshot.as_ref().and_then(|r| r.clone())
+    } else {
+        None
+    };
+    let (title, image, author) = match metadata.as_ref() {
         Some(SubscriptionMetadata::Rss(feed)) => (
             feed.title.clone(),
             feed.get_image()
@@ -1267,39 +1528,50 @@ fn SubscribedPodcastRow(props: SubscribedPodcastRowProps) -> Element {
             author.clone(),
         ),
         None => {
-            let fallback_title = props.subscription.title.clone().unwrap_or_else(|| {
-                if let Some(id) = props.subscription.podcast_id {
-                    format!("Podcast #{}", id)
-                } else if props.subscription.podcast_guid.is_some() {
-                    "Loading podcast...".to_string()
-                } else {
-                    "Nostr Podcast".to_string()
-                }
-            });
+            let fallback_title = props
+                .subscription
+                .title
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .or_else(|| props.subscription.feed_url.clone().filter(|u| !u.trim().is_empty()))
+                .unwrap_or_else(|| {
+                    if let Some(id) = props.subscription.podcast_id {
+                        format!("Podcast #{}", id)
+                    } else if props.subscription.podcast_guid.is_some() {
+                        "Loading podcast...".to_string()
+                    } else {
+                        "Nostr Podcast".to_string()
+                    }
+                });
             let fallback_image = props.subscription.image.clone().unwrap_or_else(|| {
                 nostrblue_protocol::identicon::shapes_data_url(&fallback_title)
             });
             (fallback_title, fallback_image, None)
         }
     };
-    let route =
-        props
-            .subscription
-            .podcast_id
-            .map(|podcast_id| crate::route_paths::podcast_rss_feed_detail(&(podcast_id.to_string())))
-            .or_else(|| {
-                if let Some(SubscriptionMetadata::Rss(feed)) = metadata {
-                    Some(crate::route_paths::podcast_rss_feed_detail(&(feed.id.to_string())))
-                } else {
-                    None
-                }
+    let route = props
+        .subscription
+        .podcast_id
+        .map(|podcast_id| crate::route_paths::podcast_rss_feed_detail(&(podcast_id.to_string())))
+        .or_else(|| {
+            if let Some(SubscriptionMetadata::Rss(feed)) = metadata.as_ref()
+                && feed.id != 0
+            {
+                Some(crate::route_paths::podcast_rss_feed_detail(&(feed.id.to_string())))
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            props.subscription.nostr_coordinate.as_ref().map(|coord| {
+                crate::route_paths::podcast_nostr_detail(&(coord.clone()))
             })
-            .or_else(|| {
-                props.subscription.nostr_coordinate.as_ref().map(|coord| {
-                    crate::route_paths::podcast_nostr_detail(&(coord.clone()))
-                })
-            });
-    let is_loading = data.is_none();
+        });
+    let is_loading = if is_nostr {
+        nostr_snapshot.is_none()
+    } else {
+        props.rss_batch_loading && metadata.is_none() && props.subscription.title.is_none()
+    };
     if let Some(route) = route {
         rsx! {
             Link {
@@ -1333,6 +1605,31 @@ fn SubscribedPodcastRow(props: SubscribedPodcastRowProps) -> Element {
                 }
             }
         }
+    } else if props.subscription.title.as_deref().is_some_and(|t| !t.trim().is_empty())
+        || props.subscription.feed_url.as_deref().is_some_and(|u| !u.trim().is_empty())
+    {
+        // Unlisted/offline RSS subscription with cached metadata (e.g. from OPML,
+        // Add Feed, or native SQLite show_cache): display gracefully instead of
+        // mislabeling as "Invalid subscription".
+        let subtitle = props
+            .subscription
+            .feed_url
+            .clone()
+            .unwrap_or_else(|| "RSS Feed".to_string());
+        rsx! {
+            div { class: "flex items-center gap-3 p-2 rounded-lg border border-border/50 bg-card/50",
+                img {
+                    src: "{image}",
+                    alt: "{title}",
+                    class: "w-12 h-12 rounded object-cover shrink-0",
+                    referrerpolicy: "no-referrer",
+                }
+                div { class: "flex-1 min-w-0",
+                    div { class: "font-medium truncate", "{title}" }
+                    div { class: "text-xs text-muted-foreground truncate", "{subtitle}" }
+                }
+            }
+        }
     } else {
         let has_guid = props.subscription.podcast_guid.is_some();
         let has_signer = nostr_client::has_signer();
@@ -1341,22 +1638,28 @@ fn SubscribedPodcastRow(props: SubscribedPodcastRowProps) -> Element {
             "Sign in to load podcast"
         } else if has_guid && is_loading {
             "Loading podcast..."
+        } else if has_guid {
+            "Podcast metadata unavailable"
         } else {
             "Invalid subscription"
         };
+        let guid_hint = props.subscription.podcast_guid.as_deref().unwrap_or("");
         rsx! {
-            div { class: "flex items-center gap-3 p-2 rounded-lg opacity-60",
+            div { class: "flex items-center gap-3 p-2 rounded-lg opacity-70",
                 div { class: "w-12 h-12 rounded bg-muted flex items-center justify-center text-muted-foreground shrink-0",
                     if needs_auth {
                         icons::LockIcon { class: "w-5 h-5".to_string() }
                     } else if has_guid && is_loading {
                         icons::ClockIcon { class: "w-5 h-5 animate-pulse".to_string() }
                     } else {
-                        icons::AlertTriangleIcon { class: "w-5 h-5".to_string() }
+                        icons::PodcastIcon { class: "w-5 h-5" }
                     }
                 }
                 div { class: "flex-1 min-w-0",
                     div { class: "font-medium truncate", "{message}" }
+                    if !guid_hint.is_empty() && !needs_auth && !is_loading {
+                        div { class: "text-xs text-muted-foreground truncate", "{guid_hint}" }
+                    }
                 }
             }
         }

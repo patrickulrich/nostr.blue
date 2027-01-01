@@ -24,8 +24,12 @@ struct DialogContext {
 }
 
 /// Returns `true` when the current component renders inside a [`DialogRoot`].
+///
+/// Uses non-hook `dioxus::core::try_consume_context` instead of `try_use_context`
+/// so callers (such as `OverlayShown`) can evaluate this conditionally (e.g. on
+/// the RHS of `||`) without violating Dioxus's rules of hooks.
 pub(crate) fn has_dialog_context() -> bool {
-    try_use_context::<DialogContext>().is_some()
+    dioxus::core::try_consume_context::<DialogContext>().is_some()
 }
 
 #[derive(Props, Clone, PartialEq)]

@@ -5,11 +5,11 @@
 
 mod landscape_player;
 mod loaders;
-mod verts_player;
+mod verts;
 
 #[allow(unused_imports)]
 pub(crate) use loaders::FeedType;
-pub(crate) use verts_player::VertsPlayer;
+pub(crate) use verts::VertsPlayer;
 
 use crate::components::icons::{
     AlertTriangleIcon, ArrowLeftIcon, EyeOffIcon, RefreshIcon, SpinnerIcon, VideoIcon,

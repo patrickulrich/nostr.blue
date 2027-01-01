@@ -123,8 +123,8 @@ pub use fetching::{
 pub use fetching::query_nest_db_cache;
 pub use media::{
     publish_nip22_comment_tracked, publish_picture_moment, publish_story_with_options,
-    publish_video_with_options, publish_voice_message_reply, publish_voice_message_with_options,
-    PicturePublishParams,
+    publish_video_with_d_tag, publish_video_with_options, publish_voice_message_reply,
+    publish_voice_message_with_options, PicturePublishParams,
 };
 pub use muting::{
     block_user, get_blocked_users, get_mute_list_data, get_muted_posts, get_muted_words,
@@ -142,15 +142,19 @@ pub use polls::{
 pub use publish_options::{promote_event_to_feed, PublishOptions};
 pub use profile::{publish_metadata, publish_metadata_tracked, publish_metadata_with_extra_tags};
 pub use reactions::{
-    delete_reaction_for_target_tracked, publish_reaction, publish_reaction_for_event_tracked,
-    publish_reaction_tracked, publish_reaction_with_target_tracked,
+    delete_reaction_for_event_tracked, delete_reaction_for_target_tracked, publish_reaction,
+    publish_reaction_for_event_tracked, publish_reaction_tracked,
+    publish_reaction_with_target_tracked,
 };
 pub use relay_publishing::{
     broadcast_presigned_event, publish_vanish_request_scoped, resolve_effective_relay_urls,
     send_presigned_event_confirmed, send_presigned_event_confirmed_classified,
     send_presigned_event_confirmed_with_timeout, ClassifiedPublishResult, RelayDeliveryOutcome,
 };
-pub use reposts::{delete_repost, publish_repost, publish_repost_for_event_tracked};
+pub use reposts::{
+    delete_repost, delete_repost_with_fallback_kind, publish_repost,
+    publish_repost_for_event_tracked,
+};
 pub use signals::{
     ensure_mute_list_hydrated, get_client, get_client_with_generation, invalidate_contacts_cache,
     invalidate_mute_block_cache, CLIENT_INITIALIZED, CONTACTS_VERSION, CURRENT_SIGNER, HAS_SIGNER,

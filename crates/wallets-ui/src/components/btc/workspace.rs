@@ -260,6 +260,34 @@ pub fn BtcOnChainWorkspace(
         }
     }
 
+    let switch_tab = use_callback(move |next: BtcWorkspaceTab| {
+        active_tab.set(next);
+        if let Some(cb) = on_tab_change {
+            cb.call(next.as_param());
+        }
+    });
+
+    let trigger_sweep_preview = use_callback(move |()| {
+        send_error.set(None);
+        send_success.set(None);
+        building_preview.set(true);
+        let rate = BTC_ONCHAIN_WALLET.resolve().fee_tiers().peek().normal_sat_vb;
+        spawn(async move {
+            match btc::preview_sweep_nipbc_to_funding(rate).await {
+                Ok(preview) => {
+                    active_review.set(Some(ActiveReviewPlan {
+                        preview,
+                        is_sweep: true,
+                        rbf_original_txid: None,
+                    }));
+                    review_modal_open.set(true);
+                }
+                Err(e) => send_error.set(Some(e)),
+            }
+            building_preview.set(false);
+        });
+    });
+
     if !is_authenticated {
         return rsx! {
             div { class: "max-w-lg mx-auto my-8 rounded-2xl border border-border bg-card p-6 text-center space-y-4",
@@ -440,34 +468,6 @@ pub fn BtcOnChainWorkspace(
             Some(btc::parse_btc_onchain_send_input(&raw))
         }
     };
-
-    let switch_tab = use_callback(move |next: BtcWorkspaceTab| {
-        active_tab.set(next);
-        if let Some(cb) = on_tab_change {
-            cb.call(next.as_param());
-        }
-    });
-
-    let trigger_sweep_preview = use_callback(move |()| {
-        send_error.set(None);
-        send_success.set(None);
-        building_preview.set(true);
-        let rate = BTC_ONCHAIN_WALLET.resolve().fee_tiers().peek().normal_sat_vb;
-        spawn(async move {
-            match btc::preview_sweep_nipbc_to_funding(rate).await {
-                Ok(preview) => {
-                    active_review.set(Some(ActiveReviewPlan {
-                        preview,
-                        is_sweep: true,
-                        rbf_original_txid: None,
-                    }));
-                    review_modal_open.set(true);
-                }
-                Err(e) => send_error.set(Some(e)),
-            }
-            building_preview.set(false);
-        });
-    });
 
     let filtered_utxos: Vec<BtcUtxoView> = if *show_all_modes_utxos.read() {
         all_utxos.clone()

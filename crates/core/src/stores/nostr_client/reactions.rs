@@ -230,6 +230,84 @@ pub async fn delete_reaction_for_target_tracked(
     )))
 }
 
+/// Delete the current user's prior reaction(s) (`kind:7`) to `event` via NIP-09
+/// `kind:5` Event Deletion. Uses `known_reaction_id` immediately when already
+/// hydrated; otherwise queries local DB + fast relays by BOTH `#e` and (for
+/// addressable events such as `kind:34236` shorts) `#a`.
+pub async fn delete_reaction_for_event_tracked(
+    event: &nostr::event::Event,
+    known_reaction_id: Option<EventId>,
+) -> std::result::Result<Option<PublishResult>, String> {
+    let client = get_client().ok_or("Client not initialized")?;
+    if !*HAS_SIGNER.read() {
+        return Err("No signer attached. Cannot delete events.".to_string());
+    }
+    let me = super::polls::get_cached_pubkey()?;
+    let mut ids_to_delete: Vec<EventId> = Vec::new();
+    if let Some(known) = known_reaction_id {
+        ids_to_delete.push(known);
+    } else {
+        let mut filters = vec![Filter::new()
+            .author(me)
+            .kind(Kind::Reaction)
+            .event(event.id)
+            .limit(20)];
+        if let Some(coord) = event.coordinate() {
+            let coord_str = format!(
+                "{}:{}:{}",
+                coord.kind.as_u16(),
+                coord.public_key.to_hex(),
+                coord.identifier
+            );
+            filters.push(
+                Filter::new()
+                    .author(me)
+                    .kind(Kind::Reaction)
+                    .custom_tag(nostr::filter::SingleLetterTag::LOWERCASE_A, coord_str)
+                    .limit(20),
+            );
+        }
+        let mut prior = Vec::new();
+        for f in &filters {
+            if let Ok(db_evs) = client.database().query(f.clone()).await {
+                prior.extend(db_evs);
+            }
+        }
+        if prior.is_empty()
+            && let Ok(fetched) =
+                super::facade::fetch(filters, super::facade::FetchProfile::Fast).await
+        {
+            prior.extend(fetched);
+        }
+        let mut seen = std::collections::HashSet::new();
+        for ev in prior {
+            if ev.pubkey == me && ev.kind == Kind::Reaction && seen.insert(ev.id) {
+                ids_to_delete.push(ev.id);
+            }
+        }
+    }
+    if ids_to_delete.is_empty() {
+        return Ok(None);
+    }
+    let mut request = nostr::nips::nip09::EventDeletionRequest::new();
+    for id in ids_to_delete {
+        request = request.id(id);
+    }
+    let builder = request
+        .into_event_builder()
+        .tag(Tag::custom("k", vec![Kind::Reaction.as_u16().to_string()]));
+    let (queue_id, signed_event) = crate::stores::publish_queue::enqueue_builder_tracked(
+        builder,
+        crate::stores::publish_queue::types::QueueEventType::Reaction,
+    )
+    .await
+    .map_err(|e| format!("Failed to sign reaction deletion: {}", e))?;
+    Ok(Some(PublishResult::queued(
+        queue_id,
+        signed_event.id.to_hex(),
+    )))
+}
+
 /// Publish a reaction (kind 7 event) to another event
 /// For relay feedback, use publish_reaction_tracked instead
 pub async fn publish_reaction(

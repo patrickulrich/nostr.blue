@@ -7,11 +7,26 @@
 
 use crate::components::modal::{DialogTitle, ModalSize};
 use crate::components::{icons, Modal};
+use crate::hooks::{use_file_picker, FilePicked, FileSpec};
 use crate::services::podcast_index;
 use crate::stores::{nostr_client, podcast_subscription};
 use dioxus::prelude::*;
 use nostrblue_protocol::audio::opml::{parse_opml, OpmlFeed};
 use std::collections::HashSet;
+
+#[cfg(feature = "mobile_platform")]
+const OPML_FILE_SPEC: FileSpec = FileSpec {
+    // Android SAF often reports `.opml` files as `application/octet-stream` or
+    // `text/plain` without preserving extensions; `parse_opml` validates XML.
+    accept: "*/*",
+    max_bytes: 5 * 1024 * 1024,
+};
+
+#[cfg(not(feature = "mobile_platform"))]
+const OPML_FILE_SPEC: FileSpec = FileSpec {
+    accept: ".opml,.xml,text/xml,application/xml,text/x-opml",
+    max_bytes: 5 * 1024 * 1024,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OpmlTab {
@@ -23,16 +38,22 @@ enum OpmlTab {
 pub fn OpmlModal(on_close: EventHandler<()>) -> Element {
     let open = use_signal(|| true);
     let mut tab = use_signal(|| OpmlTab::Import);
-    let mut xml_text = use_signal(String::new);
-    let mut parsed_feeds = use_signal(Vec::<OpmlFeed>::new);
+    let xml_text = use_signal(String::new);
+    let parsed_feeds = use_signal(Vec::<OpmlFeed>::new);
     let mut selected_urls = use_signal(HashSet::<String>::new);
-    let mut parse_error = use_signal(|| None::<String>);
+    let parse_error = use_signal(|| None::<String>);
     let mut importing = use_signal(|| false);
     let mut import_report = use_signal(|| None::<podcast_subscription::OpmlImportReport>);
     let mut exporting = use_signal(|| false);
     let mut export_status = use_signal(|| None::<String>);
+    let opml_picker = use_file_picker();
 
-    let mut parse_input = move |raw: String| {
+    let parse_input = move |raw: String| {
+        let mut xml_text = xml_text;
+        let mut import_report = import_report;
+        let mut parsed_feeds = parsed_feeds;
+        let mut selected_urls = selected_urls;
+        let mut parse_error = parse_error;
         xml_text.set(raw.clone());
         import_report.set(None);
         if raw.trim().is_empty() {
@@ -52,6 +73,30 @@ pub fn OpmlModal(on_close: EventHandler<()>) -> Element {
                 parsed_feeds.set(Vec::new());
                 selected_urls.set(HashSet::new());
                 parse_error.set(Some(e));
+            }
+        }
+    };
+
+    let handle_picked_opml = move |result: FilePicked| {
+        let mut parsed_feeds = parsed_feeds;
+        let mut selected_urls = selected_urls;
+        let mut parse_error = parse_error;
+        match result {
+            Ok(file) => match String::from_utf8(file.bytes) {
+                Ok(text) => parse_input(text),
+                Err(_) => {
+                    parsed_feeds.set(Vec::new());
+                    selected_urls.set(HashSet::new());
+                    parse_error.set(Some(
+                        "Selected file is not valid UTF-8 OPML/XML text.".to_string(),
+                    ));
+                }
+            },
+            Err(err) => {
+                let lower = err.to_ascii_lowercase();
+                if !lower.contains("cancel") {
+                    parse_error.set(Some(format!("Could not read OPML file: {err}")));
+                }
             }
         }
     };
@@ -196,21 +241,20 @@ pub fn OpmlModal(on_close: EventHandler<()>) -> Element {
                             p { class: "text-xs text-muted-foreground",
                                 "Upload an OPML 2.0 file or paste its XML below. Music feeds are automatically skipped."
                             }
-                            label { class: "px-3 py-1.5 rounded-lg text-xs font-medium bg-secondary hover:bg-accent cursor-pointer shrink-0",
+                            button {
+                                r#type: "button",
+                                class: "px-3 py-1.5 rounded-lg text-xs font-medium bg-secondary hover:bg-accent cursor-pointer shrink-0 disabled:opacity-50",
+                                disabled: *importing.read(),
+                                onclick: move |_| opml_picker.pick(OPML_FILE_SPEC, handle_picked_opml),
                                 "Choose .opml File"
-                                input {
-                                    r#type: "file",
-                                    accept: ".opml,.xml,text/xml,application/xml,text/x-opml",
-                                    class: "hidden",
-                                    disabled: *importing.read(),
-                                    onchange: move |evt: Event<FormData>| async move {
-                                        if let Some(file) = evt.files().into_iter().next()
-                                            && let Ok(text) = file.read_string().await
-                                        {
-                                            parse_input(text);
-                                        }
-                                    },
-                                }
+                            }
+                            input {
+                                id: "{opml_picker.input_id()}",
+                                r#type: "file",
+                                accept: OPML_FILE_SPEC.accept,
+                                class: "hidden",
+                                disabled: *importing.read(),
+                                onchange: move |_| opml_picker.take_input(OPML_FILE_SPEC, handle_picked_opml),
                             }
                         }
                         textarea {

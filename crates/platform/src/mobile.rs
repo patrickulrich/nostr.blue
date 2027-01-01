@@ -22,6 +22,13 @@ static ANDROID_BACK_REQUESTS: std::sync::atomic::AtomicU64 =
 static ANDROID_BACK_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
     std::sync::LazyLock::new(tokio::sync::Notify::new);
 
+static ANDROID_SYSTEM_THEME_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static ANDROID_SYSTEM_THEME_DARK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static ANDROID_SYSTEM_THEME_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
 /// Monotonic counter incremented each time Android delivers a hardware/gesture
 /// back-button press through `MainActivity.handleAndroidBackPressed`.
 pub fn android_back_request_count() -> u64 {
@@ -32,6 +39,57 @@ pub fn android_back_request_count() -> u64 {
 /// monotonic counter past `last_seen` (zero idle polling).
 pub async fn wait_for_android_back_request(last_seen: u64) -> u64 {
     wait_for_counter_advance(&ANDROID_BACK_REQUESTS, &ANDROID_BACK_NOTIFY, last_seen).await
+}
+
+/// Monotonic counter incremented whenever Android delivers a UI-mode night
+/// configuration change through `MainActivity.notifySystemThemeChanged`.
+pub fn android_system_theme_seq() -> u64 {
+    ANDROID_SYSTEM_THEME_SEQ.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Suspend asynchronously until Android reports a system dark-mode change via
+/// `MainActivity.onConfigurationChanged`, returning `(new_seq, is_dark)`.
+pub async fn wait_for_android_system_theme_change(last_seen: u64) -> (u64, bool) {
+    let seq =
+        wait_for_counter_advance(&ANDROID_SYSTEM_THEME_SEQ, &ANDROID_SYSTEM_THEME_NOTIFY, last_seen)
+            .await;
+    let is_dark = ANDROID_SYSTEM_THEME_DARK.load(std::sync::atomic::Ordering::SeqCst);
+    (seq, is_dark)
+}
+
+/// Query Android's authoritative `Configuration.UI_MODE_NIGHT_MASK` via JNI.
+///
+/// Android WebViews (especially FOSS builds with `forceDarkAllowed="false"`)
+/// frequently report `window.matchMedia("(prefers-color-scheme: dark)") == false`
+/// even when the OS is in dark mode; querying `MainActivity.isSystemDarkMode`
+/// reads the actual Android configuration directly.
+pub fn is_system_dark_mode() -> bool {
+    use jni::objects::JValue;
+
+    let queried = with_attached_env(|env, context| {
+        let class = main_activity_class(env, context)?;
+        match env.call_static_method(
+            class,
+            "isSystemDarkMode",
+            "(Landroid/content/Context;)Z",
+            &[JValue::Object(context)],
+        ) {
+            Ok(jni::objects::JValueGen::Bool(is_dark)) => Ok(is_dark != 0),
+            Ok(_) => Err("Unexpected isSystemDarkMode return type".to_string()),
+            Err(e) => Err(jni_err(env, e)),
+        }
+    });
+
+    match queried {
+        Ok(is_dark) => {
+            ANDROID_SYSTEM_THEME_DARK.store(is_dark, std::sync::atomic::Ordering::SeqCst);
+            is_dark
+        }
+        Err(e) => {
+            log::debug!("JNI isSystemDarkMode unavailable, using cached state: {e}");
+            ANDROID_SYSTEM_THEME_DARK.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
 }
 
 async fn wait_for_counter_advance(
@@ -61,6 +119,18 @@ pub extern "system" fn Java_dev_dioxus_main_MainActivity_handleAndroidBackPresse
 ) {
     ANDROID_BACK_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     ANDROID_BACK_NOTIFY.notify_waiters();
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_dioxus_main_MainActivity_notifySystemThemeChanged(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    is_dark: jni::sys::jboolean,
+) {
+    ANDROID_SYSTEM_THEME_DARK.store(is_dark != 0, std::sync::atomic::Ordering::SeqCst);
+    ANDROID_SYSTEM_THEME_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    ANDROID_SYSTEM_THEME_NOTIFY.notify_waiters();
 }
 
 /// Pure: what one `pollFileResult` answer means for the pick loop.

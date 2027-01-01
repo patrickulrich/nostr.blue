@@ -1038,6 +1038,48 @@
   animation: nb-heart-bloom 780ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
+@keyframes nb-heart-burst {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.35) rotate(-10deg);
+  }
+  22% {
+    opacity: 1;
+    transform: translate(-50%, -54%) scale(1.22) rotate(4deg);
+  }
+  45% {
+    opacity: 1;
+    transform: translate(-50%, -60%) scale(0.98) rotate(-2deg);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -88%) scale(1.28) rotate(3deg);
+  }
+}
+
+.nb-heart-burst {
+  animation: nb-heart-burst 720ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes nb-unpause-flash {
+  0% {
+    opacity: 0;
+    transform: scale(0.8);
+  }
+  25% {
+    opacity: 0.95;
+    transform: scale(1.04);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.18);
+  }
+}
+
+.nb-unpause-flash {
+  animation: nb-unpause-flash 400ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
 /* Audio Suite Path-inspired Listening Lounge utilities */
 .nb-audio-header {
   background: color-mix(in srgb, hsl(var(--background)) 85%, transparent);
@@ -1103,8 +1145,10 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .nb-heart-bloom {
-    animation-duration: 180ms !important;
+  .nb-heart-bloom,
+  .nb-heart-burst,
+  .nb-unpause-flash {
+    animation-duration: 160ms !important;
   }
   .nb-audio-ambient-halo-bg {
     transform: none;

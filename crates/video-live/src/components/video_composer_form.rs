@@ -251,10 +251,68 @@ pub fn VideoComposerForm(portrait: bool) -> Element {
     let toast = consume_toast();
 
     let shared_seed = use_hook(nostrblue_core::stores::ui::incoming_share::take_video_seed);
+    let edit_draft = use_hook(crate::stores::video_store::take_verts_edit_draft);
+    let parsed_edit = edit_draft.as_ref().map(|ev| {
+        crate::utils::video_kinds::parse_video_event(
+            ev,
+            if portrait {
+                crate::utils::video_kinds::PlaybackPreference::ShortLoop
+            } else {
+                crate::utils::video_kinds::PlaybackPreference::Adaptive
+            },
+        )
+    });
+    let editing_d_tag: Option<String> = parsed_edit.as_ref().and_then(|p| p.d_tag.clone());
+    let is_editing = editing_d_tag.is_some();
+
     let (seed_title, seed_desc, seed_file, seed_portrait) = match shared_seed {
         Some((t, d, f, p)) => (t, d, Some(f), Some(p)),
-        None => (None, None, None, None),
+        None => (
+            parsed_edit.as_ref().and_then(|p| p.title.clone()),
+            parsed_edit
+                .as_ref()
+                .map(|p| p.description.clone())
+                .filter(|d| !d.is_empty()),
+            None,
+            parsed_edit.as_ref().map(|p| p.is_vertical),
+        ),
     };
+
+    let init_video_url = parsed_edit.as_ref().and_then(|p| p.primary_url.clone());
+    let init_alt = parsed_edit
+        .as_ref()
+        .and_then(|p| p.alt.clone())
+        .unwrap_or_default();
+    let init_thumb = parsed_edit
+        .as_ref()
+        .and_then(|p| p.thumbnail.clone())
+        .unwrap_or_default();
+    let init_hashtags = parsed_edit
+        .as_ref()
+        .map(|p| p.hashtags.clone())
+        .unwrap_or_default();
+    let init_chapters: Vec<ChapterDraft> = parsed_edit
+        .as_ref()
+        .map(|p| {
+            p.segments
+                .iter()
+                .enumerate()
+                .map(|(idx, seg)| ChapterDraft {
+                    id: (idx + 1) as u64,
+                    start: nostrblue_protocol::video_kinds::format_segment_timestamp(seg.start_secs),
+                    end: nostrblue_protocol::video_kinds::format_segment_timestamp(seg.end_secs),
+                    title: seg.title.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let init_next_chapter_id = (init_chapters.len() as u64).saturating_add(1);
+    let init_has_video = init_video_url.is_some();
+    let init_addressable = is_editing;
+    let init_dim = parsed_edit.as_ref().and_then(|p| p.dimensions);
+    let init_dur = parsed_edit.as_ref().and_then(|p| p.duration_secs);
+    let init_bh = parsed_edit.as_ref().and_then(|p| p.blurhash.clone());
+    let init_th = parsed_edit.as_ref().and_then(|p| p.thumbhash.clone());
 
     let mut active_kind = use_signal(move || {
         VideoKind::from_portrait(seed_portrait.unwrap_or(portrait))
@@ -273,24 +331,24 @@ pub fn VideoComposerForm(portrait: bool) -> Element {
     // every keystroke or form re-render.
     let pending_video_seed = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(seed_file)));
     let pending_video_seed_for_upload = pending_video_seed.clone();
-    let mut video_url = use_signal(|| None::<String>);
-    let mut video_alt = use_signal(String::new);
-    let mut thumbnail_url = use_signal(String::new);
-    let hashtags = use_signal(Vec::<String>::new);
-    let mut addressable = use_signal(|| false);
-    let mut chapters = use_signal(Vec::<ChapterDraft>::new);
-    let mut next_chapter_id = use_signal(|| 1u64);
+    let mut video_url = use_signal(move || init_video_url);
+    let mut video_alt = use_signal(move || init_alt);
+    let mut thumbnail_url = use_signal(move || init_thumb);
+    let hashtags = use_signal(move || init_hashtags);
+    let mut addressable = use_signal(move || init_addressable);
+    let mut chapters = use_signal(move || init_chapters);
+    let mut next_chapter_id = use_signal(move || init_next_chapter_id);
     let nostr_opts = use_signal(NostrOptionsState::default);
-    let mut show_video_uploader = use_signal(|| true);
+    let mut show_video_uploader = use_signal(move || !init_has_video);
     let mut show_thumbnail_uploader = use_signal(|| false);
     let mut is_publishing = use_signal(|| false);
     let mut error_message = use_signal(|| Option::<String>::None);
 
     // Client-side extracted video metadata & cover state
-    let mut extracted_dim = use_signal(|| Option::<(u32, u32)>::None);
-    let mut extracted_duration = use_signal(|| Option::<f64>::None);
-    let mut extracted_blurhash = use_signal(|| Option::<String>::None);
-    let mut extracted_thumbhash = use_signal(|| Option::<String>::None);
+    let mut extracted_dim = use_signal(move || init_dim);
+    let mut extracted_duration = use_signal(move || init_dur);
+    let mut extracted_blurhash = use_signal(move || init_bh);
+    let mut extracted_thumbhash = use_signal(move || init_th);
     let mut extracting_meta = use_signal(|| false);
     let mut capturing_frame = use_signal(|| false);
     let mut user_custom_thumbnail = use_signal(|| false);
@@ -535,8 +593,9 @@ pub fn VideoComposerForm(portrait: bool) -> Element {
         is_publishing.set(true);
         error_message.set(None);
         let toast_api = toast;
+        let existing_d = editing_d_tag.clone();
         spawn(async move {
-            match nostr_client::publish_video_with_options(
+            match nostr_client::publish_video_with_d_tag(
                 title_val,
                 description_val,
                 video_url_val,
@@ -546,6 +605,7 @@ pub fn VideoComposerForm(portrait: bool) -> Element {
                 publish_addressable,
                 parsed_segments,
                 opts,
+                existing_d,
             )
             .await
             {
@@ -671,7 +731,13 @@ pub fn VideoComposerForm(portrait: bool) -> Element {
             subtitle: Some(kind.subtitle(is_addressable).to_string()),
             width: ComposerWidth::Standard,
             back_route: Some(kind.back_route()),
-            submit_label: if is_portrait { "Publish Vert".to_string() } else { "Publish Video".to_string() },
+            submit_label: if is_editing {
+                if is_portrait { "Update Vert".to_string() } else { "Update Video".to_string() }
+            } else if is_portrait {
+                "Publish Vert".to_string()
+            } else {
+                "Publish Video".to_string()
+            },
             submitting_label: "Publishing...".to_string(),
             can_submit: can_publish,
             is_submitting: *is_publishing.read(),

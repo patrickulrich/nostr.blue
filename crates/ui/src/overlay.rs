@@ -210,7 +210,8 @@ pub fn OverlayShown(
     #[props(default)] on_close: Option<Callback<()>>,
 ) -> Element {
     let (id, base_z, mut shown) = (overlay.id, overlay.base_z, overlay.shown);
-    let blocks_dismissal = on_close.is_some() || crate::dialog::has_dialog_context();
+    let in_dialog = crate::dialog::has_dialog_context();
+    let blocks_dismissal = on_close.is_some() || in_dialog;
     use_hook(|| {
         enter(id, base_z, on_close, blocks_dismissal);
         shown.set(true);
@@ -495,5 +496,78 @@ mod tests {
 
         leave(upper_id);
         leave(lower_id);
+    }
+
+    #[test]
+    fn toggling_dismissible_on_open_dialog_does_not_violate_hook_order() {
+        use std::cell::Cell;
+        thread_local! {
+            static DISMISSIBLE: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
+            static LOWER_CLOSED: Cell<bool> = const { Cell::new(false) };
+            static UPPER_CLOSED: Cell<bool> = const { Cell::new(false) };
+            static IDS: Cell<(Option<u64>, Option<u64>)> = const { Cell::new((None, None)) };
+        }
+        DISMISSIBLE.with(|c| c.set(None));
+        LOWER_CLOSED.with(|c| c.set(false));
+        UPPER_CLOSED.with(|c| c.set(false));
+        IDS.with(|c| c.set((None, None)));
+
+        #[allow(non_snake_case)]
+        fn App() -> Element {
+            let lower = use_overlay(50);
+            let upper = use_overlay(50);
+            let dismissible = use_signal(|| true);
+            DISMISSIBLE.with(|c| c.set(Some(dismissible)));
+            IDS.with(|c| c.set((Some(lower.id), Some(upper.id))));
+            let on_lower_close = use_callback(|()| {
+                LOWER_CLOSED.with(|c| c.set(true));
+            });
+            let on_upper_close = use_callback(|()| {
+                UPPER_CLOSED.with(|c| c.set(true));
+            });
+            let is_dismissible = *dismissible.read();
+            rsx! {
+                crate::dialog::DialogRoot {
+                    default_open: true,
+                    OverlayShown { overlay: lower, on_close: Some(on_lower_close) }
+                }
+                crate::dialog::DialogRoot {
+                    default_open: true,
+                    OverlayShown {
+                        overlay: upper,
+                        on_close: is_dismissible.then_some(on_upper_close),
+                    }
+                }
+            }
+        }
+
+        let mut vdom = VirtualDom::new(App);
+        vdom.rebuild_in_place();
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
+
+        // Flip `dismissible: true -> false` while open (e.g. clicking Publish in a Modal).
+        DISMISSIBLE.with(|c| c.get().unwrap().set(false));
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
+        assert!(
+            request_close_topmost(),
+            "non-dismissible top dialog must still consume back/dismissal"
+        );
+        assert!(!UPPER_CLOSED.with(|c| c.get()));
+        assert!(!LOWER_CLOSED.with(|c| c.get()));
+
+        // Flip `dismissible: false -> true` once async action finishes.
+        DISMISSIBLE.with(|c| c.get().unwrap().set(true));
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
+        assert!(request_close_topmost());
+        assert!(UPPER_CLOSED.with(|c| c.get()));
+        assert!(!LOWER_CLOSED.with(|c| c.get()));
+
+        let (lower_id, upper_id) = IDS.with(|c| c.get());
+        if let Some(id) = upper_id {
+            leave(id);
+        }
+        if let Some(id) = lower_id {
+            leave(id);
+        }
     }
 }

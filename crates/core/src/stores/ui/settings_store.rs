@@ -720,18 +720,79 @@ impl PaymentPreferences {
     }
 }
 
+/// Lookahead prefetch policy for `/videos/verts`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VertsPrefetchMode {
+    /// Adaptive bounded lookahead (default): respects browser Save-Data, Android
+    /// metered cellular, active native SOCKS5/Tor full proxy, and low-bandwidth links.
+    #[default]
+    Auto,
+    /// Prefetch only on unmetered / Wi-Fi / fast connections.
+    WifiOnly,
+    /// Disable speculative lookahead beyond active + gentle next-slide warm-up.
+    Off,
+}
+
+fn default_verts_playback_speed_pct() -> u16 {
+    100
+}
+
 /// Synced preferences for `/videos` and `/videos/verts` playback.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VideoSettings {
     /// Persist muted preference across Verts playback sessions.
     pub verts_muted: bool,
     /// Auto-advance to the next short when a Vert ends (`false` = loop current short).
     pub verts_auto_advance: bool,
-    /// Show closed captions (`<track>`) when a video provides caption tracks.
+    /// Show closed captions when a video provides caption tracks.
     pub captions_enabled: bool,
     /// Preferred default Verts feed source (`"following"`, `"discover"`, etc.; empty = smart default).
     pub verts_default_source: String,
+    /// Partition discovery Verts feeds so unseen clips appear before previously watched ones.
+    #[serde(default = "default_true")]
+    pub verts_unseen_first: bool,
+    /// Adaptive lookahead prefetch policy (`auto`, `wifi_only`, or `off`).
+    #[serde(default)]
+    pub verts_prefetch_mode: VertsPrefetchMode,
+    /// Discrete Verts playback speed as an integer percentage (`50`..=`200`, default `100` = 1.0x).
+    #[serde(default = "default_verts_playback_speed_pct")]
+    pub verts_playback_speed_pct: u16,
+    /// Opt-in loop overlay showing the top-ranked comment after a short finishes one loop.
+    /// Mutually exclusive with `verts_auto_advance`.
+    #[serde(default)]
+    pub verts_show_top_comment: bool,
+}
+
+impl Default for VideoSettings {
+    fn default() -> Self {
+        Self {
+            verts_muted: false,
+            verts_auto_advance: false,
+            captions_enabled: false,
+            verts_default_source: String::new(),
+            verts_unseen_first: true,
+            verts_prefetch_mode: VertsPrefetchMode::Auto,
+            verts_playback_speed_pct: 100,
+            verts_show_top_comment: false,
+        }
+    }
+}
+
+impl VideoSettings {
+    /// Clamped playback rate multiplier (`0.5`..=`2.0`) derived from `verts_playback_speed_pct`.
+    pub fn verts_playback_rate(&self) -> f64 {
+        let clamped = match self.verts_playback_speed_pct {
+            0..=62 => 50,
+            63..=87 => 75,
+            88..=112 => 100,
+            113..=137 => 125,
+            138..=175 => 150,
+            _ => 200,
+        };
+        clamped as f64 / 100.0
+    }
 }
 
 /// Preferred reading flow for multi-section NKBIP-01 publications.
@@ -1704,6 +1765,9 @@ pub fn init_settings_from_cache() {
             }
             cached.proxy_url = device_proxy.clone();
             apply_settings_granular(&cached);
+            if cached.theme != "system" {
+                theme_store::set_theme_internal(theme_store::Theme::from_str(&cached.theme));
+            }
             *SETTINGS_STATE.write() = Nip78LoadState::LoadedDefaults;
         }
         None => {
@@ -1897,16 +1961,11 @@ pub async fn update_and_publish(label: &str, change: impl FnOnce(&mut AppSetting
     }
 }
 
-/// Update theme and save to Nostr
-#[cfg(feature = "web")]
+/// Update theme and save to local cache + encrypted Nostr NIP-78 preferences.
 pub async fn update_theme(theme: theme_store::Theme) {
     theme_store::set_theme_internal(theme);
     update_and_publish("the theme setting", |settings| {
-        settings.theme = match theme {
-            theme_store::Theme::Light => "light".to_string(),
-            theme_store::Theme::Dark => "dark".to_string(),
-            theme_store::Theme::System => "system".to_string(),
-        };
+        settings.theme = theme.as_str().to_string();
     })
     .await;
 }
@@ -2788,5 +2847,33 @@ mod tests {
         let _ = crate::platform::storage::delete(super::SETTINGS_LOCAL_STORAGE_KEY);
         let _ = crate::platform::http::set_http_proxy(None);
         crate::stores::nostr_client::set_proxy_mirror(None);
+    }
+
+    #[test]
+    fn video_settings_defaults_and_backwards_compat_deserialization() {
+        let def = super::VideoSettings::default();
+        assert!(def.verts_unseen_first);
+        assert_eq!(def.verts_prefetch_mode, super::VertsPrefetchMode::Auto);
+        assert_eq!(def.verts_playback_speed_pct, 100);
+        assert!((def.verts_playback_rate() - 1.0).abs() < f64::EPSILON);
+        assert!(!def.verts_show_top_comment);
+
+        // Legacy NIP-78 blob missing the new fields must preserve defaults.
+        let legacy: super::VideoSettings =
+            serde_json::from_str(r#"{"verts_muted":true,"verts_auto_advance":true}"#)
+                .expect("legacy VideoSettings deserializes cleanly");
+        assert!(legacy.verts_muted);
+        assert!(legacy.verts_auto_advance);
+        assert!(legacy.verts_unseen_first);
+        assert_eq!(legacy.verts_prefetch_mode, super::VertsPrefetchMode::Auto);
+        assert_eq!(legacy.verts_playback_speed_pct, 100);
+        assert!(!legacy.verts_show_top_comment);
+
+        // Discrete speed clamping snaps cleanly to supported presets.
+        let fast = super::VideoSettings {
+            verts_playback_speed_pct: 150,
+            ..Default::default()
+        };
+        assert!((fast.verts_playback_rate() - 1.5).abs() < f64::EPSILON);
     }
 }

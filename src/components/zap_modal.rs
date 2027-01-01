@@ -518,8 +518,47 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
             scruple::prover::warmup();
         }
     });
-    let mut bch_mode = use_signal(|| {
-        !props.lightning_only && props.initial_asset == Some(PaymentAsset::BchSats)
+    // NIP-B1 BOLT12 (`kind:10058` / `kind:9736`) offer state (works across all builds incl. playstore).
+    let initial_cached_bolt12: Vec<String> = crate::stores::bolt12_store::peek_cached_bolt12_offers(
+        &props.recipient_pubkey,
+    )
+    .unwrap_or_default()
+    .into_iter()
+    .filter(|o| nostrblue_protocol::nips::bolt12::decode_mainnet_bolt12_offer(o).is_ok())
+    .collect();
+    let has_no_initial_lightning = props.lud16.is_none()
+        && props.lud06.is_none()
+        && props.zap_splits.is_empty()
+        && props.zap_split_recipients.is_empty();
+    let initial_bolt12_active = !props.lightning_only
+        && props.initial_asset.is_none()
+        && has_no_initial_lightning
+        && !initial_cached_bolt12.is_empty();
+    let initial_bch_only_active = !props.lightning_only
+        && props.initial_asset.is_none()
+        && has_no_initial_lightning
+        && initial_cached_bolt12.is_empty()
+        && {
+            #[cfg(feature = "bch")]
+            {
+                bch::peek_recipient_info(&props.recipient_pubkey)
+                    .and_then(|i| i.primary_address().map(str::to_string))
+                    .or_else(|| {
+                        crate::stores::profiles::get_cached_profile(&props.recipient_pubkey)
+                            .and_then(|p| p.bch_address)
+                    })
+                    .is_some()
+            }
+            #[cfg(not(feature = "bch"))]
+            {
+                crate::stores::profiles::get_cached_profile(&props.recipient_pubkey)
+                    .and_then(|p| p.bch_address)
+                    .is_some()
+            }
+        };
+    let mut bch_mode = use_signal(move || {
+        (!props.lightning_only && props.initial_asset == Some(PaymentAsset::BchSats))
+            || initial_bch_only_active
     });
     let mut bch_amount_sats = use_signal(|| 5_000u64);
     let mut bch_custom_input = use_signal(String::new);
@@ -543,21 +582,6 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
     #[cfg(feature = "bch")]
     let bch_fee_guard = use_stale_guard();
 
-    // NIP-B1 BOLT12 (`kind:10058` / `kind:9736`) offer state (works across all builds incl. playstore).
-    let initial_cached_bolt12: Vec<String> = crate::stores::bolt12_store::peek_cached_bolt12_offers(
-        &props.recipient_pubkey,
-    )
-    .unwrap_or_default()
-    .into_iter()
-    .filter(|o| nostrblue_protocol::nips::bolt12::decode_mainnet_bolt12_offer(o).is_ok())
-    .collect();
-    let initial_bolt12_active = !props.lightning_only
-        && props.initial_asset.is_none()
-        && props.lud16.is_none()
-        && props.lud06.is_none()
-        && props.zap_splits.is_empty()
-        && props.zap_split_recipients.is_empty()
-        && !initial_cached_bolt12.is_empty();
     let mut bolt12_offers = use_signal(move || initial_cached_bolt12);
     let mut selected_bolt12_idx = use_signal(|| 0usize);
     let mut bolt12_mode = use_signal(move || initial_bolt12_active);

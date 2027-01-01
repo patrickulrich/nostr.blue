@@ -143,19 +143,8 @@ pub async fn fetch_subscriptions() -> Result<Vec<PodcastSubscription>, String> {
         state.loaded = true;
         return Ok(Vec::new());
     }
-    let client = match nostr_client::NOSTR_CLIENT.read().as_ref() {
-        Some(c) => c.clone(),
-        None => {
-            let err = "Client not initialized".to_string();
-            log::warn!("{}", err);
-            let mut state = PODCAST_SUBS.write();
-            state.loading = false;
-            state.loaded = true;
-            state.error = Some(err.clone());
-            return Err(err);
-        }
-    };
-    let pubkey_str = auth_store::AUTH_STATE.read()
+    let pubkey_str = auth_store::AUTH_STATE
+        .peek()
         .pubkey
         .clone()
         .ok_or_else(|| {
@@ -184,6 +173,20 @@ pub async fn fetch_subscriptions() -> Result<Vec<PodcastSubscription>, String> {
         }
     };
     relay::wait_for_user_relays(Duration::from_secs(10), "podcast subscriptions").await;
+    // Acquire client AFTER waiting for user relays so a client rebuild during
+    // login/reconnect cannot leave this fetch on a closed pool.
+    let client = match nostr_client::get_client() {
+        Some(c) => c,
+        None => {
+            let err = "Client not initialized".to_string();
+            log::warn!("{}", err);
+            let mut state = PODCAST_SUBS.write();
+            state.loading = false;
+            state.loaded = true;
+            state.error = Some(err.clone());
+            return Err(err);
+        }
+    };
     let filter_30003 = Filter::new()
         .author(pubkey)
         .kind(Kind::from(LIST_KIND))
@@ -241,46 +244,38 @@ pub async fn fetch_subscriptions() -> Result<Vec<PodcastSubscription>, String> {
                 let mut state = PODCAST_SUBS.write();
                 state.error = Some(error_msg.clone());
                 state.loading = false;
+                state.loaded = true;
             }
             return Err(error_msg);
         }
     };
 
-    // Merge cross-app Podcasting 2.0 `kind 10333` podcast follows cleanly.
-    if let Ok(pc20_doc) = podcast_favorites::fetch_favorites().await {
+    // Merge any already-loaded Podcasting 2.0 `kind 10333` podcast follows immediately
+    // without blocking UI rendering on the 30s kind-10333 quorum retry ladder.
+    let pc20_already_loaded = {
+        let pc20_state = podcast_favorites::PC20_FAVORITES.peek();
         let mut seen_ids: HashSet<String> = subscriptions
             .iter()
             .filter_map(|s| s.id().map(|id| id.to_lowercase()))
             .collect();
-        for guid in pc20_doc.feed_guids(Pc20Medium::Podcast) {
+        for guid in pc20_state.doc.feed_guids(Pc20Medium::Podcast) {
             if seen_ids.insert(guid.to_lowercase()) {
                 subscriptions.push(PodcastSubscription::from_rss(guid, None, None));
             }
         }
-    }
+        pc20_state.loaded
+    };
 
-    // Hydrate cached feed URLs / titles / images from local SQLite show_cache on native
-    // so auto-sync & Android Auto never see empty titles after restart.
+    // Preserve any in-memory metadata already resolved earlier in this session.
+    let prior_subs = PODCAST_SUBS.peek().subscriptions.clone();
+    preserve_known_metadata(&mut subscriptions, &prior_subs);
+
+    // Hydrate cached podcast_id / feed_url / title / image from local SQLite
+    // show_cache on native so Library, auto-sync & Android Auto work after restart.
     #[cfg(feature = "native")]
     {
         if let Ok(cached_shows) = crate::stores::downloads::db::get_shows().await {
-            for sub in &mut subscriptions {
-                if let Some(sub_id) = sub.id()
-                    && let Some((cache, _)) = cached_shows
-                        .iter()
-                        .find(|(c, _)| c.show_key == sub_id || c.feed_url.as_deref() == sub.feed_url.as_deref())
-                {
-                    if sub.feed_url.is_none() {
-                        sub.feed_url = cache.feed_url.clone();
-                    }
-                    if sub.title.is_none() {
-                        sub.title = cache.title.clone().filter(|t| !t.is_empty());
-                    }
-                    if sub.image.is_none() {
-                        sub.image = cache.image.clone();
-                    }
-                }
-            }
+            hydrate_subscriptions_from_show_cache(&mut subscriptions, &cached_shows);
         }
     }
 
@@ -289,9 +284,232 @@ pub async fn fetch_subscriptions() -> Result<Vec<PodcastSubscription>, String> {
         state.subscriptions = subscriptions.clone();
         state.loading = false;
         state.loaded = true;
+        state.error = None;
     }
     mirror_subscriptions_browse_cache(&subscriptions);
+
+    // Refresh cross-app Podcasting 2.0 `kind 10333` follows in the background
+    // so slow/sparse relays or the quorum retry ladder (`[2s, 8s, 20s]`) never
+    // stall Inbox or Library for 30-50s.
+    if !pc20_already_loaded && !podcast_favorites::PC20_FAVORITES.peek().loading {
+        let expected_pubkey_hex = pubkey.to_hex();
+        crate::platform::spawn::spawn_forever_catch_unwind(
+            "pc20-podcast-subs-merge",
+            async move {
+                let Ok(pc20_doc) = podcast_favorites::fetch_favorites().await else {
+                    return;
+                };
+                if dioxus::core::Runtime::try_current().is_none()
+                    || !auth_store::is_authenticated()
+                {
+                    return;
+                }
+                let active_pk = auth_store::AUTH_STATE.peek().pubkey.clone();
+                let same_account = active_pk.as_deref().is_some_and(|raw| {
+                    nostr::key::PublicKey::from_bech32(raw)
+                        .or_else(|_| nostr::key::PublicKey::from_hex(raw))
+                        .is_ok_and(|pk| pk.to_hex() == expected_pubkey_hex)
+                });
+                if !same_account {
+                    return;
+                }
+                let new_guids = pc20_doc.feed_guids(Pc20Medium::Podcast);
+                if new_guids.is_empty() {
+                    return;
+                }
+                #[cfg_attr(not(feature = "native"), allow(unused_mut))]
+                let mut additions: Vec<PodcastSubscription> = {
+                    let existing = &PODCAST_SUBS.peek().subscriptions;
+                    let mut seen_ids: HashSet<String> = existing
+                        .iter()
+                        .filter_map(|s| s.id().map(|id| id.to_lowercase()))
+                        .collect();
+                    new_guids
+                        .into_iter()
+                        .filter(|guid| seen_ids.insert(guid.to_lowercase()))
+                        .map(|guid| PodcastSubscription::from_rss(guid, None, None))
+                        .collect()
+                };
+                if additions.is_empty() {
+                    return;
+                }
+                #[cfg(feature = "native")]
+                {
+                    if let Ok(cached_shows) = crate::stores::downloads::db::get_shows().await {
+                        hydrate_subscriptions_from_show_cache(&mut additions, &cached_shows);
+                    }
+                }
+                if dioxus::core::Runtime::try_current().is_none() {
+                    return;
+                }
+                let snapshot = {
+                    let mut state = PODCAST_SUBS.write();
+                    let mut seen_ids: HashSet<String> = state
+                        .subscriptions
+                        .iter()
+                        .filter_map(|s| s.id().map(|id| id.to_lowercase()))
+                        .collect();
+                    for sub in additions {
+                        if let Some(id) = sub.id()
+                            && seen_ids.insert(id.to_lowercase())
+                        {
+                            state.subscriptions.push(sub);
+                        }
+                    }
+                    state.subscriptions.clone()
+                };
+                mirror_subscriptions_browse_cache(&snapshot);
+            },
+        );
+    }
+
     Ok(subscriptions)
+}
+
+/// Carry forward previously resolved local metadata (`podcast_id`, `feed_url`,
+/// `title`, `image`) onto freshly parsed Nostr subscription stubs.
+fn preserve_known_metadata(
+    subscriptions: &mut [PodcastSubscription],
+    known: &[PodcastSubscription],
+) {
+    for sub in subscriptions {
+        let Some(sub_id) = sub.id() else {
+            continue;
+        };
+        if let Some(prev) = known
+            .iter()
+            .find(|k| k.id().is_some_and(|kid| kid.eq_ignore_ascii_case(&sub_id)))
+        {
+            if sub.podcast_id.is_none() {
+                sub.podcast_id = prev.podcast_id;
+            }
+            if sub.feed_url.is_none() {
+                sub.feed_url = prev.feed_url.clone();
+            }
+            if sub.title.is_none() {
+                sub.title = prev.title.clone();
+            }
+            if sub.image.is_none() {
+                sub.image = prev.image.clone();
+            }
+        }
+    }
+}
+
+/// Hydrate subscription metadata (`podcast_id`, `feed_url`, `title`, `image`)
+/// from local SQLite `show_cache` rows on native platforms.
+///
+/// Matches by:
+/// 1. `show_key` (bare ID, `rss:<id>`, or `nostr:<id>`),
+/// 2. Serialized `sub_json` (`podcast_guid`, `nostr_coordinate`, or `podcast_id`),
+/// 3. Normalized non-empty `feed_url` (never matching `None == None`).
+#[cfg(any(feature = "native", test))]
+fn hydrate_subscriptions_from_show_cache(
+    subscriptions: &mut [PodcastSubscription],
+    cached_shows: &[(crate::stores::downloads::model::ShowCacheEntry, Option<String>)],
+) {
+    use crate::stores::downloads::identity::normalize_feed_url;
+
+    let parsed_rows: Vec<(
+        &crate::stores::downloads::model::ShowCacheEntry,
+        Option<PodcastSubscription>,
+        Option<String>,
+    )> = cached_shows
+        .iter()
+        .map(|(cache, sub_json)| {
+            let parsed_sub = sub_json
+                .as_deref()
+                .and_then(|json| serde_json::from_str::<PodcastSubscription>(json).ok());
+            let norm_url = cache
+                .feed_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .map(normalize_feed_url);
+            (cache, parsed_sub, norm_url)
+        })
+        .collect();
+
+    for sub in subscriptions {
+        let sub_id_lower = sub.id().map(|id| id.to_lowercase());
+        let sub_guid_lower = sub.podcast_guid.as_deref().map(str::to_lowercase);
+        let sub_coord_lower = sub.nostr_coordinate.as_deref().map(str::to_lowercase);
+        let sub_norm_url = sub
+            .feed_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(normalize_feed_url);
+
+        let matched = parsed_rows.iter().find(|(cache, parsed_sub, cache_norm_url)| {
+            if let Some(ref id_lower) = sub_id_lower {
+                let key_lower = cache.show_key.to_lowercase();
+                if key_lower == *id_lower
+                    || key_lower.strip_prefix("rss:") == Some(id_lower.as_str())
+                    || key_lower.strip_prefix("nostr:") == Some(id_lower.as_str())
+                {
+                    return true;
+                }
+            }
+            if let Some(cached_sub) = parsed_sub {
+                if let (Some(sg), Some(cg)) = (&sub_guid_lower, cached_sub.podcast_guid.as_deref())
+                    && cg.eq_ignore_ascii_case(sg)
+                {
+                    return true;
+                }
+                if let (Some(sc), Some(cc)) =
+                    (&sub_coord_lower, cached_sub.nostr_coordinate.as_deref())
+                    && cc.eq_ignore_ascii_case(sc)
+                {
+                    return true;
+                }
+                if sub.podcast_id.is_some() && cached_sub.podcast_id == sub.podcast_id {
+                    return true;
+                }
+            }
+            if let (Some(su), Some(cu)) = (&sub_norm_url, cache_norm_url)
+                && su == cu
+            {
+                return true;
+            }
+            false
+        });
+
+        if let Some((cache, parsed_sub, _)) = matched {
+            if sub.podcast_id.is_none()
+                && let Some(cached_id) = parsed_sub.as_ref().and_then(|s| s.podcast_id)
+            {
+                sub.podcast_id = Some(cached_id);
+            }
+            if sub.feed_url.is_none() {
+                sub.feed_url = cache
+                    .feed_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .map(String::from)
+                    .or_else(|| parsed_sub.as_ref().and_then(|s| s.feed_url.clone()));
+            }
+            if sub.title.is_none() {
+                sub.title = cache
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(String::from)
+                    .or_else(|| parsed_sub.as_ref().and_then(|s| s.title.clone()));
+            }
+            if sub.image.is_none() {
+                sub.image = cache
+                    .image
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|i| !i.is_empty())
+                    .map(String::from)
+                    .or_else(|| parsed_sub.as_ref().and_then(|s| s.image.clone()));
+            }
+        }
+    }
 }
 
 /// Mirror subscriptions to Android Auto browse cache off the main thread (`android_auto` only).
@@ -352,12 +570,19 @@ fn parse_subscription_tags<'a>(tags: impl IntoIterator<Item = &'a Tag>) -> Vec<P
     for tag in tags {
         let tag_vec: Vec<&str> = tag.as_slice().iter().map(|s| s.as_str()).collect();
         match tag_vec.as_slice() {
-            ["i", identifier] | ["i", identifier, _] => {
-                if let Some(guid) = identifier.strip_prefix("podcast:guid:") {
-                    subscriptions.push(PodcastSubscription::from_rss(guid.to_string(), None, None));
+            ["i", identifier, ..] => {
+                if let Some(guid) = identifier.trim().strip_prefix("podcast:guid:") {
+                    let guid = guid.trim();
+                    if !guid.is_empty() {
+                        subscriptions.push(PodcastSubscription::from_rss(
+                            guid.to_string(),
+                            None,
+                            None,
+                        ));
+                    }
                 }
             }
-            ["r", podcast_id_str] => {
+            ["r", podcast_id_str, ..] => {
                 log::warn!(
                     "Found legacy r tag with numeric ID: {}. Consider re-subscribing for NIP-73 compliance.",
                     podcast_id_str
@@ -369,10 +594,10 @@ fn parse_subscription_tags<'a>(tags: impl IntoIterator<Item = &'a Tag>) -> Vec<P
                     None,
                 ));
             }
-            ["a", coordinate, relay_hint] => {
+            ["a", coordinate, relay_hint, ..] => {
                 subscriptions.push(PodcastSubscription::from_nostr(
                     coordinate.to_string(),
-                    Some(relay_hint.to_string()),
+                    (!relay_hint.trim().is_empty()).then(|| relay_hint.to_string()),
                 ));
             }
             _ => {}
@@ -670,25 +895,166 @@ pub fn update_subscription_metadata(
     image: Option<&str>,
     feed_url: Option<&str>,
 ) {
-    let mut state = PODCAST_SUBS.write();
-    if let Some(sub) = state
-        .subscriptions
-        .iter_mut()
-        .find(|s| s.id().as_deref() == Some(id))
-    {
-        if let Some(t) = title.filter(|t| !t.is_empty()) {
-            sub.title = Some(t.to_string());
+    let mut changed = false;
+    let snapshot = {
+        let mut state = PODCAST_SUBS.write();
+        if let Some(sub) = state
+            .subscriptions
+            .iter_mut()
+            .find(|s| s.id().is_some_and(|sid| sid.eq_ignore_ascii_case(id)))
+        {
+            if let Some(t) = title.filter(|t| !t.is_empty())
+                && sub.title.as_deref() != Some(t)
+            {
+                sub.title = Some(t.to_string());
+                changed = true;
+            }
+            if let Some(img) = image.filter(|i| !i.is_empty())
+                && sub.image.as_deref() != Some(img)
+            {
+                sub.image = Some(img.to_string());
+                changed = true;
+            }
+            if let Some(u) = feed_url.filter(|u| !u.is_empty())
+                && sub.feed_url.as_deref() != Some(u)
+            {
+                sub.feed_url = Some(u.to_string());
+                changed = true;
+            }
         }
-        if let Some(img) = image.filter(|i| !i.is_empty()) {
-            sub.image = Some(img.to_string());
-        }
-        if let Some(u) = feed_url.filter(|u| !u.is_empty()) {
-            sub.feed_url = Some(u.to_string());
-        }
+        changed.then(|| state.subscriptions.clone())
+    };
+    if let Some(snapshot) = snapshot {
+        mirror_subscriptions_browse_cache(&snapshot);
     }
-    let snapshot = state.subscriptions.clone();
-    drop(state);
+}
+
+/// Hydrate resolved Podcast Index feed metadata (`podcast_id`, `title`, `image`,
+/// `feed_url`) into `PODCAST_SUBS` (and native SQLite `show_cache`) without
+/// triggering unnecessary reactive updates when nothing changed.
+pub fn cache_resolved_rss_feeds(
+    feeds_by_guid: &std::collections::HashMap<String, crate::services::podcast_index::PodcastFeed>,
+) {
+    if feeds_by_guid.is_empty() {
+        return;
+    }
+    #[cfg(feature = "native")]
+    let mut changed_subs: Vec<PodcastSubscription> = Vec::new();
+    let snapshot = {
+        let existing = PODCAST_SUBS.peek();
+        let any_update = existing.subscriptions.iter().any(|sub| {
+            let Some(guid) = sub.podcast_guid.as_deref() else {
+                return false;
+            };
+            let Some(feed) = feeds_by_guid
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(guid))
+                .map(|(_, f)| f)
+            else {
+                return false;
+            };
+            (sub.podcast_id != Some(feed.id) && feed.id != 0)
+                || (!feed.url.trim().is_empty() && sub.feed_url.as_deref() != Some(feed.url.trim()))
+                || (!feed.title.trim().is_empty()
+                    && sub.title.as_deref() != Some(feed.title.trim()))
+                || (feed.get_image().is_some() && sub.image.as_deref() != feed.get_image())
+        });
+        drop(existing);
+        if !any_update {
+            return;
+        }
+        let mut state = PODCAST_SUBS.write();
+        for sub in &mut state.subscriptions {
+            let Some(guid) = sub.podcast_guid.as_deref() else {
+                continue;
+            };
+            let Some(feed) = feeds_by_guid
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(guid))
+                .map(|(_, f)| f)
+            else {
+                continue;
+            };
+            let mut sub_changed = false;
+            if feed.id != 0 && sub.podcast_id != Some(feed.id) {
+                sub.podcast_id = Some(feed.id);
+                sub_changed = true;
+            }
+            let url = feed.url.trim();
+            if !url.is_empty() && sub.feed_url.as_deref() != Some(url) {
+                sub.feed_url = Some(url.to_string());
+                sub_changed = true;
+            }
+            let title = feed.title.trim();
+            if !title.is_empty() && sub.title.as_deref() != Some(title) {
+                sub.title = Some(title.to_string());
+                sub_changed = true;
+            }
+            if let Some(img) = feed.get_image().filter(|i| !i.is_empty())
+                && sub.image.as_deref() != Some(img)
+            {
+                sub.image = Some(img.to_string());
+                sub_changed = true;
+            }
+            #[cfg(feature = "native")]
+            if sub_changed {
+                changed_subs.push(sub.clone());
+            }
+            #[cfg(not(feature = "native"))]
+            let _ = sub_changed;
+        }
+        state.subscriptions.clone()
+    };
     mirror_subscriptions_browse_cache(&snapshot);
+
+    // Persist resolved RSS feed metadata into native SQLite `show_cache` so
+    // offline startup and native background library sync immediately have
+    // `feed_url`, `podcast_id`, `title`, and `image`.
+    #[cfg(feature = "native")]
+    if !changed_subs.is_empty() {
+        crate::platform::spawn::spawn_detached(async move {
+            let existing = crate::stores::downloads::db::get_shows()
+                .await
+                .unwrap_or_default();
+            for sub in changed_subs {
+                let Some(feed_url) = sub.feed_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
+                    continue;
+                };
+                let norm = crate::stores::downloads::identity::normalize_feed_url(feed_url);
+                let show_key = format!("rss:{norm}");
+                let prev = existing
+                    .iter()
+                    .find(|(entry, _)| {
+                        entry.show_key == show_key
+                            || entry.feed_url.as_deref().is_some_and(|u| {
+                                crate::stores::downloads::identity::normalize_feed_url(u) == norm
+                            })
+                    })
+                    .map(|(entry, _)| entry.clone());
+                let entry = crate::stores::downloads::model::ShowCacheEntry {
+                    show_key: prev
+                        .as_ref()
+                        .map(|p| p.show_key.clone())
+                        .unwrap_or(show_key),
+                    title: sub
+                        .title
+                        .clone()
+                        .or_else(|| prev.as_ref().and_then(|p| p.title.clone())),
+                    image: sub
+                        .image
+                        .clone()
+                        .or_else(|| prev.as_ref().and_then(|p| p.image.clone())),
+                    feed_url: Some(feed_url.to_string()),
+                    auto_download: prev.as_ref().is_some_and(|p| p.auto_download),
+                    last_synced_at: prev.as_ref().and_then(|p| p.last_synced_at),
+                    last_episode_date: prev.as_ref().and_then(|p| p.last_episode_date),
+                };
+                if let Ok(sub_json) = serde_json::to_string(&sub) {
+                    let _ = crate::stores::downloads::db::upsert_show(&entry, Some(&sub_json)).await;
+                }
+            }
+        });
+    }
 }
 
 /// Build an OPML 2.0 XML export of the user's RSS podcast subscriptions
@@ -835,6 +1201,91 @@ mod tests {
         assert_eq!(subscriptions.len(), 2);
         assert_eq!(subscriptions[1].nostr_coordinate.as_deref(), Some(COORD));
         assert_eq!(subscriptions[1].relay_hint.as_deref(), Some("wss://relay.example"));
+    }
+
+    #[test]
+    fn parse_subscription_tags_accepts_extra_tag_elements_and_filters_empty_hints() {
+        let tags = vec![
+            Tag::custom(
+                "i",
+                [
+                    format!("podcast:guid:{GUID}"),
+                    "https://example.com/feed.xml".to_string(),
+                    "extra".to_string(),
+                ],
+            ),
+            Tag::custom(
+                "a",
+                [
+                    COORD.to_string(),
+                    "".to_string(),
+                    "marker".to_string(),
+                ],
+            ),
+        ];
+        let subs = parse_subscription_tags(tags.iter());
+        assert_eq!(subs.len(), 2);
+        assert_eq!(subs[0].podcast_guid.as_deref(), Some(GUID));
+        assert_eq!(subs[1].nostr_coordinate.as_deref(), Some(COORD));
+        assert_eq!(subs[1].relay_hint, None);
+    }
+
+    #[test]
+    fn show_cache_hydration_never_matches_none_feed_urls_and_matches_sub_json_guid() {
+        use crate::stores::downloads::model::ShowCacheEntry;
+
+        let unrelated_none_url = (
+            ShowCacheEntry {
+                show_key: "nostr:30078:deadbeef:other".to_string(),
+                title: Some("Wrong Show".to_string()),
+                image: Some("https://wrong.example/art.jpg".to_string()),
+                feed_url: None,
+                ..Default::default()
+            },
+            None,
+        );
+
+        let mut cached_rss_sub = PodcastSubscription::from_rss(
+            GUID.to_uppercase(),
+            Some(9911),
+            Some("https://feeds.example.com/show.xml".to_string()),
+        );
+        cached_rss_sub.title = Some("Real Show".to_string());
+        let rss_row = (
+            ShowCacheEntry {
+                show_key: "rss:https://feeds.example.com/show.xml".to_string(),
+                title: Some("Real Show".to_string()),
+                image: Some("https://feeds.example.com/art.png".to_string()),
+                feed_url: Some("https://feeds.example.com/show.xml".to_string()),
+                ..Default::default()
+            },
+            Some(serde_json::to_string(&cached_rss_sub).unwrap()),
+        );
+
+        let mut subs = vec![
+            PodcastSubscription::from_rss(GUID.to_lowercase(), None, None),
+            PodcastSubscription::from_rss("unmatched-guid".to_string(), None, None),
+        ];
+
+        hydrate_subscriptions_from_show_cache(&mut subs, &[unrelated_none_url, rss_row]);
+
+        // Matched via `sub_json` podcast_guid (case-insensitive) even though
+        // `show_key` is `rss:<feed_url>` and incoming `feed_url` was `None`.
+        assert_eq!(subs[0].podcast_id, Some(9911));
+        assert_eq!(
+            subs[0].feed_url.as_deref(),
+            Some("https://feeds.example.com/show.xml")
+        );
+        assert_eq!(subs[0].title.as_deref(), Some("Real Show"));
+        assert_eq!(
+            subs[0].image.as_deref(),
+            Some("https://feeds.example.com/art.png")
+        );
+
+        // Unmatched subscription must NOT pick up `unrelated_none_url` via `None == None`.
+        assert_eq!(subs[1].title, None);
+        assert_eq!(subs[1].image, None);
+        assert_eq!(subs[1].feed_url, None);
     }
 
     fn event(tags: &[Tag]) -> nostr::event::Event {

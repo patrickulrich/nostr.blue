@@ -506,6 +506,7 @@ fn build_video_publish_tags(
     registered_imeta_fields: Option<Vec<String>>,
     published_secs: u64,
     timestamp_ms: u64,
+    existing_d_tag: Option<&str>,
 ) -> (u16, Option<String>, Vec<nostr::event::Tag>) {
     use nostr::event::Tag;
 
@@ -518,8 +519,14 @@ fn build_video_publish_tags(
 
     let mut tags: Vec<Tag> = Vec::new();
     let identifier = if addressable {
-        let slug = crate::utils::slugify(title);
-        let id = format!("{slug}-{timestamp_ms}");
+        let id = existing_d_tag
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                let slug = crate::utils::slugify(title);
+                format!("{slug}-{timestamp_ms}")
+            });
         tags.push(Tag::identifier(id.clone()));
         Some(id)
     } else {
@@ -633,6 +640,36 @@ pub async fn publish_video_with_options(
     segments: Vec<VideoSegment>,
     options: super::publish_options::PublishOptions,
 ) -> std::result::Result<PublishResult, String> {
+    publish_video_with_d_tag(
+        title,
+        description,
+        video_url,
+        thumbnail_url,
+        hashtags,
+        is_portrait,
+        addressable,
+        segments,
+        options,
+        None,
+    )
+    .await
+}
+
+/// Publish or update a NIP-71 video post, preserving `existing_d_tag` when
+/// editing an addressable `34235`/`34236` event so relays replace the prior revision.
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_video_with_d_tag(
+    title: String,
+    description: String,
+    video_url: String,
+    thumbnail_url: String,
+    hashtags: Vec<String>,
+    is_portrait: bool,
+    addressable: bool,
+    segments: Vec<VideoSegment>,
+    options: super::publish_options::PublishOptions,
+    existing_d_tag: Option<String>,
+) -> std::result::Result<PublishResult, String> {
     let _client = get_client().ok_or("Client not initialized")?;
     if !*HAS_SIGNER.read() {
         return Err("No signer attached. Cannot publish events.".to_string());
@@ -671,6 +708,7 @@ pub async fn publish_video_with_options(
         registered_imeta,
         published_secs,
         timestamp_ms,
+        existing_d_tag.as_deref(),
     );
     log::info!("Publishing NIP-71 video (kind {}): {}", kind, title);
 
@@ -1167,6 +1205,7 @@ mod picture_moment_tag_tests {
             None,
             1_750_000_000,
             1_750_000_000_123,
+            None,
         );
         assert_eq!(kind, VIDEO_HORIZONTAL);
         assert!(id.is_none());
@@ -1218,6 +1257,7 @@ mod picture_moment_tag_tests {
             None,
             1_750_000_000,
             1_750_000_000_456,
+            None,
         );
         assert_eq!(short_kind, VIDEO_VERTICAL);
         assert!(short_id.is_none());
@@ -1248,6 +1288,7 @@ mod picture_moment_tag_tests {
             None,
             1_750_000_000,
             1_750_000_000_789,
+            None,
         );
         assert_eq!(addr_h_kind, VIDEO_HORIZONTAL_ADDR);
         assert!(addr_h_id.is_some());
@@ -1267,10 +1308,13 @@ mod picture_moment_tag_tests {
             None,
             1_750_000_000,
             1_750_000_000_999,
+            Some("existing-short-d-tag"),
         );
         assert_eq!(addr_v_kind, VIDEO_VERTICAL_ADDR);
-        assert!(addr_v_id.is_some());
-        assert!(addr_v_tags.iter().any(|t| t.kind() == "d"));
+        assert_eq!(addr_v_id.as_deref(), Some("existing-short-d-tag"));
+        assert!(addr_v_tags
+            .iter()
+            .any(|t| t.kind() == "d" && t.content() == Some("existing-short-d-tag")));
         });
     }
 }

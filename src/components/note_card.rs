@@ -1,7 +1,7 @@
 use crate::components::SensitiveGuard;
 use crate::components::UserAvatar;
 use crate::components::icons::{
-    AlertTriangleIcon, BchIcon, BlueskyIcon, BookmarkIcon, CheckCircleIcon, ChevronDownIcon,
+    AlertTriangleIcon, BlueskyIcon, BookmarkIcon, CheckCircleIcon, ChevronDownIcon,
     ChevronRightIcon, ClockIcon, ExternalLinkIcon, GlobeIcon, LockIcon, MastodonIcon,
     MessageCircleIcon, Repeat2Icon, RssIcon, ScrupleIcon, ZapIcon,
 };
@@ -44,7 +44,6 @@ pub(crate) enum NoteModal {
     None,
     Reply,
     Zap,
-    ZapBch,
     UndoRepostConfirm,
 }
 
@@ -1521,8 +1520,7 @@ fn NoteModals(
                 },
             }
         },
-        NoteModal::Zap | NoteModal::ZapBch => {
-            let open_bch = *active_modal.read() == NoteModal::ZapBch;
+        NoteModal::Zap => {
             let meta = author_metadata.read();
             let zap_display_name = meta
                 .as_ref()
@@ -1539,7 +1537,6 @@ fn NoteModals(
                     lud06,
                     event_id: Some(event_id.clone()),
                     target_kind: Some(event.kind.as_u16()),
-                    initial_asset: open_bch.then_some(crate::services::payments::asset::PaymentAsset::BchSats),
                     zap_splits: nostrblue_protocol::zap_splits::parse_zap_splits(event.tags.as_slice()),
                     zap_split_recipients: nostrblue_protocol::zap_splits::parse_zap_split_recipients(event.tags.as_slice()),
                     zapraiser_target_sats: nostrblue_protocol::zap_splits::parse_zapraiser_sats(event.tags.as_slice()),
@@ -2315,6 +2312,20 @@ fn NoteActionBar(
                     crate::stores::scruple::signals::peek_tip_config(&author_pk_zap).is_some();
                 #[cfg(not(feature = "scruple"))]
                 let has_cached_scruple = false;
+                #[cfg(feature = "bch")]
+                let (bch_sats, has_bch_rail) = {
+                    let sats = *bch_tip_sats.read();
+                    let has_addr = crate::stores::bch::peek_recipient_info(&author_pk_zap).is_some()
+                        || author_metadata
+                            .read()
+                            .as_ref()
+                            .and_then(|m| m.custom.get("bch_address"))
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.trim().is_empty());
+                    (sats, sats > 0 || has_addr)
+                };
+                #[cfg(not(feature = "bch"))]
+                let (bch_sats, has_bch_rail) = (0u64, false);
                 let has_any_payment_rail = has_lightning
                     || has_zap_splits
                     || has_cached_payto
@@ -2322,6 +2333,7 @@ fn NoteActionBar(
                     || has_nip_bc_onchain
                     || has_cached_nutzap
                     || has_cached_scruple
+                    || has_bch_rail
                     || *zap_amount_sats.read() > 0;
                 if has_any_payment_rail {
                     #[cfg(feature = "bch")]
@@ -2336,6 +2348,7 @@ fn NoteActionBar(
                     drop(meta_ref);
                     let b12_sats = *bolt12_zap_sats.read();
                     let onchain_sats = *onchain_zap_sats.read();
+                    let bch_tipped_by_me = *is_bch_tipped.read();
                     rsx! {
                         div { class: "inline-flex items-center gap-1",
                             QuickZapButton {
@@ -2385,6 +2398,17 @@ fn NoteActionBar(
                                     "On-Chain"
                                 }
                             }
+                            if bch_sats > 0 {
+                                span {
+                                    title: "{nostrblue_protocol::bch_tips::format_bch_auto(bch_sats)} via Bitcoin Cash",
+                                    class: if bch_tipped_by_me {
+                                        "px-1 py-0.5 rounded bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 text-[10px] font-medium font-mono leading-none select-none"
+                                    } else {
+                                        "px-1 py-0.5 rounded bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[10px] font-medium font-mono leading-none select-none"
+                                    },
+                                    "{nostrblue_protocol::bch_tips::format_bch_auto(bch_sats)}"
+                                }
+                            }
                         }
                     }
                 } else {
@@ -2415,63 +2439,6 @@ fn NoteActionBar(
                             ScrupleIcon { class: "h-4 w-4".to_string() }
                             span { class: "text-xs font-mono",
                                 "{nostrblue_protocol::scruple_tips::format_scruple_auto(scruple_grains)}"
-                            }
-                        }
-                    }
-                } else {
-                    rsx! {}
-                }
-            }
-            {
-                #[cfg(feature = "bch")]
-                let (bch_sats, show_bch_btn, bch_author_pk) = {
-                    let sats = *bch_tip_sats.read();
-                    let author_pk = bch_author_pk_hex.clone();
-                    let bch_enabled =
-                        crate::stores::bch::verifier::is_bch_verification_enabled_tracked();
-                    let author_has_bch = bch_enabled
-                        && (crate::stores::bch::get_recipient_info_tracked(&author_pk).is_some()
-                            || author_metadata
-                                .read()
-                                .as_ref()
-                                .and_then(|m| m.custom.get("bch_address"))
-                                .and_then(|v| v.as_str())
-                                .is_some_and(|s| !s.trim().is_empty()));
-                    (sats, sats > 0 || author_has_bch, author_pk)
-                };
-                #[cfg(not(feature = "bch"))]
-                let (bch_sats, show_bch_btn) = (0u64, false);
-                if show_bch_btn {
-                    let bch_cls = if *is_bch_tipped.read() {
-                        "flex items-center gap-1 text-emerald-600 dark:text-emerald-400 transition px-2 py-1.5 rounded"
-                    } else if bch_sats > 0 {
-                        "flex items-center gap-1 text-emerald-600/85 dark:text-emerald-400/85 hover:text-emerald-500 hover:bg-emerald-500/10 transition px-2 py-1.5 rounded"
-                    } else {
-                        "flex items-center gap-1 text-muted-foreground hover:text-emerald-500 hover:bg-emerald-500/10 transition px-2 py-1.5 rounded"
-                    };
-                    rsx! {
-                        button {
-                            r#type: "button",
-                            aria_label: if bch_sats > 0 { "Bitcoin Cash tips on this note" } else { "Tip with Bitcoin Cash" },
-                            title: if bch_sats > 0 { "Bitcoin Cash Tips" } else { "Tip BCH" },
-                            class: "{bch_cls}",
-                            onmouseenter: move |_| {
-                                #[cfg(feature = "bch")]
-                                {
-                                    if crate::stores::bch::peek_recipient_info(&bch_author_pk).is_none() {
-                                        crate::stores::bch::queue_bch_address_request(bch_author_pk.clone());
-                                    }
-                                }
-                            },
-                            onclick: move |e: MouseEvent| {
-                                e.stop_propagation();
-                                active_modal.set(NoteModal::ZapBch);
-                            },
-                            BchIcon { class: "h-4 w-4".to_string() }
-                            if bch_sats > 0 {
-                                span { class: "text-xs font-mono",
-                                    "{nostrblue_protocol::bch_tips::format_bch_auto(bch_sats)}"
-                                }
                             }
                         }
                     }

@@ -32,6 +32,16 @@ native = [
     "nostrblue-core/native",
     "nostrblue-shared-ui/native",
     "nostrblue-platform/native",
+    "dep:reqwest",
+    "dep:sha2",
+    "dep:hex",
+    "dep:getrandom",
+    "dep:tokio",
+    "getrandom/std",
+    "tokio/sync",
+    "tokio/time",
+    "tokio/fs",
+    "tokio/io-util",
 ]
 desktop = [
     "nostrblue-core/desktop",
@@ -71,10 +81,15 @@ nostr = { workspace = true, features = ["std", "nip04", "nip44", "nip59", "nip47
 nostr-sdk = { workspace = true }
 base64 = { workspace = true }
 futures = { workspace = true }
+getrandom = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
 log = { workspace = true }
 lru = { workspace = true }
+reqwest = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
 universal-time = { workspace = true }
 url = { workspace = true }
 urlencoding = { workspace = true }

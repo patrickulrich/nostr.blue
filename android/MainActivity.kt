@@ -5,6 +5,7 @@ import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -151,6 +152,36 @@ class MainActivity : WryActivity() {
     private fun syncSafeAreaInsets(webView: WebView) {
         updateInsetsFromCompat(ViewCompat.getRootWindowInsets(webView))
         injectSafeAreaInsets(webView)
+        syncAppliedTheme(webView)
+    }
+
+    private fun injectThemeToWebView(webView: WebView, isDark: Boolean) {
+        val cls = if (isDark) "dark" else ""
+        val scheme = if (isDark) "dark" else "light"
+        val js = """
+            (function() {
+              var root = document.documentElement;
+              if (!root) return;
+              root.setAttribute('class', '$cls');
+              root.style.colorScheme = '$scheme';
+            })();
+        """.trimIndent()
+        webView.post {
+            webView.evaluateJavascript(js, null)
+        }
+    }
+
+    private fun syncAppliedTheme(webView: WebView) {
+        val isDark = lastAppliedThemeDark ?: return
+        injectThemeToWebView(webView, isDark)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val isDark = isUiModeNight(newConfig)
+        try {
+            notifySystemThemeChanged(isDark)
+        } catch (_: UnsatisfiedLinkError) {}
     }
 
     override fun onWebViewCreate(webView: WebView) {
@@ -1085,6 +1116,9 @@ class MainActivity : WryActivity() {
         external fun handleAndroidBackPressed()
 
         @JvmStatic
+        external fun notifySystemThemeChanged(isDark: Boolean)
+
+        @JvmStatic
         external fun notifyPipModeChanged(isInPip: Boolean)
 
         @JvmStatic
@@ -1295,7 +1329,7 @@ class MainActivity : WryActivity() {
         // Blossom auth (24242), and NIP-98 HTTP auth (27235).
         private val NIP55_EVENT_KINDS = intArrayOf(
             0, 1, 3, 5, 6, 7, 8, 13, 14, 16, 17, 20,
-            30, 31, 32, 33, 52, 62, 443, 450, 490, 818,
+            30, 31, 32, 33, 52, 54, 62, 443, 450, 490, 818,
             1063, 1068, 1111, 1222, 1244, 1301, 1311,
             1617, 1618, 1619, 1620, 1621, 1622,
             1984, 1985, 1987,
@@ -1304,7 +1338,8 @@ class MainActivity : WryActivity() {
             7374, 7375, 7376, 9321,
             9734, 9802, 9805, 9806, 9807,
             10000, 10001, 10002, 10003, 10004, 10006, 10007, 10008, 10012, 10013, 10019,
-            10030, 10050, 10051, 10063, 10073, 10086, 10087, 10088, 10089, 10112, 10312,
+            10030, 10050, 10051, 10054, 10058, 10063, 10073, 10086, 10087, 10088, 10089,
+            10112, 10133, 10154, 10312, 10333,
             22242, 24242, 27235,
             30000, 30001, 30003, 30004, 30008, 30009, 30023, 30030, 30040, 30041,
             30042, 30044, 30045, 30054, 30067, 30078,
@@ -3036,11 +3071,29 @@ class MainActivity : WryActivity() {
             return NativeAudioBridge.stop(context)
         }
 
+        @Volatile
+        private var lastAppliedThemeDark: Boolean? = null
+
+        private fun isUiModeNight(config: Configuration?): Boolean =
+            ((config?.uiMode ?: 0) and Configuration.UI_MODE_NIGHT_MASK) ==
+                Configuration.UI_MODE_NIGHT_YES
+
+        @JvmStatic
+        fun isSystemDarkMode(context: Context): Boolean = try {
+            val activeActivity = synchronized(lock) { instance }
+            val cfg = (activeActivity ?: context).resources?.configuration
+            isUiModeNight(cfg)
+        } catch (e: Throwable) {
+            Log.w(TAG, "isSystemDarkMode failed", e)
+            false
+        }
+
         @JvmStatic
         fun setSystemBarsTheme(
             @Suppress("UNUSED_PARAMETER") context: Context,
             isDark: Boolean,
         ): String = try {
+            lastAppliedThemeDark = isDark
             val activeActivity = synchronized(lock) { instance }
             if (activeActivity == null) {
                 "error:no_activity"
@@ -3053,6 +3106,9 @@ class MainActivity : WryActivity() {
                         )
                         controller.isAppearanceLightStatusBars = !isDark
                         controller.isAppearanceLightNavigationBars = !isDark
+                        activeActivity.attachedWebView?.let { webView ->
+                            activeActivity.injectThemeToWebView(webView, isDark)
+                        }
                     } catch (e: Throwable) {
                         Log.w(TAG, "setSystemBarsTheme UI update failed", e)
                     }

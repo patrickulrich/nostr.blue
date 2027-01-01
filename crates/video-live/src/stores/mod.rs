@@ -1,6 +1,7 @@
 pub use nostrblue_core::stores::*;
 
 pub mod live_store;
+pub mod verts_prefetch;
 pub mod video_store;
 
 pub mod social {

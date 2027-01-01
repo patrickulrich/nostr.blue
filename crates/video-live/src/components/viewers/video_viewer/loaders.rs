@@ -5,15 +5,15 @@ use nostrblue_protocol::CompactSortExt;
 use crate::stores::social::wot_store;
 use crate::stores::video_store::{
     fetch_video_refs_events, is_event_muted_or_blocked_peek, is_video_broken_peek,
-    VertsSessionSource,
+    video_identity_key, VertsFeedItem, VertsSessionSource,
 };
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::pagination::{is_likely_future, safe_cursor_from_timestamps};
 use crate::utils::video_kinds::{
     dedupe_video_events, horizontal_kinds, is_horizontal_video, is_vertical_video, vertical_kinds,
 };
-use nostr_sdk::prelude::{Event, EventId, Filter, PublicKey, SingleLetterTag, Timestamp};
-use std::collections::HashSet;
+use nostr_sdk::prelude::{Event, EventId, Filter, Kind, PublicKey, SingleLetterTag, Timestamp};
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -26,7 +26,7 @@ pub(crate) enum FeedType {
 /// timestamps (before story/WoT/broken exclusion), from which the gap-aware
 /// cursor and the "more may exist" verdict are derived.
 pub(super) struct VertsWindow {
-    pub(super) events: Vec<Event>,
+    pub(super) items: Vec<VertsFeedItem>,
     pub(super) raw_timestamps: Vec<u64>,
 }
 
@@ -77,6 +77,114 @@ fn filter_verts_events(mut events: Vec<Event>, apply_wot: bool) -> Vec<Event> {
     });
     events.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
     dedupe_video_events(events)
+}
+
+fn dedupe_verts_items(mut items: Vec<VertsFeedItem>) -> Vec<VertsFeedItem> {
+    items.sort_compact_by_key(|it| std::cmp::Reverse(it.sort_timestamp()));
+    let mut seen_keys: HashSet<String> = HashSet::with_capacity(items.len());
+    let mut seen_ids: HashSet<EventId> = HashSet::with_capacity(items.len());
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let key = video_identity_key(&item.event);
+        if seen_ids.insert(item.event.id) && seen_keys.insert(key) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn events_to_items(events: Vec<Event>) -> Vec<VertsFeedItem> {
+    events.into_iter().map(VertsFeedItem::original).collect()
+}
+
+/// Extract referenced video event IDs and coordinates from NIP-18 `kind 16` generic reposts.
+async fn resolve_following_video_reposts(repost_events: Vec<Event>) -> Vec<VertsFeedItem> {
+    if repost_events.is_empty() {
+        return Vec::new();
+    }
+    let mut coords: Vec<String> = Vec::new();
+    let mut event_ids: Vec<String> = Vec::new();
+    let mut by_target_key: HashMap<String, (PublicKey, u64)> = HashMap::new();
+    let mut inline_items: Vec<VertsFeedItem> = Vec::new();
+
+    for rp in repost_events {
+        if rp.kind != Kind::GenericRepost || is_likely_future(rp.created_at) {
+            continue;
+        }
+        let rp_ts = rp.created_at.as_secs();
+        // Fast path: NIP-18 allows embedding the full JSON target event in `content`.
+        if !rp.content.trim().is_empty()
+            && let Ok(embedded) = serde_json::from_str::<Event>(&rp.content)
+            && embedded.verify().is_ok()
+            && is_vertical_video(embedded.kind.as_u16())
+            && !crate::utils::stories::is_story_event(&embedded)
+            && !is_video_broken_peek(&embedded)
+            && !is_event_muted_or_blocked_peek(&embedded)
+        {
+            inline_items.push(VertsFeedItem::repost(embedded, rp.pubkey, rp_ts));
+            continue;
+        }
+        let mut target_coord: Option<String> = None;
+        let mut target_id: Option<String> = None;
+        for tag in rp.tags.iter() {
+            match tag.kind() {
+                "a" if target_coord.is_none() => {
+                    if let Some(c) = tag.content().map(str::trim)
+                        && (c.starts_with("34236:") || c.starts_with("22:"))
+                    {
+                        target_coord = Some(c.to_string());
+                    }
+                }
+                "e" if target_id.is_none() => {
+                    if let Some(id) = tag.content().map(str::trim)
+                        && id.len() == 64
+                    {
+                        target_id = Some(id.to_ascii_lowercase());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(coord) = target_coord {
+            by_target_key
+                .entry(coord.clone())
+                .and_modify(|e| {
+                    if rp_ts > e.1 {
+                        *e = (rp.pubkey, rp_ts);
+                    }
+                })
+                .or_insert((rp.pubkey, rp_ts));
+            if !coords.contains(&coord) {
+                coords.push(coord);
+            }
+        } else if let Some(eid) = target_id {
+            by_target_key
+                .entry(eid.clone())
+                .and_modify(|e| {
+                    if rp_ts > e.1 {
+                        *e = (rp.pubkey, rp_ts);
+                    }
+                })
+                .or_insert((rp.pubkey, rp_ts));
+            if !event_ids.contains(&eid) {
+                event_ids.push(eid);
+            }
+        }
+    }
+
+    if !coords.is_empty() || !event_ids.is_empty() {
+        let resolved = fetch_video_refs_events(&coords, &event_ids).await;
+        for ev in filter_verts_events(resolved, false) {
+            let ident = video_identity_key(&ev);
+            let id_hex = ev.id.to_hex();
+            if let Some(&(reposter, rp_ts)) =
+                by_target_key.get(&ident).or_else(|| by_target_key.get(&id_hex))
+            {
+                inline_items.push(VertsFeedItem::repost(ev, reposter, rp_ts));
+            }
+        }
+    }
+    inline_items
 }
 
 async fn fetch_specialty_video_events(filter: Filter, timeout: Duration) -> Vec<Event> {
@@ -133,32 +241,74 @@ async fn fetch_single_window(
                     "Follow creators to see their vertical videos here.".to_string(),
                 );
             }
-            let mut filter = Filter::new()
+            let mut direct_filter = Filter::new()
                 .kinds(vertical_kinds())
-                .authors(authors)
+                .authors(authors.clone())
                 .limit(VERTS_WINDOW_LIMIT);
+            let mut repost_filter_22 = Filter::new()
+                .kind(Kind::GenericRepost)
+                .authors(authors.clone())
+                .custom_tag(SingleLetterTag::LOWERCASE_K, "22")
+                .limit(VERTS_WINDOW_LIMIT / 2);
+            let mut repost_filter_34236 = Filter::new()
+                .kind(Kind::GenericRepost)
+                .authors(authors)
+                .custom_tag(SingleLetterTag::LOWERCASE_K, "34236")
+                .limit(VERTS_WINDOW_LIMIT / 2);
             if let Some(u) = until {
-                filter = filter.until(Timestamp::from(u));
+                let ts = Timestamp::from(u);
+                direct_filter = direct_filter.until(ts);
+                repost_filter_22 = repost_filter_22.until(ts);
+                repost_filter_34236 = repost_filter_34236.until(ts);
             }
             let pool_fut =
-                nostr_client::fetch_events_db_merge(filter.clone(), Duration::from_secs(10));
-            let spec_fut = fetch_specialty_video_events(filter, Duration::from_secs(6));
-            let (pool_res, spec_evs) = futures::join!(pool_fut, spec_fut);
+                nostr_client::fetch_events_db_merge(direct_filter.clone(), Duration::from_secs(10));
+            let spec_fut = fetch_specialty_video_events(direct_filter, Duration::from_secs(6));
+            let repost_pool_fut = nostr_client::fetch(
+                vec![repost_filter_22.clone(), repost_filter_34236.clone()],
+                nostr_client::FetchProfile::Ui,
+            );
+            let repost_spec_22_fut =
+                fetch_specialty_video_events(repost_filter_22, Duration::from_secs(5));
+            let repost_spec_34236_fut =
+                fetch_specialty_video_events(repost_filter_34236, Duration::from_secs(5));
+
+            let (pool_res, spec_evs, rp_pool_res, rp_spec_22, rp_spec_34236) = futures::join!(
+                pool_fut,
+                spec_fut,
+                repost_pool_fut,
+                repost_spec_22_fut,
+                repost_spec_34236_fut
+            );
+
             let mut raw = match pool_res {
                 Ok(evs) => evs,
                 Err(_) if !spec_evs.is_empty() => Vec::new(),
                 Err(e) => return VertsLoadResult::Error(format!("Failed to load Verts: {e}")),
             };
             raw.extend(spec_evs);
-            let raw_timestamps: Vec<u64> = raw.iter().map(|e| e.created_at.as_secs()).collect();
-            let kept = filter_verts_events(raw, false);
+
+            let mut raw_reposts = rp_pool_res.unwrap_or_default();
+            raw_reposts.extend(rp_spec_22);
+            raw_reposts.extend(rp_spec_34236);
+
+            // Include timestamps from BOTH direct videos and repost wrappers so
+            // pagination cursors advance smoothly without skipping older reposts.
+            let mut raw_timestamps: Vec<u64> =
+                raw.iter().map(|e| e.created_at.as_secs()).collect();
+            raw_timestamps.extend(raw_reposts.iter().map(|e| e.created_at.as_secs()));
+
+            let mut merged_items = events_to_items(filter_verts_events(raw, false));
+            merged_items.extend(resolve_following_video_reposts(raw_reposts).await);
+            let kept = dedupe_verts_items(merged_items);
+
             if kept.is_empty() && raw_timestamps.is_empty() {
                 return VertsLoadResult::Empty(
                     "No vertical videos from people you follow right now.".to_string(),
                 );
             }
             VertsLoadResult::Ready(VertsWindow {
-                events: kept,
+                items: kept,
                 raw_timestamps,
             })
         }
@@ -188,7 +338,7 @@ async fn fetch_single_window(
                 return VertsLoadResult::Empty("No vertical videos found right now.".to_string());
             }
             VertsLoadResult::Ready(VertsWindow {
-                events: kept,
+                items: events_to_items(kept),
                 raw_timestamps,
             })
         }
@@ -216,7 +366,7 @@ async fn fetch_single_window(
             let raw_timestamps: Vec<u64> = raw.iter().map(|e| e.created_at.as_secs()).collect();
             let kept = filter_verts_events(raw, false);
             VertsLoadResult::Ready(VertsWindow {
-                events: kept,
+                items: events_to_items(kept),
                 raw_timestamps,
             })
         }
@@ -229,7 +379,7 @@ async fn fetch_single_window(
             let resolved = fetch_video_refs_events(coords, event_ids).await;
             let raw_timestamps: Vec<u64> = resolved.iter().map(|e| e.created_at.as_secs()).collect();
             VertsLoadResult::Ready(VertsWindow {
-                events: resolved,
+                items: events_to_items(resolved),
                 raw_timestamps,
             })
         }
@@ -256,7 +406,7 @@ async fn fetch_single_window(
                         raw.iter().map(|e| e.created_at.as_secs()).collect();
                     let kept = filter_verts_events(raw, apply_wot);
                     VertsLoadResult::Ready(VertsWindow {
-                        events: kept,
+                        items: events_to_items(kept),
                         raw_timestamps,
                     })
                 }
@@ -281,7 +431,7 @@ async fn fetch_single_window(
             let raw_timestamps: Vec<u64> = raw.iter().map(|e| e.created_at.as_secs()).collect();
             let kept = filter_verts_events(raw, apply_wot);
             VertsLoadResult::Ready(VertsWindow {
-                events: kept,
+                items: events_to_items(kept),
                 raw_timestamps,
             })
         }
@@ -310,7 +460,7 @@ async fn fetch_single_window(
             let raw_timestamps: Vec<u64> = raw.iter().map(|e| e.created_at.as_secs()).collect();
             let kept = filter_verts_events(raw, apply_wot);
             VertsLoadResult::Ready(VertsWindow {
-                events: kept,
+                items: events_to_items(kept),
                 raw_timestamps,
             })
         }
@@ -334,7 +484,31 @@ async fn fetch_single_window(
             let raw_timestamps: Vec<u64> = raw.iter().map(|e| e.created_at.as_secs()).collect();
             let kept = filter_verts_events(raw, false);
             VertsLoadResult::Ready(VertsWindow {
-                events: kept,
+                items: events_to_items(kept),
+                raw_timestamps,
+            })
+        }
+        VertsSessionSource::AudioRef { event_id, .. } => {
+            let Ok(eid) = EventId::from_hex(event_id) else {
+                return VertsLoadResult::Empty("Invalid audio reference.".to_string());
+            };
+            let mut filter = Filter::new()
+                .kinds(vertical_kinds())
+                .event(eid)
+                .limit(VERTS_WINDOW_LIMIT);
+            if let Some(u) = until {
+                filter = filter.until(Timestamp::from(u));
+            }
+            let pool_fut =
+                nostr_client::fetch_events_db_merge(filter.clone(), Duration::from_secs(10));
+            let spec_fut = fetch_specialty_video_events(filter, Duration::from_secs(6));
+            let (pool_res, spec_evs) = futures::join!(pool_fut, spec_fut);
+            let mut raw = pool_res.unwrap_or_default();
+            raw.extend(spec_evs);
+            let raw_timestamps: Vec<u64> = raw.iter().map(|e| e.created_at.as_secs()).collect();
+            let kept = filter_verts_events(raw, apply_wot);
+            VertsLoadResult::Ready(VertsWindow {
+                items: events_to_items(kept),
                 raw_timestamps,
             })
         }
@@ -352,7 +526,7 @@ pub(super) async fn load_verts_window_deep(
     until: Option<u64>,
     wot_only: bool,
 ) -> VertsLoadResult {
-    let mut kept_all: Vec<Event> = Vec::new();
+    let mut kept_all: Vec<VertsFeedItem> = Vec::new();
     let mut last_raw_timestamps: Vec<u64> = Vec::new();
     let mut cursor_until = until;
 
@@ -364,9 +538,9 @@ pub(super) async fn load_verts_window_deep(
         match res {
             VertsLoadResult::Ready(window) => {
                 let raw_len = window.raw_timestamps.len();
-                let kept_this = window.events.len();
+                let kept_this = window.items.len();
                 let next_cursor = safe_cursor_from_timestamps(&window.raw_timestamps);
-                kept_all.extend(window.events);
+                kept_all.extend(window.items);
                 last_raw_timestamps = window.raw_timestamps;
                 let more_may_exist = raw_len >= VERTS_WINDOW_LIMIT && next_cursor.is_some();
                 if more_may_exist
@@ -383,7 +557,7 @@ pub(super) async fn load_verts_window_deep(
     }
 
     VertsLoadResult::Ready(VertsWindow {
-        events: dedupe_video_events(kept_all),
+        items: dedupe_verts_items(kept_all),
         raw_timestamps: last_raw_timestamps,
     })
 }

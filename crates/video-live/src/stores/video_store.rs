@@ -24,9 +24,17 @@ use std::time::Duration;
 
 const BROKEN_VIDEO_CAP: usize = 512;
 const BROKEN_VIDEO_TTL_SECS: u64 = 7 * 24 * 3600;
+const DERIVATIVE_FAIL_CAP: usize = 256;
+const DERIVATIVE_FAIL_TTL_SECS: u64 = 90;
+const SEEN_VERTS_CAP: usize = 2_000;
+const SEEN_VERTS_TTL_SECS: u64 = 30 * 24 * 3600;
+const RESUME_WINDOW_MAX_IDS: usize = 25;
+const RESUME_WINDOW_TTL_SECS: u64 = 24 * 3600;
 const WATCH_POSITION_CAP: usize = 100;
 const BROKEN_STORAGE_PREFIX: &str = "nostr_blue_broken_videos_v1/";
 const WATCH_POS_STORAGE_PREFIX: &str = "nostr_blue_video_watch_pos_v1/";
+const SEEN_VERTS_STORAGE_PREFIX: &str = "nostr_blue_verts_seen_v1/";
+const RESUME_VERTS_STORAGE_PREFIX: &str = "nostr_blue_verts_resume_v1/";
 
 /// Source driving a `/videos/verts` or contextual vertical-player session.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +67,10 @@ pub enum VertsSessionSource {
         pubkey: String,
         display_name: String,
     },
+    AudioRef {
+        event_id: String,
+        label: String,
+    },
     HubShelf {
         label: String,
         wot_only: bool,
@@ -79,6 +91,7 @@ impl VertsSessionSource {
             Self::Hashtag { tag } => format!("#{tag}"),
             Self::Hashtags { label, .. } => label.clone(),
             Self::Author { display_name, .. } => display_name.clone(),
+            Self::AudioRef { label, .. } => format!("♪ {label}"),
             Self::HubShelf { label, .. } => label.clone(),
             Self::SingleVideo { .. } => "Short".to_string(),
         }
@@ -106,18 +119,117 @@ pub struct WatchProgress {
     pub updated_at_secs: u64,
 }
 
+/// A vertical video entry in `/videos/verts`, optionally annotated with a
+/// NIP-18 `kind 16` generic repost wrapper so the stage can display a subtle
+/// `"Reposted by"` attribution pill while keeping feed deduplication keyed on
+/// the underlying video event.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VertsFeedItem {
+    pub event: Event,
+    pub reposter_pubkey: Option<nostr::key::PublicKey>,
+    pub reposted_at: Option<u64>,
+}
+
+impl VertsFeedItem {
+    pub fn original(event: Event) -> Self {
+        Self {
+            event,
+            reposter_pubkey: None,
+            reposted_at: None,
+        }
+    }
+
+    pub fn repost(
+        event: Event,
+        reposter_pubkey: nostr::key::PublicKey,
+        reposted_at: u64,
+    ) -> Self {
+        Self {
+            event,
+            reposter_pubkey: Some(reposter_pubkey),
+            reposted_at: Some(reposted_at),
+        }
+    }
+
+    pub fn sort_timestamp(&self) -> u64 {
+        self.reposted_at
+            .unwrap_or_else(|| self.event.created_at.as_secs())
+    }
+}
+
+/// Prefix-preserving cache-to-network splice for `/videos/verts`.
+///
+/// Retains `existing[..=(current_idx + 1).min(existing.len() - 1)]` untouched so
+/// active playback and the warmed next slot are never yanked away when fresh
+/// network events arrive, deduplicates `fresh` against that prefix by
+/// [`video_identity_key`] (and event ID), and appends the remaining fresh tail
+/// right after `current_idx + 1`.
+pub fn splice_fresh_verts(
+    existing: &[VertsFeedItem],
+    fresh: Vec<VertsFeedItem>,
+    current_idx: usize,
+) -> Vec<VertsFeedItem> {
+    if existing.is_empty() {
+        return fresh;
+    }
+    let keep_end = (current_idx.saturating_add(2)).min(existing.len());
+    let mut out: Vec<VertsFeedItem> = Vec::with_capacity(keep_end + fresh.len());
+    let mut seen_keys: HashMap<String, usize> = HashMap::with_capacity(keep_end + fresh.len());
+    let mut seen_ids: HashMap<EventId, usize> = HashMap::with_capacity(keep_end + fresh.len());
+
+    for item in &existing[..keep_end] {
+        let pos = out.len();
+        seen_keys.insert(video_identity_key(&item.event), pos);
+        seen_ids.insert(item.event.id, pos);
+        out.push(item.clone());
+    }
+    for item in fresh {
+        let key = video_identity_key(&item.event);
+        if let Some(&pos) = seen_ids.get(&item.event.id).or_else(|| seen_keys.get(&key)) {
+            // Preserve active/next slot positions while hydrating repost attribution
+            // onto cache- or resume-seeded items when fresh network data arrives.
+            if out[pos].reposter_pubkey.is_none() && item.reposter_pubkey.is_some() {
+                out[pos].reposter_pubkey = item.reposter_pubkey;
+                out[pos].reposted_at = item.reposted_at;
+            }
+            continue;
+        }
+        let pos = out.len();
+        seen_keys.insert(key, pos);
+        seen_ids.insert(item.event.id, pos);
+        out.push(item);
+    }
+    out
+}
+
 /// Active 0ms playlist handoff consumed by `/videos/verts` on mount.
 pub static VERTS_PLAYLIST_HANDOFF: GlobalSignal<Option<VertsPlaylistHandoff>> =
     Signal::global(|| None);
+
+/// One-shot handoff for editing an existing addressable short (`kind 34236`)
+/// inside `VideoComposerForm` while preserving its original `d`-tag.
+pub static VERTS_EDIT_DRAFT_HANDOFF: GlobalSignal<Option<Event>> = Signal::global(|| None);
 
 /// Open-feed Web-of-Trust filter toggle shared across `/videos`, `/videos/verts`,
 /// and `/videos/live` (cleared on logout).
 pub static VIDEO_OPEN_FEED_WOT_ONLY: GlobalSignal<bool> = Signal::global(|| false);
 
 /// O(1) reactive registry of video events whose media failed every playback
-/// candidate (`event_id_or_coord -> marked_at_secs`, 7-day TTL).
+/// candidate with a confirmed HTTP 404/410 (`event_id_or_coord -> marked_at_secs`, 7-day TTL).
 pub static BROKEN_VIDEO_REGISTRY: GlobalEntityStore<String, u64> =
     Global::new(|| EntityMap::new(BROKEN_VIDEO_CAP));
+
+static DERIVATIVE_FAILURE_CACHE: LazyLock<Mutex<LruCache<String, u64>>> = LazyLock::new(|| {
+    Mutex::new(LruCache::new(
+        NonZeroUsize::new(DERIVATIVE_FAIL_CAP).expect("non-zero cap"),
+    ))
+});
+
+static SEEN_VERTS: LazyLock<Mutex<LruCache<String, u64>>> = LazyLock::new(|| {
+    Mutex::new(LruCache::new(
+        NonZeroUsize::new(SEEN_VERTS_CAP).expect("non-zero cap"),
+    ))
+});
 
 static VIDEO_WATCH_POSITIONS: LazyLock<Mutex<LruCache<String, WatchProgress>>> =
     LazyLock::new(|| {
@@ -128,6 +240,7 @@ static VIDEO_WATCH_POSITIONS: LazyLock<Mutex<LruCache<String, WatchProgress>>> =
 
 static BROKEN_HYDRATED_FOR: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
 static WATCH_HYDRATED_FOR: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
+static SEEN_HYDRATED_FOR: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
 
 fn active_storage_scope() -> String {
     if dioxus::core::Runtime::try_current().is_none() {
@@ -177,11 +290,31 @@ pub fn take_verts_playlist_handoff() -> Option<VertsPlaylistHandoff> {
     VERTS_PLAYLIST_HANDOFF.write().take()
 }
 
+/// Seed an existing addressable short (`kind 34236`) to edit inside `VideoComposerForm`.
+pub fn set_verts_edit_draft(event: Event) {
+    ensure_video_live_reset_hook_registered();
+    *VERTS_EDIT_DRAFT_HANDOFF.write() = Some(event);
+}
+
+/// Take and clear the pending addressable short edit draft.
+pub fn take_verts_edit_draft() -> Option<Event> {
+    VERTS_EDIT_DRAFT_HANDOFF.write().take()
+}
+
 /// Clear all account-scoped in-memory video state on logout.
 pub fn reset_account_state() {
     *VERTS_PLAYLIST_HANDOFF.write() = None;
+    *VERTS_EDIT_DRAFT_HANDOFF.write() = None;
     *VIDEO_OPEN_FEED_WOT_ONLY.write() = false;
     BROKEN_VIDEO_REGISTRY.resolve().clear_entries();
+    DERIVATIVE_FAILURE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    SEEN_VERTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     VIDEO_WATCH_POSITIONS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -192,9 +325,14 @@ pub fn reset_account_state() {
     *WATCH_HYDRATED_FOR
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
+    *SEEN_HYDRATED_FOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    crate::stores::verts_prefetch::clear_prefetch_cache();
 }
 
-/// Delete per-pubkey local storage caches for broken videos and watch positions.
+/// Delete per-pubkey local storage caches for broken videos, watch positions,
+/// seen shorts, and cross-session resume pointers.
 pub fn delete_per_pubkey_storage(pubkey: &str) {
     let scope = pubkey.trim().to_ascii_lowercase();
     if scope.is_empty() {
@@ -202,6 +340,237 @@ pub fn delete_per_pubkey_storage(pubkey: &str) {
     }
     let _ = storage::delete(&format!("{BROKEN_STORAGE_PREFIX}{scope}"));
     let _ = storage::delete(&format!("{WATCH_POS_STORAGE_PREFIX}{scope}"));
+    let _ = storage::delete(&format!("{SEEN_VERTS_STORAGE_PREFIX}{scope}"));
+    let _ = storage::delete(&format!("{RESUME_VERTS_STORAGE_PREFIX}{scope}"));
+}
+
+/// Record a transient derivative URL failure (`404`/`422`/`202`) for 90 seconds
+/// so fallback/raw candidates are preferred without blacklisting the video.
+pub fn mark_derivative_failed(url: &str) {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    DERIVATIVE_FAILURE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(trimmed.to_string(), now_secs());
+}
+
+/// Whether `url` failed as a transcoded derivative within the last 90 seconds.
+pub fn is_derivative_recently_failed(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let now = now_secs();
+    let mut cache = DERIVATIVE_FAILURE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match cache.get(trimmed).copied() {
+        Some(ts) if now.saturating_sub(ts) < DERIVATIVE_FAIL_TTL_SECS => true,
+        Some(_) => {
+            cache.pop(trimmed);
+            false
+        }
+        None => false,
+    }
+}
+
+fn ensure_seen_verts_hydrated() {
+    let scope = active_storage_scope();
+    {
+        let mut hydrated = SEEN_HYDRATED_FOR
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if hydrated.as_deref() == Some(scope.as_str()) {
+            return;
+        }
+        *hydrated = Some(scope.clone());
+    }
+    let key = format!("{SEEN_VERTS_STORAGE_PREFIX}{scope}");
+    if let Ok(saved) = storage::get::<Vec<(String, u64)>>(&key) {
+        let now = now_secs();
+        let mut cache = SEEN_VERTS.lock().unwrap_or_else(|e| e.into_inner());
+        cache.clear();
+        for (id, seen_at) in saved {
+            if now.saturating_sub(seen_at) <= SEEN_VERTS_TTL_SECS {
+                cache.put(id, seen_at);
+            }
+        }
+    }
+}
+
+/// Persist the in-memory seen-shorts LRU to `platform::storage`.
+pub fn flush_seen_verts() {
+    let now = now_secs();
+    let snapshot: Vec<(String, u64)> = {
+        let cache = SEEN_VERTS.lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .iter()
+            .filter(|(_, ts)| now.saturating_sub(**ts) <= SEEN_VERTS_TTL_SECS)
+            .map(|(k, v)| (k.clone(), *v))
+            .collect()
+    };
+    let scope = active_storage_scope();
+    let key = format!("{SEEN_VERTS_STORAGE_PREFIX}{scope}");
+    let _ = storage::set(&key, &snapshot);
+}
+
+/// Record a short as watched (call once it plays `>= 1.5s` or finishes a loop).
+pub fn mark_vert_seen(video_key: &str) {
+    let trimmed = video_key.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    ensure_seen_verts_hydrated();
+    SEEN_VERTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(trimmed.to_string(), now_secs());
+}
+
+/// Check whether a short was previously watched within the 30-day window.
+pub fn is_vert_seen(video_key: &str) -> bool {
+    let trimmed = video_key.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    ensure_seen_verts_hydrated();
+    let now = now_secs();
+    let mut cache = SEEN_VERTS.lock().unwrap_or_else(|e| e.into_inner());
+    match cache.get(trimmed).copied() {
+        Some(ts) if now.saturating_sub(ts) <= SEEN_VERTS_TTL_SECS => true,
+        Some(_) => {
+            cache.pop(trimmed);
+            false
+        }
+        None => false,
+    }
+}
+
+/// Clear all watched short markers for the active account/guest scope.
+pub fn clear_seen_verts() {
+    SEEN_VERTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    let scope = active_storage_scope();
+    let _ = storage::delete(&format!("{SEEN_VERTS_STORAGE_PREFIX}{scope}"));
+}
+
+/// Partition `items` so unseen shorts appear before previously watched shorts
+/// while preserving relative chronological ordering within each bucket.
+///
+/// Returns `(ordered_items, seen_boundary_index)` where `seen_boundary_index`
+/// is `Some(idx)` when at least one already-seen item follows the unseen prefix
+/// (`Some(0)` means every loaded clip has already been seen -> "All caught up").
+pub fn partition_unseen_first(
+    items: Vec<VertsFeedItem>,
+    unseen_first: bool,
+) -> (Vec<VertsFeedItem>, Option<usize>) {
+    if !unseen_first || items.is_empty() {
+        return (items, None);
+    }
+    let mut unseen = Vec::with_capacity(items.len());
+    let mut seen = Vec::new();
+    for item in items {
+        let key = video_identity_key(&item.event);
+        if is_vert_seen(&key) || is_vert_seen(&item.event.id.to_hex()) {
+            seen.push(item);
+        } else {
+            unseen.push(item);
+        }
+    }
+    let boundary = (!seen.is_empty()).then_some(unseen.len());
+    unseen.extend(seen);
+    (unseen, boundary)
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct VertsResumeRecord {
+    saved_at_secs: u64,
+    by_source: HashMap<String, Vec<String>>,
+}
+
+/// Persist an order-preserving forward resume window (up to 25 event IDs) for
+/// `source_key` (e.g. `"following"` or `"discover"`).
+pub fn save_verts_resume_window(source_key: &str, event_ids: &[String]) {
+    if source_key.is_empty() {
+        return;
+    }
+    let scope = active_storage_scope();
+    let key = format!("{RESUME_VERTS_STORAGE_PREFIX}{scope}");
+    let mut rec = storage::get::<VertsResumeRecord>(&key).unwrap_or_default();
+    rec.saved_at_secs = now_secs();
+    let trimmed: Vec<String> = event_ids
+        .iter()
+        .take(RESUME_WINDOW_MAX_IDS)
+        .cloned()
+        .collect();
+    if trimmed.is_empty() {
+        rec.by_source.remove(source_key);
+    } else {
+        rec.by_source.insert(source_key.to_string(), trimmed);
+    }
+    let _ = storage::set(&key, &rec);
+}
+
+/// Hydrate the order-preserving forward resume window for `source_key` directly
+/// from the local SDK database without chronological re-sorting.
+pub async fn load_verts_resume_events(source_key: &str) -> Vec<Event> {
+    if source_key.is_empty() {
+        return Vec::new();
+    }
+    let scope = active_storage_scope();
+    let key = format!("{RESUME_VERTS_STORAGE_PREFIX}{scope}");
+    let Ok(rec) = storage::get::<VertsResumeRecord>(&key) else {
+        return Vec::new();
+    };
+    let now = now_secs();
+    if now.saturating_sub(rec.saved_at_secs) > RESUME_WINDOW_TTL_SECS {
+        return Vec::new();
+    }
+    let Some(ids_hex) = rec.by_source.get(source_key) else {
+        return Vec::new();
+    };
+    let parsed_ids: Vec<EventId> = ids_hex
+        .iter()
+        .filter_map(|s| EventId::from_hex(s).ok())
+        .collect();
+    if parsed_ids.is_empty() {
+        return Vec::new();
+    }
+    let Some(client) = nostr_client::get_client() else {
+        return Vec::new();
+    };
+    let Ok(db_events) = client
+        .database()
+        .query(Filter::new().ids(parsed_ids))
+        .await
+    else {
+        return Vec::new();
+    };
+    let mut by_id: HashMap<String, Event> = HashMap::with_capacity(db_events.len());
+    for ev in db_events {
+        if nostrblue_protocol::event::is_event_expired_at(&ev, now)
+            || crate::stores::event_cache::is_event_deleted_peek(&ev.id, &ev.pubkey)
+            || crate::stores::event_cache::is_author_vanished_peek(
+                &ev.pubkey,
+                ev.created_at.as_secs(),
+            )
+        {
+            continue;
+        }
+        by_id.insert(ev.id.to_hex(), ev);
+    }
+    let mut ordered = Vec::with_capacity(by_id.len());
+    for id_hex in ids_hex {
+        if let Some(ev) = by_id.remove(id_hex) {
+            ordered.push(ev);
+        }
+    }
+    ordered
 }
 
 /// Lazily hydrate broken-video entries from storage for the active account.
@@ -370,9 +739,12 @@ pub struct VideoInteractionSummary {
     pub zaps: usize,
     pub zap_sats: u64,
     pub user_liked: bool,
+    pub user_like_event_id: Option<String>,
     pub user_reposted: bool,
     pub user_repost_id: Option<String>,
     pub user_zapped: bool,
+    /// Distinct pubkeys (hex) who reposted this video, newest-first (capped at 16).
+    pub reposter_pubkeys: Vec<String>,
 }
 
 /// Fetch reactions, reposts (`Kind 6`/`16`), comments (`Kind 1111`/`1`), and
@@ -417,6 +789,37 @@ pub async fn fetch_video_interaction_summary(event: &Event) -> VideoInteractionS
         collected.extend(net_evs);
     }
 
+    // Query local DB for NIP-09 `kind:5` deletions targeting any collected reaction/repost.
+    let mut deleted_by_author: HashSet<(EventId, nostr::key::PublicKey)> = HashSet::new();
+    let interaction_ids: Vec<EventId> = collected
+        .iter()
+        .filter(|e| matches!(e.kind, Kind::Reaction | Kind::Repost | Kind::GenericRepost))
+        .map(|e| e.id)
+        .collect();
+    if !interaction_ids.is_empty()
+        && let Some(client) = nostr_client::get_client()
+        && let Ok(del_evs) = client
+            .database()
+            .query(
+                Filter::new()
+                    .kind(Kind::EventDeletion)
+                    .events(interaction_ids)
+                    .limit(200),
+            )
+            .await
+    {
+        for del in del_evs {
+            for tag in del.tags.iter() {
+                if tag.kind() == "e"
+                    && let Some(id_str) = tag.content()
+                    && let Ok(tid) = EventId::from_hex(id_str)
+                {
+                    deleted_by_author.insert((tid, del.pubkey));
+                }
+            }
+        }
+    }
+
     let mut seen: HashSet<EventId> = HashSet::new();
     let current_pk = auth_store::get_pubkey().and_then(|s| nostr::key::PublicKey::parse(&s).ok());
     let allowed_recipients = engagement_port()
@@ -427,8 +830,17 @@ pub async fn fetch_video_interaction_summary(event: &Event) -> VideoInteractionS
     let mut likers: HashSet<nostr::key::PublicKey> = HashSet::new();
     let mut reposters: HashSet<nostr::key::PublicKey> = HashSet::new();
 
+    // Process newest interactions first so `user_like_event_id` / `user_repost_id`
+    // and `reposter_pubkeys` reflect the freshest non-deleted events.
+    collected.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
+
     for ev in collected {
         if ev.id == event.id || !seen.insert(ev.id) {
+            continue;
+        }
+        if deleted_by_author.contains(&(ev.id, ev.pubkey))
+            || crate::stores::event_cache::is_event_deleted_peek(&ev.id, &ev.pubkey)
+        {
             continue;
         }
         match ev.kind {
@@ -439,15 +851,19 @@ pub async fn fetch_video_interaction_summary(event: &Event) -> VideoInteractionS
                 if likers.insert(ev.pubkey) {
                     summary.likes += 1;
                 }
-                if current_pk.is_some_and(|me| me == ev.pubkey) {
+                if current_pk.is_some_and(|me| me == ev.pubkey) && !summary.user_liked {
                     summary.user_liked = true;
+                    summary.user_like_event_id = Some(ev.id.to_hex());
                 }
             }
             Kind::Repost | Kind::GenericRepost => {
                 if reposters.insert(ev.pubkey) {
                     summary.reposts += 1;
+                    if summary.reposter_pubkeys.len() < 16 {
+                        summary.reposter_pubkeys.push(ev.pubkey.to_hex());
+                    }
                 }
-                if current_pk.is_some_and(|me| me == ev.pubkey) {
+                if current_pk.is_some_and(|me| me == ev.pubkey) && !summary.user_reposted {
                     summary.user_reposted = true;
                     summary.user_repost_id = Some(ev.id.to_hex());
                 }
@@ -752,6 +1168,46 @@ pub async fn fetch_video_curation_set_events(set: &VideoCurationSet) -> Vec<Even
     fetch_video_refs_events(&set.video_coords, &set.video_event_ids).await
 }
 
+/// Fetch and parse a single NIP-51 `kind 30005` video curation set by coordinate string
+/// (`"30005:<pubkey>:<d-tag>"`), falling back to the video specialty relay.
+pub async fn fetch_video_curation_set_by_coord(coord_str: &str) -> Option<VideoCurationSet> {
+    let coord = Coordinate::parse(coord_str.trim()).ok()?;
+    let filter = Filter::new()
+        .kind(coord.kind)
+        .author(coord.public_key)
+        .identifier(coord.identifier)
+        .limit(4);
+    let mut events: Vec<Event> = Vec::new();
+    if let Some(client) = nostr_client::get_client() {
+        if let Ok(db_evs) = client.database().query(filter.clone()).await {
+            events.extend(db_evs);
+        }
+        if let Ok(net_evs) =
+            nostr_client::fetch(filter.clone(), nostr_client::FetchProfile::Fast).await
+        {
+            events.extend(net_evs);
+        }
+        if events.is_empty()
+            && let Some(video_url) =
+                crate::stores::relay::ensure_video_relay_url(&client, Duration::from_secs(3)).await
+            && let Ok(extra) = crate::stores::relay::fetch_events_from_relays(
+                &client,
+                filter,
+                vec![video_url],
+                Duration::from_secs(4),
+            )
+            .await
+        {
+            events.extend(extra);
+        }
+    }
+    let newest = events.into_iter().max_by_key(|e| e.created_at)?;
+    let private_tags = list_encryption::decrypt_private_tags(&newest)
+        .await
+        .unwrap_or_default();
+    Some(parse_video_curation_set(&newest, &private_tags))
+}
+
 /// Add a video event to an existing user-authored Kind 30005 list.
 pub async fn add_video_to_curation_set(
     list_event: &Event,
@@ -868,5 +1324,91 @@ mod tests {
         // Near-finished (>= 95%) does not resume.
         save_watch_position("long-clip", 116.0, 120.0);
         assert_eq!(resume_position_secs("long-clip"), None);
+    }
+
+    #[test]
+    fn splice_fresh_verts_preserves_active_and_next_and_dedupes() {
+        use nostr::event::{EventBuilder, FinalizeEvent};
+        use nostr::key::Keys;
+
+        let keys = Keys::generate();
+        let make_item = |label: &str, ts: u64| {
+            let ev = EventBuilder::new(Kind::from(34236u16), label)
+                .tags(vec![Tag::identifier(label)])
+                .custom_created_at(nostr_sdk::prelude::Timestamp::from(ts))
+                .finalize(&keys)
+                .unwrap();
+            VertsFeedItem::original(ev)
+        };
+
+        let a = make_item("a", 100);
+        let b = make_item("b", 90);
+        let c = make_item("c", 80);
+        let d = make_item("d", 110);
+        let a_newer = make_item("a", 120); // same coordinate as `a`
+
+        let existing = vec![a.clone(), b.clone(), c.clone()];
+
+        // Active at index 0 -> keeps [a, b], appends unseen [d, c] without duplicating `a` or `b`,
+        // and hydrates repost attribution onto kept cache/resume-seeded items.
+        let reposter = Keys::generate().public_key();
+        let b_repost = VertsFeedItem::repost(b.event.clone(), reposter, 95);
+        let fresh_with_repost = vec![a_newer, d.clone(), b_repost, c.clone()];
+        let spliced = splice_fresh_verts(&existing, fresh_with_repost, 0);
+        let labels: Vec<&str> = spliced.iter().map(|i| i.event.content.as_str()).collect();
+        assert_eq!(labels, vec!["a", "b", "d", "c"]);
+        assert_eq!(spliced[1].reposter_pubkey, Some(reposter));
+        assert_eq!(spliced[1].reposted_at, Some(95));
+
+        // Empty existing returns fresh directly.
+        let from_empty = splice_fresh_verts(&[], vec![d.clone(), a.clone()], 0);
+        assert_eq!(from_empty.len(), 2);
+        assert_eq!(from_empty[0].event.content, "d");
+    }
+
+    #[test]
+    fn derivative_failure_cache_and_unseen_first_partition_work() {
+        use nostr::event::{EventBuilder, FinalizeEvent};
+        use nostr::key::Keys;
+
+        let url = "https://cdn.example.com/derivative-720.mp4";
+        assert!(!is_derivative_recently_failed(url));
+        mark_derivative_failed(url);
+        assert!(is_derivative_recently_failed(url));
+
+        clear_seen_verts();
+        let keys = Keys::generate();
+        let mk = |label: &str, ts: u64| {
+            let ev = EventBuilder::new(Kind::from(34236u16), label)
+                .tags(vec![Tag::identifier(label)])
+                .custom_created_at(nostr_sdk::prelude::Timestamp::from(ts))
+                .finalize(&keys)
+                .unwrap();
+            VertsFeedItem::original(ev)
+        };
+        let v1 = mk("v1", 300);
+        let v2 = mk("v2", 200);
+        let v3 = mk("v3", 100);
+        mark_vert_seen(&video_identity_key(&v1.event));
+
+        let (ordered, boundary) =
+            partition_unseen_first(vec![v1.clone(), v2.clone(), v3.clone()], true);
+        let labels: Vec<&str> = ordered.iter().map(|i| i.event.content.as_str()).collect();
+        assert_eq!(labels, vec!["v2", "v3", "v1"]);
+        assert_eq!(boundary, Some(2));
+
+        // When toggled off, original chronological order is preserved with no boundary.
+        let (chron, chron_boundary) =
+            partition_unseen_first(vec![v1.clone(), v2.clone(), v3.clone()], false);
+        let chron_labels: Vec<&str> = chron.iter().map(|i| i.event.content.as_str()).collect();
+        assert_eq!(chron_labels, vec!["v1", "v2", "v3"]);
+        assert_eq!(chron_boundary, None);
+
+        // When all clips are seen, boundary is Some(0) ("all caught up").
+        mark_vert_seen(&video_identity_key(&v2.event));
+        mark_vert_seen(&video_identity_key(&v3.event));
+        let (_, all_seen_boundary) = partition_unseen_first(vec![v1, v2, v3], true);
+        assert_eq!(all_seen_boundary, Some(0));
+        clear_seen_verts();
     }
 }

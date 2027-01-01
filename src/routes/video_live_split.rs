@@ -21,6 +21,9 @@ fn ensure_video_live_chunk_initialized() {
             nostrblue_video_live::stores::live_store::reset_account_state();
             nostrblue_video_live::stores::video_store::reset_account_state();
         });
+        lifecycle::register_vertical_trim_hook(|level| {
+            nostrblue_video_live::stores::verts_prefetch::trim_prefetch_cache(level);
+        });
     });
 }
 

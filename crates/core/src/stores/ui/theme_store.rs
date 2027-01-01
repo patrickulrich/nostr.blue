@@ -2,8 +2,6 @@ use crate::platform::storage;
 use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "native")]
-use std::sync::Once;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub enum Theme {
@@ -35,10 +33,22 @@ const STORAGE_KEY: &str = "nostr_theme";
 
 #[cfg(feature = "native")]
 static SYSTEM_THEME_IS_DARK: GlobalSignal<bool> = Signal::global(|| false);
-#[cfg(feature = "native")]
-static NATIVE_THEME_LISTENER_STARTED: Once = Once::new();
 
-/// Initialize theme from localStorage or system preference
+/// Pure helper resolving whether dark mode should be active for a given theme
+/// preference and detected OS dark-mode flag.
+fn resolve_dark_mode(theme: Theme, system_is_dark: bool) -> bool {
+    match theme {
+        Theme::Dark => true,
+        Theme::Light => false,
+        Theme::System => system_is_dark,
+    }
+}
+
+/// Initialize theme from storage and sync OS system dark-mode state.
+///
+/// Called once per `App` / `VirtualDom` mount (so Android Activity recreation
+/// re-hydrates `SYSTEM_THEME_IS_DARK` and attaches a fresh listener bound to
+/// the new `VirtualDom`, never bricked by a process-global `Once`).
 pub fn init_theme() {
     if let Ok(theme_str) = storage::get::<String>(STORAGE_KEY) {
         let theme = Theme::from_str(&theme_str);
@@ -49,6 +59,17 @@ pub fn init_theme() {
         log::info!("Using system theme preference");
     }
 
+    // On Android, read `Configuration.UI_MODE_NIGHT_MASK` synchronously BEFORE
+    // applying the initial theme so cold boot and Activity recreation start in
+    // the exact OS theme instead of defaulting to Light or relying on flaky
+    // WebView `matchMedia("(prefers-color-scheme: dark)")`.
+    #[cfg(feature = "mobile_platform")]
+    {
+        let system_dark = crate::platform::mobile::is_system_dark_mode();
+        *SYSTEM_THEME_IS_DARK.write() = system_dark;
+        log::info!("Android system dark mode detected: dark={}", system_dark);
+    }
+
     #[cfg(feature = "native")]
     start_native_theme_listener();
 
@@ -56,127 +77,187 @@ pub fn init_theme() {
 }
 /// Set theme UI state only (internal use, no Nostr sync)
 pub fn set_theme_internal(theme: Theme) {
-    if *THEME.read() == theme {
-        return;
+    let changed = *THEME.peek() != theme;
+    if changed {
+        *THEME.write() = theme;
+        if let Err(e) = storage::set(STORAGE_KEY, &theme.as_str()) {
+            log::warn!("Failed to persist theme to storage: {}", e);
+        }
+        log::info!("Theme changed to: {:?}", theme);
     }
-    *THEME.write() = theme;
-    if let Err(e) = storage::set(STORAGE_KEY, &theme.as_str()) {
-        log::warn!("Failed to persist theme to storage: {}", e);
-    }
-    log::info!("Theme changed to: {:?}", theme);
+    // Always re-apply to DOM / Android system bars even when unchanged so
+    // post-mount hydration (`UserPrefsBlob::apply`) repairs any early WebView
+    // eval race.
     apply_theme();
 }
-/// Set theme and persist to localStorage and Nostr (NIP-78)
+/// Set theme and persist to local storage and encrypted Nostr NIP-78 prefs
+/// across all platforms (Web, Linux Desktop, and Android).
 pub fn set_theme(theme: Theme) {
     set_theme_internal(theme);
-    #[cfg(feature = "web")]
-    {
-        use crate::stores::settings_store;
-        dioxus::prelude::spawn(async move {
-            settings_store::update_theme(theme).await;
-        });
-    }
+    use crate::stores::settings_store;
+    dioxus::prelude::spawn(async move {
+        settings_store::update_theme(theme).await;
+    });
 }
-/// Apply theme to document
+/// Apply theme to document (and Android system bars / WebView)
 pub fn apply_theme() {
     #[cfg(feature = "web")]
     {
         use web_sys::window;
         if let Some(win) = window()
             && let Some(document) = win.document()
-                && let Some(root) = document.document_element() {
-                    let class = if is_dark_mode() { "dark" } else { "" };
-                    root.set_attribute("class", class).ok();
-                }
+            && let Some(root) = document.document_element()
+        {
+            let class = if is_dark_mode_peek() { "dark" } else { "" };
+            root.set_attribute("class", class).ok();
+        }
     }
     #[cfg(feature = "native")]
     {
-        let is_dark = is_dark_mode();
         #[cfg(feature = "mobile_platform")]
-        if let Err(e) = crate::platform::mobile::set_system_bars_theme(is_dark) {
-            log::debug!("Android system bars theme sync deferred: {}", e);
+        {
+            let is_dark = is_dark_mode_peek();
+            if let Err(e) = crate::platform::mobile::set_system_bars_theme(is_dark) {
+                log::debug!("Android system bars theme sync deferred: {}", e);
+            }
         }
-        let class = if is_dark { "dark" } else { "" };
-        let color_scheme = if is_dark { "dark" } else { "light" };
-        let js = format!(
-            "document.documentElement.setAttribute('class', {}); document.documentElement.style.colorScheme = {};",
-            crate::platform::editor_dom::js_string_literal(class),
-            crate::platform::editor_dom::js_string_literal(color_scheme)
-        );
         dioxus::prelude::spawn(async move {
+            // Re-read the latest theme right before evaluating JS so rapid
+            // back-to-back startup calls (`init_theme` + `UserPrefsBlob::apply`)
+            // can never apply an older theme out of order.
+            let latest_dark = is_dark_mode_peek();
+            let class = if latest_dark { "dark" } else { "" };
+            let color_scheme = if latest_dark { "dark" } else { "light" };
+            let js = format!(
+                "document.documentElement.setAttribute('class', {}); document.documentElement.style.colorScheme = {};",
+                crate::platform::editor_dom::js_string_literal(class),
+                crate::platform::editor_dom::js_string_literal(color_scheme)
+            );
             if let Err(e) = dioxus::prelude::document::eval(&js).await {
                 log::warn!("Failed to apply theme on native: {:?}", e);
             }
         });
     }
 }
-/// Check if dark mode is active
-pub fn is_dark_mode() -> bool {
-    match *THEME.read() {
-        Theme::Dark => true,
-        Theme::Light => false,
-        Theme::System => {
-            #[cfg(feature = "web")]
-            {
-                use web_sys::window;
-                if let Some(window) = window() {
-                    let media_query = "(prefers-color-scheme: dark)";
-                    if let Ok(Some(match_media)) = window.match_media(media_query) {
-                        return match_media.matches();
-                    }
-                }
-                false
-            }
-            #[cfg(feature = "native")]
-            {
-                *SYSTEM_THEME_IS_DARK.read()
-            }
-        }
-    }
+
+/// Non-reactive dark-mode check safe for async tasks and event handlers.
+fn is_dark_mode_peek() -> bool {
+    let theme = *THEME.peek();
+    #[cfg(feature = "web")]
+    let system_dark = {
+        use web_sys::window;
+        window()
+            .and_then(|w| w.match_media("(prefers-color-scheme: dark)").ok().flatten())
+            .is_some_and(|m| m.matches())
+    };
+    #[cfg(feature = "native")]
+    let system_dark = *SYSTEM_THEME_IS_DARK.peek();
+    #[cfg(not(any(feature = "web", feature = "native")))]
+    let system_dark = false;
+    resolve_dark_mode(theme, system_dark)
 }
 
-#[cfg(feature = "native")]
+/// Check if dark mode is active (reactive when called during render).
+pub fn is_dark_mode() -> bool {
+    let theme = *THEME.read();
+    #[cfg(feature = "web")]
+    let system_dark = {
+        use web_sys::window;
+        window()
+            .and_then(|w| w.match_media("(prefers-color-scheme: dark)").ok().flatten())
+            .is_some_and(|m| m.matches())
+    };
+    #[cfg(feature = "native")]
+    let system_dark = *SYSTEM_THEME_IS_DARK.read();
+    #[cfg(not(any(feature = "web", feature = "native")))]
+    let system_dark = false;
+    resolve_dark_mode(theme, system_dark)
+}
+
+#[cfg(feature = "mobile_platform")]
 fn start_native_theme_listener() {
-    NATIVE_THEME_LISTENER_STARTED.call_once(|| {
-        dioxus::prelude::spawn(async move {
-            let mut eval = dioxus::prelude::document::eval(
-                r#"
-                const query = "(prefers-color-scheme: dark)";
-                const media = typeof window.matchMedia === "function"
-                    ? window.matchMedia(query)
-                    : null;
+    let mut last_seen = crate::platform::mobile::android_system_theme_seq();
+    dioxus::prelude::spawn(async move {
+        loop {
+            let (next_seq, is_dark) =
+                crate::platform::mobile::wait_for_android_system_theme_change(last_seen).await;
+            last_seen = next_seq;
+            let previous = *SYSTEM_THEME_IS_DARK.peek();
+            if previous != is_dark {
+                log::info!("Android system theme changed: dark={}", is_dark);
+                *SYSTEM_THEME_IS_DARK.write() = is_dark;
+            }
+            apply_theme();
+        }
+    });
+}
 
-                dioxus.send(Boolean(media && media.matches));
+#[cfg(all(feature = "native", not(feature = "mobile_platform")))]
+fn start_native_theme_listener() {
+    dioxus::prelude::spawn(async move {
+        let mut eval = dioxus::prelude::document::eval(
+            r#"
+            const query = "(prefers-color-scheme: dark)";
+            const media = typeof window.matchMedia === "function"
+                ? window.matchMedia(query)
+                : null;
 
-                if (media) {
-                    const sendUpdate = (event) => dioxus.send(Boolean(event.matches));
-                    if (typeof media.addEventListener === "function") {
-                        media.addEventListener("change", sendUpdate);
-                    } else if (typeof media.addListener === "function") {
-                        media.addListener(sendUpdate);
-                    }
-                }
+            dioxus.send(Boolean(media && media.matches));
 
-                await new Promise(() => {});
-                "#,
-            );
-
-            loop {
-                match eval.recv::<bool>().await {
-                    Ok(is_dark) => {
-                        let previous = *SYSTEM_THEME_IS_DARK.read();
-                        if previous != is_dark {
-                            log::info!("Native system theme changed: dark={}", is_dark);
-                        }
-                        *SYSTEM_THEME_IS_DARK.write() = is_dark;
-                        apply_theme();
-                    }
-                    Err(e) => {
-                        log::warn!("Native theme listener stopped: {:?}", e);
-                        break;
-                    }
+            if (media) {
+                const sendUpdate = (event) => dioxus.send(Boolean(event.matches));
+                if (typeof media.addEventListener === "function") {
+                    media.addEventListener("change", sendUpdate);
+                } else if (typeof media.addListener === "function") {
+                    media.addListener(sendUpdate);
                 }
             }
-        });
+
+            await new Promise(() => {});
+            "#,
+        );
+
+        loop {
+            match eval.recv::<bool>().await {
+                Ok(is_dark) => {
+                    let previous = *SYSTEM_THEME_IS_DARK.peek();
+                    if previous != is_dark {
+                        log::info!("Native system theme changed: dark={}", is_dark);
+                        *SYSTEM_THEME_IS_DARK.write() = is_dark;
+                    }
+                    apply_theme();
+                }
+                Err(e) => {
+                    log::warn!("Native theme listener stopped: {:?}", e);
+                    break;
+                }
+            }
+        }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_round_trips_wire_strings() {
+        assert_eq!(Theme::from_str("light"), Theme::Light);
+        assert_eq!(Theme::from_str("dark"), Theme::Dark);
+        assert_eq!(Theme::from_str("system"), Theme::System);
+        assert_eq!(Theme::from_str("unknown"), Theme::System);
+        assert_eq!(Theme::Light.as_str(), "light");
+        assert_eq!(Theme::Dark.as_str(), "dark");
+        assert_eq!(Theme::System.as_str(), "system");
+    }
+
+    #[test]
+    fn resolve_dark_mode_respects_explicit_and_system_preferences() {
+        assert!(!resolve_dark_mode(Theme::Light, true));
+        assert!(!resolve_dark_mode(Theme::Light, false));
+        assert!(resolve_dark_mode(Theme::Dark, true));
+        assert!(resolve_dark_mode(Theme::Dark, false));
+        assert!(resolve_dark_mode(Theme::System, true));
+        assert!(!resolve_dark_mode(Theme::System, false));
+    }
 }
